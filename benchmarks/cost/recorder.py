@@ -10,9 +10,13 @@
 - ``launches`` (L): dispatched ops that do work. Views, aliasing results, uninitialized
   allocations, metadata queries and sparse constructors over existing buffers move nothing
   and are free.
-- ``syncs`` (S): explicit host reads, the ops in :data:`HOST_SYNC_OPS`. Ops whose output
-  shape depends on data (``nonzero``, ``unique``) also wait for the device on CUDA but are
-  not counted.
+- ``syncs`` (S): host synchronisations on an accelerator. Explicit scalar reads (the ops
+  in :data:`HOST_SYNC_OPS`) count, and so does every op whose output shape depends on
+  tensor values (:data:`DATA_DEPENDENT_SHAPE_OPS`, boolean-mask indexing,
+  ``repeat_interleave`` without ``output_size``): the host must read the size back before
+  it can allocate the result. The convention is the accelerator's even though the recorder
+  runs anywhere; on CPU these ops do not wait. Device-to-host copies (``.cpu()``,
+  ``.tolist()``) of a CPU tensor dispatch nothing and are invisible here.
 
 The counts depend only on the ops a call dispatches and the shapes it sees, so two runs of
 the same code on the same input agree exactly; a change is a change in the work done.
@@ -35,8 +39,45 @@ HOST_SYNC_OPS = frozenset(
 
 Under ``torch.inference_mode`` those calls dispatch as ``item`` and ``is_nonzero``; outside
 it both decompose to ``_local_scalar_dense`` before reaching the mode, so all three are
-needed. ``.tolist()`` dispatches no op in either mode and is not counted.
+needed. ``.tolist()`` dispatches no op in either mode and is not counted. The test-suite
+``DispatchCounter`` counts exactly these; the recorder's ``syncs`` adds the data-dependent
+shapes below.
 """
+
+DATA_DEPENDENT_SHAPE_OPS = frozenset(
+    {
+        "aten.nonzero.default",
+        "aten.nonzero_numpy.default",
+        "aten.argwhere.default",
+        "aten.where.default",
+        "aten.masked_select.default",
+        "aten._unique.default",
+        "aten._unique2.default",
+        "aten.unique_dim.default",
+        "aten.unique_consecutive.default",
+        "aten.unique_dim_consecutive.default",
+        "aten.bincount.default",
+    }
+)
+"""Dispatch names of the ops whose output size is a function of tensor values.
+
+``torch.where(cond)``, ``argwhere`` and ``nonzero(as_tuple=True)`` reach the mode as
+``nonzero`` outside ``torch.inference_mode`` and undecomposed inside it, so all spellings
+are listed; ``aten.where.default`` is only the one-argument form. ``bincount`` sizes its
+output by the largest value. ``nonzero_static`` takes its size as an argument and is absent.
+"""
+
+_SIZED_BY_REPEATS = frozenset(
+    {"aten.repeat_interleave.Tensor", "aten.repeat_interleave.self_Tensor"}
+)
+"""``repeat_interleave`` with tensor repeats: data-sized unless ``output_size`` is passed."""
+
+_MASK_INDEXED = frozenset(
+    {"index", "index_put", "index_put_", "_index_put_impl", "_index_put_impl_"}
+)
+"""Advanced indexing: a boolean (or byte) index tensor is a mask converted by ``nonzero``."""
+
+_MASK_DTYPES = frozenset({torch.bool, torch.uint8})
 
 _COMPRESSED_ROW = frozenset({torch.sparse_csr, torch.sparse_bsr})
 _COMPRESSED_COLUMN = frozenset({torch.sparse_csc, torch.sparse_bsc})
@@ -356,6 +397,20 @@ def _aliases_input(inputs: list[torch.Tensor], outputs: list[torch.Tensor]) -> b
     )
 
 
+def _waits_on_device(
+    func: OpOverload, args: tuple[object, ...], kwargs: Mapping[str, object]
+) -> bool:
+    """True when the host must read a device value: a scalar read or a data-sized output."""
+    op = str(func)
+    if op in HOST_SYNC_OPS or op in DATA_DEPENDENT_SHAPE_OPS:
+        return True
+    if op in _SIZED_BY_REPEATS:
+        return kwargs.get("output_size") is None
+    if func.overloadpacket.__name__ in _MASK_INDEXED and len(args) > 1:
+        return any(index.dtype in _MASK_DTYPES for index in _tensors(args[1]))
+    return False
+
+
 def op_counts(
     func: OpOverload, args: tuple[object, ...], kwargs: Mapping[str, object], out: object
 ) -> OpCounts:
@@ -363,7 +418,7 @@ def op_counts(
     name = func.overloadpacket.__name__
     inputs = [t for a in (*args, *kwargs.values()) for t in _tensors(a)]
     outputs = list(_tensors(out))
-    sync = str(func) in HOST_SYNC_OPS
+    sync = _waits_on_device(func, args, kwargs)
     if not sync and (
         func.is_view
         or name in _FREE_OPS

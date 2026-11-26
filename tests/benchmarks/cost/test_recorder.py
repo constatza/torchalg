@@ -76,3 +76,67 @@ def test_totals_accumulate_over_ops(vector: torch.Tensor, other_vector: torch.Te
     assert count_ops(lambda: torch.dot(vector, other_vector).item()) == OpCounts(
         flops=2 * n, bytes=(2 * n + 2) * F64, launches=2, syncs=1
     )
+
+
+type MaskedOp = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], object]
+
+DATA_DEPENDENT_SHAPES: dict[str, MaskedOp] = {
+    "nonzero": lambda _v, m, _r: m.nonzero(),
+    "nonzero_as_tuple": lambda _v, m, _r: m.nonzero(as_tuple=True),
+    "argwhere": lambda _v, m, _r: torch.argwhere(m),
+    "where_condition_only": lambda _v, m, _r: torch.where(m),
+    "masked_select": lambda v, m, _r: v.masked_select(m),
+    "boolean_mask_index": lambda v, m, _r: v[m],
+    "boolean_mask_index_put": lambda v, m, _r: v.clone().index_put_((m,), v[:1]),
+    "unique": lambda _v, _m, r: torch.unique(r),
+    "unique_with_inverse_and_counts": lambda _v, _m, r: torch.unique(
+        r, return_inverse=True, return_counts=True
+    ),
+    "unique_dim": lambda _v, _m, r: torch.unique(r.view(-1, 1), dim=0),
+    "unique_consecutive": lambda _v, _m, r: torch.unique_consecutive(r),
+    "bincount": lambda _v, _m, r: torch.bincount(r, minlength=r.numel()),
+    "repeat_interleave_counts": lambda _v, _m, r: torch.repeat_interleave(r),
+    "repeat_interleave_by_tensor": lambda v, _m, r: torch.repeat_interleave(v, r),
+}
+"""Ops whose output size depends on tensor values: on an accelerator the host reads it back."""
+
+STATIC_SHAPES: dict[str, MaskedOp] = {
+    "integer_index": lambda v, _m, r: v[r],
+    "masked_fill": lambda v, m, _r: v.masked_fill(m, 0.0),
+    "boolean_mask_assign_scalar": lambda v, m, _r: v.clone().__setitem__(m, 0.0),
+    "where_select": lambda v, m, _r: torch.where(m, v, 0.0),
+    # The repeats fixture sums to the vector length, so ``output_size`` is exact.
+    "repeat_interleave_sized": lambda v, _m, r: torch.repeat_interleave(
+        v, r, output_size=v.numel()
+    ),
+    "repeat_interleave_by_int": lambda v, _m, _r: torch.repeat_interleave(v, 2),
+}
+"""Their static-shape counterparts, which never wait on the device."""
+
+
+@pytest.mark.parametrize("op", DATA_DEPENDENT_SHAPES.values(), ids=DATA_DEPENDENT_SHAPES.keys())
+def test_data_dependent_shape_is_one_host_sync(
+    grad_mode, op: MaskedOp, vector: torch.Tensor, mask: torch.Tensor, repeats: torch.Tensor
+) -> None:
+    assert _count(grad_mode, lambda: op(vector, mask, repeats)).syncs == 1
+
+
+@pytest.mark.parametrize("op", STATIC_SHAPES.values(), ids=STATIC_SHAPES.keys())
+def test_static_shape_is_no_host_sync(
+    grad_mode, op: MaskedOp, vector: torch.Tensor, mask: torch.Tensor, repeats: torch.Tensor
+) -> None:
+    assert _count(grad_mode, lambda: op(vector, mask, repeats)).syncs == 0
+
+
+def test_nonzero_counts(grad_mode, mask: torch.Tensor) -> None:
+    selected = int(mask.sum())
+    assert _count(grad_mode, mask.nonzero) == OpCounts(
+        flops=0, bytes=mask.numel() + selected * I64, launches=1, syncs=1
+    )
+
+
+def test_boolean_mask_gather_counts(grad_mode, vector: torch.Tensor, mask: torch.Tensor) -> None:
+    selected = int(mask.sum())
+    assert _count(grad_mode, lambda: vector[mask]) == OpCounts(
+        flops=0, bytes=mask.numel() + 2 * selected * F64, launches=1, syncs=1
+    )

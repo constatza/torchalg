@@ -44,3 +44,15 @@ def tridiagonal_csr() -> torch.Tensor:
 @pytest.fixture
 def scalar() -> torch.Tensor:
     return torch.tensor(1.5, dtype=torch.float64)
+
+
+@pytest.fixture
+def mask() -> torch.Tensor:
+    """Three of the four entries selected."""
+    return torch.tensor([True, False, True, True])
+
+
+@pytest.fixture
+def repeats() -> torch.Tensor:
+    """Per-entry repeat counts summing to four, int64."""
+    return torch.tensor([1, 0, 2, 1])

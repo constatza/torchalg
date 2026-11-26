@@ -58,8 +58,11 @@ measurement's `counts` field. The timing path itself is unchanged. The recorder 
   read once plus every output written once, at the tensors' real value and index widths.
 - `launches` (L): dispatched ops that do work; views, aliases, uninitialized allocations
   and sparse wrappers of existing buffers are free.
-- `syncs` (S): explicit host reads (`HOST_SYNC_OPS`, shared with the test-suite
-  `DispatchCounter`).
+- `syncs` (S): host synchronisations on an accelerator: explicit scalar reads
+  (`HOST_SYNC_OPS`, the set the test-suite `DispatchCounter` counts) plus every op whose
+  output shape depends on tensor values (`nonzero`, `masked_select`, `unique`, `bincount`,
+  boolean-mask indexing, `repeat_interleave` without `output_size`), whose size the host
+  must read back. On CPU those ops do not wait, but the count follows the accelerator.
 
 The counts depend only on the ops dispatched and the shapes seen, so they are exact and
 reproducible: any difference between two commits is a difference in the work done.
