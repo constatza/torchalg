@@ -157,9 +157,11 @@ class ILUPreconditioner(MatrixSetupPreconditioner, nn.Module):
         position), the upper side padded to the batch's widest lower count: depth
         ``D = sum over levels of the maximum row degree``, ``L = 11 D`` (eleven
         kernels per step) plus about 50 for the two triangle gathers and the two
-        prepared solves, and ``S = 8``: per solve direction one zero-pivot read and
-        three count reads of the triangle extraction in ``prepare_triangular_solve``;
-        the recurrence itself reads nothing back. Setup is latency-bound, not
+        prepared solves, and ``S = 10``: per solve direction one zero-pivot read, and
+        three boolean-mask selects and one bincount sizing the triangle extraction in
+        ``prepare_triangular_solve``; the recurrence itself reads nothing back. The
+        first setup on a structure also pays ``analyze_ilu0``: about ``L = 28 D`` and
+        ``S = 2.2 D`` (per step the masked selects and size reads of its plan). Setup is latency-bound, not
         flop-bound.
         Apply, ``k`` columns, ``w`` the index width: two sparse triangular solves
         against ``L`` (unit diagonal stored explicitly) and ``U``,

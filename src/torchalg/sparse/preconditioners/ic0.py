@@ -223,13 +223,15 @@ class IC0Preconditioner(MatrixSetupPreconditioner, nn.Module):
         over the lower pattern, with ``c_ij`` the number of common earlier columns of
         rows ``i`` and ``j`` and ``d_i`` the row degree, and ``Q = 2V nnz(L)``. The
         executed loop is one batch per (level, degree position): depth
-        ``D = sum over levels of the maximum row degree``, ``L = 12 D + 5 lv`` (at most
-        twelve kernels per step, six for a step without common earlier columns, five
-        per level, ``lv`` the dependency levels of the
-        factorization schedule) plus about 50 for the transpose gather and the two
-        prepared solves, and ``S = 9``: the breakdown test after the last level, and
-        per solve direction one zero-pivot read and three count reads of the triangle
-        extraction in ``prepare_triangular_solve``. The padded gathers and the
+        ``D = sum over levels of the maximum row degree``, ``L = 12 D_c + 6 (D - D_c) + 6 lv``
+        (twelve kernels per step with common earlier columns, ``D_c`` of them, six per
+        step without, six per level, ``lv`` the dependency levels of the
+        factorization schedule) plus about 60 for the transpose gather and the two
+        prepared solves, and ``S = 11``: the breakdown test after the last level, and
+        per solve direction one zero-pivot read, and three boolean-mask selects and one
+        bincount sizing the triangle extraction in ``prepare_triangular_solve``. The
+        first setup on a structure also pays ``analyze_ic0``: about ``L = 17.5 D`` and
+        ``S = 2.6 D`` (the masked selects and size reads of its per-level plan). The padded gathers and the
         found-mask make the executed ``W`` a small multiple of the algorithmic count.
         Setup is latency-bound (``L`` and ``D`` dominate), not flop-bound.
         Apply, ``k`` right-hand-side columns, ``w`` the index width: two sparse

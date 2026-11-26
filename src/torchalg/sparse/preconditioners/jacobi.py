@@ -42,8 +42,9 @@ class JacobiPreconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
         - SPD if A is SPD.
 
     Cost:
-        Setup, ``z = nnz``, ``m`` the largest row count: ``W = n + z`` (the
-        reciprocal, plus the zeros the masked scatter adds), ``I = O(z)`` for
+        Setup, ``z = nnz``, ``m`` the largest row count: ``W = z + 4n`` (the
+        masked scatter-add over the stored entries, plus the row-count difference,
+        the zero-pivot guard's ``abs``, the reciprocal and its scaling), ``I = O(z)`` for
         the row-index expansion, ``Q`` a constant number of passes over the
         ``z``-sized index and value arrays (the algorithmic minimum is one
         pass), ``D = m + O(1)`` (the scatter's same-row additions are the only

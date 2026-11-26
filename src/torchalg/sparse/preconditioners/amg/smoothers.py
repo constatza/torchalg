@@ -129,8 +129,8 @@ class JacobiSmoother:
 
     Cost:
         Setup (``prepare``, once per matrix), ``z = nnz``, ``m`` the largest row
-        count: the diagonal, ``omega`` and ``omega / diag`` cost ``W = z + n``,
-        ``Q = O(z(V + w))``, ``D = m + O(1)``, ``L = 19`` and ``S = 0`` for a fixed
+        count: the diagonal, ``omega`` and ``omega / diag`` cost ``W = z + 3n``,
+        ``Q = O(z(V + w))``, ``D = m + O(1)``, ``L = 16`` and ``S = 0`` for a fixed
         ``omega``. The default ``omega = 1 / rho(D^-1 A)`` adds one Arnoldi estimate
         on a memo miss (``jacobi_spectral_radius``'s Cost: ``P`` passes of
         ``m_A = 15`` steps, ``W = z + n + P(2z m_A + 4n m_A(m_A + 1))``,
@@ -187,9 +187,9 @@ class GaussSeidelSmoother:
     Cost:
         Setup (``prepare``, once per matrix) is ``prepare_csr_gauss_seidel`` with
         ``FROM_SOLVES``, ``z = nnz``: ``W = 3z + O(n)`` (three diagonal scatters; the
-        split only moves entries), ``Q = O(z(V + w))``, ``D = O(log z)``, about
-        ``L = 100`` and ``S = 15`` (the count reads of the masked triangle extraction and
-        the pivot tests).
+        split only moves entries), ``Q = O(z(V + w))``, ``D = O(log z)``, ``L = 89``
+        and ``S = 19`` (the masked selects and bincounts that size the triangle
+        extractions, and the pivot tests).
         Apply, one symmetric iteration (forward plus backward sweep), ``k`` columns,
         ``lv_f`` and ``lv_b`` the dependency levels of ``D + L`` and ``D + U``:
         ``W = (2z + 7n)k`` (two vendor triangular solves and three vector kernels),

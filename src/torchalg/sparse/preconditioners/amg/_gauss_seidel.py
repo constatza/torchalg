@@ -337,10 +337,10 @@ def prepare_csr_gauss_seidel(
         masked diagonal scatters. ``W = 3z + O(n)`` (the split itself only moves
         entries; the library solve has no separate analysis to pay here),
         ``Q = O(z(V + w))``, ``D = O(log z)`` (a constant chain of maps, scans and
-        compactions), about ``L = 100`` and ``S = 15`` with ``FROM_SOLVES``: three count
-        reads per masked triangle extraction, one zero-pivot read per
-        ``prepare_triangular_solve`` and one here (``S = 14`` for ``EXPLICIT``, which
-        skips that read). A device without a registered library solve builds a level
+        compactions), ``L = 89`` and ``S = 19`` with ``FROM_SOLVES``: per masked triangle
+        extraction three boolean-mask selects and one bincount, whose output sizes are
+        read back, one zero-pivot read per ``prepare_triangular_solve`` and one here
+        (``L = 87``, ``S = 18`` for ``EXPLICIT``, which skips that read). A device without a registered library solve builds a level
         schedule per direction instead (``level_schedule``'s Cost, an ``O(n + nnz)``
         host recurrence).
 

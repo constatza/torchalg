@@ -62,9 +62,9 @@ class ICholeskyPreconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
         transpose is a COO round trip, a sort of the stored entries
         (``W = 0``, ``I = O(z_L log z_L)``, ``Q = O(z_L(V + w))``, ``D = O(log z_L)``),
         and each of the two ``prepare_triangular_solve`` calls extracts its triangle
-        and tests its pivots (``Q = O(z_L(V + w))``, ``D = O(log z_L)``): about
-        ``L = 60`` in all and ``S = 8`` (per direction one zero-pivot read and three
-        count reads of the triangle extraction).
+        and tests its pivots (``Q = O(z_L(V + w))``, ``D = O(log z_L)``): ``L = 52``
+        in all and ``S = 10`` (per direction one zero-pivot read, and three
+        boolean-mask selects and one bincount sizing the triangle extraction).
         Apply, ``k`` columns: two sparse triangular solves, ``W = 4 z_L k``,
         ``Q = 2 [z_L(V + w) + (n + 1)w + 2Vnk]``, ``D = lv_f + lv_b`` (each solve a
         recurrence over the dependency levels of ``L`` and ``L.T``), ``L = 2``

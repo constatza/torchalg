@@ -45,7 +45,8 @@ def sparse_depth_neighborhood(matrix: torch.Tensor, depth: int) -> torch.Tensor:
         the reach, the pattern and the products (``w`` bytes per index; no
         values are needed beyond the ones the product reads). ``D = (depth - 1)
         (ceil(log2 (m_r m_p)) + 1) + O(log z_d)`` for the products and the sort,
-        and ``S = 0``. The reach grows toward ``n^2`` with ``depth``
+        and ``S = 6`` (the boolean-mask selects and bincounts sizing the
+    products and the key compaction). The reach grows toward ``n^2`` with ``depth``
         (13% of ``n^2`` at depth 3 on a 3D elasticity matrix of ``n = 2946``),
         so ``Q`` and ``I`` grow with the fill, not with ``z``.
         Roofline: ``W/Q`` is below 1 flop per byte (memory-bound).
