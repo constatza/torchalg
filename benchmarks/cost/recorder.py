@@ -160,7 +160,7 @@ _MATMUL_OPS = frozenset(
 _BIAS_FIRST_MATMULS = frozenset({"addmm", "addmv", "_sparse_addmm"})
 """Products whose first operand is the added term, not a factor."""
 
-_DOT_OPS = frozenset({"dot", "vdot", "inner"})
+_DOT_OPS = frozenset({"dot", "vdot", "inner", "linalg_vecdot"})
 
 _ELEMENTWISE_FLOPS = {
     **dict.fromkeys(

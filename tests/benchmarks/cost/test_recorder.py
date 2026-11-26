@@ -63,6 +63,16 @@ def test_dot(grad_mode, vector: torch.Tensor, other_vector: torch.Tensor) -> Non
     )
 
 
+def test_column_vecdot_under_inference_is_one_dot(
+    column_block: torch.Tensor, other_column_block: torch.Tensor
+) -> None:
+    """Inference mode dispatches ``linalg_vecdot`` whole; other modes decompose it."""
+    n, k = column_block.shape
+    with torch.inference_mode():
+        counts = count_ops(lambda: torch.linalg.vecdot(column_block, other_column_block, dim=0))
+    assert counts == OpCounts(flops=2 * n * k, bytes=(2 * n * k + k) * F64, launches=1, syncs=0)
+
+
 @pytest.mark.parametrize("norm", [torch.linalg.norm, torch.linalg.vector_norm, torch.norm])
 def test_vector_norm_is_two_flops_per_element(
     grad_mode, norm: Callable[[torch.Tensor], torch.Tensor], vector: torch.Tensor

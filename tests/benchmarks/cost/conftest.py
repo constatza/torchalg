@@ -29,6 +29,19 @@ def dense_matrix(generator: torch.Generator) -> torch.Tensor:
     return torch.randn(N, N, dtype=torch.float64, generator=generator)
 
 
+BLOCK_COLUMNS = 3
+
+
+@pytest.fixture
+def column_block(generator: torch.Generator) -> torch.Tensor:
+    return torch.randn(N, BLOCK_COLUMNS, dtype=torch.float64, generator=generator)
+
+
+@pytest.fixture
+def other_column_block(generator: torch.Generator) -> torch.Tensor:
+    return torch.randn(N, BLOCK_COLUMNS, dtype=torch.float64, generator=generator)
+
+
 @pytest.fixture
 def tridiagonal_csr() -> torch.Tensor:
     """The 1-D Laplacian ``tridiag(-1, 2, -1)``: nnz = 3n - 2 = 10, int64 indices."""
