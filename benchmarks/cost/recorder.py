@@ -198,7 +198,7 @@ _ELEMENTWISE_FLOPS = {
 
 _REDUCTION_FLOPS = {
     **dict.fromkeys(("sum", "mean", "prod", "max", "min", "amax", "amin", "cumsum", "cumprod"), 1),
-    **dict.fromkeys(("linalg_vector_norm", "norm", "var", "std"), 2),
+    **dict.fromkeys(("linalg_vector_norm", "linalg_norm", "norm", "var", "std"), 2),
 }
 """Flops per element of the reduced input."""
 

@@ -63,6 +63,16 @@ def test_dot(grad_mode, vector: torch.Tensor, other_vector: torch.Tensor) -> Non
     )
 
 
+@pytest.mark.parametrize("norm", [torch.linalg.norm, torch.linalg.vector_norm, torch.norm])
+def test_vector_norm_is_two_flops_per_element(
+    grad_mode, norm: Callable[[torch.Tensor], torch.Tensor], vector: torch.Tensor
+) -> None:
+    n = vector.numel()
+    assert _count(grad_mode, lambda: norm(vector)) == OpCounts(
+        flops=2 * n, bytes=(n + 1) * F64, launches=1, syncs=0
+    )
+
+
 def test_item_is_one_host_sync(grad_mode, scalar: torch.Tensor) -> None:
     assert _count(grad_mode, scalar.item) == OpCounts(flops=0, bytes=F64, launches=1, syncs=1)
 
