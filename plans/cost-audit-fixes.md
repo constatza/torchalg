@@ -1,7 +1,7 @@
 # Cost-audit fixes: status
 
-The work-depth / roofline / launch-count audit (`benchmarks/cost_model/`, measured at
-`c3d65cb`) found executed work above the algorithmic minimum. This file tracks each finding,
+The work-depth / roofline / launch-count audit (measured at `c3d65cb`; its counts are now
+reproduced by `benchmarks/cost/report.py`) found executed work above the algorithmic minimum. This file tracks each finding,
 the fix, and the evidence. The model and the `Cost:` docstring convention live in
 `docs/implementations/cost-model.md`; per-module behaviour in each `README.md`.
 
