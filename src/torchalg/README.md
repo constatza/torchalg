@@ -16,8 +16,28 @@ The solver layer is split into explicit dependency boundaries:
   and ranking policy. Its runner uses the factory default for the baseline,
   so it does not import concrete preconditioners directly.
 
-Public solver entry points are `pcg()`, `flexible_cg()`, and
-`run_cg_comparison()`.
+Public solver entry points are `pcg()`, `flexible_cg()`,
+`BatchedPCGSolver`, and `run_cg_comparison()`.
+
+`BatchedPCGSolver` (`batched_cg.py`) runs PCG on the `k` columns of a
+right-hand-side block `B` of shape `(n, k)` against one matrix: one
+sparse-dense product `A @ D` per iteration, a step length per column, and
+column `j` equal to single-RHS PCG on `B[:, j]` up to rounding. It is batched
+CG (independent recurrences), not block CG, whose columns share one block
+Krylov space. It runs a fixed number of iterations from `x_0 = 0` with no
+tolerance and no stopping test, so its loop has no host synchronization;
+`solve` returns the last iterates and `trace` every residual and iterate,
+shape `(iterations + 1, n, k)`. It is a separate class rather than a mode of
+`IterativeSolverBase`, whose scalar stopping test, overflow recompute,
+telemetry and `SolverResult` assume one vector. Its preconditioner must accept
+an `(n, k)` block (`Identity`, Jacobi and the IC(0)/ILU triangular solves do);
+it does not place its operands on a device.
+
+Both solvers share the step arithmetic in `utils/cg_kernels.py`: `inner`
+(per-column dot; `torch.dot` for a vector, so single-RHS results are
+unchanged), `two_term_direction` and `cg_update`. Each takes a vector or an
+`(n, k)` block, with 0-d or `(k,)` scalars that `addcmul` broadcasts per
+column.
 
 `pcg()` and `flexible_cg()` run under inference mode by default; callers
 request autograd through an unrolled solve with `differentiable=True`.

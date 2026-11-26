@@ -24,6 +24,7 @@ _DENSE = "torchalg.preconditioners.implementations"
 _DENSE_AMG = f"{_DENSE}.amg"
 
 COST_DOCUMENTED = [
+    ("torchalg.batched_cg", "BatchedPCGSolver"),
     ("torchalg.conjugate_gradient", "PCGSolver"),
     ("torchalg.conjugate_gradient", "ConjugateGradientSolver._iterate_step"),
     ("torchalg.utils.numerics", "stable_dot_product"),

@@ -46,7 +46,7 @@ a higher one.
 | Concrete kernels/adapters | Individual `preconditioners.implementations.*` modules | Preconditioner abstractions, local lower-level kernels, and pure primitives |
 | AMG foundation and engine | AMG protocols, transfers, hierarchy, kernels, cycle, engine | Preconditioner abstractions and lower AMG components |
 | AMG/POD presets | AMG setup algorithms, variants, POD | AMG engine/foundation and local feature components |
-| Solver algorithms | `base`, `conjugate_gradient` | Models, monitoring, strategies, pure primitives, and preconditioner abstractions |
+| Solver algorithms | `base`, `conjugate_gradient`, `batched_cg` | Models, monitoring, strategies, pure primitives, and preconditioner abstractions |
 | Composition | `factories` | Solver algorithms and concrete-preconditioner facade |
 | Application workflows | `comparison.runner` | Composition and comparison records |
 | Presentation/policy | `comparison.presentation`, `comparison.recommendations` | Comparison records only |
@@ -111,8 +111,12 @@ a graph helper; genuinely shared graph operations belong in a neutral kernel.
 
 ## Solver and workflow boundaries
 
-- `base` and `conjugate_gradient` depend on `Preconditioner`, never concrete
-  implementations.
+- `base`, `conjugate_gradient` and `batched_cg` depend on `Preconditioner`, never
+  concrete implementations.
+- `conjugate_gradient`, `strategies.direction` and `batched_cg` share the CG step
+  arithmetic through the pure leaf `utils.cg_kernels`, whose kernels accept one
+  vector `(n,)` or a block of independent columns `(n, k)`; neither solver imports
+  the other.
 - `factories` is the only solver composition root allowed to import the broad
   concrete-preconditioner facade.
 - `comparison.runner` calls factories and produces comparison records.

@@ -149,3 +149,39 @@ def candidate_coarse_points(request: pytest.FixtureRequest) -> torch.Tensor:
         Long tensor of coarse indices.
     """
     return torch.tensor([1, 3, 7, 9, 11, 13], dtype=torch.long)[: request.param]
+
+
+CG_KERNEL_ROWS = 9
+CG_KERNEL_COLUMNS = 3
+
+
+@pytest.fixture
+def cg_kernel_block(test_seed: int) -> tuple[torch.Tensor, ...]:
+    """Six random ``(n, k)`` float64 blocks ``(u, r, d, q, w, d_prev)`` for the CG kernels.
+
+    Args:
+        test_seed: Fixed seed for reproducibility.
+
+    Returns:
+        Six dense float64 tensors, each shape ``(9, 3)``.
+    """
+    generator = torch.Generator().manual_seed(test_seed)
+    return tuple(
+        torch.randn(CG_KERNEL_ROWS, CG_KERNEL_COLUMNS, generator=generator, dtype=torch.float64)
+        for _ in range(6)
+    )
+
+
+@pytest.fixture
+def cg_kernel_scalars(test_seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Two positive per-column scalars ``(numerator, denominator)``, shape ``(3,)``.
+
+    Args:
+        test_seed: Fixed seed for reproducibility.
+
+    Returns:
+        Two float64 tensors bounded away from zero.
+    """
+    generator = torch.Generator().manual_seed(test_seed + 1)
+    draws = torch.rand(2, CG_KERNEL_COLUMNS, generator=generator, dtype=torch.float64) + 0.5
+    return draws[0], draws[1]

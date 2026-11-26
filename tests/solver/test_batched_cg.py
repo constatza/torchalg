@@ -1,0 +1,151 @@
+"""Batched PCG: each column follows the single-RHS PCG recurrence on its own right-hand side."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import pytest
+import torch
+
+from torchalg import BatchedPCGSolver, pcg
+from torchalg.monitoring import TraceMode
+from torchalg.preconditioners.base import Preconditioner
+from torchalg.preconditioners.implementations.callable import CallablePreconditioner
+
+Operator = torch.Tensor | Callable[[torch.Tensor], torch.Tensor]
+
+# Column dots (vecdot) and the SpMM may sum in another order than torch.dot and the
+# SpMV, so columns agree with single-RHS PCG to rounding, not bitwise.
+ROUNDING_RTOL = 1e-10
+ROUNDING_ATOL = 1e-12
+
+
+def test_trace_columns_match_single_rhs_pcg(
+    batched_operator: Operator,
+    batched_rhs: torch.Tensor,
+    batched_preconditioner: Preconditioner | None,
+    batched_iterations: int,
+) -> None:
+    trace = BatchedPCGSolver(batched_preconditioner).trace(
+        batched_operator, batched_rhs, iterations=batched_iterations
+    )
+
+    for j in range(batched_rhs.shape[1]):
+        _, info = pcg(
+            batched_operator,
+            batched_rhs[:, j],
+            preconditioner=batched_preconditioner,
+            maxiter=batched_iterations,
+            rtol=0.0,
+            atol=0.0,
+            trace_mode=TraceMode.FULL,
+            device=torch.device("cpu"),
+        )
+        assert info.iterations == batched_iterations
+        torch.testing.assert_close(
+            trace.residuals[:, :, j], info.residual_vectors, rtol=ROUNDING_RTOL, atol=ROUNDING_ATOL
+        )
+        torch.testing.assert_close(
+            trace.iterates[:, :, j], info.solution_vectors, rtol=ROUNDING_RTOL, atol=ROUNDING_ATOL
+        )
+
+
+def test_trace_shape_and_initial_row(
+    batched_spd_matrix: torch.Tensor, batched_rhs: torch.Tensor, batched_iterations: int
+) -> None:
+    trace = BatchedPCGSolver().trace(batched_spd_matrix, batched_rhs, iterations=batched_iterations)
+
+    expected = (batched_iterations + 1, *batched_rhs.shape)
+    assert trace.residuals.shape == expected
+    assert trace.iterates.shape == expected
+    assert torch.equal(trace.residuals[0], batched_rhs)
+    assert torch.equal(trace.iterates[0], torch.zeros_like(batched_rhs))
+
+
+def test_csr_matches_dense(
+    batched_spd_matrix: torch.Tensor,
+    batched_rhs: torch.Tensor,
+    batched_preconditioner: Preconditioner | None,
+    batched_iterations: int,
+) -> None:
+    solver = BatchedPCGSolver(batched_preconditioner)
+    dense = solver.trace(batched_spd_matrix, batched_rhs, iterations=batched_iterations)
+    sparse = solver.trace(
+        batched_spd_matrix.to_sparse_csr(), batched_rhs, iterations=batched_iterations
+    )
+
+    torch.testing.assert_close(
+        sparse.residuals, dense.residuals, rtol=ROUNDING_RTOL, atol=ROUNDING_ATOL
+    )
+    torch.testing.assert_close(
+        sparse.iterates, dense.iterates, rtol=ROUNDING_RTOL, atol=ROUNDING_ATOL
+    )
+
+
+def test_solve_is_last_traced_iterate(
+    batched_operator: Operator,
+    batched_rhs: torch.Tensor,
+    batched_preconditioner: Preconditioner | None,
+    batched_iterations: int,
+) -> None:
+    solver = BatchedPCGSolver(batched_preconditioner)
+
+    solution = solver.solve(batched_operator, batched_rhs, iterations=batched_iterations)
+    trace = solver.trace(batched_operator, batched_rhs, iterations=batched_iterations)
+
+    assert torch.equal(solution, trace.iterates[-1])
+
+
+def test_columns_are_independent(
+    batched_spd_matrix: torch.Tensor, batched_rhs: torch.Tensor, batched_iterations: int
+) -> None:
+    solver = BatchedPCGSolver()
+    block = solver.solve(batched_spd_matrix, batched_rhs, iterations=batched_iterations)
+    one_at_a_time = torch.cat(
+        [
+            solver.solve(
+                batched_spd_matrix, batched_rhs[:, j : j + 1], iterations=batched_iterations
+            )
+            for j in range(batched_rhs.shape[1])
+        ],
+        dim=1,
+    )
+
+    torch.testing.assert_close(block, one_at_a_time, rtol=ROUNDING_RTOL, atol=ROUNDING_ATOL)
+
+
+def test_zero_iterations(batched_spd_matrix: torch.Tensor, batched_rhs: torch.Tensor) -> None:
+    solver = BatchedPCGSolver()
+
+    trace = solver.trace(batched_spd_matrix, batched_rhs, iterations=0)
+
+    assert trace.residuals.shape == (1, *batched_rhs.shape)
+    assert torch.equal(trace.residuals[0], batched_rhs)
+    assert torch.equal(
+        solver.solve(batched_spd_matrix, batched_rhs, iterations=0), torch.zeros_like(batched_rhs)
+    )
+
+
+def test_rejects_invalid_rhs(
+    batched_spd_matrix: torch.Tensor, invalid_batched_rhs: tuple[torch.Tensor, str]
+) -> None:
+    rhs, message = invalid_batched_rhs
+
+    with pytest.raises(ValueError, match=message):
+        BatchedPCGSolver().solve(batched_spd_matrix, rhs, iterations=1)
+
+
+def test_rejects_negative_iterations(
+    batched_spd_matrix: torch.Tensor, batched_rhs: torch.Tensor
+) -> None:
+    with pytest.raises(ValueError, match="iterations"):
+        BatchedPCGSolver().solve(batched_spd_matrix, batched_rhs, iterations=-1)
+
+
+def test_rejects_shape_changing_preconditioner(
+    batched_spd_matrix: torch.Tensor, batched_rhs: torch.Tensor
+) -> None:
+    solver = BatchedPCGSolver(CallablePreconditioner(lambda r: r[:, :1]))
+
+    with pytest.raises(ValueError, match="shape"):
+        solver.solve(batched_spd_matrix, batched_rhs, iterations=1)

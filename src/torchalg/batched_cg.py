@@ -1,0 +1,197 @@
+"""Batched PCG: many independent systems on one matrix, solved together.
+
+``BatchedPCGSolver`` runs the PCG recurrence of ``ConjugateGradientSolver`` with
+``TwoTermRecurrenceStrategy`` (Fletcher-Reeves, Saad 2003 Algorithm 9.1) on every column
+of a right-hand-side block ``B`` of shape ``(n, k)`` at once: each column keeps its own
+step lengths, so column ``j`` follows the single-RHS iterates for ``B[:, j]`` up to
+rounding (column dots and the sparse-dense product may sum in another order). This is
+batched CG, not block CG (O'Leary 1980), whose columns share one block Krylov space.
+
+It is a separate solver, not a mode of ``IterativeSolverBase``: that engine is built
+around one host-synchronised scalar stopping test, overflow-safe recomputation and scalar
+telemetry, none of which a fixed-length batched run needs. The two share the
+shape-neutral kernels of ``torchalg.utils.cg_kernels``.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+
+import torch
+
+from torchalg.base import LinearSystemOperator
+from torchalg.preconditioners.base import Identity, Preconditioner
+from torchalg.utils.cg_kernels import cg_update, inner, two_term_direction
+from torchalg.utils.csr_index import compact_csr_indices
+from torchalg.utils.numerics import is_finite
+from torchalg.utils.validation import validate_matrix
+
+type _Operator = Callable[[torch.Tensor], torch.Tensor]
+
+
+@dataclass(frozen=True, slots=True)
+class BatchedTrace:
+    """Every step of a batched solve, row ``i`` after ``i`` iterations.
+
+    Attributes:
+        residuals: ``r_i = b - A x_i`` per column, shape ``(iterations + 1, n, k)``;
+            row 0 is ``B``.
+        iterates: ``x_i`` per column, same shape; row 0 is zero.
+    """
+
+    residuals: torch.Tensor
+    iterates: torch.Tensor
+
+
+class BatchedPCGSolver:
+    """PCG on the columns of ``B`` for a fixed number of iterations, from ``x_0 = 0``.
+
+    No tolerance and no stopping test: every column runs exactly ``iterations`` steps.
+    A column that breaks down (a zero column of ``B``, or a residual that reaches exactly
+    zero before ``iterations``) turns non-finite in that column only, as single-RHS PCG
+    computes its step length unconditionally too. Runs under ``torch.inference_mode()``
+    on the device of its operands; it does not place them (``torchalg.placement``).
+
+    Cost:
+        Per iteration, beyond one preconditioner apply on the ``(n, k)`` block, with
+        ``z = nnz``, ``m`` the largest row count, ``V = 8`` bytes per ``float64`` and
+        ``w`` the index width: ``W = k (2z + 10n)`` (one sparse-dense product, two
+        column dots, three fused updates), ``Q`` = the product's
+        ``z (V + w) + (n + 1) w + 2Vnk`` (the matrix is read once for all ``k``
+        columns) plus ``13Vnk`` of block passes (two dots at ``2Vnk``, three updates
+        at ``3Vnk``; ``Vnk`` less with the identity, whose ``(r, w)`` reads ``r``
+        once), and ``4Vnk`` more for ``trace``'s two row copies,
+        ``D = 2 (ceil(log2 n) + 1) + ceil(log2 m) + 1 + O(1)``, ``S = 0`` (no host
+        synchronisation inside the loop; validation reads two flags once per call)
+        and ``L = 8`` (two dots, two scalar divisions, three updates, one product;
+        ``10`` with ``trace``'s copies), independent of ``n`` and ``k``.
+        Roofline: the matrix bytes are shared by the ``k`` columns, so ``W/Q`` rises
+        from about 0.15 flop per byte at ``k = 1`` towards
+        ``(2 nnz/n + 10) / (15V)`` (about 0.7 at ``nnz/n`` near 37) as ``k`` grows:
+        still memory-bound, with the matrix read amortised over the block.
+    """
+
+    def __init__(self, preconditioner: Preconditioner | None = None) -> None:
+        """Bind the preconditioner.
+
+        Args:
+            preconditioner: ``M^{-1}``, already set up, whose ``apply`` accepts an
+                ``(n, k)`` block and returns the same shape (``Identity``,
+                ``JacobiPreconditioner`` and the triangular IC(0)/ILU solves do);
+                ``None`` is the identity.
+        """
+        self.preconditioner = preconditioner or Identity()
+
+    @torch.inference_mode()
+    def solve(self, A: LinearSystemOperator, B: torch.Tensor, *, iterations: int) -> torch.Tensor:
+        """Return the iterates after ``iterations`` steps.
+
+        Args:
+            A: SPD system matrix (dense or CSR), or a callable computing ``A @ V`` for an
+                ``(n, k)`` block.
+            B: Right-hand sides, one per column, shape ``(n, k)``.
+            iterations: Exact number of iterations, ``>= 0``.
+
+        Returns:
+            ``x_iterations``, shape ``(n, k)``.
+
+        Raises:
+            ValueError: If ``iterations < 0``, ``B`` is not 2-D or not finite, or a
+                tensor ``A`` is not square, not finite, or has another row count.
+        """
+        last = deque(self._run(A, B, iterations), maxlen=1)
+        return last[0][1]
+
+    @torch.inference_mode()
+    def trace(self, A: LinearSystemOperator, B: torch.Tensor, *, iterations: int) -> BatchedTrace:
+        """Return the residual and iterate of every column at every step.
+
+        Args:
+            A: SPD system matrix (dense or CSR), or a callable computing ``A @ V`` for an
+                ``(n, k)`` block.
+            B: Right-hand sides, one per column, shape ``(n, k)``.
+            iterations: Exact number of iterations, ``>= 0``.
+
+        Returns:
+            Both histories, shape ``(iterations + 1, n, k)`` each.
+
+        Raises:
+            ValueError: If ``iterations < 0``, ``B`` is not 2-D or not finite, or a
+                tensor ``A`` is not square, not finite, or has another row count.
+        """
+        steps = self._run(A, B, iterations)
+        residuals = B.new_empty((iterations + 1, *B.shape))
+        iterates = B.new_empty((iterations + 1, *B.shape))
+        for step, (r, x) in enumerate(steps):
+            residuals[step] = r
+            iterates[step] = x
+        return BatchedTrace(residuals=residuals, iterates=iterates)
+
+    def _run(
+        self, A: LinearSystemOperator, B: torch.Tensor, iterations: int
+    ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+        """Validate the call, then return the lazy step sequence."""
+        _validate(A, B, iterations)
+        return self._steps(_as_operator(A), B, iterations)
+
+    def _steps(
+        self, op: _Operator, B: torch.Tensor, iterations: int
+    ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+        """Yield ``(r_i, x_i)`` for ``i = 0..iterations``.
+
+        Same operation order as ``ConjugateGradientSolver._iterate_step``: the first
+        direction is ``w_0`` itself, later ones the two-term recurrence.
+        """
+        x = torch.zeros_like(B)
+        r = B.clone()
+        yield r, x
+        w = self._precondition(r)
+        rw = inner(r, w)
+        d = w
+        for step in range(iterations):
+            if step > 0:
+                w = self._precondition(r)
+                rw_next = inner(r, w)
+                d = two_term_direction(w, d, rw_next, rw)
+                rw = rw_next
+            q = op(d)
+            update = cg_update(x, r, d, q, rw, inner(d, q))
+            x, r = update.u, update.r
+            yield r, x
+
+    def _precondition(self, r: torch.Tensor) -> torch.Tensor:
+        """``M^{-1} r`` for the whole block, which must keep its shape."""
+        w = self.preconditioner.apply(r)
+        if w.shape != r.shape:
+            raise ValueError(
+                f"Preconditioner output shape {tuple(w.shape)} != input {tuple(r.shape)}"
+            )
+        return w
+
+
+def _validate(A: LinearSystemOperator, B: torch.Tensor, iterations: int) -> None:
+    """Reject a call the batched recurrence cannot run, once, before any iteration."""
+    if iterations < 0:
+        raise ValueError(f"iterations must be >= 0, got {iterations}")
+    if B.ndim != 2:
+        raise ValueError(f"B must be a 2-D block (n, k), got shape {tuple(B.shape)}")
+    if isinstance(A, torch.Tensor):
+        validate_matrix(A)
+        if A.shape[0] != B.shape[0]:
+            raise ValueError(f"B has {B.shape[0]} rows, A has {A.shape[0]}")
+    if not is_finite(B):
+        raise ValueError("B must be finite")
+
+
+def _as_operator(A: LinearSystemOperator) -> _Operator:
+    """A matrix as ``V -> A @ V`` with int32 CSR indices, or a callable as is.
+
+    Narrowed as in ``IterativeSolverBase._prepare_operator``: the CPU sparse BLAS works
+    on 32-bit indices and would otherwise narrow them on every product.
+    """
+    if not isinstance(A, torch.Tensor):
+        return A
+    matrix = compact_csr_indices(A)
+    return lambda v: matrix @ v

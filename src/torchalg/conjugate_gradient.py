@@ -48,6 +48,7 @@ from torchalg.strategies.orthogonalization import (
     OrthogonalizationReport,
     OrthogonalizationStrategy,
 )
+from torchalg.utils.cg_kernels import cg_update, inner
 from torchalg.utils.numerics import is_finite, pair_is_finite, read_flags, stable_dot_product
 from torchalg.utils.validation import check_solution_validity, describe_breakdown_reason
 
@@ -231,10 +232,10 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
             if first_iteration
             else self._apply_preconditioner(self.preconditioner, state.r, state)
         )
-        rw_curr = torch.dot(state.r, w)
+        rw_curr = inner(state.r, w)
         d, ortho_report = self.direction_strategy.compute_direction(w, rw_curr, state)
         q = state.q if first_iteration else linear_op(d)
-        curvature = torch.dot(d, q)
+        curvature = inner(d, q)
         # Speculative: assumes the dots and the orthogonalization projections are finite,
         # so that their finiteness flag and the stopping test are read together below
         # instead of one synchronization each.
@@ -286,13 +287,12 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
         curvature: torch.Tensor,
     ) -> _StateUpdate:
         """Apply ``alpha = (r, w) / (d, q)`` to the solution and residual (two fused updates)."""
-        alpha = rw / curvature
-        r = torch.addcmul(state.r, alpha, q, value=-1)
+        step = cg_update(state.u, state.r, d, q, rw, curvature)
         return _StateUpdate(
-            energy_decrement=alpha * rw,
-            u=torch.addcmul(state.u, alpha, d),
-            r=r,
-            residual_norm=torch.linalg.norm(r),
+            energy_decrement=step.alpha * rw,
+            u=step.u,
+            r=step.r,
+            residual_norm=torch.linalg.norm(step.r),
         )
 
     def _converged_flag(self, residual_norm: torch.Tensor, state: CGState) -> torch.Tensor | None:

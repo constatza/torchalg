@@ -21,6 +21,7 @@ from torchalg.strategies.orthogonalization import (
     OrthogonalizationReport,
     OrthogonalizationStrategy,
 )
+from torchalg.utils.cg_kernels import two_term_direction
 
 
 class DirectionStrategy(ABC):
@@ -113,8 +114,7 @@ class TwoTermRecurrenceStrategy(DirectionStrategy):
         if state.iteration == 0:
             return w.clone(), None
 
-        beta = rw / state.rw_prev
-        return torch.addcmul(w, beta, state.d), None
+        return two_term_direction(w, state.d, rw, state.rw_prev), None
 
 
 class OrthogonalizationDirectionStrategy(DirectionStrategy):

@@ -1,5 +1,6 @@
 """Pure PyTorch iterative solver and preconditioner stack."""
 
+from .batched_cg import BatchedPCGSolver, BatchedTrace
 from .comparison import (
     CGComparisonResult,
     ComparisonRecommendations,
@@ -11,6 +12,8 @@ from .comparison import (
 from .factories import flexible_cg, pcg
 
 __all__ = [
+    "BatchedPCGSolver",
+    "BatchedTrace",
     "CGComparisonResult",
     "ComparisonRecommendations",
     "RankedRecommendation",

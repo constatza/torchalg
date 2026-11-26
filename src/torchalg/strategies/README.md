@@ -31,6 +31,8 @@ orchestration:
   `OrthogonalizationReport` (breakdown and projection-finiteness flags), or
   `None` when it does not orthogonalize; `overflow_safe_retry` is passed
   through to the orthogonalization.
+  The two-term recurrence is `utils.cg_kernels.two_term_direction`, the kernel
+  the batched solver (`batched_cg.py`) also uses.
 
 Strategies may depend on solver models and low-level utilities, but
 they do not import preconditioners or solver factories.

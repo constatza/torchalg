@@ -52,6 +52,8 @@ if TYPE_CHECKING:
 
     from numpy.typing import NDArray
 
+    from torchalg.preconditioners.implementations.jacobi import JacobiPreconditioner
+
 # =============================================================================
 # Constants for Test Configuration
 # =============================================================================
@@ -858,3 +860,115 @@ def solver_factories() -> dict[str, Callable]:
         "pcg": _pcg,
         "scipy_cg": _scipy_cg,
     }
+
+
+# =============================================================================
+# Batched PCG fixtures
+# =============================================================================
+BATCHED_SIZE = 40
+BATCHED_COLUMNS = 4
+BATCHED_ITERATIONS = 12
+
+
+@pytest.fixture
+def batched_spd_matrix(test_seed: int) -> torch.Tensor:
+    """Well-conditioned dense SPD float64 matrix ``G G^T / n + I`` with a varied diagonal.
+
+    The varied diagonal makes Jacobi differ from the identity preconditioner.
+
+    Args:
+        test_seed: Fixed seed for reproducibility.
+
+    Returns:
+        Dense float64 tensor, shape ``(40, 40)``.
+    """
+    generator = torch.Generator().manual_seed(test_seed)
+    g = torch.randn(BATCHED_SIZE, BATCHED_SIZE, generator=generator, dtype=torch.float64)
+    diagonal = torch.linspace(1.0, 4.0, BATCHED_SIZE, dtype=torch.float64)
+    return g @ g.T / BATCHED_SIZE + torch.diag(diagonal)
+
+
+@pytest.fixture
+def batched_rhs(test_seed: int) -> torch.Tensor:
+    """Block of independent right-hand sides, one per column.
+
+    Args:
+        test_seed: Fixed seed for reproducibility.
+
+    Returns:
+        Dense float64 tensor, shape ``(40, 4)``.
+    """
+    generator = torch.Generator().manual_seed(test_seed + 1)
+    return torch.randn(BATCHED_SIZE, BATCHED_COLUMNS, generator=generator, dtype=torch.float64)
+
+
+@pytest.fixture
+def batched_iterations() -> int:
+    """Iterations per batched solve: below ``n``, so no column converges exactly."""
+    return BATCHED_ITERATIONS
+
+
+@pytest.fixture(params=["dense", "csr", "callable"])
+def batched_operator(
+    request: pytest.FixtureRequest, batched_spd_matrix: torch.Tensor
+) -> torch.Tensor | Callable[[torch.Tensor], torch.Tensor]:
+    """The SPD matrix as a dense tensor, a CSR tensor, or a matvec callable.
+
+    Args:
+        request: Selects the operator form.
+        batched_spd_matrix: The dense SPD matrix.
+
+    Returns:
+        The operator in the requested form.
+    """
+    match request.param:
+        case "dense":
+            return batched_spd_matrix
+        case "csr":
+            return batched_spd_matrix.to_sparse_csr()
+        case _:
+            return lambda v: batched_spd_matrix @ v
+
+
+@pytest.fixture(params=["identity", "jacobi"])
+def batched_preconditioner(
+    request: pytest.FixtureRequest, batched_spd_matrix: torch.Tensor
+) -> JacobiPreconditioner | None:
+    """``None`` (identity) or a Jacobi preconditioner set up on the SPD matrix.
+
+    Args:
+        request: Selects the preconditioner.
+        batched_spd_matrix: The dense SPD matrix.
+
+    Returns:
+        ``None`` or a set-up ``JacobiPreconditioner``.
+    """
+    if request.param == "identity":
+        return None
+    from torchalg.preconditioners.implementations.jacobi import JacobiPreconditioner
+
+    preconditioner = JacobiPreconditioner()
+    preconditioner.setup(batched_spd_matrix)
+    return preconditioner
+
+
+@pytest.fixture(params=["vector", "row_mismatch", "non_finite"])
+def invalid_batched_rhs(
+    request: pytest.FixtureRequest, batched_rhs: torch.Tensor
+) -> tuple[torch.Tensor, str]:
+    """A right-hand side the batched solver must reject, with the expected error fragment.
+
+    Args:
+        request: Selects the defect: 1-D, one row short, or non-finite.
+        batched_rhs: The valid block the defect is derived from.
+
+    Returns:
+        The invalid right-hand side and a regex its ``ValueError`` message matches.
+    """
+    match request.param:
+        case "vector":
+            return batched_rhs[:, 0], "2-D"
+        case "row_mismatch":
+            return batched_rhs[1:], "rows"
+        case _:
+            return torch.full_like(batched_rhs, float("nan")), "finite"
