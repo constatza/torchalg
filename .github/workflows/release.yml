@@ -1,9 +1,12 @@
 name: Release
 
-# A pushed tag vX.Y.Z publishes to TestPyPI; publishing a GitHub Release for that tag
-# publishes the same build to PyPI. Both use PyPI trusted publishing (OIDC), so no API
-# token is stored in the repository. Each index needs a pending publisher registered for
-# this repository, this workflow file and the matching environment name.
+# Release procedure: bump the version in pyproject.toml, run
+# `uvx git-cliff --tag vX.Y.Z -o CHANGELOG.md`, commit both, push, then push tag vX.Y.Z.
+# The tag publishes to TestPyPI and opens a draft GitHub Release with the git-cliff notes;
+# publishing that draft publishes the same build to PyPI. Both uploads use PyPI trusted
+# publishing (OIDC), so no API token is stored in the repository. Each index needs a
+# pending publisher registered for this repository, this workflow file and the matching
+# environment name.
 
 # No workflow-level concurrency block: inside the called testing.yml, github.workflow names
 # this caller, so its group would equal ours and the run would wait on itself.
@@ -37,6 +40,14 @@ jobs:
             exit 1
           fi
 
+      - name: Check CHANGELOG.md has a section for this version
+        run: |
+          version="$(uv version --short)"
+          grep -q "^## \[${version}\]" CHANGELOG.md || {
+            echo "CHANGELOG.md has no [${version}] section; run uvx git-cliff --tag v${version} -o CHANGELOG.md" >&2
+            exit 1
+          }
+
       - name: Build sdist and wheel
         run: uv build
 
@@ -64,6 +75,35 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           repository-url: https://test.pypi.org/legacy/
+
+  draft-release:
+    # A draft starts no workflow; publishing it (after checking the TestPyPI package) does.
+    needs: testpypi
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Generate the release notes of this tag
+        uses: orhun/git-cliff-action@v4
+        with:
+          args: --latest --strip header
+        env:
+          OUTPUT: RELEASE_NOTES.md
+
+      - name: Create the draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" dist/* --draft --verify-tag --title "${GITHUB_REF_NAME}" --notes-file RELEASE_NOTES.md
 
   pypi:
     needs: build
