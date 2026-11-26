@@ -10,7 +10,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from torchalg.preconditioners.base import PreconditionerContext
+from torchalg.preconditioners.base import Placement, Preconditioner, PreconditionerContext
 from torchalg.preconditioners.implementations import (
     IC0Preconditioner,
     Identity,
@@ -265,3 +265,20 @@ def test_static_over_static_schedule_is_ready_and_applies_before_setup(
     ctx = PreconditionerContext(iteration=0, residual_norm=1.0, rhs_norm=1.0)
 
     torch.testing.assert_close(scheduled.apply(residual_vector, ctx), residual_vector)
+
+
+@pytest.mark.parametrize(
+    ("primary", "fallback", "expected"),
+    [
+        (IC0Preconditioner(), None, Placement.SEQUENTIAL_SWEEP),
+        (JacobiPreconditioner(), None, Placement.SPMV_BOUND),
+        (JacobiPreconditioner(), IC0Preconditioner(), Placement.SEQUENTIAL_SWEEP),
+    ],
+    ids=["sequential-primary", "spmv-primary", "sequential-fallback"],
+)
+def test_placement_follows_the_wrapped_branches(
+    primary: Preconditioner, fallback: Preconditioner | None, expected: Placement
+) -> None:
+    """A sequential branch pins the schedule to the CPU; otherwise the primary decides."""
+    scheduled = ScheduledPreconditioner(primary=primary, fallback=fallback, limit_iters=3)
+    assert scheduled.placement is expected

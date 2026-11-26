@@ -11,6 +11,7 @@ from ..base import (
     BindableInputs,
     MatrixSetupPreconditioner,
     NonLinearPreconditioner,
+    Placement,
     Preconditioner,
     PreconditionerContext,
     StaticSetupPreconditioner,
@@ -127,6 +128,21 @@ class ScheduledPreconditioner(
         self._fallback: Preconditioner = Identity() if fallback is None else fallback
         self._limit_iters = limit_iters
         self._start_iter = start_iter
+
+    @property
+    def placement(self) -> Placement:
+        """A sequential branch pins the schedule to the CPU; otherwise the primary decides.
+
+        The class default (``SPMV_BOUND``) would send a delayed IC(0) or ILU to an
+        accelerator, where its triangular sweeps pay a launch per dependency level on every
+        iteration the primary is active. Anything without a ``placement`` counts as
+        ``SPMV_BOUND``, as in ``placement_problem``.
+        """
+        branches = (self._primary, self._fallback)
+        placements = [getattr(p, "placement", Placement.SPMV_BOUND) for p in branches]
+        if Placement.SEQUENTIAL_SWEEP in placements:
+            return Placement.SEQUENTIAL_SWEEP
+        return placements[0]
 
     def setup(
         self,
