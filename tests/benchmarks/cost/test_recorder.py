@@ -41,6 +41,13 @@ def test_dense_matvec(grad_mode, dense_matrix: torch.Tensor, vector: torch.Tenso
     )
 
 
+def test_repeated_operand_is_read_once(grad_mode, dense_matrix: torch.Tensor) -> None:
+    n = dense_matrix.shape[0]
+    assert _count(grad_mode, lambda: dense_matrix @ dense_matrix) == OpCounts(
+        flops=2 * n**3, bytes=2 * n * n * F64, launches=1, syncs=0
+    )
+
+
 def test_csr_spmv(grad_mode, tridiagonal_csr: torch.Tensor, vector: torch.Tensor) -> None:
     n, nnz = vector.numel(), tridiagonal_csr._nnz()
     matrix_bytes = nnz * F64 + nnz * I64 + (n + 1) * I64

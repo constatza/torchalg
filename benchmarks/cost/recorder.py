@@ -326,20 +326,25 @@ def _flops(name: str, inputs: list[torch.Tensor], outputs: list[torch.Tensor]) -
     return 0
 
 
+def _read(tensors: list[torch.Tensor]) -> int:
+    """Bytes of the distinct tensors among ``tensors``: an operand passed twice is read once."""
+    return sum(_bytes(t) for t in {id(t): t for t in tensors}.values())
+
+
 def _traffic(name: str, inputs: list[torch.Tensor], outputs: list[torch.Tensor]) -> int:
     written = sum(_bytes(t) for t in outputs)
     if name in _CREATION_OPS:
         return written
     if name in _OVERWRITE_OPS:
-        return sum(_bytes(t) for t in inputs[1:]) + written
+        return _read(inputs[1:]) + written
     if name in _GATHER_OPS:
         # Indices are read whole; the source only at the gathered positions (~ output size).
-        return sum(_bytes(t) for t in inputs[1:]) + 2 * written
+        return _read(inputs[1:]) + 2 * written
     if name in _INDEXED_UPDATES:
         touched = inputs[-1].numel() * inputs[0].element_size()
         passes = 2 if name in _ACCUMULATING_UPDATES else 1
-        return sum(_bytes(t) for t in inputs[1:]) + passes * touched
-    return sum(_bytes(t) for t in inputs) + written
+        return _read(inputs[1:]) + passes * touched
+    return _read(inputs) + written
 
 
 def _aliases_input(inputs: list[torch.Tensor], outputs: list[torch.Tensor]) -> bool:
@@ -356,7 +361,7 @@ def op_counts(
 ) -> OpCounts:
     """Counts of one dispatched op given its arguments and its result."""
     name = func.overloadpacket.__name__
-    inputs = list({id(t): t for a in (*args, *kwargs.values()) for t in _tensors(a)}.values())
+    inputs = [t for a in (*args, *kwargs.values()) for t in _tensors(a)]
     outputs = list(_tensors(out))
     sync = str(func) in HOST_SYNC_OPS
     if not sync and (
