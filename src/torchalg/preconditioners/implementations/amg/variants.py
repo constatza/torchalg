@@ -65,8 +65,8 @@ def vcycle_amg(
         factor of the coarsest matrix (``2c^3 / 3``).
         ``W = sum_l W_agg,l + 2c^3 / 3 + O(sum_l n_l)``,
         ``D = sum_l (3n_l + D_rho,l) + c`` (each level's host aggregation and Arnoldi
-        chain, then the elimination), ``L = sum_l (30 + L_rho,l) + 1`` approximately
-        and ``S = sum_l (3 + P_l) + 1`` (per level the aggregation reads and ``P_l``
+        chain, then the elimination), ``L = sum_l (40 + L_rho,l) + 2`` approximately
+        and ``S = sum_l (5 + P_l) + 1`` (per level the aggregation reads and ``P_l``
         Hessenberg copies; the singularity read of the LU).
         Apply, one V-cycle: per non-coarsest level ``nu`` dense matvecs (``n_pre - 1``
         sweeps from zero, the residual, ``n_post`` sweeps) and one restriction and one
@@ -148,8 +148,8 @@ def wcycle_amg(
         Notation and setup as in ``vcycle_amg`` (the coarsening and preparation are
         identical, only the cycle differs).
         Setup: ``W = sum_l W_agg,l + 2c^3 / 3 + O(sum_l n_l)``,
-        ``D = sum_l (3n_l + D_rho,l) + c``, ``L = sum_l (30 + L_rho,l) + 1``
-        approximately and ``S = sum_l (3 + P_l) + 1``.
+        ``D = sum_l (3n_l + D_rho,l) + c``, ``L = sum_l (40 + L_rho,l) + 2``
+        approximately and ``S = sum_l (5 + P_l) + 1``.
         Apply, one W-cycle (``gamma = 2``): fine level ``l`` is visited ``2^l`` times
         and the coarsest ``2^{N-1}`` times; each visit pre-smooths, then twice forms the
         residual, restricts, recurses and prolongates, then post-smooths:

@@ -538,7 +538,7 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
         ``S = S_adaptive + sum_l P_l + 1``. It dominates the method's total cost.
         Apply, one dense V(``n_pre``, ``n_post``) cycle with weighted Jacobi,
         ``nu = n_pre + n_post``, the pseudo-inverse coarse product:
-        ``W = sum_l [2 nu n_l^2 + 4n_l n_{l+1} + (3 nu - 1) n_l] + 2c^2``,
+        ``W = sum_l [2 nu n_l^2 + 4n_l n_{l+1} + 3 nu n_l] + 2c^2``,
         ``Q = V(sum_l [nu n_l^2 + 2n_l n_{l+1} + O(nu n_l)] + c^2 + 2c)``,
         ``D = sum_l (nu + 3)(ceil(log2 n_l) + 4) + ceil(log2 c) + 1`` approximately,
         ``L = sum_l (4 nu + 2) + 1`` and ``S = 0``.

@@ -41,12 +41,6 @@ class PODCoarseningStrategy(nn.Module):
           AI-enhanced iterative solvers for accelerating the solution of large-scale
           parametrized systems. arXiv:2207.02543.
 
-    Complexity (``n`` = ``n_dofs``, ``r`` = ``rank``, ``nnz`` = stored entries of ``A``):
-        - ``build_transfer()``: ``Phi_r.T @ (A @ Phi_r)``, once per matrix. Dense ``A``:
-          ``O(r * n^2)``; CSR ``A``: ``O(r * nnz + r^2 * n)``. Evaluated right to left so
-          the sparse product never needs a dense-times-sparse kernel.
-        - Per application (``prolongate``/``restrict``): ``O(r * n)``.
-
     Cost:
         Per application (``prolongate`` or ``restrict``, one right-hand side),
         ``V = 8`` bytes per ``float64``: a dense matrix-vector product with ``Phi_r``,

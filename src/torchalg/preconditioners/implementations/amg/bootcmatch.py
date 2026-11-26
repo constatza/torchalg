@@ -66,7 +66,7 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
         (``1 <= h <= max_hierarchies``, data dependent), dense level dimensions
         ``n_l`` and coarsest ``c`` per hierarchy, ``nu = n_pre + n_post``, weighted
         Jacobi by default. One cycle of one hierarchy costs
-        ``W_cyc = sum_l [2 nu n_l^2 + 4n_l n_{l+1} + (3 nu - 1) n_l] + 2c^2``,
+        ``W_cyc = sum_l [2 nu n_l^2 + 4n_l n_{l+1} + 3 nu n_l] + 2c^2``,
         ``D_cyc = sum_l (nu + 3)(ceil(log2 n_l) + 4) + ceil(log2 c) + 1`` and
         ``L_cyc = sum_l (4 nu + 2) + 1`` (the V-cycle of ``vcycle_amg``'s cost, with
         the pseudo-inverse coarse solve). One hierarchy build costs ``W_build`` =

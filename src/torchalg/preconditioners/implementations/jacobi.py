@@ -48,11 +48,12 @@ class JacobiPreconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
 
     Cost:
         Setup, dense ``(n, n)`` matrix, ``V = 8`` bytes per ``float64``: ``W = 3n``
-        (absolute value, near-zero comparison, reciprocal), ``Q = 6Vn`` (the diagonal is
+        (absolute value, reciprocal, the scale of ``1.0 / d``), ``Q = 6Vn`` (the diagonal is
         a strided view, read with stride ``n + 1``, so each of its ``n`` entries costs a
         cache line rather than ``V`` bytes; the temporaries are ``n``-vectors),
-        ``D = 4`` (four dependent elementwise kernels), ``L = 5`` (``abs``, ``lt``,
-        ``ones_like``, ``where``, the reciprocal) and ``S = 0``. Nothing touches the
+        ``D = 5`` (five dependent elementwise kernels), ``L = 6`` (``abs``, ``lt``,
+        ``ones_like``, ``where``, and ``1.0 / d`` dispatched as a reciprocal and a
+        scale) and ``S = 0``. Nothing touches the
         ``n^2`` off-diagonal entries.
         Apply, ``k`` columns: ``W = nk``, ``Q = V(2nk + n)`` (read ``r`` and
         ``inv_diag``, write ``z``), ``D = 1``, ``L = 1`` and ``S = 0``.

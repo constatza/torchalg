@@ -52,10 +52,10 @@ def _gram_basis(snapshots: torch.Tensor, rank: float, max_rank: int) -> torch.Te
 
     Cost:
         ``N`` = snapshots, ``n`` = dofs, ``N <= n``, ``r`` = retained modes,
-        ``V = 8`` bytes per ``float64``. ``W = n N^2`` (Gram GEMM, using the
-        symmetry of ``S S^T`` would halve it) ``+ ~9 N^3`` (``eigh``)
-        ``+ 2 n N r`` (back-projection), against ``~6 n N^2 + 20 N^3`` for the thin
-        SVD, so about half the flops. ``Q = O(V (n N + N^2))`` (the snapshots are
+        ``V = 8`` bytes per ``float64``. ``W = 2 n N^2`` (Gram GEMM, one
+        multiply-add per term; using the symmetry of ``S S^T`` would halve it)
+        ``+ ~9 N^3`` (``eigh``) ``+ 2 n N r`` (back-projection), against
+        ``~6 n N^2 + 20 N^3`` for the thin SVD, so about a third of its flops. ``Q = O(V (n N + N^2))`` (the snapshots are
         read by the Gram product and by the back-projection, ``G`` and its
         eigenvectors move through ``eigh``). ``D = O(N)``: the tridiagonalization in
         ``eigh`` is a chain of about a third the length of the SVD's bidiagonalization
@@ -134,7 +134,7 @@ def compute_pod_basis(
 
     Cost:
         ``N`` = ``n_samples``, ``n`` = ``n_dofs``, ``k`` = ``min(N, n)``, ``r`` = retained
-        modes. Unweighted, Gram route (``N <= n``, well-conditioned): ``W ~ n N^2 + 9 N^3 +
+        modes. Unweighted, Gram route (``N <= n``, well-conditioned): ``W ~ 2 n N^2 + 9 N^3 +
         2 n N r`` (see ``_gram_basis`` for ``Q``, ``D``, ``L``, ``S`` and the roofline). SVD
         fallback: ``W ~ 6 n N^2 + 20 N^3``, ``Q = O(V (n N + N^2))`` with ``V = 8`` bytes per
         ``float64``, ``D`` about ``60 N`` (the bidiagonalization chain), ``L = 1``,

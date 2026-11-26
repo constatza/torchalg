@@ -87,7 +87,7 @@ def pod2g_preconditioner(
         singularity read).
         Apply, one two-grid V-cycle: ``nu`` dense fine matvecs, the dense restriction
         and prolongation with the ``n x r`` basis and one ``r x r`` LU solve,
-        ``W = 2 nu n^2 + 4nr + (3 nu - 1) n + 2r^2``,
+        ``W = 2 nu n^2 + 4nr + 3 nu n + 2r^2``,
         ``Q = V(nu n^2 + 2nr + O(nu n) + r^2)``,
         ``D = (nu + 3)(ceil(log2 n) + 4) + 2r`` approximately, ``L = 4 nu + 3`` and
         ``S = 0``.

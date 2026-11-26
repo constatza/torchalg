@@ -52,15 +52,17 @@ class IC0Preconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
         number of pattern entries of column ``k`` below the diagonal:
         ``dense_ic0`` is a right-looking Cholesky that at pivot ``k`` scales the
         stored rows of column ``k`` and applies one masked outer product to the
-        ``d_k x d_k`` block they span. ``W = sum_k (2 d_k^2 + d_k + 1)`` (outer
-        product and subtraction over the whole block, of which the mask keeps the
-        lower half; the column scale; the square root), reaching the dense
-        Cholesky's ``2n^3 / 3`` for a dense pattern;
+        ``d_k x d_k`` block they span. ``W = 2n^2 + sum_k (2 d_k^2 + d_k + 1)``
+        (the pattern scan's absolute value and row count over all ``n^2`` entries;
+        then per pivot the outer product and subtraction over the whole block, of
+        which the mask keeps the lower half, the column scale and the square root),
+        so the ``n^2`` scan dominates a sparse pattern and the sum reaches the dense
+        Cholesky's ``2n^3 / 3`` for a dense one;
         ``Q`` about ``10Vn^2 + 6V sum_k d_k^2`` (the ``n^2`` pattern scan, then a
         gather, the outer product, the mask, the block gather and the block scatter
         per pivot); ``D = 8n`` approximately (the pivots are a dependent chain of
         about eight kernels each: square root, column gather, scale, scatter, outer
-        product, mask, block subtract, block scatter); ``L = 14n`` approximately (one
+        product, mask, block subtract, block scatter); ``L = 13n`` approximately (one
         host-driven step per pivot, three for a pivot with no stored rows below);
         ``S = 3`` (the row counts and the ``nonzero`` of the pattern split, and the
         single positive-pivot read after the loop). Setup is launch-bound

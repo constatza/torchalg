@@ -110,8 +110,9 @@ class BootCMatchCoarsening:
             tensor, Galerkin ``(P^T A) P`` and the coarse smooth vector ``P^T w``.
             In total ``W = 2cn^2 + 2c^2 n + 2nc + (10 + R)n^2 + O(n)``,
             ``Q`` about ``V(20 + 5R)n^2 + 2Vn c``,
-            ``D = R(ceil(log2 n) + O(1)) + O(log n)``, ``L = 18R + 50`` approximately and
-            ``S = ceil(R / 4) + 1`` (the stop checks and the coarse dimension).
+            ``D = R(ceil(log2 n) + O(1)) + O(log n)``, ``L = 22R + 70`` approximately and
+            ``S = R / 4 + 2`` (the stop checks at rounds ``0, 4, ..., R`` and the coarse
+            dimension).
             Roofline: the Galerkin GEMMs are compute-bound; the weight and matching
             passes are memory-bound ``n^2`` sweeps.
             Work-depth: every round is fully parallel over the ``n^2`` positions, so

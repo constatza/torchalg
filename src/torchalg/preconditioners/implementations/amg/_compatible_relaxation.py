@@ -257,7 +257,7 @@ def compatible_relaxation_coarsening(
         ``_independent_set_of`` (``n^2`` scan, depth ``n``).
         ``W = (s + 1) nu (W_sw + n) + s n^2 + O(sn)``,
         ``Q`` about ``(s + 1) nu V(3n^2 + O(n)) + s n^2`` bytes,
-        ``D = (s + 1) nu (D_sw + 1) + s n``, ``L = (s + 1)(nu (L_sw + 1) + 6) + 8s + 6``
+        ``D = (s + 1) nu (D_sw + 1) + s n``, ``L = (s + 1)(nu (L_sw + 1) + 6) + 21s + 13``
         and ``S = 2(s + 1) + 3s + 2`` (two reads per ``cr_rate``, three per
         independent set on an accelerator, two for the preparation).
         Work-depth: every sweep is a ``2n``-step substitution and every stage a

@@ -171,8 +171,9 @@ class AggregationCoarsening:
             In total ``W = 4n^2 c + 2c^2 n + 5n^2 + W_rho + O(nc)``,
             ``Q`` about ``V(12n^2 + 4nc)`` plus the Arnoldi bytes,
             ``D = 3n + O(log n) + D_rho`` (the host aggregation passes dominate),
-            ``L = 25 + L_rho`` approximately and ``S = 3 + P`` (the ``nonzero`` and its
-            host copy, the aggregate count, one Hessenberg copy per Arnoldi pass).
+            ``L = 31 + L_rho`` approximately and ``S = 5 + P`` (the ``nonzero`` and its
+            host copy, the aggregate count, the two boolean-mask gathers of the
+            tentative prolongator scatter, one Hessenberg copy per Arnoldi pass).
             Roofline: the two GEMMs are compute-bound (``W/Q`` about ``c / 4``
             flops per byte); the rest is memory- or host-bound.
             Work-depth: the ``3n``-step host aggregation and the Arnoldi recurrence

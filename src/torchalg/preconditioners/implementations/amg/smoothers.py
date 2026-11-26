@@ -229,7 +229,7 @@ class GaussSeidelSmoother(SmootherBase):
     Cost:
         Setup, ``prepare`` on a dense ``(n, n)`` matrix: ``prepare_symmetric_gauss_seidel``,
         with no zero diagonal ``W = 0`` (two strict-triangle copies),
-        ``Q = 4Vn^2``, ``D = 3``, ``L = 6`` and ``S = 2`` (one frozen-row test per
+        ``Q = 4Vn^2``, ``D = 3``, ``L = 8`` and ``S = 2`` (one frozen-row test per
         direction); see that function for frozen rows.
         Apply, one symmetric iteration, ``k`` columns: ``PreparedSymmetricGaussSeidel``'s,
         ``W = 6n^2 k + 2nk``, ``D = 2(n + ceil(log2 n) + 2)``, ``L = 6`` and ``S = 0``.

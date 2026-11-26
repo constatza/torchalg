@@ -100,7 +100,7 @@ def lu_coarse_solver(matrix: torch.Tensor) -> CoarseSolve:
     Cost:
         Once per hierarchy, ``c`` the coarsest dimension, ``V = 8`` bytes per ``float64``:
         ``W = 2c^3 / 3``, ``Q = 2Vc^2`` (the matrix is read and the factors written once),
-        ``D = c`` (the elimination steps are a dependent chain), ``L = 1`` and ``S = 1``
+        ``D = c`` (the elimination steps are a dependent chain), ``L = 2`` and ``S = 1``
         (the singularity read).
         Roofline: ``W/Q = c / 24`` flops per byte, so the factorization is compute-bound
         from ``c`` of a few hundred, the one kernel in a setup that is.

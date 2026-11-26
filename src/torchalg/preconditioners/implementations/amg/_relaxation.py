@@ -221,7 +221,8 @@ def prepare_symmetric_gauss_seidel(
         Dense ``(n, n)`` matrix, ``V = 8`` bytes per ``float64``. With every row
         updatable: per direction a zero-diagonal test and one strict-triangle copy,
         ``W = 0`` (no arithmetic beyond ``n`` comparisons), ``Q = 4Vn^2``,
-        ``D = 3`` (the two directions are independent), ``L = 6`` and ``S = 2`` (one
+        ``D = 3`` (the two directions are independent), ``L = 8`` (the two reads
+        included) and ``S = 2`` (one
         ``any`` read per direction decides whether rows are frozen). With frozen rows
         (a zero diagonal, or ``rows`` given) each direction also builds its masked
         triangle: ``W = 2n^2`` more per direction (row mask multiply, identity add),

@@ -55,12 +55,14 @@ class ILUPreconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
         ``c_k`` the stored entries of column ``k`` below and of row ``k`` right of the
         diagonal: ``_masked_factorization.dense_ilu0`` is a right-looking elimination
         with one masked rank-1 update of the ``r_k x c_k`` block per pivot.
-        ``W = sum_k (r_k + 2 r_k c_k)`` (column scale, outer product, subtraction),
-        reaching the dense LU's ``2n^3 / 3`` for a dense pattern;
+        ``W = 2n^2 + sum_k (r_k + 2 r_k c_k)`` (the two pattern splits' row counts,
+        each a reduction over all ``n^2`` entries; then per pivot the column scale,
+        outer product and subtraction), so the ``n^2`` scans dominate a sparse
+        pattern and the sum reaches the dense LU's ``2n^3 / 3`` for a dense one;
         ``Q`` about ``8Vn^2 + 6V sum_k r_k c_k`` (the ``n^2`` clone and pattern scans,
         then the gathers, outer product, mask and scatter per pivot);
         ``D = 8n`` approximately (the ``n - 1`` pivots are a dependent chain of about
-        eight kernels each); ``L = 12n`` approximately (one host-driven step per pivot);
+        eight kernels each); ``L = 11n`` approximately (one host-driven step per pivot);
         ``S = 4`` (the row counts and the ``nonzero`` of each of the two pattern
         splits; there is no pivot check). Setup is launch-bound.
         Apply, ``k`` columns: two dense ``solve_triangular`` calls on the packed
