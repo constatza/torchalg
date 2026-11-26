@@ -41,7 +41,66 @@ python -m benchmarks.compare before.json after.json   # speed-up table
 
 `compare` also prints, per file, each cell's break-even count against Jacobi: the
 smallest `k` for which `setup + k * solve` is no more than Jacobi's on the same matrix,
-format, device and dtype (`inf` if its solve is not faster).
+format, device and dtype (`inf` if its solve is not faster). When both files carry
+operation counts it ends with the exact count deltas.
+
+### Operation counts
+
+`TORCHALG_BENCH_COUNT=1` makes the `record` fixture run each measured callable once more,
+untimed, after its timed calls, under `cost/recorder.py`, and store the totals on the
+measurement's `counts` field. The timing path itself is unchanged. The recorder is a
+`TorchDispatchMode` that maps every dispatched ATen op to:
+
+- `flops` (W): `2 * m * k * n` per product (sparse: `2 * nnz` per right-hand side),
+  one per output element for elementwise ops, one per input element for reductions (two
+  for norms), the textbook leading term for factorizations.
+- `bytes` (Q): compulsory traffic of an ideal single-pass kernel, every distinct input
+  read once plus every output written once, at the tensors' real value and index widths.
+- `launches` (L): dispatched ops that do work; views, aliases, uninitialized allocations
+  and sparse wrappers of existing buffers are free.
+- `syncs` (S): explicit host reads (`HOST_SYNC_OPS`, shared with the test-suite
+  `DispatchCounter`).
+
+The counts depend only on the ops dispatched and the shapes seen, so they are exact and
+reproducible: any difference between two commits is a difference in the work done.
+
+### Commit-versus-commit gate
+
+`ab.py` decides whether a change improves the code:
+
+```sh
+uv run python -m benchmarks.ab BASE HEAD [-k EXPR] [-m MARKERS] [--rounds 3] \
+    [--threshold 0.05] [--min-time 1e-3] [--no-fail] [--count]
+uv run python -m benchmarks.ab main HEAD -k "csr and not slow" --count
+```
+
+The model is *the current suite times each ref's source*. Each ref is checked out with
+`git worktree add --detach` into a temporary directory (removed afterwards), and the
+current checkout's `benchmarks/` suite runs against it with the current interpreter and
+`PYTHONPATH=<worktree>/src` prepended; before timing, a subprocess checks that `torchalg`
+really imports from that worktree. One suite for both sides means both time identical
+cells. A cell an older ref cannot run (missing API, failing assertion) is listed as
+missing, and a ref's failing pytest run is reported without aborting the comparison.
+
+Rounds alternate `ABBA` so drift hits both refs alike; each (ref, round) writes
+`artifacts/benchmarks/ab/<base>-<head>/<side>-r<round>.json` with its pytest log next to
+it, and a cell's time is the median over its rounds. `-m` is ANDed with `benchmark`.
+
+- Time: `improved` (`regressed`) when the median speed-up `base / head` exceeds
+  `1 + threshold` (falls below `1 / (1 + threshold)`) *and* every head round beats (trails)
+  every base round, so a single noisy round cannot flip a verdict; else `neutral`. Cells
+  faster than `--min-time` seconds on both sides are always `neutral`: identical code in
+  separate processes differs by 10-30 % on 2 us - 100 us cells (about 2 % above 1 ms), so
+  only their counts can gate them.
+- Results: `iterations`, `max_iterations` and `converged` must match exactly; any
+  difference is reported as a changed result. Performance work must not change what is
+  computed, so a changed result always fails the gate.
+- Counts (`--count`): exact; an increase in any count fails, a decrease is a structural
+  win even when the timing is neutral.
+
+The summary gives the geometric-mean speed-up per phase and lists regressed cells,
+changed results, count increases and missing cells. The exit status is 1 on any time
+regression, changed result, count increase or failing head run, unless `--no-fail`.
 
 The default `uv run pytest` excludes these (`-m "not benchmark"`). Suites record
 timings to `artifacts/benchmarks/<timestamp>.json` (device, torch version and

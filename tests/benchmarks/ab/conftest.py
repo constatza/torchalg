@@ -1,0 +1,107 @@
+"""Two rounds per side of recorded result files, written and reloaded as ``benchmarks.ab`` does.
+
+Each cell exercises one verdict: a clear speed-up, a clear slow-down, a slow-down inside the
+round-to-round noise, a 5x slow-down below the time floor, a changed iteration count, a launch-count increase, and cells that only
+one side measured.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+from benchmarks.cost.recorder import OpCounts
+from benchmarks.harness import Level, Measurement, Params, ParamValue, ResultSink
+
+from benchmarks.ab import Tolerance
+from benchmarks.compare import RawMeasurement, load_measurements
+
+CELL: Params = {"n": 100, "nnz": 460, "format": "csr", "matrix": "lap2d-n100"}
+TOLERANCE = Tolerance(threshold=0.05, min_time_s=1e-3)
+
+
+@dataclass(frozen=True, slots=True)
+class Series:
+    """One cell's per-round medians on one side plus the outputs every round reports."""
+
+    name: str
+    medians: tuple[float, ...]
+    extra: Mapping[str, ParamValue] = field(default_factory=dict)
+    counts: OpCounts | None = None
+
+
+BASE = (
+    Series("amg.setup", (1.0, 1.2)),
+    Series("amg.solve", (0.1, 0.1)),
+    Series("amg.apply", (0.010, 0.012)),
+    Series("jacobi.apply", (1e-5, 1e-5)),
+    Series("ic0.solve", (0.05, 0.05), extra={"iterations": 10, "converged": 1}),
+    Series("jacobi.setup", (0.01, 0.01), counts=OpCounts(10, 80, 3, 0)),
+    Series("old.setup", (0.3, 0.3)),
+)
+HEAD = (
+    Series("amg.setup", (0.5, 0.6)),
+    Series("amg.solve", (0.2, 0.21)),
+    Series("amg.apply", (0.0108, 0.0125)),
+    Series("jacobi.apply", (5e-5, 5e-5)),
+    Series(
+        "ic0.solve",
+        (0.05, 0.05),
+        extra={"iterations": 11, "converged": 1, "residual_true": 1e-9},
+    ),
+    Series("jacobi.setup", (0.01, 0.01), counts=OpCounts(10, 80, 4, 0)),
+    Series("pod2g.setup", (0.4, 0.4)),
+)
+
+
+@pytest.fixture
+def tolerance() -> Tolerance:
+    return TOLERANCE
+
+
+@pytest.fixture
+def cell_key() -> Callable[[str], str]:
+    """The measurement key of a measurement name on :data:`CELL`."""
+    return lambda name: f"algorithm:{name}[format=csr,matrix=lap2d-n100,n=100,nnz=460]@cpu/float64"
+
+
+def _rounds(series: tuple[Series, ...], directory: Path) -> list[list[RawMeasurement]]:
+    rounds = len(series[0].medians)
+    runs: list[list[RawMeasurement]] = []
+    for index in range(rounds):
+        sink = ResultSink()
+        for cell in series:
+            sink.add(
+                Measurement(
+                    level=Level.ALGORITHM,
+                    name=cell.name,
+                    params=CELL,
+                    device="cpu",
+                    dtype="float64",
+                    median_s=cell.medians[index],
+                    min_s=cell.medians[index],
+                    runs=1,
+                    extra=cell.extra,
+                    counts=cell.counts,
+                )
+            )
+        path = directory / f"r{index}.json"
+        sink.write(path)
+        runs.append(load_measurements(path))
+    return runs
+
+
+@pytest.fixture
+def base_runs(tmp_path: Path) -> list[list[RawMeasurement]]:
+    directory = tmp_path / "base"
+    directory.mkdir()
+    return _rounds(BASE, directory)
+
+
+@pytest.fixture
+def head_runs(tmp_path: Path) -> list[list[RawMeasurement]]:
+    directory = tmp_path / "head"
+    directory.mkdir()
+    return _rounds(HEAD, directory)

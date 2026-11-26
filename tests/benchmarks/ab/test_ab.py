@@ -1,0 +1,105 @@
+"""Aggregation and verdicts of the commit-versus-commit gate ``benchmarks.ab``."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+from benchmarks.cost.recorder import OpCounts
+
+from benchmarks.ab import Comparison, Side, Timing, Tolerance, aggregate, compare, schedule
+from benchmarks.compare import RawMeasurement
+
+
+@pytest.fixture
+def comparison(
+    base_runs: list[list[RawMeasurement]],
+    head_runs: list[list[RawMeasurement]],
+    tolerance: Tolerance,
+) -> Comparison:
+    return compare(aggregate(base_runs), aggregate(head_runs), tolerance)
+
+
+def test_aggregate_takes_the_median_over_rounds(base_runs, cell_key) -> None:
+    cell = aggregate(base_runs)[cell_key("amg.setup")]
+    assert cell.medians == (1.0, 1.2)
+    assert cell.median == pytest.approx(1.1)
+
+
+def test_aggregate_keeps_only_exactly_compared_results(head_runs, cell_key) -> None:
+    assert aggregate(head_runs)[cell_key("ic0.solve")].results == {
+        "iterations": 11,
+        "converged": 1,
+    }
+
+
+def test_aggregate_parses_counts(base_runs, cell_key) -> None:
+    cells = aggregate(base_runs)
+    assert cells[cell_key("jacobi.setup")].counts == OpCounts(10, 80, 3, 0)
+    assert cells[cell_key("amg.setup")].counts is None
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("amg.setup", Timing.IMPROVED),
+        ("amg.solve", Timing.REGRESSED),
+        # 5.9 % slower in the median, but the rounds overlap: noise, not a regression.
+        ("amg.apply", Timing.NEUTRAL),
+        # 5x slower, but both sides run faster than the time floor, where noise dominates.
+        ("jacobi.apply", Timing.NEUTRAL),
+        ("ic0.solve", Timing.NEUTRAL),
+        ("jacobi.setup", Timing.NEUTRAL),
+    ],
+)
+def test_timing_verdicts(comparison: Comparison, cell_key, name: str, expected: Timing) -> None:
+    assert comparison.cells[cell_key(name)].timing is expected
+
+
+def test_changed_results_are_reported_separately(comparison: Comparison, cell_key) -> None:
+    assert [cell.key for cell in comparison.changed] == [cell_key("ic0.solve")]
+    assert comparison.cells[cell_key("ic0.solve")].result_changes == {"iterations": (10, 11)}
+
+
+def test_count_increases_are_reported(comparison: Comparison, cell_key) -> None:
+    assert [cell.key for cell in comparison.count_increased] == [cell_key("jacobi.setup")]
+    assert comparison.cells[cell_key("jacobi.setup")].count_delta == OpCounts(0, 0, 1, 0)
+
+
+def test_cells_of_one_side_are_missing(comparison: Comparison, cell_key) -> None:
+    assert comparison.only_base == (cell_key("old.setup"),)
+    assert comparison.only_head == (cell_key("pod2g.setup"),)
+
+
+def test_gate_fails_on_regression_result_change_or_count_increase(
+    comparison: Comparison,
+) -> None:
+    assert comparison.fails
+
+
+def test_identical_sides_pass(base_runs, tolerance: Tolerance) -> None:
+    cells = aggregate(base_runs)
+    same = compare(cells, cells, tolerance)
+    assert not same.fails
+    assert {cell.timing for cell in same.cells.values()} == {Timing.NEUTRAL}
+
+
+def test_phase_speedups_are_geometric_means(comparison: Comparison) -> None:
+    assert comparison.phase_speedups() == pytest.approx(
+        {
+            "setup": math.sqrt(2.0 * 1.0),
+            "solve": math.sqrt(0.1 / 0.205 * 1.0),
+            "apply": math.sqrt(0.011 / 0.01165 * 0.2),
+        }
+    )
+
+
+def test_schedule_interleaves_abba() -> None:
+    assert schedule(3) == [
+        (0, Side.BASE),
+        (0, Side.HEAD),
+        (1, Side.HEAD),
+        (1, Side.BASE),
+        (2, Side.BASE),
+        (2, Side.HEAD),
+    ]
