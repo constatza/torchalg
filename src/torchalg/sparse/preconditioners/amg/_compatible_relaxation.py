@@ -239,10 +239,13 @@ def compatible_relaxation_coarsening(
         reaches ``delta``), each ``nu`` smoother sweeps (``cr_rate``), two
         norms with one host read (``S = 1`` per stage), and one
         ``_independent_set_of``. With ``W_sweep``, ``D_sweep`` and ``L_sweep``
-        the cost of one smoother sweep on ``matrix``:
-        ``W = s (nu W_sweep + O(n))``,
-        ``D = s (nu D_sweep + n)`` and ``L = s (nu L_sweep + O(1))``, the
-        ``n`` coming from the sequential independent set. The depth is
+        the cost of one smoother sweep on ``matrix``, and one more ``cr_rate``
+        before the loop:
+        ``W = (s + 1)(nu W_sweep + O(n))``,
+        ``D = (s + 1) nu D_sweep + s n`` and
+        ``L = (s + 1)(nu L_sweep + 15) + 9s + 1`` (measured ``54s + 46`` with
+        the Gauss-Seidel ``L_sweep = 6`` and ``nu = 5``), the ``s n`` coming
+        from the sequential independent set. The depth is
         dominated by the host-sequential set when ``D_sweep`` is small, so
         the step does not speed up with workers; it is graph work
         (``I = O(s (n log n + nnz))``), not a flop count.

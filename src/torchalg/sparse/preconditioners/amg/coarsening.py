@@ -113,23 +113,28 @@ class AggregationCoarsening:
             ``z``-sized index and value arrays); aggregation ``W = 0``,
             ``I = O(n + z_S)``, ``D = 3n + z_S`` (``sparse_standard_aggregation``,
             host-sequential); tentative ``P0`` ``O(n)``; spectral estimate
-            ``W = P (2zm + 4nm(m + 1))`` (``jacobi_spectral_radius``, paid
+            ``W = P (2zm + 2nm(m + 1) + 25m^3)`` (``jacobi_spectral_radius`` with
+            the CPU's modified Gram-Schmidt and the host eigensolve, paid
             once per level matrix because the smoother of the same level
             shares the memoized value); smoothed prolongation ``AP0`` ``W = 2z``
             (each stored entry of ``A`` meets one entry of ``P0``) plus an
             ``O(z)`` row scaling; Galerkin ``W = 2 sum nnz(P_k:) + 2 sum
             nnz((AP)_i:)`` (``form_sparse_sparse``).
-            Totals: ``W = 2z + P (2zm + 4nm(m + 1)) + W_gal + O(z)``;
+            Totals: ``W = 2z + P (2zm + 2nm(m + 1) + 25m^3) + W_gal + O(z)``;
             ``D = 3n + z_S + P m (ceil(log2 n) + 1) * O(1) + O(log z)``, dominated by
             the host-sequential aggregation and the Arnoldi recurrence (the other
             stages are maps, scans, sorts and sparse products of logarithmic depth),
             so setup does not speed up with workers; ``L = O(P m)`` Arnoldi kernels
-            (``O(P m^2)`` with the CPU's modified Gram-Schmidt) plus about 60 for
-            the other stages; ``S = P + 8``: the Arnoldi passes on a memo miss, three
-            count reads in the strength filter, the two ``tolist`` copies of the
-            aggregation and three reads sizing the tentative prolongation (a GPU's
-            sparse products and coalesces add their own sizing reads). A fixed
-            ``omega`` or a memo hit drops the ``P`` terms.
+            (``O(P m^2)`` with the CPU's modified Gram-Schmidt, about 540 per pass
+            at ``m = 15``) plus 81 for the other stages; ``S = P + 11``: on a memo
+            miss the Hessenberg copy of each Arnoldi pass and the row expansion of
+            its scaled matrix, then four data-sized outputs in the strength filter
+            (a row expansion, two mask gathers, a ``bincount``), the two ``tolist``
+            copies of the aggregation, three reads sizing the tentative
+            prolongation (a count read and two mask gathers) and the row expansion
+            of the ``AP0`` scaling (a GPU's sparse products and coalesces add their
+            own sizing reads). A fixed ``omega`` or a memo hit drops the ``P + 1``
+            spectral terms (``S = 10``, ``L = 81``).
             Roofline: every stage has ``W/Q`` below 1 flop per byte (the
             index work has none), so setup is memory- and host-bound.
             Work-depth: strength, ``AP0`` and the Galerkin product are
@@ -310,11 +315,11 @@ class TargetDimensionCoarsening:
             (``bt``, that method's Cost; a cache hit with ``cache_candidates`` skips
             it). A probe is one strength filter and one host aggregation, ``z = nnz(A)``,
             ``z_S`` its strong entries: ``W = O(z)``, ``D = 3n + z_S + O(log z)``,
-            ``L = 25`` and ``S = 6`` (three strength count reads, two ``tolist``
+            ``L = 37`` and ``S = 7`` (four data-sized strength outputs, two ``tolist``
             copies and the realized-dimension read). Totals:
             ``W = T O(z) + W_bt``, ``D = T (3n + z_S) + D_bt`` (the probes run one
-            after another, though they are independent), ``L = 25 T + L_bt`` and
-            ``S = 6 T + S_bt``. The probes dominate when ``T`` is large: ``T`` host
+            after another, though they are independent), ``L = 37 T + L_bt`` and
+            ``S = 7 T + S_bt``. The probes dominate when ``T`` is large: ``T`` host
             aggregations cost about ``T`` times the setup of a plain
             ``AggregationCoarsening`` level without its Galerkin product.
 

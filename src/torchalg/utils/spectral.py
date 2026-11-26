@@ -112,12 +112,15 @@ def _arnoldi(
     the variant registered for the matrix's device type (``ORTHOGONALIZER_BY_DEVICE``).
 
     Cost:
-        ``m`` = ``min(n, maxiter)`` Krylov steps. W = ``m * (2 nnz + 8 n m)``
-        flops (one SpMV, four ``n x k`` matvecs per step, ``k <= m``);
-        D = ``O(m log n)``; L = ``O(m)`` launches (the previous per-vector loop
-        launched ``O(m^2)``); S = 1 (the Hessenberg copy). The sum over steps
-        is exactly ``2 nnz m + 4 n m (m + 1)``, the bound above counts the
-        full basis at every step.
+        ``m`` = ``min(n, maxiter)`` Krylov steps, one SpMV each plus the
+        orthogonalization against the ``k <= m`` basis vectors. With the block
+        variant (four ``n x k`` matvecs per step) W = ``m * (2 nnz + 8 n m)``
+        flops, exactly ``2 nnz m + 4 n m (m + 1)`` summed over the steps, and
+        L = ``O(m)`` launches; the modified variant (CPU default, ``4 n k`` per
+        step) sums to ``2 nnz m + 2 n m (m + 1)`` with L = ``O(m^2)``
+        (measured: ``W = 2 nnz m + 2 n m (m + 1) + 25 m^3 + 5 n m`` and 530
+        launches per pass at ``m = 15``, host eigensolve included).
+        D = ``O(m log n)``; S = 1 (the Hessenberg copy).
 
     Args:
         matrix (torch.Tensor): Square matrix.
@@ -175,11 +178,12 @@ def approximate_spectral_radius(
         ``P`` passes of ``m = min(n, maxiter)`` steps, ``1 <= P <= restart + 1``
         (data dependent: restarting stops once the Ritz-pair error is below
         ``tol``). With ``z = nnz``, ``V = 8`` bytes per ``float64``, per pass:
-        ``W = 2zm + 4nm(m + 1) + O(nm)`` (``m`` SpMVs and the Gram-Schmidt
-        products of each step against the growing basis; the CPU's modified
-        variant spends ``2 n k`` per step as ``k`` dots and axpys, the block
-        variant registered for a GPU four products and the same order of work), plus a host
-        ``m x m`` eigenproblem of about ``25 m^3`` flops,
+        ``W = 2zm + 2nm(m + 1) + O(nm)`` with the CPU's modified Gram-Schmidt
+        (``m`` SpMVs, and ``4 n k`` per step as ``k`` dots and axpys against
+        the growing basis) and ``W = 2zm + 4nm(m + 1) + O(nm)`` with the block
+        variant registered for a GPU (four ``n x k`` products per step), plus a
+        host ``m x m`` eigenproblem of about ``25 m^3`` flops; the recorder
+        measures ``2zm + 2nm(m + 1) + 25m^3 + 5nm`` per pass on CPU,
         ``Q = m`` SpMV bytes ``+ 2Vnm(m + 1)`` (the basis is re-read by each
         product, a standard no-reuse upper bound),
         ``D = m (ceil(log2 n) + 1) * O(1)`` (block variant; the modified variant adds a factor

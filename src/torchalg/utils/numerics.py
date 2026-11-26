@@ -148,7 +148,9 @@ def stable_dot_product(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         Common path, length ``n``, ``V = 8`` bytes per ``float64``: ``W = 2n``,
         ``Q = 2Vn`` (the finiteness test reads the 0-d result only, so no
         ``n``-sized pass is added), ``D = ceil(log2 n) + 1``, ``L = 4``
-        (dot, ``isfinite``, ``all``, read) and ``S = 1``.
+        (dot, ``isfinite``, ``all``, read) under ``torch.inference_mode`` and
+        ``L = 7`` outside it, where ``isfinite`` decomposes into four 0-d
+        elementwise kernels (``abs``, ``ne``, ``eq``, ``mul``), and ``S = 1``.
         Roofline: ``W/Q = 0.125`` flops per byte (memory-bound).
         Work-depth: ``W/D = 2n / (ceil(log2 n) + 1)`` available parallelism.
         The synchronization, not the flops, is the cost at small ``n``. The

@@ -58,11 +58,11 @@ def vcycle_amg(
         Setup (``AMGPreconditioner.setup``): ``N - 1`` sparse
         ``AggregationCoarsening.build_transfer`` calls (``bt``, its Cost: strength,
         host aggregation, one Arnoldi estimate, ``A P0`` and the Galerkin product), one
-        ``JacobiSmoother.prepare`` per level (``z_l + n_l`` flops, the Arnoldi
+        ``JacobiSmoother.prepare`` per level (``z_l + 3 n_l`` flops, the Arnoldi
         estimate already memoized on the level matrix when both dampings are
-        spectral), then the densified coarsest LU: ``W = sum_l (W_bt,l + z_l + n_l)
+        spectral), then the densified coarsest LU: ``W = sum_l (W_bt,l + z_l + 3 n_l)
         + 2c^3 / 3``, ``D = sum_l D_bt,l + c`` (the host aggregation and the Arnoldi
-        chain of each level, then the elimination), ``L = sum_l (L_bt,l + 19) + 3``
+        chain of each level, then the elimination), ``L = sum_l (L_bt,l + 19) + 2``
         and ``S = sum_l S_bt,l + 1`` (the LU singularity read).
         Apply, one V-cycle (``VCycle``'s Cost):
         ``W = sum_l [2(a + b) z_l + 3(a + b) n_l + 4 p_l] k + 2c^2 k``,
@@ -120,8 +120,8 @@ def wcycle_amg(
 
     Cost:
         Notation as in ``vcycle_amg``.
-        Setup, identical to ``vcycle_amg``'s: ``W = sum_l (W_bt,l + z_l + n_l) + 2c^3 / 3``, ``D = sum_l D_bt,l + c``,
-        ``L = sum_l (L_bt,l + 19) + 3``, ``S = sum_l S_bt,l + 1``.
+        Setup, identical to ``vcycle_amg``'s: ``W = sum_l (W_bt,l + z_l + 3 n_l) + 2c^3 / 3``, ``D = sum_l D_bt,l + c``,
+        ``L = sum_l (L_bt,l + 19) + 2``, ``S = sum_l S_bt,l + 1``.
         Apply, one W-cycle (``WCycle``'s Cost; level ``l`` visited ``2^l`` times, the
         coarsest ``2^(N-1)`` times):
         ``W = sum_l 2^l [(2(a + b) + 2) z_l + (3(a + b) + 2) n_l + 8 p_l] k

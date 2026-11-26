@@ -59,8 +59,9 @@ class VCycle:
         ``W = sum_l W_sm_prep,l + W_c_prep`` (``2c^3 / 3`` for the default LU),
         ``D = max(max_l D_sm_prep,l, D_c_prep)`` (the levels are independent,
         though they are prepared one after another; ``D_c_prep = c`` for LU),
-        ``L = sum_l L_sm_prep,l + 1`` and ``S = sum_l S_sm_prep,l + 1`` (the LU
-        singularity read). A Jacobi smoother adds an Arnoldi estimate per level
+        ``L = sum_l L_sm_prep,l + L_c_prep`` (``L_c_prep = 2`` for LU: the
+        factorization and its singularity read) and ``S = sum_l S_sm_prep,l + 1``
+        (the LU singularity read). A Jacobi smoother adds an Arnoldi estimate per level
         unless the coarsening already paid it on the same matrix.
         Apply (one cycle from the zero guess): per level ``a`` sweeps from zero, one
         residual, one restriction, one prolongation, one correction and ``b``
@@ -192,7 +193,7 @@ class WCycle:
         Setup (``prepare``) is the same as ``VCycle``'s: one ``smoother.prepare``
         per non-coarsest level and one coarse factorization,
         ``W = sum_l W_sm_prep,l + W_c_prep``,
-        ``D = max(max_l D_sm_prep,l, D_c_prep)``, ``L = sum_l L_sm_prep,l + 1``,
+        ``D = max(max_l D_sm_prep,l, D_c_prep)``, ``L = sum_l L_sm_prep,l + L_c_prep``,
         ``S = sum_l S_sm_prep,l + 1``.
         Apply (one cycle from the zero guess): each visit runs ``a`` sweeps from
         zero, two (residual, restriction, recursion, prolongation, correction)

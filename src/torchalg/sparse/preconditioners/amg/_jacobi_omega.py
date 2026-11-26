@@ -106,9 +106,11 @@ def jacobi_omega(
         a memo miss: ``P`` Arnoldi passes of ``m = 15`` steps,
         ``W = z + n + P (2zm + 2nm(m + 1) + 25m^3)`` (the CPU's modified Gram-Schmidt
         spends ``4nk`` at basis size ``k``; ``25m^3`` is the host eigensolve),
-        ``D = P m (ceil(log2 n) + 1) * O(1)``, ``S = 2P + 1`` (the Ritz-value and
-        error reads of each pass and the diagonal scaling's row expansion; an
-        accelerator adds the Hessenberg copy per pass), with ``z = nnz``; a memo hit (a second consumer of the same level
+        ``D = P m (ceil(log2 n) + 1) * O(1)``, ``S = P + 1`` (the Hessenberg
+        copy of each pass and the diagonal scaling's row expansion; the
+        Ritz-value and error reads of each pass are of host tensors, so they do
+        not wait on the device, though the CPU recorder counts them as ``2P``),
+        with ``z = nnz``; a memo hit (a second consumer of the same level
         matrix) costs one division. Memory-bound (``W/Q`` below 0.2 flop per byte).
 
     Args:
