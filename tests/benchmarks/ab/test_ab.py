@@ -50,6 +50,8 @@ def test_aggregate_parses_counts(base_runs, cell_key) -> None:
         ("jacobi.apply", Timing.NEUTRAL),
         # Medians 6.9 % apart and every head round slower, but only 2 % separate the rounds.
         ("amg_gs.solve", Timing.NEUTRAL),
+        # Head clears base by 15 %, but base's own rounds differ by 100 %: unresolved.
+        ("amg_gs.setup", Timing.NEUTRAL),
         ("ic0.solve", Timing.NEUTRAL),
         ("jacobi.setup", Timing.NEUTRAL),
     ],
@@ -89,7 +91,7 @@ def test_identical_sides_pass(base_runs, tolerance: Tolerance) -> None:
 def test_phase_speedups_are_geometric_means(comparison: Comparison) -> None:
     assert comparison.phase_speedups() == pytest.approx(
         {
-            "setup": math.sqrt(2.0 * 1.0),
+            "setup": (2.0 * 1.0 * 0.45 / 0.255) ** (1 / 3),
             "solve": (0.1 / 0.205 * 1.0 * 0.101 / 0.108) ** (1 / 3),
             "apply": math.sqrt(0.011 / 0.01165 * 0.2),
         }

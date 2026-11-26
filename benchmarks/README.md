@@ -92,9 +92,12 @@ under `artifacts/benchmarks/ab/<base>-<head>/chunks/`; they are merged into
 `<side>-r<round>.json`, readable by `compare`. A cell's time is the median over its rounds.
 
 - Time: `improved` (`regressed`) when the slowest (fastest) head round beats (trails) the
-  fastest (slowest) base round by more than `threshold`; else `neutral`. Separate pytest
-  processes running identical code scatter by about 10 % (CPU, 20 ms cells, pinned or
-  not), so a median shift alone flips by chance; calibrate with `ab HEAD HEAD`. Cells
+  fastest (slowest) base round by more than `threshold`, and by more than either side's
+  own round-to-round scatter; else `neutral`. Separate pytest processes running identical
+  code scatter by about 10 % (CPU, 20 ms cells, pinned or not), so a median shift alone
+  flips by chance. With `r` rounds a pure-noise cell still separates with probability
+  `2 / C(2r, r)` (1/3 at 2 rounds, 1/10 at 3, 1/35 at 4), so calibrate the threshold and
+  round count on a loaded machine with `ab HEAD HEAD`. Cells
   faster than `--min-time` seconds on both sides are always `neutral`: identical code in
   separate processes differs by 10-30 % on 2 us - 100 us cells (about 2 % above 1 ms), so
   only their counts can gate them.

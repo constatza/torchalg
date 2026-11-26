@@ -18,7 +18,8 @@ they are merged into one ``<side>-r<round>.json`` per (ref, round), which
 Verdict per cell:
 
 - time: ``improved`` (``regressed``) when the slowest (fastest) head round beats (trails)
-  the fastest (slowest) base round by more than ``threshold``; else ``neutral``. Separate
+  the fastest (slowest) base round by more than ``threshold``, and by more than either
+  side's own round-to-round scatter; else ``neutral``. Separate
   pytest processes running identical code scatter by about 10 % on this kind of machine
   (CPU, 20 ms cells, with or without core pinning), so a median shift alone flips by chance. Cells faster than ``--min-time`` on both sides are always ``neutral``:
   separate processes running identical code differ there by more than any useful margin,
@@ -127,6 +128,11 @@ class Cell:
     def phase(self) -> str:
         return self.name.rpartition(".")[2]
 
+    @property
+    def scatter(self) -> float:
+        """Relative spread of the rounds, ``max / min - 1``."""
+        return max(self.medians) / min(self.medians) - 1 if min(self.medians) > 0 else math.inf
+
 
 @dataclass(frozen=True, slots=True)
 class CellComparison:
@@ -144,10 +150,13 @@ class CellComparison:
 
     @property
     def timing(self) -> Timing:
-        """Improved or regressed only when every head round clears every base round by the margin."""
+        """Non-neutral only when every head round clears every base round by the margin.
+
+        The margin is the threshold, or either side's own round-to-round scatter if larger.
+        """
         if max(self.base.median, self.head.median) < self.tolerance.min_time_s:
             return Timing.NEUTRAL
-        margin = 1 + self.tolerance.threshold
+        margin = 1 + max(self.tolerance.threshold, self.base.scatter, self.head.scatter)
         if max(self.head.medians) * margin < min(self.base.medians):
             return Timing.IMPROVED
         if min(self.head.medians) > max(self.base.medians) * margin:
