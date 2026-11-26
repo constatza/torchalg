@@ -11,26 +11,34 @@ either ref is reported without aborting the comparison.
 The selection is collected once (against the head source) and split into chunks of
 ``--chunk`` benchmarks; each chunk runs all its rounds back to back, interleaving the refs
 ``ABBA``, so drift (thermal, background load) hits both sides of a cell alike. Every
-pytest process writes one file under ``artifacts/benchmarks/ab/<base>-<head>/chunks/``;
-they are merged into one ``<side>-r<round>.json`` per (ref, round), which
+pytest process writes one file under ``artifacts/benchmarks/ab/<base>-<head>/<stage>/chunks/``;
+they are merged into one ``<stage>/<side>-r<round>.json`` per (ref, round), which
 ``benchmarks.compare`` also reads. A cell's time is the median over its rounds.
+
+The gate has two stages. The ``screen`` times every chunk ``--rounds`` times per ref; every
+chunk holding a cell the screen calls improved or regressed is rerun ``--confirm-rounds``
+times per ref (the ``confirm`` stage), and only that rerun's verdict counts. A pure-noise
+cell passes a separation test of ``r`` rounds with probability ``2 / C(2r, r)``, so the
+screen alone flips one cell in ten, both stages one in thousands.
 
 Verdict per cell:
 
 - time: ``improved`` (``regressed``) when the slowest (fastest) head round beats (trails)
   the fastest (slowest) base round by more than ``threshold``, and by more than either
-  side's own round-to-round scatter; else ``neutral``. Separate
-  pytest processes running identical code scatter by about 10 % on this kind of machine
-  (CPU, 20 ms cells, with or without core pinning), so a median shift alone flips by chance. Cells faster than ``--min-time`` on both sides are always ``neutral``:
-  separate processes running identical code differ there by more than any useful margin,
-  so only their counts can gate them.
+  side's own round-to-round scatter; else ``neutral``. Separate pytest processes running
+  identical code scatter by about 10 % on this kind of machine (CPU, 20 ms cells, with or
+  without core pinning), so a median shift alone flips by chance. Cells faster than
+  ``--min-time`` on both sides are always ``neutral``: separate processes running
+  identical code differ there by more than any useful margin, so only their counts can
+  gate them.
 - results: the solver outputs in :data:`EXACT_RESULT_FIELDS` must agree exactly. Any
   difference is a ``changed result``: performance work must not change what is computed.
 - counts (``--count``): operation counts are exact; any increase fails, a decrease is a
   structural improvement.
 
-The run exits 1 on any time regression, changed result, count increase or failing head
-run, unless ``--no-fail``.
+The run exits 1 on any confirmed time regression, changed result, count increase or
+failing head run, unless ``--no-fail``. Results and counts come from the screen: both are
+deterministic, so the rerun only re-times.
 """
 
 from __future__ import annotations
@@ -46,7 +54,7 @@ import subprocess
 import sys
 import tempfile
 from collections import defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
@@ -67,6 +75,11 @@ EXACT_RESULT_FIELDS = ("iterations", "max_iterations", "converged")
 """Measurement outputs compared exactly; residuals are floats and may move with rounding."""
 
 DEFAULT_ROUNDS = 3
+DEFAULT_CONFIRM_ROUNDS = 6
+"""Rounds of the rerun of every flagged cell. A pure-noise cell separates with probability
+``2 / C(2r, r)``: 1/10 at the 3 screen rounds, 1/462 at 6, so it passes both 1 in 4620."""
+SCREEN_DIR = "screen"
+CONFIRM_DIR = "confirm"
 DEFAULT_CHUNK = 1
 """Benchmarks per pytest process. One costs ~2 s of start-up per run but measures both refs
 of a cell within seconds of each other: whole-suite runs of identical code drifted 7-15 %
@@ -205,10 +218,6 @@ class Comparison:
     def count_increased(self) -> list[CellComparison]:
         return [cell for cell in self.cells.values() if cell.count_increased]
 
-    @property
-    def fails(self) -> bool:
-        return bool(self.with_timing(Timing.REGRESSED) or self.changed or self.count_increased)
-
     def phase_speedups(self) -> dict[str, float]:
         """Geometric-mean speed-up of every phase (``setup``, ``solve``, ...)."""
         by_phase: dict[str, list[float]] = defaultdict(list)
@@ -216,6 +225,52 @@ class Comparison:
             if 0 < cell.speedup < math.inf:
                 by_phase[cell.head.phase].append(cell.speedup)
         return {phase: statistics.geometric_mean(values) for phase, values in by_phase.items()}
+
+
+def flagged(comparison: Comparison) -> tuple[str, ...]:
+    """Keys of the cells the screen calls improved or regressed, the ones to confirm."""
+    return tuple(key for key, cell in comparison.cells.items() if cell.timing is not Timing.NEUTRAL)
+
+
+@dataclass(frozen=True, slots=True)
+class Gate:
+    """Two-stage verdict: the screen, with each flagged cell's timing taken from its rerun.
+
+    ``confirmation`` compares fresh rounds of the flagged cells only. Results and counts are
+    deterministic, so they come from the screen alone.
+    """
+
+    screen: Comparison
+    confirmation: Comparison
+
+    def timing(self, key: str) -> Timing:
+        screened = self.screen.cells[key].timing
+        if screened is Timing.NEUTRAL:
+            return screened
+        confirmed = self.confirmation.cells.get(key)
+        # A flagged cell the rerun could not measure keeps its screen verdict.
+        return screened if confirmed is None else confirmed.timing
+
+    def with_timing(self, timing: Timing) -> list[CellComparison]:
+        return [cell for key, cell in self.screen.cells.items() if self.timing(key) is timing]
+
+    @property
+    def fails(self) -> bool:
+        return bool(
+            self.with_timing(Timing.REGRESSED) or self.screen.changed or self.screen.count_increased
+        )
+
+
+def chunks_measuring(
+    keys: Iterable[str], chunk_runs: Mapping[int, Sequence[RawMeasurement]]
+) -> list[int]:
+    """Indices of the chunks whose measurements include any of ``keys``, ascending."""
+    wanted = set(keys)
+    return sorted(
+        index
+        for index, measurements in chunk_runs.items()
+        if wanted.intersection(measurement_key(m) for m in measurements)
+    )
 
 
 def _cell(measurements: Sequence[RawMeasurement]) -> Cell:
@@ -373,14 +428,97 @@ def _merge(chunks: Sequence[Path], merged: Path) -> list[RawMeasurement]:
     return measurements
 
 
-def _print_report(comparison: Comparison, failures: Sequence[RunFailure], rounds: int) -> None:
-    cells = list(comparison.cells.values())
-    width = max((len(cell.key) for cell in cells), default=0)
-    print(f"\n{'measurement':<{width}}  {'base':>10}  {'head':>10}  {'speed-up':>8}  verdict")
-    for cell in cells:
+@dataclass(frozen=True, slots=True)
+class StageRun:
+    """What one stage measured: per-side rounds, per-chunk measurements and failed runs."""
+
+    runs: Mapping[Side, Sequence[Sequence[RawMeasurement]]]
+    chunk_runs: Mapping[int, Sequence[RawMeasurement]]
+    failures: Sequence[RunFailure]
+
+
+NOTHING_RUN = StageRun(runs={side: [] for side in Side}, chunk_runs={}, failures=())
+
+
+@dataclass(frozen=True, slots=True)
+class Suite:
+    """The checked-out refs and the pytest selection every stage runs against them."""
+
+    repo: Path
+    refs: Mapping[Side, str]
+    trees: Mapping[Side, Path]
+    pytest_args: Sequence[str]
+
+
+def _measure(
+    suite: Suite, chunks: Sequence[Sequence[str]], rounds: int, directory: Path, count: bool
+) -> StageRun:
+    """Run every chunk ``rounds`` times per ref (``ABBA``) and merge the rounds per side."""
+    chunk_dir = directory / "chunks"
+    shutil.rmtree(chunk_dir, ignore_errors=True)
+    chunk_dir.mkdir(parents=True)
+    failures: list[RunFailure] = []
+    for chunk_index, round_index, side in schedule(len(chunks), rounds):
+        if round_index == 0 and side is Side.BASE:
+            print(f"[{chunk_index + 1}/{len(chunks)}] {chunks[chunk_index][0]}", flush=True)
+        result = chunk_dir / f"{side}-r{round_index}-c{chunk_index:04d}.json"
+        exit_code = _run_chunk(
+            suite.repo, suite.trees[side], result, chunks[chunk_index], suite.pytest_args, count
+        )
+        if exit_code != 0:
+            log = result.with_suffix(".log")
+            failures.append(RunFailure(side, round_index, chunk_index, exit_code, log))
+            print(f"[{side} {suite.refs[side]}] pytest exit {exit_code}: {log}", flush=True)
+
+    runs = {
+        side: [
+            _merge(
+                sorted(chunk_dir.glob(f"{side}-r{round_index}-c*.json")),
+                directory / f"{side}-r{round_index}.json",
+            )
+            for round_index in range(rounds)
+        ]
+        for side in Side
+    }
+    chunk_runs = {
+        index: [
+            measurement
+            for path in sorted(chunk_dir.glob(f"*-c{index:04d}.json"))
+            for measurement in json.loads(path.read_text())["measurements"]
+        ]
+        for index in range(len(chunks))
+    }
+    return StageRun(runs=runs, chunk_runs=chunk_runs, failures=failures)
+
+
+def _comparison(stage: StageRun, tolerance: Tolerance) -> Comparison:
+    return compare(aggregate(stage.runs[Side.BASE]), aggregate(stage.runs[Side.HEAD]), tolerance)
+
+
+def _print_table(title: str, cells: Sequence[CellComparison], verdicts: Sequence[str]) -> None:
+    width = max((len(cell.key) for cell in cells), default=len(title))
+    print(f"\n{title:<{width}}  {'base':>10}  {'head':>10}  {'speed-up':>8}  verdict")
+    for cell, verdict in zip(cells, verdicts, strict=True):
         print(
             f"{cell.key:<{width}}  {cell.base.median:>10.6f}  {cell.head.median:>10.6f}"
-            f"  {cell.speedup:>7.2f}x  {cell.timing}"
+            f"  {cell.speedup:>7.2f}x  {verdict}"
+        )
+
+
+def _print_report(gate: Gate, failures: Mapping[str, Sequence[RunFailure]], rounds: int) -> None:
+    comparison = gate.screen
+    cells = list(comparison.cells.values())
+    _print_table("screen", cells, [cell.timing for cell in cells])
+    rerun = [
+        gate.confirmation.cells[key]
+        for key in flagged(comparison)
+        if key in gate.confirmation.cells
+    ]
+    if rerun:
+        _print_table(
+            "confirmation",
+            rerun,
+            [f"{comparison.cells[cell.key].timing} -> {cell.timing}" for cell in rerun],
         )
 
     counted = [cell for cell in cells if cell.count_delta is not None]
@@ -399,19 +537,21 @@ def _print_report(comparison: Comparison, failures: Sequence[RunFailure], rounds
     for label, keys in (("only base", comparison.only_base), ("only head", comparison.only_head)):
         for key in keys:
             print(f"missing ({label}): {key}")
-    for failure in failures:
-        print(
-            f"pytest failed: {failure.side} round {failure.round_index}"
-            f" exit {failure.exit_code} (log {failure.log})"
-        )
+    for stage, stage_failures in failures.items():
+        for failure in stage_failures:
+            print(
+                f"pytest failed ({stage}): {failure.side} round {failure.round_index}"
+                f" exit {failure.exit_code} (log {failure.log})"
+            )
 
-    print(f"\nsummary over {rounds} rounds, {len(cells)} shared cells")
+    print(f"\nsummary over {rounds} screen rounds, {len(cells)} shared cells")
     for phase, speedup in sorted(comparison.phase_speedups().items()):
         print(f"  geo-mean speed-up {phase}: {speedup:.3f}x")
+    print(f"  flagged by the screen: {len(flagged(comparison))}, rerun: {len(rerun)}")
     for timing in Timing:
-        print(f"  {timing}: {len(comparison.with_timing(timing))}")
+        print(f"  {timing} (confirmed): {len(gate.with_timing(timing))}")
     for label, group in (
-        ("regressed", comparison.with_timing(Timing.REGRESSED)),
+        ("regressed", gate.with_timing(Timing.REGRESSED)),
         ("changed results", comparison.changed),
         ("count increases", comparison.count_increased),
     ):
@@ -419,7 +559,8 @@ def _print_report(comparison: Comparison, failures: Sequence[RunFailure], rounds
         for cell in group:
             print(f"    {cell.key}")
     missing = len(comparison.only_base) + len(comparison.only_head)
-    print(f"  missing: {missing}  pytest failures: {len(failures)}")
+    failed_runs = sum(len(stage_failures) for stage_failures in failures.values())
+    print(f"  missing: {missing}  pytest failures: {failed_runs}")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -430,7 +571,13 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("head", help="candidate git ref")
     parser.add_argument("-k", dest="keyword", help="pytest -k expression selecting cells")
     parser.add_argument("-m", dest="markers", help=f"marker expression, ANDed with {SUITE_MARKER}")
-    parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS)
+    parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS, help="screen rounds per ref")
+    parser.add_argument(
+        "--confirm-rounds",
+        type=int,
+        default=DEFAULT_CONFIRM_ROUNDS,
+        help="rounds per ref rerun for every cell the screen calls improved or regressed",
+    )
     parser.add_argument(
         "--chunk",
         type=int,
@@ -457,8 +604,8 @@ def main() -> None:
     # SIGTERM would otherwise skip the ``finally`` that removes the temporary worktrees.
     signal.signal(signal.SIGTERM, _exit_on_sigterm)
     args = _parser().parse_args()
-    if args.rounds < 1 or args.chunk < 1:
-        raise SystemExit("--rounds and --chunk must be at least 1")
+    if min(args.rounds, args.confirm_rounds, args.chunk) < 1:
+        raise SystemExit("--rounds, --confirm-rounds and --chunk must be at least 1")
     repo = Path(_git(Path.cwd(), "rev-parse", "--show-toplevel"))
     refs = {
         Side.BASE: _git(repo, "rev-parse", "--short", f"{args.base}^{{commit}}"),
@@ -469,40 +616,38 @@ def main() -> None:
     markers = SUITE_MARKER if args.markers is None else f"{SUITE_MARKER} and ({args.markers})"
     pytest_args = ["-m", markers, *(["-k", args.keyword] if args.keyword else [])]
 
-    chunk_dir = out_dir / "chunks"
-    shutil.rmtree(chunk_dir, ignore_errors=True)
-    chunk_dir.mkdir()
-    failures: list[RunFailure] = []
+    tolerance = Tolerance(args.threshold, args.min_time)
     with _checkouts(repo, refs) as trees:
         for tree in trees.values():
             _verify_import(repo, tree)
+        suite = Suite(repo=repo, refs=refs, trees=trees, pytest_args=pytest_args)
         nodes = _collect(repo, trees[Side.HEAD], pytest_args)
         chunks = [nodes[i : i + args.chunk] for i in range(0, len(nodes), args.chunk)]
         print(f"{len(nodes)} benchmarks in {len(chunks)} chunks x {args.rounds} rounds x 2 refs")
-        for chunk_index, round_index, side in schedule(len(chunks), args.rounds):
-            if round_index == 0 and side is Side.BASE:
-                print(f"[{chunk_index + 1}/{len(chunks)}] {chunks[chunk_index][0]}", flush=True)
-            result = chunk_dir / f"{side}-r{round_index}-c{chunk_index:04d}.json"
-            exit_code = _run_chunk(
-                repo, trees[side], result, chunks[chunk_index], pytest_args, args.count
+        screen_run = _measure(suite, chunks, args.rounds, out_dir / SCREEN_DIR, args.count)
+        screen = _comparison(screen_run, tolerance)
+        rerun = chunks_measuring(flagged(screen), screen_run.chunk_runs)
+        confirm_run = NOTHING_RUN
+        if rerun:
+            print(
+                f"confirming {len(flagged(screen))} flagged cells: {len(rerun)} chunks"
+                f" x {args.confirm_rounds} rounds x 2 refs"
             )
-            if exit_code != 0:
-                log = result.with_suffix(".log")
-                failures.append(RunFailure(side, round_index, chunk_index, exit_code, log))
-                print(f"[{side} {refs[side]}] pytest exit {exit_code}: {log}", flush=True)
+            # Counts and results are deterministic, so the rerun only re-times.
+            confirm_run = _measure(
+                suite,
+                [chunks[index] for index in rerun],
+                args.confirm_rounds,
+                out_dir / CONFIRM_DIR,
+                count=False,
+            )
 
-    runs: dict[Side, list[list[RawMeasurement]]] = {Side.BASE: [], Side.HEAD: []}
-    for side, side_runs in runs.items():
-        for round_index in range(args.rounds):
-            parts = sorted(chunk_dir.glob(f"{side}-r{round_index}-c*.json"))
-            side_runs.append(_merge(parts, out_dir / f"{side}-r{round_index}.json"))
-    comparison = compare(
-        aggregate(runs[Side.BASE]),
-        aggregate(runs[Side.HEAD]),
-        Tolerance(args.threshold, args.min_time),
+    gate = Gate(screen=screen, confirmation=_comparison(confirm_run, tolerance))
+    failures = {SCREEN_DIR: screen_run.failures, CONFIRM_DIR: confirm_run.failures}
+    _print_report(gate, failures, args.rounds)
+    failed = gate.fails or any(
+        failure.side is Side.HEAD for stage in failures.values() for failure in stage
     )
-    _print_report(comparison, failures, args.rounds)
-    failed = comparison.fails or any(failure.side is Side.HEAD for failure in failures)
     print(f"\nresults in {out_dir}\ngate: {'FAIL' if failed else 'PASS'}")
     sys.exit(1 if failed and not args.no_fail else 0)
 

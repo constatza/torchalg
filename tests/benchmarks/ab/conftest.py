@@ -60,6 +60,17 @@ HEAD = (
     Series("pod2g.setup", (0.4, 0.4)),
 )
 
+# Confirmation rounds of the two cells the screen flags: the speed-up holds, the slow-down
+# was noise (the rounds overlap).
+CONFIRM_BASE = (
+    Series("amg.setup", (1.0, 1.05, 1.1)),
+    Series("amg.solve", (0.10, 0.11, 0.12)),
+)
+CONFIRM_HEAD = (
+    Series("amg.setup", (0.5, 0.52, 0.55)),
+    Series("amg.solve", (0.105, 0.11, 0.115)),
+)
+
 
 @pytest.fixture
 def tolerance() -> Tolerance:
@@ -110,3 +121,17 @@ def head_runs(tmp_path: Path) -> list[list[RawMeasurement]]:
     directory = tmp_path / "head"
     directory.mkdir()
     return _rounds(HEAD, directory)
+
+
+@pytest.fixture
+def confirm_base_runs(tmp_path: Path) -> list[list[RawMeasurement]]:
+    directory = tmp_path / "confirm-base"
+    directory.mkdir()
+    return _rounds(CONFIRM_BASE, directory)
+
+
+@pytest.fixture
+def confirm_head_runs(tmp_path: Path) -> list[list[RawMeasurement]]:
+    directory = tmp_path / "confirm-head"
+    directory.mkdir()
+    return _rounds(CONFIRM_HEAD, directory)

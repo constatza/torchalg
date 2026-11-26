@@ -70,7 +70,8 @@ reproducible: any difference between two commits is a difference in the work don
 
 ```sh
 uv run python -m benchmarks.ab BASE HEAD [-k EXPR] [-m MARKERS] [--rounds 3] \
-    [--chunk 1] [--threshold 0.05] [--min-time 1e-3] [--no-fail] [--count]
+    [--confirm-rounds 6] [--chunk 1] [--threshold 0.05] [--min-time 1e-3] [--no-fail] \
+    [--count]
 uv run python -m benchmarks.ab main HEAD -k "csr and not slow" --count
 ```
 
@@ -88,17 +89,25 @@ rounds back to back, alternating the refs `ABBA`, before the next chunk starts, 
 refs of a cell are measured seconds to minutes apart. Whole-suite runs of identical code
 drifted 7-15 % apart on a shared, loaded machine; interleaving per run cannot cancel that,
 per cell it does. Each pytest process (about 2 s of start-up) writes a result file and log
-under `artifacts/benchmarks/ab/<base>-<head>/chunks/`; they are merged into
-`<side>-r<round>.json`, readable by `compare`. A cell's time is the median over its rounds.
+under `artifacts/benchmarks/ab/<base>-<head>/<stage>/chunks/`; they are merged into
+`<stage>/<side>-r<round>.json`, readable by `compare`. A cell's time is the median over its
+rounds.
+
+The gate runs in two stages. The `screen` stage times every chunk `--rounds` times per ref.
+Every chunk holding a cell the screen calls `improved` or `regressed` is then rerun
+`--confirm-rounds` times per ref (the `confirm` stage, without counting), and only the
+rerun's verdict decides that cell; a flagged cell the rerun cannot measure keeps its screen
+verdict. Results and counts are deterministic, so they always come from the screen.
 
 - Time: `improved` (`regressed`) when the slowest (fastest) head round beats (trails) the
   fastest (slowest) base round by more than `threshold`, and by more than either side's
   own round-to-round scatter; else `neutral`. Separate pytest processes running identical
   code scatter by about 10 % (CPU, 20 ms cells, pinned or not), so a median shift alone
   flips by chance. With `r` rounds a pure-noise cell still separates with probability
-  `2 / C(2r, r)` (1/3 at 2 rounds, 1/10 at 3, 1/35 at 4), so calibrate the threshold and
-  round count on a loaded machine with `ab HEAD HEAD`. Cells
-  faster than `--min-time` seconds on both sides are always `neutral`: identical code in
+  `2 / C(2r, r)` (1/3 at 2 rounds, 1/10 at 3, 1/35 at 4, 1/462 at 6): the 3-round screen
+  flags about one noise cell in ten and the 6-round rerun clears all but one in 462 of
+  those. Calibrate the threshold and round counts on a loaded machine with
+  `ab HEAD HEAD`, which must exit 0. Cells faster than `--min-time` seconds on both sides are always `neutral`: identical code in
   separate processes differs by 10-30 % on 2 us - 100 us cells (about 2 % above 1 ms), so
   only their counts can gate them.
 - Results: `iterations`, `max_iterations` and `converged` must match exactly; any
@@ -107,9 +116,11 @@ under `artifacts/benchmarks/ab/<base>-<head>/chunks/`; they are merged into
 - Counts (`--count`): exact; an increase in any count fails, a decrease is a structural
   win even when the timing is neutral.
 
-The summary gives the geometric-mean speed-up per phase and lists regressed cells,
-changed results, count increases and missing cells. The exit status is 1 on any time
-regression, changed result, count increase or failing head run, unless `--no-fail`.
+The report prints the screen verdict of every cell, then each rerun cell's
+`screen -> confirmed` verdict. The summary gives the geometric-mean speed-up per phase and
+lists confirmed regressions, changed results, count increases and missing cells. The exit
+status is 1 on any confirmed time regression, changed result, count increase or failing
+head run (either stage), unless `--no-fail`.
 
 The default `uv run pytest` excludes these (`-m "not benchmark"`). Suites record
 timings to `artifacts/benchmarks/<timestamp>.json` (device, torch version and

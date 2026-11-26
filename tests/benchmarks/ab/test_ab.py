@@ -7,7 +7,18 @@ import math
 import pytest
 from benchmarks.cost.recorder import OpCounts
 
-from benchmarks.ab import Comparison, Side, Timing, Tolerance, aggregate, compare, schedule
+from benchmarks.ab import (
+    Comparison,
+    Gate,
+    Side,
+    Timing,
+    Tolerance,
+    aggregate,
+    chunks_measuring,
+    compare,
+    flagged,
+    schedule,
+)
 from benchmarks.compare import RawMeasurement
 
 
@@ -18,6 +29,27 @@ def comparison(
     tolerance: Tolerance,
 ) -> Comparison:
     return compare(aggregate(base_runs), aggregate(head_runs), tolerance)
+
+
+@pytest.fixture
+def confirmation(
+    confirm_base_runs: list[list[RawMeasurement]],
+    confirm_head_runs: list[list[RawMeasurement]],
+    tolerance: Tolerance,
+) -> Comparison:
+    return compare(aggregate(confirm_base_runs), aggregate(confirm_head_runs), tolerance)
+
+
+@pytest.fixture
+def no_confirmation() -> Comparison:
+    return Comparison(cells={}, only_base=(), only_head=())
+
+
+def _timing_only(comparison: Comparison, *names: str, cell_key) -> Comparison:
+    """``comparison`` restricted to ``names``: cells without result or count changes."""
+    keys = {cell_key(name) for name in names}
+    cells = {key: cell for key, cell in comparison.cells.items() if key in keys}
+    return Comparison(cells=cells, only_base=(), only_head=())
 
 
 def test_aggregate_takes_the_median_over_rounds(base_runs, cell_key) -> None:
@@ -75,17 +107,69 @@ def test_cells_of_one_side_are_missing(comparison: Comparison, cell_key) -> None
     assert comparison.only_head == (cell_key("pod2g.setup"),)
 
 
-def test_gate_fails_on_regression_result_change_or_count_increase(
-    comparison: Comparison,
+def test_screen_flags_the_improved_and_regressed_cells(comparison: Comparison, cell_key) -> None:
+    assert flagged(comparison) == (cell_key("amg.setup"), cell_key("amg.solve"))
+
+
+def test_confirmation_overrides_the_screen_verdict(
+    comparison: Comparison, confirmation: Comparison, cell_key
 ) -> None:
-    assert comparison.fails
+    gate = Gate(screen=comparison, confirmation=confirmation)
+    assert gate.timing(cell_key("amg.setup")) is Timing.IMPROVED
+    # The screen's 2x slow-down did not reproduce over the confirmation rounds.
+    assert gate.timing(cell_key("amg.solve")) is Timing.NEUTRAL
+    assert gate.with_timing(Timing.REGRESSED) == []
 
 
-def test_identical_sides_pass(base_runs, tolerance: Tolerance) -> None:
+def test_unflagged_cells_keep_their_neutral_screen_verdict(
+    comparison: Comparison, confirmation: Comparison, cell_key
+) -> None:
+    gate = Gate(screen=comparison, confirmation=confirmation)
+    assert gate.timing(cell_key("amg.apply")) is Timing.NEUTRAL
+
+
+def test_a_flagged_cell_the_confirmation_lacks_keeps_its_screen_verdict(
+    comparison: Comparison, no_confirmation: Comparison, cell_key
+) -> None:
+    gate = Gate(screen=comparison, confirmation=no_confirmation)
+    assert gate.timing(cell_key("amg.solve")) is Timing.REGRESSED
+
+
+def test_an_unconfirmed_regression_passes_the_gate(
+    comparison: Comparison, confirmation: Comparison, cell_key
+) -> None:
+    screen = _timing_only(comparison, "amg.setup", "amg.solve", cell_key=cell_key)
+    assert not Gate(screen=screen, confirmation=confirmation).fails
+
+
+def test_a_confirmed_regression_fails_the_gate(
+    comparison: Comparison, no_confirmation: Comparison, cell_key
+) -> None:
+    screen = _timing_only(comparison, "amg.solve", cell_key=cell_key)
+    assert Gate(screen=screen, confirmation=no_confirmation).fails
+
+
+def test_gate_fails_on_result_change_or_count_increase_whatever_the_timing(
+    comparison: Comparison, confirmation: Comparison
+) -> None:
+    assert Gate(screen=comparison, confirmation=confirmation).fails
+
+
+def test_identical_sides_pass(base_runs, tolerance: Tolerance, no_confirmation) -> None:
     cells = aggregate(base_runs)
     same = compare(cells, cells, tolerance)
-    assert not same.fails
-    assert {cell.timing for cell in same.cells.values()} == {Timing.NEUTRAL}
+    assert not Gate(screen=same, confirmation=no_confirmation).fails
+    assert flagged(same) == ()
+
+
+def test_chunks_measuring_maps_keys_to_the_chunks_that_recorded_them(
+    base_runs: list[list[RawMeasurement]], cell_key
+) -> None:
+    first, second = base_runs[0][:3], base_runs[0][3:]
+    chunk_runs = {0: first, 1: second}
+    keys = (cell_key("amg.solve"), cell_key("jacobi.apply"), cell_key("amg.setup"))
+    assert chunks_measuring(keys, chunk_runs) == [0, 1]
+    assert chunks_measuring((), chunk_runs) == []
 
 
 def test_phase_speedups_are_geometric_means(comparison: Comparison) -> None:
