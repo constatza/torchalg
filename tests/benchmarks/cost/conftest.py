@@ -1,0 +1,46 @@
+"""Small fixed operands whose ATen cost is known by hand: n = 4, float64, int64 CSR indices."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+N = 4
+SEED = 0
+
+
+@pytest.fixture
+def generator() -> torch.Generator:
+    return torch.Generator().manual_seed(SEED)
+
+
+@pytest.fixture
+def vector(generator: torch.Generator) -> torch.Tensor:
+    return torch.randn(N, dtype=torch.float64, generator=generator)
+
+
+@pytest.fixture
+def other_vector(generator: torch.Generator) -> torch.Tensor:
+    return torch.randn(N, dtype=torch.float64, generator=generator)
+
+
+@pytest.fixture
+def dense_matrix(generator: torch.Generator) -> torch.Tensor:
+    return torch.randn(N, N, dtype=torch.float64, generator=generator)
+
+
+@pytest.fixture
+def tridiagonal_csr() -> torch.Tensor:
+    """The 1-D Laplacian ``tridiag(-1, 2, -1)``: nnz = 3n - 2 = 10, int64 indices."""
+    off_diagonal = -torch.ones(N - 1, dtype=torch.float64)
+    dense = (
+        torch.diag(torch.full((N,), 2.0, dtype=torch.float64))
+        + torch.diag(off_diagonal, 1)
+        + torch.diag(off_diagonal, -1)
+    )
+    return dense.to_sparse_csr()
+
+
+@pytest.fixture
+def scalar() -> torch.Tensor:
+    return torch.tensor(1.5, dtype=torch.float64)
