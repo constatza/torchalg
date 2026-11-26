@@ -56,3 +56,12 @@ def mask() -> torch.Tensor:
 def repeats() -> torch.Tensor:
     """Per-entry repeat counts summing to four, int64."""
     return torch.tensor([1, 0, 2, 1])
+
+
+REPORT_CASE_ID = "lap2d-n16"
+"""A 4 x 4 lattice: the smallest system every report phase runs on in milliseconds."""
+
+
+@pytest.fixture
+def report_case_id() -> str:
+    return REPORT_CASE_ID

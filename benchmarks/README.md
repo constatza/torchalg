@@ -67,6 +67,15 @@ measurement's `counts` field. The timing path itself is unchanged. The recorder 
 The counts depend only on the ops dispatched and the shapes seen, so they are exact and
 reproducible: any difference between two commits is a difference in the work done.
 
+`cost/report.py` prints the same counts without timing anything, as a Markdown table: every
+`algorithms/registry.py` spec of both trees, per phase (`setup`, one steady-state `apply`,
+one `pcg_iteration` with its apply included), on seeded `cases.py` matrices (CPU, float64):
+
+```sh
+uv run python -m benchmarks.cost.report                       # lap2d-n484 and lap2d-n1024
+uv run python -m benchmarks.cost.report --case lap2d-n10000
+```
+
 ### Commit-versus-commit gate
 
 `ab.py` decides whether a change improves the code:
