@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from benchmarks.cost.recorder import OpCounts
 from benchmarks.harness import Level, Measurement, Params, ResultSink
 
 CELL: Params = {"n": 100, "nnz": 460, "format": "csr", "matrix": "lap2d-n100"}
@@ -48,3 +50,47 @@ def result_file(tmp_path: Path) -> Path:
 def amg_cell_label() -> str:
     """Break-even label of the baselined AMG cell: its key with the phase dropped."""
     return "algorithm:amg[format=csr,matrix=lap2d-n100,n=100,nnz=460]@cpu/float64"
+
+
+def _write(path: Path, measurements: list[Measurement]) -> Path:
+    sink = ResultSink()
+    for measurement in measurements:
+        sink.add(measurement)
+    sink.write(path)
+    return path
+
+
+@pytest.fixture
+def counted_before(tmp_path: Path) -> Path:
+    """A run whose setup and solve carry counts and whose apply does not."""
+    return _write(
+        tmp_path / "before.json",
+        [
+            replace(_measurement("amg.setup", CELL, 0.2), counts=OpCounts(100, 800, 10, 2)),
+            replace(_measurement("amg.solve", CELL, 0.1), counts=OpCounts(50, 400, 5, 1)),
+            _measurement("amg.apply", CELL, 0.01),
+        ],
+    )
+
+
+@pytest.fixture
+def counted_after(tmp_path: Path) -> Path:
+    """The same cells: setup does less work, solve is unchanged, apply now carries counts."""
+    return _write(
+        tmp_path / "after.json",
+        [
+            replace(_measurement("amg.setup", CELL, 0.1), counts=OpCounts(100, 640, 7, 0)),
+            replace(_measurement("amg.solve", CELL, 0.1), counts=OpCounts(50, 400, 5, 1)),
+            replace(_measurement("amg.apply", CELL, 0.01), counts=OpCounts(5, 40, 1, 0)),
+        ],
+    )
+
+
+@pytest.fixture
+def counted_setup_key() -> str:
+    return "algorithm:amg.setup[format=csr,matrix=lap2d-n100,n=100,nnz=460]@cpu/float64"
+
+
+@pytest.fixture
+def counted_solve_key() -> str:
+    return "algorithm:amg.solve[format=csr,matrix=lap2d-n100,n=100,nnz=460]@cpu/float64"
