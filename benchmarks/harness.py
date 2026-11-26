@@ -20,9 +20,15 @@ from time import perf_counter
 
 import torch
 
+from benchmarks.cost.recorder import OpCounts
+
 DEFAULT_REPEATS = 5
 DEFAULT_WARMUPS = 1
 RESULTS_DIR = Path("artifacts/benchmarks")
+OUTPUT_ENV = "TORCHALG_BENCH_OUT"
+"""Path of the session's result file; defaults to a timestamped file in ``RESULTS_DIR``."""
+COUNT_ENV = "TORCHALG_BENCH_COUNT"
+"""Set to ``1`` to also record each measurement's operation counts (one extra untimed call)."""
 
 type ParamValue = str | int | float
 type Params = Mapping[str, ParamValue]
@@ -41,7 +47,8 @@ class Measurement:
 
     ``name`` identifies the operation (``coarse_solve.apply``); ``params`` carries
     the sweep coordinates (``n``, ``variant``, ...). ``extra`` holds non-timing
-    outputs such as iteration counts and residuals.
+    outputs such as iteration counts and residuals. ``counts`` holds the operation counts
+    of one untimed call when the session records them (``TORCHALG_BENCH_COUNT=1``).
     """
 
     level: Level
@@ -53,6 +60,7 @@ class Measurement:
     min_s: float
     runs: int
     extra: Mapping[str, ParamValue] = field(default_factory=dict)
+    counts: OpCounts | None = None
 
     @property
     def key(self) -> str:

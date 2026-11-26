@@ -2,7 +2,8 @@
 
 Run with ``uv run pytest benchmarks -m benchmark``. Each session writes one JSON file to
 ``artifacts/benchmarks/`` (override with ``TORCHALG_BENCH_OUT``); compare two runs with
-``python -m benchmarks.compare before.json after.json``.
+``python -m benchmarks.compare before.json after.json``. With ``TORCHALG_BENCH_COUNT=1``
+every measurement also carries the operation counts of one extra untimed call.
 """
 
 from __future__ import annotations
@@ -16,9 +17,12 @@ import pytest
 import torch
 
 from benchmarks.cases import MatrixCase, default_cases
+from benchmarks.cost.recorder import count_ops
 from benchmarks.harness import (
+    COUNT_ENV,
     DEFAULT_REPEATS,
     DEFAULT_WARMUPS,
+    OUTPUT_ENV,
     RESULTS_DIR,
     Level,
     Measurement,
@@ -26,8 +30,6 @@ from benchmarks.harness import (
     ResultSink,
     time_callable,
 )
-
-OUTPUT_ENV = "TORCHALG_BENCH_OUT"
 
 type Record = Callable[..., Measurement]
 
@@ -50,6 +52,12 @@ def result_sink() -> Iterator[ResultSink]:
     if sink.measurements:
         default = RESULTS_DIR / f"{datetime.now(UTC):%Y%m%d-%H%M%S}.json"
         sink.write(Path(os.environ.get(OUTPUT_ENV, default)))
+
+
+@pytest.fixture(scope="session")
+def counting() -> bool:
+    """Whether ``record`` also counts operations (``TORCHALG_BENCH_COUNT=1``)."""
+    return os.environ.get(COUNT_ENV) == "1"
 
 
 @pytest.fixture(params=_available_devices())
@@ -84,9 +92,12 @@ def rhs(case: MatrixCase, dtype: torch.dtype, device: torch.device) -> torch.Ten
 
 @pytest.fixture
 def record(
-    result_sink: ResultSink, device: torch.device, dtype: torch.dtype
+    result_sink: ResultSink, device: torch.device, dtype: torch.dtype, counting: bool
 ) -> Callable[..., Measurement]:
-    """Time ``fn`` and store the measurement; returns it so a test can also assert on ``extra``."""
+    """Time ``fn`` and store the measurement; returns it so a test can also assert on ``extra``.
+
+    When ``counting``, ``fn`` runs once more after the timed calls, under the cost recorder.
+    """
 
     def _record(
         level: Level,
@@ -99,6 +110,7 @@ def record(
         extra: Params | None = None,
     ) -> Measurement:
         median, minimum, runs = time_callable(fn, device=device, repeats=repeats, warmups=warmups)
+        counts = count_ops(fn) if counting else None
         measurement = Measurement(
             level=level,
             name=name,
@@ -109,6 +121,7 @@ def record(
             min_s=minimum,
             runs=runs,
             extra=extra or {},
+            counts=counts,
         )
         result_sink.add(measurement)
         return measurement

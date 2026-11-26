@@ -53,7 +53,7 @@ def _cuda_peak(device: torch.device) -> dict[str, int]:
 
 @pytest.mark.benchmark
 def test_preconditioner(
-    spec: PreconditionerSpec, problem: Problem, device, record, result_sink
+    spec: PreconditionerSpec, problem: Problem, device, record, result_sink, counting: bool
 ) -> None:
     """Time the four phases of one cell, then assert the end-to-end solve is correct."""
     params: Params = {
@@ -86,6 +86,7 @@ def test_preconditioner(
         sink[-1] = replace(sink[-1], extra=_cuda_peak(device))
 
     # Every object built above is untouched, so each repeat's first apply is a true first use.
+    # A counted setup built one extra object; it is left for the counted first apply.
     fresh_objects = list(built)
     used: list[MatrixSetupPreconditioner] = []
 
@@ -99,7 +100,7 @@ def test_preconditioner(
         f"{spec.name}.first_apply",
         params,
         first_apply,
-        repeats=len(fresh_objects),
+        repeats=len(fresh_objects) - int(counting),
         warmups=0,
     )
     prepared = used[0]
