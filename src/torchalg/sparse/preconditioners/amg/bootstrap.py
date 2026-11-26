@@ -349,9 +349,11 @@ class BAMGCoarsening:
             ``m_b`` rows at padded width ``c_b`` in each candidate-count chunk,
             ``caliber`` the interpolatory-set size, ``d`` the algebraic-distance depth. Stages:
             algebraic distance ``W = O(zk)`` plus its depth-``d`` neighborhood;
-            compatible relaxation ``s (nu W_sweep + O(n))`` with ``W_sweep = 4z + 2n``
-            (one Gauss-Seidel iteration, see ``compatible_relaxation_coarsening``) and
-            ``D = s (nu D_sweep + n)``, the ``n`` being the host-sequential
+            compatible relaxation ``(s + 1)(nu W_sweep + O(n))`` with
+            ``W_sweep = 4z + 2n`` (one Gauss-Seidel iteration, see
+            ``compatible_relaxation_coarsening``, which runs one rate pass more than
+            it has stages) and ``D = (s + 1) nu D_sweep + s n``, the ``n`` being the
+            host-sequential
             independent set, which dominates ``D`` of the whole step; the LSR
             correction ``W = 2zk``; the depth ``d + 2`` neighborhood
             (``sparse_depth_neighborhood``, memoized per level matrix and setup run,
@@ -362,17 +364,25 @@ class BAMGCoarsening:
             (``batched_select_interpolatory_set``); the
             Galerkin product ``W = 2 sum nnz(P_k:) + 2 sum nnz((AP)_i:)``
             (``form_sparse_sparse``) and the restriction ``P^T V``, ``W = 2 nnz(P) k``.
-            Totals: ``W = O(zk) + s (nu W_sweep + O(n)) + 2zk + W_sel + W_gal
-            + 2 nnz(P) k``, ``D = s (nu D_sweep + n) + O(caliber log z)``,
-            ``L = s (nu L_sweep + O(1)) + O(caliber + d)`` (the GS sweep has
-            ``L_sweep = 6``; the selection, fits and products are a constant number of
-            batched kernels per interpolatory-set step) and ``S = s + O(1)``: one
-            convergence read per CR stage, and in the prolongation the ``nonzero``
-            splits into C and F points, the candidate-block width, the trust test of
-            each of the two row fits and one ``nonzero`` sizing the empty-selection
-            fallback rows (whose strongest candidates are one batched ``searchsorted``
-            lookup), never one read per fallback row. ``I`` is the neighborhood, the
-            independent set and the candidate packing.
+            Totals: ``W = O(zk) + (s + 1)(nu W_sweep + O(n)) + 2zk + W_sel + W_gal
+            + 2 nnz(P) k``, ``D = (s + 1) nu D_sweep + s n + O(caliber log z)``,
+            ``L = L_CR + L_nb + L_rest`` with the compatible relaxation's
+            ``L_CR = (s + 1)(nu L_sweep + 15) + 9s + 1`` (GS ``L_sweep = 6``), the
+            depth ``d + 2`` neighborhood ``L_nb = 33`` on a memo miss (0 on a hit) and
+            ``L_rest`` the distance, strength, selection, fits and products, a constant
+            number of batched kernels per candidate-width chunk (measured 487 on
+            levels with one chunk up to 905 on the finest levels of lap2d n = 484 and
+            1024, so ``L = 620`` for ``s = 1`` on most levels), and
+            ``S = 2(s + 1) + 25`` (19 on a neighborhood memo hit), all device reads
+            an accelerator pays: two per CR rate pass (the zero-start test and the
+            rate), 6 per depth neighborhood (two calls: the distance's and the
+            memoized depth ``d + 2`` one), 3 for the strength graph, and 10 in the
+            prolongation: the ``nonzero`` splits into C and F points, the boolean-mask
+            gathers of the candidate packing, the candidate-block width, the trust
+            test of each of the two row fits and one ``nonzero`` sizing the
+            empty-selection fallback rows (whose strongest candidates are one batched
+            ``searchsorted`` lookup), never one read per fallback row. ``I`` is the
+            neighborhood, the independent set and the candidate packing.
             Roofline: every stage has ``W/Q`` below 1 flop per byte (the index work
             has none), so the step is memory- and host-bound.
             Work-depth: the selection, fits and SpGEMMs are parallel (large ``W/D``);
@@ -734,11 +744,18 @@ class BootstrapAMGPreconditioner(AMGPreconditioner):
         the coarsest order). Totals: ``W = H sum_l [W_bt,l + eta (4z_l + 2n_l) k_r]
         + (H - 1) eta W_improve``, ``D = H sum_l [D_bt,l + eta (lv_f,l + lv_b,l)]
         + (H - 1) eta D_improve`` with ``D_bt,l = O(n_l)`` per CR stage from the
-        host-sequential independent set, ``L = H sum_l (L_bt,l + 6 eta) + (H - 1) eta
-        L_improve`` and ``S = H sum_l S_bt,l + O(H N)``, dominated by the per-stage
-        convergence reads (``O(H N s)``). Smoothers and transposes are prepared once
-        per level matrix and shared across the run. The setup does not speed up with
-        workers and is the largest term of the method's total cost.
+        host-sequential independent set, ``L = H sum_l (L_bt,l + 6 eta) + M L_gs
+        + (H - 1)(2 + sum_i eta (L_V,i + 2)) + L_solve`` and
+        ``S = H sum_l S_bt,l + M S_gs + S_solve``, with ``M`` the distinct level
+        matrices whose Gauss-Seidel relaxation is prepared (``L_gs = 89``,
+        ``S_gs = 18``, see ``prepare_csr_gauss_seidel``; the finest level is
+        prepared once per run) and ``L_solve``, ``S_solve`` the final solve-cycle
+        prepare, one weighted-Jacobi ``jacobi_omega`` estimate per non-coarsest
+        level (measured 3370 launches and 17 reads on lap2d n = 484, 4994 and 24 at
+        n = 1024, about a fifth of the setup's launches). ``BAMGCoarsening`` reads
+        dominate ``S`` (394 of 627 at n = 484). Smoothers and transposes are prepared
+        once per level matrix and shared across the run. The setup does not speed
+        up with workers and is the largest term of the method's total cost.
         Apply, one V(``a``, ``b``) cycle with weighted-Jacobi smoothing, per
         non-coarsest level ``l``: ``2(a + b) z_l + 4 nnz(P_l) + 3(a + b) n_l`` flops
         and ``4(a + b) + 2`` launches, plus the coarsest cached-inverse product
