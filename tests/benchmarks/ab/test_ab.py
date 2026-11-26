@@ -48,6 +48,8 @@ def test_aggregate_parses_counts(base_runs, cell_key) -> None:
         ("amg.apply", Timing.NEUTRAL),
         # 5x slower, but both sides run faster than the time floor, where noise dominates.
         ("jacobi.apply", Timing.NEUTRAL),
+        # Medians 6.9 % apart and every head round slower, but only 2 % separate the rounds.
+        ("amg_gs.solve", Timing.NEUTRAL),
         ("ic0.solve", Timing.NEUTRAL),
         ("jacobi.setup", Timing.NEUTRAL),
     ],
@@ -88,18 +90,24 @@ def test_phase_speedups_are_geometric_means(comparison: Comparison) -> None:
     assert comparison.phase_speedups() == pytest.approx(
         {
             "setup": math.sqrt(2.0 * 1.0),
-            "solve": math.sqrt(0.1 / 0.205 * 1.0),
+            "solve": (0.1 / 0.205 * 1.0 * 0.101 / 0.108) ** (1 / 3),
             "apply": math.sqrt(0.011 / 0.01165 * 0.2),
         }
     )
 
 
-def test_schedule_interleaves_abba() -> None:
-    assert schedule(3) == [
-        (0, Side.BASE),
-        (0, Side.HEAD),
-        (1, Side.HEAD),
-        (1, Side.BASE),
-        (2, Side.BASE),
-        (2, Side.HEAD),
+def test_schedule_runs_each_chunk_abba_before_the_next() -> None:
+    assert schedule(chunks=2, rounds=3) == [
+        (0, 0, Side.BASE),
+        (0, 0, Side.HEAD),
+        (0, 1, Side.HEAD),
+        (0, 1, Side.BASE),
+        (0, 2, Side.BASE),
+        (0, 2, Side.HEAD),
+        (1, 0, Side.BASE),
+        (1, 0, Side.HEAD),
+        (1, 1, Side.HEAD),
+        (1, 1, Side.BASE),
+        (1, 2, Side.BASE),
+        (1, 2, Side.HEAD),
     ]

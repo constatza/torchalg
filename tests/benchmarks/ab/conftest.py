@@ -1,7 +1,8 @@
 """Two rounds per side of recorded result files, written and reloaded as ``benchmarks.ab`` does.
 
 Each cell exercises one verdict: a clear speed-up, a clear slow-down, a slow-down inside the
-round-to-round noise, a 5x slow-down below the time floor, a changed iteration count, a launch-count increase, and cells that only
+round-to-round noise, a slow-down whose separated rounds are closer than the threshold, a 5x
+slow-down below the time floor, a changed iteration count, a launch-count increase, and cells that only
 one side measured.
 """
 
@@ -37,6 +38,7 @@ BASE = (
     Series("amg.solve", (0.1, 0.1)),
     Series("amg.apply", (0.010, 0.012)),
     Series("jacobi.apply", (1e-5, 1e-5)),
+    Series("amg_gs.solve", (0.100, 0.102)),
     Series("ic0.solve", (0.05, 0.05), extra={"iterations": 10, "converged": 1}),
     Series("jacobi.setup", (0.01, 0.01), counts=OpCounts(10, 80, 3, 0)),
     Series("old.setup", (0.3, 0.3)),
@@ -46,6 +48,7 @@ HEAD = (
     Series("amg.solve", (0.2, 0.21)),
     Series("amg.apply", (0.0108, 0.0125)),
     Series("jacobi.apply", (5e-5, 5e-5)),
+    Series("amg_gs.solve", (0.104, 0.112)),
     Series(
         "ic0.solve",
         (0.05, 0.05),

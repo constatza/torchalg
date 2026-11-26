@@ -8,16 +8,19 @@ One suite against both sources means both sides time exactly the same cells; a c
 API a ref lacks fails or skips there and is listed as missing, and a failing pytest run of
 either ref is reported without aborting the comparison.
 
-Rounds interleave the refs ``ABBA`` so drift (thermal, background load) hits both sides
-alike. Each (ref, round) writes one result file to
-``artifacts/benchmarks/ab/<base>-<head>/``; a cell's time is the median over its rounds.
+The selection is collected once (against the head source) and split into chunks of
+``--chunk`` benchmarks; each chunk runs all its rounds back to back, interleaving the refs
+``ABBA``, so drift (thermal, background load) hits both sides of a cell alike. Every
+pytest process writes one file under ``artifacts/benchmarks/ab/<base>-<head>/chunks/``;
+they are merged into one ``<side>-r<round>.json`` per (ref, round), which
+``benchmarks.compare`` also reads. A cell's time is the median over its rounds.
 
 Verdict per cell:
 
-- time: ``improved`` (``regressed``) when the median speed-up ``base / head`` is above
-  ``1 + threshold`` (below ``1 / (1 + threshold)``) *and* every head round is faster
-  (slower) than every base round, so one noisy round cannot flip a verdict; else
-  ``neutral``. Cells faster than ``--min-time`` on both sides are always ``neutral``:
+- time: ``improved`` (``regressed``) when the slowest (fastest) head round beats (trails)
+  the fastest (slowest) base round by more than ``threshold``; else ``neutral``. Separate
+  pytest processes running identical code scatter by about 10 % on this kind of machine
+  (CPU, 20 ms cells, with or without core pinning), so a median shift alone flips by chance. Cells faster than ``--min-time`` on both sides are always ``neutral``:
   separate processes running identical code differ there by more than any useful margin,
   so only their counts can gate them.
 - results: the solver outputs in :data:`EXACT_RESULT_FIELDS` must agree exactly. Any
@@ -32,6 +35,7 @@ run, unless ``--no-fail``.
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import shutil
@@ -46,12 +50,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from typing import IO
 
 from benchmarks.compare import (
     RawMeasurement,
     counts_of,
     format_count_delta,
-    load_measurements,
     measurement_key,
     median_seconds,
 )
@@ -62,6 +66,10 @@ EXACT_RESULT_FIELDS = ("iterations", "max_iterations", "converged")
 """Measurement outputs compared exactly; residuals are floats and may move with rounding."""
 
 DEFAULT_ROUNDS = 3
+DEFAULT_CHUNK = 1
+"""Benchmarks per pytest process. One costs ~2 s of start-up per run but measures both refs
+of a cell within seconds of each other: whole-suite runs of identical code drifted 7-15 %
+apart on a shared, loaded machine, which per-run interleaving cannot cancel."""
 DEFAULT_THRESHOLD = 0.05
 DEFAULT_MIN_TIME_S = 1e-3
 """Time floor of a verdict. Identical code measured in separate processes differs by 10-30 %
@@ -136,12 +144,13 @@ class CellComparison:
 
     @property
     def timing(self) -> Timing:
+        """Improved or regressed only when every head round clears every base round by the margin."""
         if max(self.base.median, self.head.median) < self.tolerance.min_time_s:
             return Timing.NEUTRAL
         margin = 1 + self.tolerance.threshold
-        if self.speedup > margin and max(self.head.medians) < min(self.base.medians):
+        if max(self.head.medians) * margin < min(self.base.medians):
             return Timing.IMPROVED
-        if self.speedup < 1 / margin and min(self.head.medians) > max(self.base.medians):
+        if min(self.head.medians) > max(self.base.medians) * margin:
             return Timing.REGRESSED
         return Timing.NEUTRAL
 
@@ -232,11 +241,16 @@ def compare(base: Mapping[str, Cell], head: Mapping[str, Cell], tolerance: Toler
     )
 
 
-def schedule(rounds: int) -> list[tuple[int, Side]]:
-    """``ABBA`` order: base first on even rounds, head first on odd ones."""
+def schedule(chunks: int, rounds: int) -> list[tuple[int, int, Side]]:
+    """``(chunk, round, side)`` runs: every round of a chunk back to back, ``ABBA`` within it.
+
+    Keeping a chunk's rounds together puts both sides of a cell minutes apart at most, so
+    load that changes over a whole suite run (other jobs, thermal state) hits both alike.
+    """
     order = (Side.BASE, Side.HEAD)
     return [
-        (index, side)
+        (chunk, index, side)
+        for chunk in range(chunks)
         for index in range(rounds)
         for side in (order if index % 2 == 0 else order[::-1])
     ]
@@ -248,6 +262,7 @@ class RunFailure:
 
     side: Side
     round_index: int
+    chunk_index: int
     exit_code: int
     log: Path
 
@@ -297,28 +312,56 @@ def _verify_import(repo: Path, tree: Path) -> None:
         raise SystemExit(f"torchalg imports from {located}, not from {source}; aborting")
 
 
-def _run_suite(
-    repo: Path, tree: Path, result: Path, pytest_args: Sequence[str], count: bool
+def _pytest(
+    repo: Path, env: Mapping[str, str], args: Sequence[str], stdout: IO[str] | int
+) -> subprocess.CompletedProcess[str]:
+    command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *args]
+    # A failing ref is reported, not fatal, so the exit code is checked by the caller.
+    return subprocess.run(
+        command, cwd=repo, env=env, check=False, stdout=stdout, stderr=subprocess.STDOUT, text=True
+    )
+
+
+def _collect(repo: Path, tree: Path, pytest_args: Sequence[str]) -> list[str]:
+    """Node ids the selection picks from the current suite, collected against ``tree``."""
+    listing = _pytest(
+        repo,
+        _suite_env(tree),
+        ["benchmarks", "--collect-only", *pytest_args],
+        subprocess.PIPE,
+    )
+    nodes = [line for line in listing.stdout.splitlines() if line.startswith("benchmarks/")]
+    if not nodes:
+        tail = "\n".join(listing.stdout.splitlines()[-LOG_TAIL_LINES:])
+        raise SystemExit(f"no benchmark selected (pytest exit {listing.returncode}):\n{tail}")
+    return nodes
+
+
+def _run_chunk(
+    repo: Path,
+    tree: Path,
+    result: Path,
+    nodes: Sequence[str],
+    pytest_args: Sequence[str],
+    count: bool,
 ) -> int:
     env = _suite_env(tree)
     env[OUTPUT_ENV] = str(result)
     if count:
         env[COUNT_ENV] = "1"
-    result.unlink(missing_ok=True)
-    command = [sys.executable, "-m", "pytest", "benchmarks", "-q", "-p", "no:cacheprovider"]
     with result.with_suffix(".log").open("w") as log:
-        return subprocess.run(
-            [*command, *pytest_args],
-            cwd=repo,
-            env=env,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            check=False,  # a failing ref is reported, not fatal
-        ).returncode
+        return _pytest(repo, env, [*nodes, *pytest_args], log).returncode
 
 
-def _load_runs(paths: Sequence[Path]) -> list[list[RawMeasurement]]:
-    return [load_measurements(path) for path in paths if path.exists()]
+def _merge(chunks: Sequence[Path], merged: Path) -> list[RawMeasurement]:
+    """Join one (side, round)'s chunk files into one result file ``compare`` can read."""
+    payloads = [json.loads(path.read_text()) for path in chunks if path.exists()]
+    measurements = [m for payload in payloads for m in payload["measurements"]]
+    environment = payloads[0]["environment"] if payloads else {}
+    merged.write_text(
+        json.dumps({"environment": environment, "measurements": measurements}, indent=2)
+    )
+    return measurements
 
 
 def _print_report(comparison: Comparison, failures: Sequence[RunFailure], rounds: int) -> None:
@@ -379,6 +422,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("-k", dest="keyword", help="pytest -k expression selecting cells")
     parser.add_argument("-m", dest="markers", help=f"marker expression, ANDed with {SUITE_MARKER}")
     parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS)
+    parser.add_argument(
+        "--chunk",
+        type=int,
+        default=DEFAULT_CHUNK,
+        help="benchmarks per pytest process; smaller interleaves the refs more finely",
+    )
     parser.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD)
     parser.add_argument(
         "--min-time",
@@ -399,8 +448,8 @@ def main() -> None:
     # SIGTERM would otherwise skip the ``finally`` that removes the temporary worktrees.
     signal.signal(signal.SIGTERM, _exit_on_sigterm)
     args = _parser().parse_args()
-    if args.rounds < 1:
-        raise SystemExit("--rounds must be at least 1")
+    if args.rounds < 1 or args.chunk < 1:
+        raise SystemExit("--rounds and --chunk must be at least 1")
     repo = Path(_git(Path.cwd(), "rev-parse", "--show-toplevel"))
     refs = {
         Side.BASE: _git(repo, "rev-parse", "--short", f"{args.base}^{{commit}}"),
@@ -411,24 +460,36 @@ def main() -> None:
     markers = SUITE_MARKER if args.markers is None else f"{SUITE_MARKER} and ({args.markers})"
     pytest_args = ["-m", markers, *(["-k", args.keyword] if args.keyword else [])]
 
-    paths: dict[Side, list[Path]] = {Side.BASE: [], Side.HEAD: []}
+    chunk_dir = out_dir / "chunks"
+    shutil.rmtree(chunk_dir, ignore_errors=True)
+    chunk_dir.mkdir()
     failures: list[RunFailure] = []
     with _checkouts(repo, refs) as trees:
         for tree in trees.values():
             _verify_import(repo, tree)
-        for round_index, side in schedule(args.rounds):
-            result = out_dir / f"{side}-r{round_index}.json"
-            exit_code = _run_suite(repo, trees[side], result, pytest_args, args.count)
-            print(f"[{side} {refs[side]} round {round_index}] pytest exit {exit_code}", flush=True)
-            paths[side].append(result)
+        nodes = _collect(repo, trees[Side.HEAD], pytest_args)
+        chunks = [nodes[i : i + args.chunk] for i in range(0, len(nodes), args.chunk)]
+        print(f"{len(nodes)} benchmarks in {len(chunks)} chunks x {args.rounds} rounds x 2 refs")
+        for chunk_index, round_index, side in schedule(len(chunks), args.rounds):
+            if round_index == 0 and side is Side.BASE:
+                print(f"[{chunk_index + 1}/{len(chunks)}] {chunks[chunk_index][0]}", flush=True)
+            result = chunk_dir / f"{side}-r{round_index}-c{chunk_index:04d}.json"
+            exit_code = _run_chunk(
+                repo, trees[side], result, chunks[chunk_index], pytest_args, args.count
+            )
             if exit_code != 0:
                 log = result.with_suffix(".log")
-                failures.append(RunFailure(side, round_index, exit_code, log))
-                print("\n".join(log.read_text().splitlines()[-LOG_TAIL_LINES:]), flush=True)
+                failures.append(RunFailure(side, round_index, chunk_index, exit_code, log))
+                print(f"[{side} {refs[side]}] pytest exit {exit_code}: {log}", flush=True)
 
+    runs: dict[Side, list[list[RawMeasurement]]] = {Side.BASE: [], Side.HEAD: []}
+    for side, side_runs in runs.items():
+        for round_index in range(args.rounds):
+            parts = sorted(chunk_dir.glob(f"{side}-r{round_index}-c*.json"))
+            side_runs.append(_merge(parts, out_dir / f"{side}-r{round_index}.json"))
     comparison = compare(
-        aggregate(_load_runs(paths[Side.BASE])),
-        aggregate(_load_runs(paths[Side.HEAD])),
+        aggregate(runs[Side.BASE]),
+        aggregate(runs[Side.HEAD]),
         Tolerance(args.threshold, args.min_time),
     )
     _print_report(comparison, failures, args.rounds)

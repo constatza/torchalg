@@ -70,7 +70,7 @@ reproducible: any difference between two commits is a difference in the work don
 
 ```sh
 uv run python -m benchmarks.ab BASE HEAD [-k EXPR] [-m MARKERS] [--rounds 3] \
-    [--threshold 0.05] [--min-time 1e-3] [--no-fail] [--count]
+    [--chunk 1] [--threshold 0.05] [--min-time 1e-3] [--no-fail] [--count]
 uv run python -m benchmarks.ab main HEAD -k "csr and not slow" --count
 ```
 
@@ -82,13 +82,19 @@ really imports from that worktree. One suite for both sides means both time iden
 cells. A cell an older ref cannot run (missing API, failing assertion) is listed as
 missing, and a ref's failing pytest run is reported without aborting the comparison.
 
-Rounds alternate `ABBA` so drift hits both refs alike; each (ref, round) writes
-`artifacts/benchmarks/ab/<base>-<head>/<side>-r<round>.json` with its pytest log next to
-it, and a cell's time is the median over its rounds. `-m` is ANDed with `benchmark`.
+The selection (`-k`, `-m`, the latter ANDed with `benchmark`) is collected once against
+the head source and split into chunks of `--chunk` benchmarks. Each chunk runs all its
+rounds back to back, alternating the refs `ABBA`, before the next chunk starts, so both
+refs of a cell are measured seconds to minutes apart. Whole-suite runs of identical code
+drifted 7-15 % apart on a shared, loaded machine; interleaving per run cannot cancel that,
+per cell it does. Each pytest process (about 2 s of start-up) writes a result file and log
+under `artifacts/benchmarks/ab/<base>-<head>/chunks/`; they are merged into
+`<side>-r<round>.json`, readable by `compare`. A cell's time is the median over its rounds.
 
-- Time: `improved` (`regressed`) when the median speed-up `base / head` exceeds
-  `1 + threshold` (falls below `1 / (1 + threshold)`) *and* every head round beats (trails)
-  every base round, so a single noisy round cannot flip a verdict; else `neutral`. Cells
+- Time: `improved` (`regressed`) when the slowest (fastest) head round beats (trails) the
+  fastest (slowest) base round by more than `threshold`; else `neutral`. Separate pytest
+  processes running identical code scatter by about 10 % (CPU, 20 ms cells, pinned or
+  not), so a median shift alone flips by chance; calibrate with `ab HEAD HEAD`. Cells
   faster than `--min-time` seconds on both sides are always `neutral`: identical code in
   separate processes differs by 10-30 % on 2 us - 100 us cells (about 2 % above 1 ms), so
   only their counts can gate them.
