@@ -140,3 +140,29 @@ def triangular_solver(
     direction_name: Literal["forward", "backward"],
 ) -> TriangularSolver:
     """Return the solver of a CSR lower (``"forward"``) or upper (``"backward"``) triangle."""
+
+class GaussSeidel:
+    """Validated, immutable native copy of a CSR matrix for symmetric Gauss-Seidel."""
+
+    def smooth(
+        self,
+        rhs: NDArray[np.float64],
+        x: NDArray[np.float64] | None,
+        steps: int,
+        active: NDArray[np.bool_] | None = None,
+    ) -> NDArray[np.float64]:
+        """Return the iterate after ``steps`` symmetric iterations from ``x`` (``None``: zero).
+
+        Rows outside ``active`` keep their starting value.
+        """
+    def __deepcopy__(self, memo: object) -> Self: ...
+    def __copy__(self) -> Self: ...
+
+def gauss_seidel(
+    crow: IndexArray,
+    col: IndexArray,
+    values: NDArray[np.float64],
+    n: int,
+    zero_pivot_tol: float,
+) -> GaussSeidel:
+    """Return symmetric Gauss-Seidel on a square CSR matrix; small pivots freeze their row."""

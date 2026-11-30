@@ -6,9 +6,15 @@ entries, split by position relative to the diagonal. Mirrors the dense
 x_old``, backward solves ``(D + U) x_new = rhs - L @ x_old``, one iteration = one forward
 sweep followed by one backward sweep.
 
-``prepare_csr_gauss_seidel`` does every computation on the matrix once and returns the
-frozen ``PreparedSymmetricGaussSeidel``; ``smooth``/``smooth_from_zero`` then only sweep.
-Every sweep is a vendor triangular solve (``kernels.triangular.prepare_triangular_solve``,
+``prepare_csr_gauss_seidel`` does every computation on the matrix once and returns a
+frozen prepared object; ``smooth``/``smooth_from_zero`` then only sweep. It resolves the
+implementation per device (``GAUSS_SEIDEL_BY_DEVICE``): on the CPU a float64 matrix
+outside autograd gets ``NativeSymmetricGaussSeidel``, whose sweeps run in the extension,
+equal to the torch sweeps below to rounding for either ``SweepProducts``; its setups build
+the same hierarchies, but not bit-identical ones. Every other case gets the torch sweeps,
+``PreparedSymmetricGaussSeidel``, described in the rest of this docstring.
+
+In the torch sweeps every sweep is a vendor triangular solve (``kernels.triangular.prepare_triangular_solve``,
 resolved per device through ``TRIANGULAR_SOLVER_BY_DEVICE``) on int32-indexed triangles.
 
 The caller picks how a sweep gets its strict-triangle products (``SweepProducts``).
@@ -39,8 +45,11 @@ object per matrix instead of rebuilding per call.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum, auto
+from functools import cache, partial
+from types import MappingProxyType
 
 import torch
 
@@ -52,6 +61,7 @@ from torchalg.sparse.kernels.triangular import (
     _require_csr,
     prepare_triangular_solve,
 )
+from torchalg.utils import native
 from torchalg.utils.csr_index import compact_csr_indices
 
 
@@ -324,25 +334,124 @@ class PreparedSymmetricGaussSeidel:
         return x
 
 
-def prepare_csr_gauss_seidel(
-    matrix: torch.Tensor, products: SweepProducts
-) -> PreparedSymmetricGaussSeidel:
-    """Split ``matrix`` into its strict triangles and prepare both vendor substitutions.
+@dataclass(frozen=True, slots=True)
+class NativeSymmetricGaussSeidel:
+    """Symmetric Gauss-Seidel whose sweeps run in the extension on the host.
+
+    Same sweeps as ``PreparedSymmetricGaussSeidel``, equal to rounding: each row reads
+    its strict-triangle products off the previous sweep, so one iteration streams every
+    stored entry once, and a call is one extension call however many steps it takes.
+    ``products`` does not change the native sweep; it only selects the torch path that
+    ``fallback`` builds for operands the extension does not take (values autograd would
+    record), on the first such call.
 
     Cost:
-        Once per matrix, ``z = nnz``, ``w`` the index width, ``V = 8`` bytes per
-        ``float64``: four triangle extractions (strict ``L`` and ``U`` here, ``D + L``
-        and ``D + U`` in ``prepare_triangular_solve``), each a comparison, a bincount, a
-        cumulative sum and three masked selects over the stored entries, plus three
-        masked diagonal scatters. ``W = 3z + O(n)`` (the split itself only moves
-        entries; the library solve has no separate analysis to pay here),
-        ``Q = O(z(V + w))``, ``D = O(log z)`` (a constant chain of maps, scans and
-        compactions), ``L = 89`` and ``S = 19`` with ``FROM_SOLVES``: per masked triangle
-        extraction three boolean-mask selects and one bincount, whose output sizes are
-        read back, one zero-pivot read per ``prepare_triangular_solve`` and one here
-        (``L = 87``, ``S = 18`` for ``EXPLICIT``, which skips that read). A device without a registered library solve builds a level
-        schedule per direction instead (``level_schedule``'s Cost, an ``O(n + nnz)``
-        host recurrence).
+        Apply, one symmetric iteration, ``k`` columns, ``z = nnz``, ``V = 8`` bytes per
+        ``float64``, ``w`` the index width: ``W = 2(z - n)k + 4nk`` (each off-diagonal
+        entry once, plus the row updates), plus ``(z - n)k`` once per ``smooth`` call for
+        ``U x``; ``Q = z(V + w)k`` per iteration plus ``O(Vnk)`` copies in and out,
+        ``D = 2n`` (the rows are a sequential recurrence), ``L = 1`` per call and
+        ``S = 0``. Masking ``rows=`` adds one ``O(n)`` boolean scatter.
+        Roofline: ``W/Q`` is about 0.17 flop per byte (memory-bound).
+        Work-depth: ``W/D = (z - n)k / n``, one row's dot per step.
+
+    Attributes:
+        matrix (torch.Tensor): The sparse CSR matrix ``A`` with int32 indices where it
+            fits, for ``residual``.
+        handle (native.GaussSeidel): The extension's validated copy of ``A``.
+        fallback (Callable[[], PreparedSymmetricGaussSeidel]): Builds, once, the torch
+            sweeps for operands the extension does not take.
+    """
+
+    matrix: torch.Tensor
+    handle: native.GaussSeidel
+    fallback: Callable[[], PreparedSymmetricGaussSeidel]
+
+    def residual(self, rhs: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        """Return ``rhs - A x`` with the bound level matrix.
+
+        Args:
+            rhs (torch.Tensor): Right-hand side, shape ``(n,)`` or ``(n, k)``.
+            x (torch.Tensor): Current iterate, same shape as ``rhs``.
+
+        Returns:
+            torch.Tensor: Residual, same shape as ``rhs``.
+        """
+        return rhs - self.matrix @ x
+
+    def _takes(self, *operands: torch.Tensor) -> bool:
+        return all(t.device.type == "cpu" and native.eligible(t) for t in operands)
+
+    def _sweep(
+        self,
+        rhs: torch.Tensor,
+        x: torch.Tensor | None,
+        steps: int,
+        rows: torch.Tensor | None,
+    ) -> torch.Tensor:
+        active = None
+        if rows is not None:
+            active = torch.zeros(self.matrix.shape[0], dtype=torch.bool)
+            active[rows] = True
+        if rhs.ndim == 2:
+            return native.gauss_seidel_smooth(self.handle, rhs, x, steps, active)
+        start = None if x is None else x.unsqueeze(-1)
+        block = native.gauss_seidel_smooth(self.handle, rhs.unsqueeze(-1), start, steps, active)
+        return block.squeeze(-1)
+
+    def smooth(
+        self,
+        rhs: torch.Tensor,
+        x: torch.Tensor,
+        steps: int,
+        *,
+        rows: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Apply ``steps`` symmetric Gauss-Seidel iterations from ``x``.
+
+        Args:
+            rhs (torch.Tensor): Right-hand side, shape ``(n,)`` or ``(n, k)``.
+            x (torch.Tensor): Current iterate, same shape; not modified.
+            steps (int): Number of symmetric iterations.
+            rows (torch.Tensor | None): If given, only these rows (indices) are updated;
+                every other row keeps its value from ``x``.
+
+        Returns:
+            torch.Tensor: Updated iterate, same shape as ``x``.
+        """
+        if steps == 0:
+            return x.clone()
+        if not self._takes(rhs, x):
+            return self.fallback().smooth(rhs, x, steps, rows=rows)
+        return self._sweep(rhs, x, steps, rows)
+
+    def smooth_from_zero(self, rhs: torch.Tensor, steps: int) -> torch.Tensor:
+        """Apply ``steps`` symmetric iterations from the zero guess, skipping ``U @ 0``.
+
+        Args:
+            rhs (torch.Tensor): Right-hand side, shape ``(n,)`` or ``(n, k)``.
+            steps (int): Number of symmetric iterations.
+
+        Returns:
+            torch.Tensor: Iterate after ``steps`` iterations, same shape as ``rhs``.
+        """
+        if steps == 0:
+            return torch.zeros_like(rhs)
+        if not self._takes(rhs):
+            return self.fallback().smooth_from_zero(rhs, steps)
+        return self._sweep(rhs, None, steps, None)
+
+
+SymmetricGaussSeidel = PreparedSymmetricGaussSeidel | NativeSymmetricGaussSeidel
+"""Any prepared symmetric Gauss-Seidel: both expose ``residual``, ``smooth`` and
+``smooth_from_zero`` with results equal to rounding."""
+
+GaussSeidelFactory = Callable[[torch.Tensor, SweepProducts], SymmetricGaussSeidel]
+"""Builds prepared symmetric Gauss-Seidel for ``(matrix, products)``."""
+
+
+def _prepare_torch(matrix: torch.Tensor, products: SweepProducts) -> PreparedSymmetricGaussSeidel:
+    """Split ``matrix`` into its strict triangles and prepare both vendor substitutions.
 
     Args:
         matrix (torch.Tensor): Sparse CSR matrix ``A``, shape ``(n, n)``.
@@ -351,11 +460,7 @@ def prepare_csr_gauss_seidel(
 
     Returns:
         PreparedSymmetricGaussSeidel: Reusable sweeps over ``matrix``.
-
-    Raises:
-        ValueError: If ``matrix`` is not sparse CSR.
     """
-    _require_csr(matrix, "prepare_csr_gauss_seidel")
     # int32 triangles: the CPU library solve otherwise narrows int64 indices on every call.
     compact = compact_csr_indices(matrix)
     row_index = _expand_row_index(matrix)
@@ -373,3 +478,66 @@ def prepare_csr_gauss_seidel(
         backward=prepare_triangular_solve(compact, "backward"),
         products=sweep_products,
     )
+
+
+def _prepare_native(matrix: torch.Tensor, products: SweepProducts) -> SymmetricGaussSeidel:
+    # Float32 and autograd operands keep the torch sweeps: the extension is float64-only.
+    if not native.eligible(matrix.values()):
+        return _prepare_torch(matrix, products)
+    return NativeSymmetricGaussSeidel(
+        matrix=compact_csr_indices(matrix),
+        handle=native.gauss_seidel(matrix, ZERO_PIVOT_TOL),
+        fallback=cache(partial(_prepare_torch, matrix, products)),
+    )
+
+
+GAUSS_SEIDEL_BY_DEVICE: Mapping[str, GaussSeidelFactory] = MappingProxyType(
+    {"cpu": _prepare_native}
+)
+"""The one place that maps a device type to its symmetric Gauss-Seidel implementation.
+
+Unlisted device types get the torch sweeps (``PreparedSymmetricGaussSeidel``) on the
+registered triangular solves. ``"cpu"`` runs ``NativeSymmetricGaussSeidel`` for a float64
+matrix outside autograd: one extension call per ``smooth`` instead of about five torch
+kernels per iteration, and a prepare that copies ``A`` once instead of extracting four
+triangles. Callers never branch on the device; they call ``prepare_csr_gauss_seidel``."""
+
+
+def prepare_csr_gauss_seidel(matrix: torch.Tensor, products: SweepProducts) -> SymmetricGaussSeidel:
+    """Prepare the symmetric Gauss-Seidel registered for ``matrix``'s device type.
+
+    See ``GAUSS_SEIDEL_BY_DEVICE`` for the implementations.
+
+    Cost:
+        Once per matrix, ``z = nnz``, ``w`` the index width, ``V = 8`` bytes per
+        ``float64``. Native (``"cpu"``, float64 outside autograd): one validation and
+        copy of ``A`` in the extension plus the int32 compaction kept for ``residual``,
+        ``W = 0``, ``Q = O(z(V + w))``, ``D = O(z)`` (one host pass), ``L = 3`` and ``S
+        = 0``. Torch sweeps (other devices and operands): four triangle extractions
+        (strict ``L`` and ``U`` here, ``D + L`` and ``D + U`` in
+        ``prepare_triangular_solve``), each a comparison, a bincount, a cumulative sum
+        and three masked selects over the stored entries, plus three masked diagonal
+        scatters. ``W = 3z + O(n)`` (the split itself only moves entries; the library
+        solve has no separate analysis to pay here), ``Q = O(z(V + w))``, ``D = O(log
+        z)`` (a constant chain of maps, scans and compactions), ``L = 89`` and ``S =
+        19`` with ``FROM_SOLVES``: per masked triangle extraction three boolean-mask
+        selects and one bincount, whose output sizes are read back, one zero-pivot read
+        per ``prepare_triangular_solve`` and one here (``L = 87``, ``S = 18`` for
+        ``EXPLICIT``, which skips that read). A device without a registered library
+        solve builds a level schedule per direction instead (``level_schedule``'s Cost,
+        an ``O(n + nnz)`` host recurrence).
+
+    Args:
+        matrix (torch.Tensor): Sparse CSR matrix ``A``, shape ``(n, n)``.
+        products (SweepProducts): How a torch sweep gets its strict-triangle products; a
+            zero pivot forces ``EXPLICIT``.
+
+    Returns:
+        SymmetricGaussSeidel: Reusable sweeps over ``matrix``.
+
+    Raises:
+        ValueError: If ``matrix`` is not sparse CSR.
+    """
+    _require_csr(matrix, "prepare_csr_gauss_seidel")
+    factory = GAUSS_SEIDEL_BY_DEVICE.get(matrix.device.type, _prepare_torch)
+    return factory(matrix, products)

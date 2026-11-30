@@ -1,7 +1,9 @@
-"""Gauss-Seidel sweeps run on the registered vendor triangular solve.
+"""Torch Gauss-Seidel sweeps run on the registered vendor triangular solve.
 
 Both ``SweepProducts`` kinds are covered: the solve-time smoother takes its strict-triangle
-products from the solves, setup stages apply them explicitly (bit-identical setups).
+products from the solves, setup stages apply them explicitly (bit-identical setups). Every
+test pins the torch sweeps (``torch_gauss_seidel``), which other devices and autograd
+operands use; ``tests/native/test_gauss_seidel_parity.py`` covers the native sweeps.
 """
 
 from __future__ import annotations
@@ -21,7 +23,9 @@ from torchalg.sparse.kernels.triangular import (
 )
 from torchalg.sparse.preconditioners.amg import _gauss_seidel as gauss_seidel_module
 from torchalg.sparse.preconditioners.amg._gauss_seidel import (
+    PreparedSymmetricGaussSeidel,
     SweepProducts,
+    SymmetricGaussSeidel,
     prepare_csr_gauss_seidel,
 )
 from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelMemo, GaussSeidelSmoother
@@ -33,6 +37,17 @@ STEPS = (0, 1, 3)
 PRODUCT_STEPS = 3
 FROM_SOLVES = SweepProducts.FROM_SOLVES
 EXPLICIT = SweepProducts.EXPLICIT
+
+
+@pytest.fixture(autouse=True)
+def torch_gauss_seidel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Route every preparation in this module to the torch sweeps."""
+    monkeypatch.setattr(gauss_seidel_module, "GAUSS_SEIDEL_BY_DEVICE", {})
+
+
+def _torch(prepared: SymmetricGaussSeidel) -> PreparedSymmetricGaussSeidel:
+    assert isinstance(prepared, PreparedSymmetricGaussSeidel)
+    return prepared
 
 
 @pytest.fixture
@@ -53,14 +68,14 @@ def scheduled_directions(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 class TestVendorSweeps:
     def test_sweeps_use_the_registered_library_solve(self, poisson_2d_csr: torch.Tensor) -> None:
-        prepared = prepare_csr_gauss_seidel(poisson_2d_csr, FROM_SOLVES)
+        prepared = _torch(prepare_csr_gauss_seidel(poisson_2d_csr, FROM_SOLVES))
         assert isinstance(prepared.forward, LibraryTriangularSolve)
         assert isinstance(prepared.backward, LibraryTriangularSolve)
 
     def test_zero_pivot_matrix_keeps_the_freezing_level_scheduled_solve(
         self, zero_diagonal_csr: torch.Tensor
     ) -> None:
-        prepared = prepare_csr_gauss_seidel(zero_diagonal_csr, FROM_SOLVES)
+        prepared = _torch(prepare_csr_gauss_seidel(zero_diagonal_csr, FROM_SOLVES))
         assert isinstance(prepared.forward, PreparedTriangularSolve)
         assert isinstance(prepared.backward, PreparedTriangularSolve)
 
@@ -118,7 +133,7 @@ class TestVendorSweeps:
 
     def test_triangles_carry_int32_indices(self, poisson_2d_csr: torch.Tensor) -> None:
         assert poisson_2d_csr.crow_indices().dtype == torch.int64
-        prepared = prepare_csr_gauss_seidel(poisson_2d_csr, FROM_SOLVES)
+        prepared = _torch(prepare_csr_gauss_seidel(poisson_2d_csr, FROM_SOLVES))
         assert isinstance(prepared.forward, LibraryTriangularSolve)
         assert isinstance(prepared.backward, LibraryTriangularSolve)
         for triangle in (prepared.forward.triangle, prepared.backward.triangle):
@@ -254,11 +269,11 @@ class TestSmootherPreparation:
         self, poisson_2d_csr: torch.Tensor
     ) -> None:
         assert isinstance(
-            GaussSeidelSmoother().prepare(poisson_2d_csr).forward, LibraryTriangularSolve
+            _torch(GaussSeidelSmoother().prepare(poisson_2d_csr)).forward, LibraryTriangularSolve
         )
         stage = GaussSeidelMemo()
         first = stage.prepare(poisson_2d_csr)
-        assert isinstance(first.forward, LibraryTriangularSolve)
+        assert isinstance(_torch(first).forward, LibraryTriangularSolve)
         assert stage.prepare(poisson_2d_csr) is first
 
     @pytest.mark.parametrize(

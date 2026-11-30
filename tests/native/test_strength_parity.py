@@ -38,7 +38,6 @@ from torchalg.utils import native
 _THETAS = [0.0, 0.05, 0.25, 0.5, 0.9]
 _SA_THETAS = [0.05, 0.15, 0.25]
 _N_LEVELS = 3
-_SIDE_10K = 100
 _RTOL = 1e-8
 _MAXITER = 500
 
@@ -47,41 +46,6 @@ type Graph = tuple[torch.Tensor, torch.Tensor]
 
 def _graph(strength: torch.Tensor) -> Graph:
     return strength.crow_indices().long(), strength.col_indices().long()
-
-
-@pytest.fixture
-def lap2d_10k_csr() -> torch.Tensor:
-    """5-point Laplacian on a 100 x 100 grid (n = 10 000) built sparse."""
-    n = _SIDE_10K * _SIDE_10K
-    node = torch.arange(n)
-    ix, iy = node % _SIDE_10K, node // _SIDE_10K
-    rows, cols, vals = [node], [node], [torch.full((n,), 4.0, dtype=torch.float64)]
-    for mask, shift in [
-        (ix > 0, -1),
-        (ix < _SIDE_10K - 1, 1),
-        (iy > 0, -_SIDE_10K),
-        (iy < _SIDE_10K - 1, _SIDE_10K),
-    ]:
-        rows.append(node[mask])
-        cols.append(node[mask] + shift)
-        vals.append(torch.full((int(mask.sum()),), -1.0, dtype=torch.float64))
-    coo = torch.sparse_coo_tensor(
-        torch.stack([torch.cat(rows), torch.cat(cols)]),
-        torch.cat(vals),
-        (n, n),
-        check_invariants=False,
-    )
-    return coo.coalesce().to_sparse_csr()
-
-
-@pytest.fixture(
-    params=["lap2d", "box3d", pytest.param("lap2d_10k", marks=pytest.mark.slow)],
-)
-def grid_csr(request: pytest.FixtureRequest) -> torch.Tensor:
-    """Sparse SPD grid operator: two small fixtures and n = 10 000 (slow)."""
-    if request.param == "lap2d_10k":
-        return request.getfixturevalue("lap2d_10k_csr")
-    return request.getfixturevalue(f"{request.param}_dense").to_sparse_csr()
 
 
 @pytest.fixture(params=["spd", "scaled", "explicit_zero", "isolated"])

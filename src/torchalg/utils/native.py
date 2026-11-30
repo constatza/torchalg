@@ -23,6 +23,9 @@ IC0Breakdown = _rust.IC0Breakdown
 TriangularSolver = _rust.TriangularSolver
 """A validated, immutable native copy of one CSR triangle; ``deepcopy`` shares it."""
 
+GaussSeidel = _rust.GaussSeidel
+"""A validated, immutable native copy of a CSR matrix for symmetric Gauss-Seidel."""
+
 
 @dataclass(frozen=True, slots=True)
 class CsrArrays:
@@ -345,3 +348,51 @@ def triangular_solve(solver: TriangularSolver, rhs: torch.Tensor) -> torch.Tenso
         torch.Tensor: The solution, shape ``(n, k)``.
     """
     return torch.from_numpy(solver.solve(_view(rhs)))
+
+
+def gauss_seidel(matrix: torch.Tensor, zero_pivot_tol: float) -> GaussSeidel:
+    """Native copy of a square CSR matrix for symmetric Gauss-Seidel sweeps.
+
+    Args:
+        matrix: float64 sparse CSR matrix on the CPU, columns strictly ascending per row.
+        zero_pivot_tol: A row whose diagonal is missing or at most this in magnitude
+            freezes to its target.
+
+    Returns:
+        GaussSeidel: A handle owning its own copy of the structure and values.
+
+    Raises:
+        ValueError: If the CSR is invalid.
+    """
+    return _rust.gauss_seidel(
+        _view(matrix.crow_indices()),
+        _view(matrix.col_indices()),
+        _view(matrix.values()),
+        matrix.shape[0],
+        zero_pivot_tol,
+    )
+
+
+def gauss_seidel_smooth(
+    handle: GaussSeidel,
+    rhs: torch.Tensor,
+    x: torch.Tensor | None,
+    steps: int,
+    active: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """``steps`` symmetric Gauss-Seidel iterations from ``x``, or from zero for ``None``.
+
+    Args:
+        handle: Handle from ``gauss_seidel``.
+        rhs: float64 right-hand sides, shape ``(n, k)``.
+        x: float64 iterate, shape ``(n, k)``, not modified; ``None`` starts from zero
+            and skips the first ``U x`` product.
+        steps: Number of symmetric iterations.
+        active: Boolean ``(n,)`` mask of the updatable rows; ``None`` updates every row.
+
+    Returns:
+        torch.Tensor: The iterate, shape ``(n, k)``.
+    """
+    start = None if x is None else _view(x)
+    mask = None if active is None else _view(active)
+    return torch.from_numpy(handle.smooth(_view(rhs), start, steps, mask))

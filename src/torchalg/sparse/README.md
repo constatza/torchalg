@@ -193,8 +193,24 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   with no clone; `smooth_from_zero` skips the first `A @ 0`. Both accept a
   vector `(n,)` or a block `(n, k)`.
 - `GaussSeidelSmoother.prepare(A)` returns a prepared symmetric Gauss-Seidel
-  (`_gauss_seidel.prepare_csr_gauss_seidel` -> `PreparedSymmetricGaussSeidel`) at every
-  size; there is no dense-backed format. Preparation compacts `A` to int32 indices once,
+  (`_gauss_seidel.prepare_csr_gauss_seidel`, resolved per device by
+  `GAUSS_SEIDEL_BY_DEVICE`) at every size; there is no dense-backed format. On the CPU a
+  float64 matrix outside autograd gets `NativeSymmetricGaussSeidel`: the extension holds a
+  validated copy of `A` and runs every sweep of a `smooth` call in one call, row by row
+  over `A` itself. Each row reads one half-row product off the previous sweep (the
+  backward sweep's `U` row product is the next forward sweep's, the forward sweep's `L`
+  row product the backward sweep's), so an iteration streams every stored entry once,
+  like the two torch solves. It matches the torch sweeps to rounding (about 1e-16) for
+  both `SweepProducts`, masks and zero pivots, and its setups build the same hierarchies
+  and PCG iteration counts (`tests/native/test_gauss_seidel_hierarchy.py`), though not
+  bit-identical values. Measured against the torch sweeps on faer solves: prepare 8 to 35
+  times faster (2.6 against 20.5 ms at box3d n = 27 000), one iteration 2.9 times faster
+  at lap2d n = 484 and 1.2 times at box3d n = 2 744, at parity from n = 10 000, where both
+  are bound by streaming `A` once per iteration on one thread. `residual` stays the torch
+  SpMV on the int32-compacted `A`, which is multithreaded. An operand autograd would
+  record runs the torch sweeps, built on first use. Everything below describes those
+  torch sweeps (`PreparedSymmetricGaussSeidel`), which every other device uses.
+  Preparation compacts `A` to int32 indices once,
   splits it into strict-upper and strict-lower CSR triangles and prepares `D + L` and
   `D + U` with `kernels.triangular.prepare_triangular_solve` from the compacted matrix,
   so the substitution is the vendor solve registered for the device

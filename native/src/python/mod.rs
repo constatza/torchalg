@@ -6,6 +6,7 @@
 mod aggregation;
 mod csr_diagonal;
 mod dense;
+mod gauss_seidel;
 mod ic0;
 mod ilu0;
 mod independent_set;
@@ -16,8 +17,11 @@ mod strength;
 mod trsv;
 
 use crate::error::NativeError;
+use crate::index::unsigned;
+use faer::Index;
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
 use pyo3::{create_exception, exceptions::PyValueError, prelude::*};
+use std::borrow::Cow;
 
 create_exception!(
     torchalg._rust,
@@ -42,6 +46,52 @@ pub(crate) enum Indices<'py> {
     I32(PyReadonlyArray1<'py, i32>),
     /// torch.int64 indices.
     I64(PyReadonlyArray1<'py, i64>),
+}
+
+/// CSR index arrays of a prepared operator's owned copy, `u32` whenever `n` and `nnz` fit.
+pub(crate) enum CsrIndices<'a> {
+    /// Narrowed or already int32 indices.
+    Narrow(Cow<'a, [u32]>, Cow<'a, [u32]>),
+    /// int64 indices too large for `u32`.
+    Wide(&'a [u64], &'a [u64]),
+}
+
+fn narrowed<I: Index>(s: &[I]) -> Result<Vec<u32>, NativeError> {
+    s.iter()
+        .map(|v| u32::try_from(v.zx()).map_err(|_| NativeError::IndexOverflow))
+        .collect()
+}
+
+/// Checks `crow` and `col` are non-negative and share a width, narrowing int64 when it fits.
+pub(crate) fn csr_indices<'a>(
+    crow: &'a Indices<'_>,
+    col: &'a Indices<'_>,
+    n: usize,
+) -> PyResult<CsrIndices<'a>> {
+    match (crow, col) {
+        (Indices::I32(r), Indices::I32(c)) => Ok(CsrIndices::Narrow(
+            Cow::Borrowed(unsigned("crow", slice("crow", r)?)?),
+            Cow::Borrowed(unsigned("col", slice("col", c)?)?),
+        )),
+        (Indices::I64(r), Indices::I64(c)) => {
+            let (r, c) = (
+                unsigned("crow", slice("crow", r)?)?,
+                unsigned("col", slice("col", c)?)?,
+            );
+            // `n` bounds every column and `nnz` every row pointer entry of a valid CSR.
+            if u32::try_from(n).is_ok() && u32::try_from(c.len()).is_ok() {
+                Ok(CsrIndices::Narrow(
+                    Cow::Owned(narrowed(r)?),
+                    Cow::Owned(narrowed(c)?),
+                ))
+            } else {
+                Ok(CsrIndices::Wide(r, c))
+            }
+        }
+        _ => Err(PyValueError::new_err(
+            "crow and col must share one index dtype",
+        )),
+    }
 }
 
 /// Contiguous slice view of a 1-D array.
@@ -82,6 +132,7 @@ fn rust_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("IC0Breakdown", m.py().get_type::<IC0Breakdown>())?;
     aggregation::register(m)?;
     dense::register(m)?;
+    gauss_seidel::register(m)?;
     csr_diagonal::register(m)?;
     independent_set::register(m)?;
     ic0::register(m)?;

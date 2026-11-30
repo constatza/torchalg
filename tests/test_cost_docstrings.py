@@ -100,6 +100,7 @@ PHASED_COST_DOCUMENTED = [
     (f"{_AMG}.smoothers", "JacobiSmoother", SETUP_AND_APPLY),
     (f"{_AMG}.smoothers", "GaussSeidelSmoother", SETUP_AND_APPLY),
     (f"{_AMG}._gauss_seidel", "PreparedSymmetricGaussSeidel", APPLY_ONLY),
+    (f"{_AMG}._gauss_seidel", "NativeSymmetricGaussSeidel", APPLY_ONLY),
     (f"{_AMG}._gauss_seidel", "prepare_csr_gauss_seidel", WHOLE_SECTION),
     (f"{_AMG}.coarsening", "AggregationCoarsening.build_transfer", WHOLE_SECTION),
     (f"{_AMG}.coarsening", "TargetDimensionCoarsening.build_transfer", WHOLE_SECTION),

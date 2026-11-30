@@ -1,10 +1,8 @@
 //! Bindings for the prepared triangular solve.
 
-use super::{Indices, slice};
-use crate::error::NativeError;
-use crate::index::unsigned;
+use super::{CsrIndices, Indices, csr_indices, slice};
 use crate::trsv::{Direction, Triangular};
-use faer::{Index, Mat};
+use faer::Mat;
 use ndarray::Array2;
 use numpy::{IntoPyArray, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::{exceptions::PyValueError, prelude::*};
@@ -13,12 +11,6 @@ use pyo3::{exceptions::PyValueError, prelude::*};
 enum Handle {
     Narrow(Triangular<u32>),
     Wide(Triangular<u64>),
-}
-
-fn narrowed<I: Index>(s: &[I]) -> Result<Vec<u32>, NativeError> {
-    s.iter()
-        .map(|v| u32::try_from(v.zx()).map_err(|_| NativeError::IndexOverflow))
-        .collect()
 }
 
 fn direction(name: &str) -> PyResult<Direction> {
@@ -79,31 +71,9 @@ fn triangular_solver(
 ) -> PyResult<TriangularSolver> {
     let dir = direction(direction_name)?;
     let v = slice("values", &values)?;
-    let handle = match (&crow, &col) {
-        (Indices::I32(r), Indices::I32(c)) => {
-            let (r, c) = (
-                unsigned("crow", slice("crow", r)?)?,
-                unsigned("col", slice("col", c)?)?,
-            );
-            Handle::Narrow(Triangular::new(dir, n, r, c, v)?)
-        }
-        (Indices::I64(r), Indices::I64(c)) => {
-            let (r, c) = (
-                unsigned("crow", slice("crow", r)?)?,
-                unsigned("col", slice("col", c)?)?,
-            );
-            // `n` bounds every column and `nnz` every row pointer entry of a valid CSR.
-            if u32::try_from(n).is_ok() && u32::try_from(c.len()).is_ok() {
-                Handle::Narrow(Triangular::new(dir, n, &narrowed(r)?, &narrowed(c)?, v)?)
-            } else {
-                Handle::Wide(Triangular::new(dir, n, r, c, v)?)
-            }
-        }
-        _ => {
-            return Err(PyValueError::new_err(
-                "crow and col must share one index dtype",
-            ));
-        }
+    let handle = match csr_indices(&crow, &col, n)? {
+        CsrIndices::Narrow(r, c) => Handle::Narrow(Triangular::new(dir, n, &r, &c, v)?),
+        CsrIndices::Wide(r, c) => Handle::Wide(Triangular::new(dir, n, r, c, v)?),
     };
     Ok(TriangularSolver { handle })
 }
