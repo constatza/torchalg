@@ -111,3 +111,30 @@ def standard_aggregation(crow: torch.Tensor, col: torch.Tensor, n: int) -> torch
         torch.Tensor: int64 aggregate index per node, ``-1`` for an isolated node.
     """
     return torch.from_numpy(_rust.standard_aggregation(_view(crow), _view(col), n))
+
+
+def dense_ic0_factor(matrix: torch.Tensor) -> torch.Tensor:
+    """Dense lower IC(0) factor of a square float64 CPU matrix.
+
+    Args:
+        matrix: Dense system matrix ``A``, shape ``(n, n)``.
+
+    Returns:
+        torch.Tensor: Lower triangular factor ``L``, shape ``(n, n)``.
+
+    Raises:
+        IC0Breakdown: On a non-positive pivot; ``args`` are ``(row, pivot)``.
+    """
+    return torch.from_numpy(_rust.dense_ic0_factor(_view(matrix)))
+
+
+def dense_ilu0_factor(matrix: torch.Tensor) -> torch.Tensor:
+    """Dense packed ILU(0) factor of a square float64 CPU matrix.
+
+    Args:
+        matrix: Dense system matrix ``A``, shape ``(n, n)``.
+
+    Returns:
+        torch.Tensor: ``L`` (unit diagonal implied) below and ``U`` on and above the diagonal.
+    """
+    return torch.from_numpy(_rust.dense_ilu0_factor(_view(matrix)))

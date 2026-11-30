@@ -227,6 +227,11 @@ synchronizes with the device per entry or per pivot (IC(0) reports a
 non-positive pivot once, after the loop). `ILUPreconditioner.apply` solves
 directly against the packed `L`/`U` factor (`solve_triangular` reads only its
 own triangle), so it builds no `tril`/`triu`/identity matrices.
+Both factorizations dispatch through `DENSE_IC0_BY_DEVICE` / `DENSE_ILU0_BY_DEVICE`: CPU
+float64 matrices outside autograd run the Rust kernels (`torchalg.utils.native`), which
+apply the same right-looking pivot order, one multiply-subtract per masked entry per
+pivot, over the numpy view of the dense matrix; float32, autograd and accelerator
+matrices keep the torch elimination, which is also the oracle the native results match.
 
 Weighted-Jacobi damping has two roles with separate parameters, both
 defaulting to a spectral rule with `rho = rho(D^-1 A)` (`amg/_jacobi_omega.py`,

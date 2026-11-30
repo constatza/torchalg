@@ -19,7 +19,15 @@ References:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
+from types import MappingProxyType
+
 import torch
+
+from torchalg.utils import native
+
+type DenseFactorization = Callable[[torch.Tensor], torch.Tensor]
+"""Factors a dense ``(n, n)`` matrix into one dense factor tensor."""
 
 
 def _indices_per_row(pattern: torch.Tensor) -> tuple[torch.Tensor, ...]:
@@ -34,7 +42,7 @@ def _indices_per_row(pattern: torch.Tensor) -> tuple[torch.Tensor, ...]:
     return torch.split(columns, counts)
 
 
-def dense_ilu0(matrix: torch.Tensor) -> torch.Tensor:
+def _torch_ilu0(matrix: torch.Tensor) -> torch.Tensor:
     """Compute a dense ILU(0) factorization: combined ``L``/``U`` factors.
 
     Standard Doolittle-style Gaussian elimination without pivoting (natural
@@ -114,7 +122,7 @@ def ic0_sparsity_mask(matrix: torch.Tensor) -> torch.Tensor:
     return lower_triangle & (matrix.abs() > 0)
 
 
-def dense_ic0(matrix: torch.Tensor) -> torch.Tensor:
+def _torch_ic0(matrix: torch.Tensor) -> torch.Tensor:
     """Compute a dense zero-fill incomplete Cholesky (IC(0)) factor ``L``.
 
     For a symmetric positive-definite ``matrix``, computes a lower
@@ -189,9 +197,100 @@ def _raise_on_breakdown(pivots: torch.Tensor) -> None:
     if not bool(non_positive.any()):
         return
     k = int(non_positive.nonzero()[0])
-    raise ValueError(
-        f"IC(0) breakdown at pivot {k}: diagonal value {pivots[k].item()} is "
+    raise _breakdown_error(k, pivots[k].item())
+
+
+def _breakdown_error(k: int, pivot: float) -> ValueError:
+    """The IC(0) breakdown error, one message for the torch and native paths."""
+    return ValueError(
+        f"IC(0) breakdown at pivot {k}: diagonal value {pivot} is "
         "non-positive, so no real factor L exists for this matrix "
         "(Saad, Iterative Methods for Sparse Linear Systems, 2nd ed., "
         "Sec. 10.3) - not every SPD matrix admits an IC(0) factorization."
     )
+
+
+def _native_ic0(matrix: torch.Tensor) -> torch.Tensor:
+    """Rust IC(0) for float64 outside autograd, else the torch path.
+
+    Cost:
+        W: ``sum_k nnz(L[:, k])^2 / 2`` multiply-subtracts over the lower pattern, one per
+        masked entry per pivot, the same work as ``_torch_ic0`` without its per-pivot
+        dispatches. ``D = n`` pivots in order, ``L = 1`` extension call, ``S = 0``.
+
+    Args:
+        matrix (torch.Tensor): Symmetric positive-definite CPU matrix, shape ``(n, n)``.
+
+    Returns:
+        torch.Tensor: Lower triangular factor ``L``, shape ``(n, n)``.
+
+    Raises:
+        ValueError: On a non-positive pivot (IC(0) breakdown).
+    """
+    if not native.eligible(matrix):
+        return _torch_ic0(matrix)
+    try:
+        return native.dense_ic0_factor(matrix)
+    except native.IC0Breakdown as breakdown:
+        row, pivot = breakdown.args
+        raise _breakdown_error(row, pivot) from None
+
+
+def _native_ilu0(matrix: torch.Tensor) -> torch.Tensor:
+    """Rust ILU(0) for float64 outside autograd, else the torch path.
+
+    Cost:
+        W: ``sum_k nnz(L[:, k]) * nnz(U[k, :])`` multiply-subtracts over the pattern, one
+        per masked entry per pivot, the same work as ``_torch_ilu0`` without its per-pivot
+        dispatches. ``D = n`` pivots in order, ``L = 1`` extension call, ``S = 0``.
+
+    Args:
+        matrix (torch.Tensor): Dense CPU system matrix, shape ``(n, n)``.
+
+    Returns:
+        torch.Tensor: Combined ``L``/``U`` factor, shape ``(n, n)``.
+    """
+    if not native.eligible(matrix):
+        return _torch_ilu0(matrix)
+    return native.dense_ilu0_factor(matrix)
+
+
+DENSE_IC0_BY_DEVICE: Mapping[str, DenseFactorization] = MappingProxyType({"cpu": _native_ic0})
+"""Device type to dense IC(0); unlisted devices run the torch path."""
+
+DENSE_ILU0_BY_DEVICE: Mapping[str, DenseFactorization] = MappingProxyType({"cpu": _native_ilu0})
+"""Device type to dense ILU(0); unlisted devices run the torch path."""
+
+
+def dense_ic0(matrix: torch.Tensor) -> torch.Tensor:
+    """Compute a dense zero-fill incomplete Cholesky (IC(0)) factor ``L``.
+
+    CPU float64 matrices outside autograd run the Rust kernel; every other case runs the
+    torch elimination (``_torch_ic0``), which is also the oracle the native result matches.
+
+    Args:
+        matrix (torch.Tensor): Symmetric positive-definite system matrix ``A``, shape
+            ``(n, n)``.
+
+    Returns:
+        torch.Tensor: Lower triangular incomplete Cholesky factor ``L``, shape ``(n, n)``.
+
+    Raises:
+        ValueError: On a non-positive pivot (IC(0) breakdown).
+    """
+    return DENSE_IC0_BY_DEVICE.get(matrix.device.type, _torch_ic0)(matrix)
+
+
+def dense_ilu0(matrix: torch.Tensor) -> torch.Tensor:
+    """Compute a dense ILU(0) factorization: combined ``L``/``U`` factors.
+
+    CPU float64 matrices outside autograd run the Rust kernel; every other case runs the
+    torch elimination (``_torch_ilu0``), which is also the oracle the native result matches.
+
+    Args:
+        matrix (torch.Tensor): Dense system matrix ``A``, shape ``(n, n)``.
+
+    Returns:
+        torch.Tensor: Combined ``L``/``U`` factor tensor, shape ``(n, n)``.
+    """
+    return DENSE_ILU0_BY_DEVICE.get(matrix.device.type, _torch_ilu0)(matrix)

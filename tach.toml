@@ -307,7 +307,7 @@ depends_on = ["torchalg.preconditioners.implementations.pod.coarsening", "torcha
 # AMG/POD rules above override this umbrella where dependency direction matters.
 [[modules]]
 path = "torchalg.preconditioners.implementations"
-depends_on = ["torchalg.preconditioners.base", "torchalg.preconditioners.ports", "torchalg.preconditioners.implementations.amg", "torchalg.preconditioners.implementations.pod"]
+depends_on = ["torchalg.preconditioners.base", "torchalg.preconditioners.ports", "torchalg.preconditioners.implementations.amg", "torchalg.preconditioners.implementations.pod", "torchalg.utils.native"]
 
 # Solver orchestration depends on abstractions; factories alone compose concretes.
 [[modules]]
