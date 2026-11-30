@@ -1,6 +1,6 @@
 //! Bindings for the whole PCG loop.
 
-use super::multigrid::CsrArg;
+use super::multigrid::{CsrArg, Multigrid};
 use super::slice;
 use super::trsv::TriangularSolver;
 use crate::par::install;
@@ -15,6 +15,8 @@ enum PreconditionerArg<'py> {
     Jacobi(PyReadonlyArray1<'py, f64>),
     /// `(forward, backward)` substitutions of a triangular pair.
     Triangular(Bound<'py, TriangularSolver>, Bound<'py, TriangularSolver>),
+    /// A compiled multigrid cycle.
+    Multigrid(Bound<'py, Multigrid>),
 }
 
 type Vector<'py> = Bound<'py, PyArray1<f64>>;
@@ -87,6 +89,9 @@ fn pcg<'py>(
             forward: forward.get().substitution(),
             backward: backward.get().substitution(),
         },
+        Some(PreconditionerArg::Multigrid(handle)) => {
+            Preconditioner::Multigrid(handle.get().hierarchy())
+        }
     };
     let tolerance = Tolerance { rtol, atol };
     let run = py.detach(|| {

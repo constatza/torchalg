@@ -10,12 +10,13 @@ smoother (``NativeSymmetricGaussSeidel``), and the dense LU or (pseudo-)inverse 
 solve. One level that does not export keeps the torch cycle for the whole hierarchy.
 BootCMatch exports each hierarchy of its composite; the products between them stay torch.
 
-Weighted-Jacobi levels do not export. Their sweeps are products, which torch runs on
-several threads and the extension on one. Compiled, measured in-process against the
-torch cycle at the 27-point box n = 2744 and the 2-d Laplacian n = 10 000: aggregation
-V(2,2) 0.83x and 0.82x, adaptive SA V(1,1) 0.70x and 1.04-1.09x, bootstrap AMG 0.74-0.78x
-and 0.88-0.92x, BootCMatch 0.76x and 0.61x (its 970-row coarse inverse is one
-single-threaded product). The Gauss-Seidel levels, a sequential recurrence on either
+Weighted-Jacobi levels do not export. Their sweeps are products, which torch runs in
+MKL, whose single-threaded CSR product is about 1.5x faster than the extension's (2-d
+Laplacian n = 40 000: 100 against 150 us); compiling the cycle saves only launches. Even
+with the products row-parallel at torch's thread count, measured in-process against the
+torch cycle over 1-4 threads, every preset loses from n = 10 000 on (0.57-0.90x at the
+27-point box n = 27 000 and the 2-d Laplacian n = 40 000; BootCMatch 0.72-0.79x at
+n = 10 000) and wins only at the box n = 2744 on one or two threads. The Gauss-Seidel levels, a sequential recurrence on either
 path, gain the launches the torch cycle spends around them: 1.09-1.19x aggregation,
 1.22-1.28x adaptive SA and bootstrap AMG, 1.07-1.25x BootCMatch.
 """
@@ -93,6 +94,14 @@ class NativeCycle:
         if rhs.ndim == 1:
             return native.multigrid_apply(self.handle, rhs)
         return native.multigrid_apply(self.handle, rhs[:, 0]).unsqueeze(-1)
+
+    def native_pcg_preconditioner(self) -> native.PcgMultigrid:
+        """The handle as a preconditioner the native PCG loop applies itself.
+
+        Returns:
+            native.PcgMultigrid: This cycle, one apply per PCG iteration.
+        """
+        return native.PcgMultigrid(self.handle)
 
     def moved_to(self, device: torch.device, dtype: torch.dtype) -> None:
         """Drop the copy on a move: the moved hierarchy applies the torch cycle.

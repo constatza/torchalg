@@ -43,6 +43,7 @@ from .hierarchy import (
 from .protocols import (
     CoarseningStrategy,
     CompiledCycle,
+    CompilesCycle,
     MultigridCycle,
     MultigridSmoother,
     TransferOperator,
@@ -55,6 +56,7 @@ __all__ = [
     "CycleExport",
     "CycleShape",
     "CompiledCycle",
+    "CompilesCycle",
     "keep_torch_cycle",
     "CoarseSolve",
     "CoarseSolverFactory",

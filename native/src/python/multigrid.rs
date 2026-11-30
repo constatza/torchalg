@@ -58,6 +58,12 @@ pub struct Multigrid {
     hierarchy: Hierarchy,
 }
 
+impl Multigrid {
+    pub(super) fn hierarchy(&self) -> &Hierarchy {
+        &self.hierarchy
+    }
+}
+
 #[pymethods]
 impl Multigrid {
     /// One cycle from the zero guess for a float64 `(n,)` right-hand side, on the shared

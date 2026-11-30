@@ -9,7 +9,7 @@ since a ``Protocol`` never owns tensor state itself.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     import torch
@@ -193,6 +193,18 @@ class CompiledCycle(Protocol):
 
     def moved_to(self, device: torch.device, dtype: torch.dtype) -> None:
         """Drop the compiled cycle on a move: it holds copies of the old values."""
+        ...
+
+
+@runtime_checkable
+class CompilesCycle(Protocol):
+    """A cycle that may run as a ``CompiledCycle``; ``AMGPreconditioner`` exposes it.
+
+    Kept apart from ``MultigridCycle`` so cycles that never compile need not implement it.
+    """
+
+    def compiled(self, hierarchy: PreparedHierarchy) -> CompiledCycle | None:
+        """The compiled cycle ``apply`` runs for every operand it takes, if any."""
         ...
 
 

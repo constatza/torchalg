@@ -315,16 +315,20 @@ impl Hierarchy {
         })
     }
 
+    /// Rows of the finest level.
+    #[must_use]
+    pub fn n(&self) -> usize {
+        self.fine
+            .first()
+            .map_or_else(|| self.coarsest.n(), FineLevel::n)
+    }
+
     /// One cycle from the zero guess.
     ///
     /// # Errors
     /// [`NativeError::Length`] when `rhs` does not have one entry per finest row.
     pub fn apply(&self, rhs: &[f64]) -> Result<Vec<f64>, NativeError> {
-        let n = self
-            .fine
-            .first()
-            .map_or_else(|| self.coarsest.n(), FineLevel::n);
-        check("rhs", n, rhs.len())?;
+        check("rhs", self.n(), rhs.len())?;
         Ok(self.cycle(0, rhs))
     }
 

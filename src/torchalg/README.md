@@ -100,7 +100,9 @@ on the Euclidean norm, `TraceMode` DISABLED or MINIMAL, no `x_exact`, a float64 
 matrix with int32 indices outside autograd on a device in `NATIVE_PCG_BY_DEVICE`
 (`"cpu"`), and a preconditioner that
 exports a `utils.native.PcgPreconditioner` (`Identity`; sparse Jacobi, IC(0), ILU(0)
-and incomplete Cholesky through `native_pcg_preconditioner()`). The extension runs
+and incomplete Cholesky through `native_pcg_preconditioner()`; an `AMGPreconditioner`
+whose cycle compiled to a `NativeCycle` through `compiled_cycle()`, the
+`HasCompiledCycle` hop). The extension runs
 the whole loop in one call with the same recurrence, stopping threshold and
 preconditioner cores, and returns `x, r, w, d, q`, every residual norm and energy
 decrement, the iteration count and a status. The histories are logged as the torch

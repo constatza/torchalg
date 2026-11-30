@@ -17,7 +17,7 @@ from functools import partial
 import pytest
 import torch
 
-from torchalg import flexible_cg, pcg
+from torchalg import _native_pcg, flexible_cg, pcg
 from torchalg.models.result import SolverResult
 from torchalg.multigrid import AMGPreconditioner, PreparedHierarchy
 from torchalg.preconditioners.base import MatrixSetupPreconditioner
@@ -132,6 +132,36 @@ def test_solver_iterations_identical(
     assert iterations(native_amg) == iterations(torch_amg)
 
 
+def test_pcg_loop_takes_the_compiled_cycle(
+    native_amg: AMGPreconditioner, torch_amg: AMGPreconditioner, matrix: torch.Tensor
+) -> None:
+    export = _native_pcg.preconditioner_export(native_amg)
+    assert isinstance(export, native.PcgMultigrid)
+    assert isinstance(_hierarchy(native_amg).compiled, NativeCycle)
+    assert _native_pcg.preconditioner_export(torch_amg) is None
+
+
+def test_native_pcg_loop_matches_the_torch_loop(
+    native_amg: AMGPreconditioner,
+    torch_amg: AMGPreconditioner,
+    matrix: torch.Tensor,
+    rhs: torch.Tensor,
+) -> None:
+    x_native, _ = pcg(matrix, rhs, preconditioner=native_amg, rtol=_SOLVE_RTOL, maxiter=_MAXITER)
+    x_torch, _ = pcg(matrix, rhs, preconditioner=torch_amg, rtol=_SOLVE_RTOL, maxiter=_MAXITER)
+    assert _relative(x_native, x_torch) <= _SOLVE_RTOL
+
+
+def test_other_cycle_shape_does_not_export_to_the_pcg_loop(native_amg: AMGPreconditioner) -> None:
+    hierarchy = _hierarchy(native_amg)
+    assert isinstance(hierarchy.compiled, NativeCycle)
+    other = wcycle_amg if hierarchy.compiled.shape.gamma == 1 else vcycle_amg
+    native_amg._cycle = other(
+        n_levels=_N_LEVELS, theta=_THETA, smoother=GaussSeidelSmoother()
+    )._cycle
+    assert _native_pcg.preconditioner_export(native_amg) is None
+
+
 @pytest.mark.usefixtures("forbid_native_apply")
 class TestTorchCycleOperands:
     """Operands and hierarchies the extension does not take run the torch cycle."""
@@ -225,6 +255,16 @@ def torch_prebuilt(
         preconditioner = _gauss_seidel_prebuilt(prebuilt, matrix)
     assert all(h.compiled is None for h in _prebuilt_hierarchies(preconditioner))
     return preconditioner
+
+
+def test_prebuilt_pcg_loop_export(
+    native_prebuilt: MatrixSetupPreconditioner, torch_prebuilt: MatrixSetupPreconditioner
+) -> None:
+    """Single-hierarchy presets run in the native PCG loop; BootCMatch's composite does not."""
+    want = None if isinstance(native_prebuilt, BootCMatchPreconditioner) else native.PcgMultigrid
+    export = _native_pcg.preconditioner_export(native_prebuilt)
+    assert (export if want is None else type(export)) is want
+    assert _native_pcg.preconditioner_export(torch_prebuilt) is None
 
 
 def test_prebuilt_apply_matches_the_torch_cycle(

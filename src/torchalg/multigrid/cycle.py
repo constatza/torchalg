@@ -70,14 +70,18 @@ def _compiled(
     return replace(prepared, compiled=compiled)
 
 
+def _compiled_of(hierarchy: PreparedHierarchy, shape: CycleShape) -> CompiledCycle | None:
+    """The hierarchy's compiled cycle when it was built for ``shape``."""
+    compiled = hierarchy.compiled
+    return compiled if compiled is not None and compiled.shape == shape else None
+
+
 def _compiled_for(
     hierarchy: PreparedHierarchy, shape: CycleShape, rhs: torch.Tensor
 ) -> CompiledCycle | None:
     """The hierarchy's compiled cycle when it was built for ``shape`` and takes ``rhs``."""
-    compiled = hierarchy.compiled
-    if compiled is not None and compiled.shape == shape and compiled.takes(rhs):
-        return compiled
-    return None
+    compiled = _compiled_of(hierarchy, shape)
+    return compiled if compiled is not None and compiled.takes(rhs) else None
 
 
 class VCycle:
@@ -182,6 +186,17 @@ class VCycle:
         """
         prepared = prepare_hierarchy(hierarchy, self._smoother, self._coarse_solver_factory)
         return _compiled(prepared, self._shape, self._export)
+
+    def compiled(self, hierarchy: PreparedHierarchy) -> CompiledCycle | None:
+        """The compiled cycle ``apply`` runs for every operand it takes, if any.
+
+        Args:
+            hierarchy (PreparedHierarchy): Hierarchy returned by ``prepare``.
+
+        Returns:
+            CompiledCycle | None: The hierarchy's compiled cycle of this cycle's shape.
+        """
+        return _compiled_of(hierarchy, self._shape)
 
     def apply(self, hierarchy: PreparedHierarchy, rhs: torch.Tensor) -> torch.Tensor:
         """Compute one V-cycle starting from the finest level.
@@ -324,6 +339,17 @@ class WCycle:
         """
         prepared = prepare_hierarchy(hierarchy, self._smoother, self._coarse_solver_factory)
         return _compiled(prepared, self._shape, self._export)
+
+    def compiled(self, hierarchy: PreparedHierarchy) -> CompiledCycle | None:
+        """The compiled cycle ``apply`` runs for every operand it takes, if any.
+
+        Args:
+            hierarchy (PreparedHierarchy): Hierarchy returned by ``prepare``.
+
+        Returns:
+            CompiledCycle | None: The hierarchy's compiled cycle of this cycle's shape.
+        """
+        return _compiled_of(hierarchy, self._shape)
 
     def apply(self, hierarchy: PreparedHierarchy, rhs: torch.Tensor) -> torch.Tensor:
         """Compute one W-cycle starting from the finest level.

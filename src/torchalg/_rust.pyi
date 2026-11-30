@@ -193,8 +193,11 @@ def multigrid(
 ) -> Multigrid:
     """Return a Gauss-Seidel smoothed V- (``gamma`` 1) or W-cycle (``gamma`` 2), finest first."""
 
-type PcgPreconditionerArg = NDArray[np.float64] | tuple[TriangularSolver, TriangularSolver] | None
-"""Jacobi's inverse diagonal, a ``(forward, backward)`` substitution pair, or the identity."""
+type PcgPreconditionerArg = (
+    NDArray[np.float64] | tuple[TriangularSolver, TriangularSolver] | Multigrid | None
+)
+"""Jacobi's inverse diagonal, a ``(forward, backward)`` substitution pair, a compiled
+multigrid cycle, or the identity."""
 
 type F64 = NDArray[np.float64]
 

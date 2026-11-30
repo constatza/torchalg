@@ -15,7 +15,7 @@
 #![forbid(unsafe_code)]
 
 use crate::error::NativeError;
-use crate::multigrid::{Csr, check};
+use crate::multigrid::{Csr, Hierarchy, check};
 use crate::par::{ROW_MIN, dot, norm};
 use crate::trsv::Triangular;
 use faer::{Index, MatMut};
@@ -53,12 +53,15 @@ pub enum Preconditioner<'a> {
         /// The upper-triangle substitution, applied second.
         backward: &'a dyn Substitution,
     },
+    /// `w = cycle(r)`: one multigrid cycle from the zero guess.
+    Multigrid(&'a Hierarchy),
 }
 
 impl Preconditioner<'_> {
     fn check(&self, n: usize) -> Result<(), NativeError> {
         match self {
             Preconditioner::Jacobi(inv_diag) => check("inv_diag", n, inv_diag.len()),
+            Preconditioner::Multigrid(hierarchy) => check("multigrid rows", n, hierarchy.n()),
             Preconditioner::Identity | Preconditioner::Triangular { .. } => Ok(()),
         }
     }
@@ -78,6 +81,7 @@ impl Preconditioner<'_> {
                 forward.substitute(w)?;
                 backward.substitute(w)?;
             }
+            Preconditioner::Multigrid(hierarchy) => w.copy_from_slice(&hierarchy.apply(r)?),
         }
         Ok(())
     }
@@ -301,6 +305,42 @@ mod tests {
             assert_eq!(bits(&one.x), bits(&many.x), "{threads} threads");
             assert_eq!(bits(&one.residual_norms), bits(&many.residual_norms));
         }
+    }
+
+    #[test]
+    fn exact_multigrid_converges_in_one_iteration() {
+        use crate::multigrid::{Coarse, Gamma, Inverse};
+        let third = 1.0 / 3.0;
+        let inverse = Inverse::new(2, &[2.0 * third, third, third, 2.0 * third]).unwrap();
+        let exact = Hierarchy::new(vec![], Coarse::Inverse(inverse), Gamma::V, 1, 1).unwrap();
+        let b = [1.0, -2.0];
+        let run = pcg(
+            &laplacian(2),
+            &b,
+            None,
+            &Preconditioner::Multigrid(&exact),
+            norm(&b),
+            TOL,
+            10,
+        )
+        .unwrap();
+        assert_eq!((run.status, run.iterations), (Status::Converged, 1));
+        let short = pcg(
+            &laplacian(3),
+            &[1.0; 3],
+            None,
+            &Preconditioner::Multigrid(&exact),
+            1.0,
+            TOL,
+            10,
+        );
+        assert!(matches!(
+            short,
+            Err(NativeError::Length {
+                what: "multigrid rows",
+                ..
+            })
+        ));
     }
 
     #[test]

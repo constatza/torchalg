@@ -6,7 +6,8 @@ the Fletcher-Reeves two-term recurrence without reorthogonalization, the
 without ``x_exact``, a float64 CSR matrix with int32 indices outside autograd on a device
 listed in ``NATIVE_PCG_BY_DEVICE``, and a preconditioner that exports a
 ``native.PcgPreconditioner`` (the identity directly; others through
-``ExportsPcgPreconditioner``). Anything else keeps the torch loop.
+``ExportsPcgPreconditioner``, multigrid through the ``CompiledCycle`` that
+``HasCompiledCycle`` hands over). Anything else keeps the torch loop.
 
 Why: per iteration the torch loop spends 50-115 us on Python dispatch, launches and its
 host read outside the SpMV and the preconditioner (measured CPU, float64, six torch
@@ -44,6 +45,15 @@ class ExportsPcgPreconditioner(Protocol):
         ...
 
 
+@runtime_checkable
+class HasCompiledCycle(Protocol):
+    """A preconditioner whose apply is one compiled cycle (``AMGPreconditioner``)."""
+
+    def compiled_cycle(self) -> object:
+        """The compiled cycle its apply runs, or ``None``."""
+        ...
+
+
 def preconditioner_export(preconditioner: Preconditioner) -> native.PcgPreconditioner | None:
     """The native loop's form of ``preconditioner``, or ``None`` to keep the torch loop.
 
@@ -57,6 +67,10 @@ def preconditioner_export(preconditioner: Preconditioner) -> native.PcgPrecondit
         return native.PcgIdentity()
     if isinstance(preconditioner, ExportsPcgPreconditioner):
         return preconditioner.native_pcg_preconditioner()
+    if isinstance(preconditioner, HasCompiledCycle):
+        compiled = preconditioner.compiled_cycle()
+        if isinstance(compiled, ExportsPcgPreconditioner):
+            return compiled.native_pcg_preconditioner()
     return None
 
 

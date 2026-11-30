@@ -278,10 +278,14 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   box3d n = 2 744; Gauss-Seidel smoothed adaptive SA and bootstrap AMG 1.22-1.28x,
   BootCMatch 1.25x at box3d and 1.07x at lap2d (its 970-row coarse inverse is one
   single-threaded product). Weighted-Jacobi hierarchies, the default of every preset,
-  do not export: a Jacobi level is products, which torch runs on several threads and
-  the extension on one. Compiled, they measured 0.82-0.83x for aggregation V(2,2),
-  0.70x and 1.04-1.09x for adaptive SA, 0.74-0.92x for bootstrap AMG and 0.61-0.76x for
-  BootCMatch on the same two cases. POD two-grid keeps the torch cycle too (dense
+  do not export: a Jacobi level is products only, and MKL's single-threaded CSR product
+  is about 1.5x faster than the extension's row kernel (lap2d n = 40 000: 100 against
+  150 us). Compiled on row-parallel products at torch's thread count, every preset lost
+  from n = 10 000 on (0.57-0.90x over 1-4 threads). A single-hierarchy preset whose
+  cycle compiled also runs inside the native PCG loop: `AMGPreconditioner.compiled_cycle`
+  hands the `NativeCycle` to `_native_pcg.preconditioner_export`, which takes its
+  `native_pcg_preconditioner()` (`utils.native.PcgMultigrid`), so a whole PCG solve is
+  one extension call. BootCMatch's composite does not. POD two-grid keeps the torch cycle too (dense
   basis transfer, Jacobi levels). A move (`.to`) drops the
   compiled cycle (`NativeCycle.moved_to`), and a cycle applies a compiled cycle only of
   its own gamma and smoothing steps (`CycleShape`).

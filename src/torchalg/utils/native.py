@@ -529,7 +529,14 @@ class PcgTriangularPair:
     backward: TriangularSolver
 
 
-type PcgPreconditioner = PcgIdentity | PcgJacobi | PcgTriangularPair
+@dataclass(frozen=True, slots=True)
+class PcgMultigrid:
+    """``w = cycle(r)``: one cycle of a compiled hierarchy from the zero guess."""
+
+    handle: Multigrid
+
+
+type PcgPreconditioner = PcgIdentity | PcgJacobi | PcgTriangularPair | PcgMultigrid
 """A preconditioner the native PCG loop applies without returning to Python."""
 
 
@@ -565,7 +572,7 @@ class PcgRun:
 
 def _pcg_preconditioner_arg(
     preconditioner: PcgPreconditioner,
-) -> NDArray[Any] | tuple[TriangularSolver, TriangularSolver] | None:
+) -> NDArray[Any] | tuple[TriangularSolver, TriangularSolver] | Multigrid | None:
     match preconditioner:
         case PcgIdentity():
             return None
@@ -573,6 +580,8 @@ def _pcg_preconditioner_arg(
             return _view(inv_diag)
         case PcgTriangularPair(forward=forward, backward=backward):
             return forward, backward
+        case PcgMultigrid(handle=handle):
+            return handle
 
 
 def pcg(

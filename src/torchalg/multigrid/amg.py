@@ -42,12 +42,13 @@ from torchalg.preconditioners.base import (
 from torchalg.utils.device import moved_to
 
 from .hierarchy import MultigridHierarchy, PreparedHierarchy, build_hierarchy
+from .protocols import CompilesCycle
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import Self
 
-    from .protocols import CoarseningStrategy, MultigridCycle
+    from .protocols import CoarseningStrategy, CompiledCycle, MultigridCycle
 
 
 class AMGPreconditioner(MatrixSetupPreconditioner, nn.Module):
@@ -309,6 +310,17 @@ class AMGPreconditioner(MatrixSetupPreconditioner, nn.Module):
                 f"{type(self).__name__}.setup() must be called before apply()."
             )
         return self._cycle.apply(self._hierarchy, residual)
+
+    def compiled_cycle(self) -> CompiledCycle | None:
+        """The compiled cycle ``apply`` runs, for a solver loop to apply it directly.
+
+        Returns:
+            CompiledCycle | None: ``None`` before ``setup``, for a cycle that does not
+                compile, or when the hierarchy holds no compiled cycle of this cycle's shape.
+        """
+        if self._hierarchy is None or not isinstance(self._cycle, CompilesCycle):
+            return None
+        return self._cycle.compiled(self._hierarchy)
 
     def _make_hierarchy(self, matrix: torch.Tensor) -> MultigridHierarchy:
         """Build the unprepared hierarchy of ``matrix``.
