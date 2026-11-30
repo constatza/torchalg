@@ -201,6 +201,17 @@ multigrid cycle, or the identity."""
 
 type F64 = NDArray[np.float64]
 
+def arnoldi(
+    matrix: CsrArrays,
+    first: F64,
+    steps: int,
+    threads: int,
+) -> tuple[F64, F64]:
+    """Run ``steps`` Arnoldi steps from the unit vector ``first``.
+
+    Returns the flat row-major basis and Hessenberg arrays.
+    """
+
 def pcg(
     matrix: CsrArrays,
     b: F64,

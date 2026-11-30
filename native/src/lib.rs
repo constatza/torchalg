@@ -5,6 +5,7 @@
 //! runs the core without libpython.
 
 pub mod aggregation;
+pub mod arnoldi;
 pub mod csr;
 pub mod csr_diagonal;
 pub mod dense_ic0;

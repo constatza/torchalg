@@ -250,10 +250,17 @@ is the sharing channel. `apply()` never estimates anything. Bootstrap and
 BootCMatch estimate each distinct level matrix once. Adaptive SA also estimates
 inside its prolongator smoothing from the shared `draw` stream, so repeated
 estimates of one matrix start from different vectors and differ at the 1e-5
-level; they are not merged (merging changes the hierarchy). The Arnoldi
-orthogonalizes each new vector against the whole basis by classical
-Gram-Schmidt with one reorthogonalization (two block products per step, O(m)
-launches per pass), not a per-vector modified Gram-Schmidt loop.
+level; they are not merged (merging changes the hierarchy). The Krylov loop
+of each Arnoldi pass is chosen per device (`utils.spectral.KRYLOV_BY_DEVICE`).
+On the CPU a float64 CSR matrix with int32 indices outside autograd runs the
+whole loop in the Rust extension, one call per pass instead of about 530 ATen
+dispatches. It keeps PyAMG's modified Gram-Schmidt order (one dot, then one
+update, per basis vector) and differs from the torch loop only in summation
+order. Hierarchy sizes and iteration counts are identical on every benchmark
+case up to lap2d n = 40 000. Other CPU matrices run the torch modified
+Gram-Schmidt loop, bit-identical to PyAMG's. `"cuda"` runs the torch loop with
+classical Gram-Schmidt and one reorthogonalization (`ORTHOGONALIZER_BY_DEVICE`:
+four block products per step, O(m) launches per pass).
 For `rho ~= 2` the rules give about 0.5 and 0.67; unlike a fixed 0.67 they keep
 the smoother convergent when `rho > 3` (`omega` must stay below `2 / rho`).
 The POD helpers `apply_jacobi_damping[_trajectory]` and

@@ -4,6 +4,7 @@
 //! `register(m)`; shared conversion helpers live here.
 
 mod aggregation;
+mod arnoldi;
 mod csr_diagonal;
 mod dense;
 mod gauss_seidel;
@@ -144,6 +145,7 @@ fn rust_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(build_profile, m)?)?;
     m.add("IC0Breakdown", m.py().get_type::<IC0Breakdown>())?;
     aggregation::register(m)?;
+    arnoldi::register(m)?;
     dense::register(m)?;
     gauss_seidel::register(m)?;
     csr_diagonal::register(m)?;

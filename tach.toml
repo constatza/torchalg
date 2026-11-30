@@ -35,7 +35,7 @@ path = "torchalg.utils.validation"
 depends_on = []
 [[modules]]
 path = "torchalg.utils.spectral"
-depends_on = ["torchalg.utils.csr_index"]
+depends_on = ["torchalg.utils.csr_index", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.utils.theta_search"
 depends_on = []
@@ -194,7 +194,7 @@ path = "torchalg.sparse.preconditioners._protocol_conformance"
 depends_on = ["torchalg.multigrid.protocols", "torchalg.sparse.preconditioners.amg.coarsening", "torchalg.sparse.preconditioners.amg.transfer"]
 [[modules]]
 path = "torchalg.sparse.preconditioners._pattern_index"
-depends_on = ["torchalg.utils.csr_index"]
+depends_on = ["torchalg.utils.csr_index", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.preconditioners._ic0_pattern"
 depends_on = ["torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners._pattern_index"]

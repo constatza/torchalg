@@ -445,6 +445,31 @@ def _csr(matrix: torch.Tensor) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]
     )
 
 
+def arnoldi(
+    matrix: torch.Tensor, first: torch.Tensor, steps: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``steps`` Arnoldi steps on ``torch.get_num_threads()`` threads, modified Gram-Schmidt.
+
+    Args:
+        matrix: Square float64 CSR matrix with int32 indices.
+        first: float64 unit start vector, shape ``(n,)``.
+        steps: Krylov dimension.
+
+    Returns:
+        tuple[torch.Tensor, torch.Tensor]: The basis, shape ``(steps + 1, n)``, one vector
+            per row, and the Hessenberg matrix, shape ``(steps + 1, steps)``.
+
+    Raises:
+        ValueError: If the CSR is invalid, ``matrix`` is not square or ``first`` does not
+            have one entry per row.
+    """
+    basis, hessenberg = _rust.arnoldi(_csr(matrix), _view(first), steps, torch.get_num_threads())
+    return (
+        torch.from_numpy(basis).view(steps + 1, matrix.shape[0]),
+        torch.from_numpy(hessenberg).view(steps + 1, steps),
+    )
+
+
 def _coarse_arg(
     coarse: CoarseLu | CoarseInverse,
 ) -> tuple[NDArray[Any], NDArray[Any]] | NDArray[Any]:
