@@ -76,7 +76,7 @@ def bootcmatch_edge_weights(
     kept_col = col[keep]
     kept_values = edge_weights[keep]
 
-    crow = torch.zeros(n + 1, dtype=torch.long, device=matrix.device)
+    crow = torch.zeros(n + 1, dtype=col.dtype, device=matrix.device)
     crow[1:] = torch.cumsum(torch.bincount(kept_row, minlength=n), dim=0)
 
     weights = torch.sparse_csr_tensor(
