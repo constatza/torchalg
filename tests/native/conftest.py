@@ -139,3 +139,40 @@ def indefinite_csr(spd_csr: torch.Tensor) -> torch.Tensor:
         spd_csr.shape,
         check_invariants=False,
     )
+
+
+@pytest.fixture
+def nonsymmetric_dense() -> torch.Tensor:
+    """Seeded random nonsymmetric diagonally dominant sparse matrix (n = 120)."""
+    generator = torch.Generator().manual_seed(4321)
+    n = 120
+    mask = torch.rand(n, n, generator=generator) < 0.05
+    weights = -torch.rand(n, n, generator=generator, dtype=torch.float64) * mask
+    return weights + torch.diag(weights.abs().sum(dim=1) + 1.0)
+
+
+@pytest.fixture(params=["lap2d", "box3d", "nonsymmetric"])
+def ilu_dense(request: pytest.FixtureRequest) -> torch.Tensor:
+    """Each ILU(0) test matrix in dense float64 form: symmetric and not."""
+    return request.getfixturevalue(f"{request.param}_dense")
+
+
+@pytest.fixture
+def ilu_csr(ilu_dense: torch.Tensor, index_dtype: torch.dtype) -> torch.Tensor:
+    """``ilu_dense`` as CSR with ``index_dtype`` indices."""
+    csr = ilu_dense.to_sparse_csr()
+    return torch.sparse_csr_tensor(
+        csr.crow_indices().to(index_dtype),
+        csr.col_indices().to(index_dtype),
+        csr.values(),
+        csr.shape,
+        check_invariants=False,
+    )
+
+
+@pytest.fixture
+def force_torch_ilu0(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Empty ``ILU0_FACTORS_BY_DEVICE`` so every ILU(0) factorization takes the torch path."""
+    from torchalg.sparse.preconditioners import ilu as ilu_module
+
+    monkeypatch.setattr(ilu_module, "ILU0_FACTORS_BY_DEVICE", {})

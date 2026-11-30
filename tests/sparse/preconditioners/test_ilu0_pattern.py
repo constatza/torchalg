@@ -9,6 +9,7 @@ import torch
 
 from torchalg.preconditioners.implementations._masked_factorization import dense_ilu0
 from torchalg.sparse.preconditioners import _ilu0_pattern
+from torchalg.sparse.preconditioners import ilu as ilu_module
 from torchalg.sparse.preconditioners._ilu0_pattern import ILU0Pattern, analyze_ilu0
 from torchalg.sparse.preconditioners._triangular import build_sparse_lu_solve_cache
 from torchalg.sparse.preconditioners.ilu import ILUPreconditioner, sparse_ilu0
@@ -266,7 +267,9 @@ class TestStructuralIndexWidth:
         poisson_2d_csr: torch.Tensor,
         narrow_ilu0_pattern: ILU0Pattern,
         wide_ilu0_pattern: ILU0Pattern,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        monkeypatch.setattr(ilu_module, "ILU0_FACTORS_BY_DEVICE", {})
         narrow = sparse_ilu0(poisson_2d_csr, narrow_ilu0_pattern)
         wide = sparse_ilu0(poisson_2d_csr, wide_ilu0_pattern)
         assert narrow.col_indices().dtype == narrow.crow_indices().dtype == torch.int32

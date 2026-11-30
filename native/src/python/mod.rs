@@ -6,6 +6,7 @@
 mod aggregation;
 mod dense;
 mod ic0;
+mod ilu0;
 mod levels;
 mod matching;
 mod neighborhood;
@@ -78,6 +79,7 @@ fn rust_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     aggregation::register(m)?;
     dense::register(m)?;
     ic0::register(m)?;
+    ilu0::register(m)?;
     levels::register(m)?;
     matching::register(m)?;
     neighborhood::register(m)?;

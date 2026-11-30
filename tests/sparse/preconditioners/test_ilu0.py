@@ -189,7 +189,8 @@ class TestILUPreconditionerPatternReuse:
 
     @pytest.fixture
     def analysis_calls(self, monkeypatch: pytest.MonkeyPatch) -> list[torch.Tensor]:
-        """Matrices handed to ``analyze_ilu0`` through ``ilu``'s own namespace."""
+        """Matrices handed to ``analyze_ilu0`` through ``ilu``'s own namespace (torch path)."""
+        monkeypatch.setattr(ilu_module, "ILU0_FACTORS_BY_DEVICE", {})
         calls: list[torch.Tensor] = []
 
         def spy(matrix: torch.Tensor) -> ILU0Pattern:
@@ -323,6 +324,7 @@ class TestILUPreconditionerPatternReuse:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """State is assigned only after the solve pair is built, so a late failure leaves none."""
+        monkeypatch.setattr(ilu_module, "ILU0_FACTORS_BY_DEVICE", {})
         precond = ILUPreconditioner().setup(poisson_2d_csr)
         previous = (precond._operator, precond._solve_cache, precond._pattern)
 

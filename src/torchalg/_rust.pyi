@@ -64,3 +64,19 @@ def bootcmatch_matching(
     fine_only: NDArray[np.bool_],
 ) -> NDArray[np.int64]:
     """Return ``match_of`` (``-1`` unmatched) of the locally-dominant-edge matching."""
+
+def ilu0_factor(
+    crow: IndexArray,
+    col: IndexArray,
+    values: NDArray[np.float64],
+    n: int,
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.float64],
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.float64],
+]:
+    """Return ``(values, lower_crow, lower_col, lower_values, upper_crow, upper_col, upper_values)``."""

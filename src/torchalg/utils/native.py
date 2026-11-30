@@ -157,3 +157,27 @@ def bootcmatch_matching(
     return torch.from_numpy(
         _rust.bootcmatch_matching(_view(crow), _view(col), _view(values), _view(fine_only))
     )
+
+
+def ilu0_factor(
+    crow: torch.Tensor, col: torch.Tensor, values: torch.Tensor, n: int
+) -> tuple[torch.Tensor, ...]:
+    """ILU(0) of a CSR matrix on its full stored pattern, with both solve triangles.
+
+    Args:
+        crow: CSR row pointer, on the CPU.
+        col: CSR column indices (strictly ascending per row), same dtype as ``crow``.
+        values: float64 stored values.
+        n: Matrix dimension.
+
+    Returns:
+        tuple[torch.Tensor, ...]: ``(values, lower_crow, lower_col, lower_values, upper_crow,
+            upper_col, upper_values)``: the combined factor's values in storage order, then the
+            unit-lower (explicit unit diagonal) and upper triangles; indices are int64.
+
+    Raises:
+        ValueError: If a row stores no diagonal entry.
+    """
+    return tuple(
+        map(torch.from_numpy, _rust.ilu0_factor(_view(crow), _view(col), _view(values), n))
+    )

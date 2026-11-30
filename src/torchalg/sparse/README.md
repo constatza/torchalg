@@ -84,6 +84,15 @@ order (the native `IC0Breakdown(row, pivot)` is re-raised through one shared mes
 builder). The native path builds no `IC0Pattern`; the preconditioner keeps whatever
 pattern it holds for a later torch setup, which checks `matches` before reusing it.
 
+Sparse ILU(0) setup is dispatched the same way through `ILU0_FACTORS_BY_DEVICE`
+(`preconditioners/ilu.py`). On the CPU, float64 values outside autograd run the Rust
+extension, which factors the matrix's full stored pattern (explicit zeros included) in one
+sequential pass (row-wise elimination through a column-to-position scratch array) and returns
+the combined factor's values with the unit-lower and upper triangles, all at the torch path's
+index width; values equal the torch path's to rounding (about 1e-16 relative). A row without a
+stored diagonal raises `ValueError` on both paths. Float32, accelerators and autograd keep the
+torch loop as the oracle; the native path builds no `ILU0Pattern` and passes the held one through.
+
 Sparse IC(0), ICholesky, and ILU preconditioners materialize their lower/upper
 factors and prepare both substitutions during `setup()`. Their repeated
 `apply()` path performs only the two numerical triangular solves and accepts

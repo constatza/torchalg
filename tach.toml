@@ -209,7 +209,7 @@ path = "torchalg.sparse.preconditioners.icholesky"
 depends_on = ["torchalg.preconditioners.base", "torchalg.sparse.preconditioners._triangular"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.ilu"
-depends_on = ["torchalg.preconditioners.base", "torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners._ilu0_pattern", "torchalg.sparse.preconditioners._triangular", "torchalg.utils.grad_mode"]
+depends_on = ["torchalg.preconditioners.base", "torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners._ilu0_pattern", "torchalg.sparse.preconditioners._pattern_index", "torchalg.sparse.preconditioners._triangular", "torchalg.utils.grad_mode", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.jacobi"
 depends_on = ["torchalg.preconditioners.base", "torchalg.sparse.kernels.diagonal"]
