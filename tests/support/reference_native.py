@@ -138,3 +138,24 @@ def torch_standard_aggregation(strength: torch.Tensor) -> torch.Tensor:
         next_aggregate += 1
 
     return torch.tensor(state, dtype=torch.long, device=strength.device)
+
+
+def torch_independent_set(
+    candidates: torch.Tensor, adjacency: torch.Tensor, priority: torch.Tensor
+) -> torch.Tensor:
+    """Greedy independent set over ``candidates`` (the former Python loop of the CR kernel)."""
+    n = adjacency.shape[0]
+    adjacency_cpu = adjacency.cpu()
+    crow = adjacency_cpu.crow_indices().tolist()
+    col = adjacency_cpu.col_indices().tolist()
+    order = torch.argsort(priority, descending=True).cpu().tolist()
+    eligible = candidates.cpu().tolist()
+    selected = [False] * n
+    for i in order:
+        if not eligible[i]:
+            continue
+        selected[i] = True
+        eligible[i] = False
+        for neighbor in col[crow[i] : crow[i + 1]]:
+            eligible[neighbor] = False
+    return torch.tensor(selected, dtype=torch.bool, device=adjacency.device)

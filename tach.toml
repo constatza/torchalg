@@ -95,7 +95,7 @@ depends_on = ["torchalg.models.history", "torchalg.models.result"]
 # Kernels: pure leaves, no standalone breakdown/convergence story of their own.
 [[modules]]
 path = "torchalg.sparse.kernels.diagonal"
-depends_on = []
+depends_on = ["torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.kernels.rowscale"
 depends_on = []
@@ -161,7 +161,7 @@ path = "torchalg.sparse.preconditioners.amg._node_strength"
 depends_on = ["torchalg.sparse.kernels.triangular"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg._compatible_relaxation"
-depends_on = ["torchalg.sparse.kernels.depth_neighborhood"]
+depends_on = ["torchalg.sparse.kernels.depth_neighborhood", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg._prolongation"
 depends_on = ["torchalg.sparse.kernels.triangular"]

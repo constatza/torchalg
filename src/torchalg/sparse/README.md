@@ -271,6 +271,11 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   indefinite, nonsymmetric and small coarse operators are unchanged. The Cholesky
   inverse measured at least as accurate as `pinv` at every `kappa` (forward error
   2.6e-11 against 3.1e-11 at `kappa = 1e6`, c = 256), so the two differ by rounding.
-- `kernels.diagonal.sparse_diagonal` scatters masked values instead of
-  boolean-indexing them, and `repeat_interleave` row-index expansion passes
+- `kernels.diagonal.sparse_diagonal` is dispatched through `DIAGONAL_BY_DEVICE`: the CPU
+  runs the Rust extension for float64 values outside autograd (bit-identical to the torch
+  path, missing diagonals read `0.0`); the torch path scatters masked values instead of
+  boolean-indexing them, and its `repeat_interleave` row-index expansion passes
   `output_size`, so neither reads a count back from the device.
+- The compatible-relaxation greedy independent set (`_compatible_relaxation._independent_set_of`)
+  is integer-only graph work, so it runs in the Rust extension on every device after a host
+  copy of the adjacency, priority order and candidate mask; the priority sort stays in torch.

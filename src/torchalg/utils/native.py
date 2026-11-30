@@ -181,3 +181,39 @@ def ilu0_factor(
     return tuple(
         map(torch.from_numpy, _rust.ilu0_factor(_view(crow), _view(col), _view(values), n))
     )
+
+
+def csr_diagonal(
+    crow: torch.Tensor, col: torch.Tensor, values: torch.Tensor, n: int
+) -> torch.Tensor:
+    """Diagonal of a CSR matrix; a row with no stored diagonal entry reads ``0.0``.
+
+    Args:
+        crow: CSR row pointer, on the CPU.
+        col: CSR column indices, same dtype as ``crow``.
+        values: float64 stored values.
+        n: Number of rows.
+
+    Returns:
+        torch.Tensor: float64 ``(n,)`` diagonal.
+    """
+    return torch.from_numpy(_rust.csr_diagonal(_view(crow), _view(col), _view(values), n))
+
+
+def independent_set(
+    order: torch.Tensor, eligible: torch.Tensor, crow: torch.Tensor, col: torch.Tensor
+) -> torch.Tensor:
+    """Greedy independent set visiting nodes in ``order``, blocking each pick's neighbours.
+
+    Args:
+        order: int64 node ids in visiting order, on the CPU.
+        eligible: Boolean ``(n,)`` candidate mask, on the CPU.
+        crow: CSR row pointer of the guiding adjacency, on the CPU.
+        col: CSR column indices of the adjacency, same dtype as ``crow``.
+
+    Returns:
+        torch.Tensor: Boolean ``(n,)`` mask of the selected nodes.
+    """
+    return torch.from_numpy(
+        _rust.independent_set(_view(order), _view(eligible), _view(crow), _view(col))
+    )

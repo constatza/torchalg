@@ -60,6 +60,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from torchalg.sparse.kernels.depth_neighborhood import sparse_depth_neighborhood
+from torchalg.utils import native
 
 if TYPE_CHECKING:
     from torchalg.multigrid.protocols import MultigridSmoother, PreparedSmoother
@@ -171,10 +172,9 @@ def _independent_set_of(
         (the priority sort, then one visit per node and per removed
         neighbor), ``D = n`` (each pick invalidates neighbors of every later
         pick, so the order is strictly sequential), ``Q = O(a w + n V)`` for
-        the host copies, ``S = O(1)`` (one bulk ``tolist`` per array, no
-        per-node read). The sequential loop reads native Python integers and
-        booleans instead of one scalar-tensor access per node and neighbor,
-        which is the executed cost matching the algorithmic minimum
+        the host copies, ``S = O(1)`` (one bulk copy per array, no per-node
+        read). The sequential walk runs in the Rust extension over those
+        host arrays on every device, which matches the algorithmic minimum
         ``O(n + a)`` for the visits.
         Work-depth: ``I/D = O(1 + a/n)``, essentially no parallelism; the
         step is host-bound at any size.
@@ -195,30 +195,20 @@ def _independent_set_of(
         torch.Tensor: Boolean mask, shape ``(n,)``, the selected independent
         subset of ``candidates``.
     """
-    n = matrix.shape[0]
     device = matrix.device
     adjacency = (
         guidance_graph if guidance_graph is not None else sparse_depth_neighborhood(matrix, 1)
     )
-    # Greedy MIS is inherently sequential, same as the dense sibling - CPU-
-    # resident for the same reason (avoid one host<->device sync per
-    # candidate node). CSR's own crow/col slice gives row i's neighbor list
-    # directly - simpler than the dense boolean-row-AND it replaces, not
-    # more complex.
+    # integer-only sequential walk: runs on the host on every device (docs/rust-native.md section 2)
     adjacency_cpu = adjacency.cpu()
-    crow = adjacency_cpu.crow_indices().tolist()
-    col = adjacency_cpu.col_indices().tolist()
-    order = torch.argsort(priority, descending=True).cpu().tolist()
-    eligible = candidates.cpu().tolist()
-    selected = [False] * n
-    for i in order:
-        if not eligible[i]:
-            continue
-        selected[i] = True
-        eligible[i] = False
-        for neighbor in col[crow[i] : crow[i + 1]]:
-            eligible[neighbor] = False
-    return torch.tensor(selected, dtype=torch.bool, device=device)
+    crow = adjacency_cpu.crow_indices()
+    col = adjacency_cpu.col_indices()
+    index_dtype = torch.promote_types(crow.dtype, col.dtype)  # a derived graph may mix widths
+    order = torch.argsort(priority, descending=True).cpu()
+    selected = native.independent_set(
+        order, candidates.cpu(), crow.to(index_dtype), col.to(index_dtype)
+    )
+    return selected.to(device)
 
 
 def compatible_relaxation_coarsening(

@@ -4,9 +4,11 @@
 //! `register(m)`; shared conversion helpers live here.
 
 mod aggregation;
+mod csr_diagonal;
 mod dense;
 mod ic0;
 mod ilu0;
+mod independent_set;
 mod levels;
 mod matching;
 mod neighborhood;
@@ -78,6 +80,8 @@ fn rust_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("IC0Breakdown", m.py().get_type::<IC0Breakdown>())?;
     aggregation::register(m)?;
     dense::register(m)?;
+    csr_diagonal::register(m)?;
+    independent_set::register(m)?;
     ic0::register(m)?;
     ilu0::register(m)?;
     levels::register(m)?;

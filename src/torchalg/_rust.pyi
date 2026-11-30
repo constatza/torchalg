@@ -80,3 +80,19 @@ def ilu0_factor(
     NDArray[np.float64],
 ]:
     """Return ``(values, lower_crow, lower_col, lower_values, upper_crow, upper_col, upper_values)``."""
+
+def csr_diagonal(
+    crow: IndexArray,
+    col: IndexArray,
+    values: NDArray[np.float64],
+    n: int,
+) -> NDArray[np.float64]:
+    """Return the float64 diagonal of a CSR matrix (``0.0`` where none is stored)."""
+
+def independent_set(
+    order: NDArray[np.int64],
+    eligible: NDArray[np.bool_],
+    crow: IndexArray,
+    col: IndexArray,
+) -> NDArray[np.bool_]:
+    """Return the boolean mask of the greedy independent set visited in ``order``."""
