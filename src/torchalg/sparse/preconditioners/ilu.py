@@ -152,9 +152,7 @@ def _native_factors(matrix: torch.Tensor, held: ILU0Pattern | None) -> ILU0Facto
         return _torch_factors(matrix, held)
     n = matrix.shape[0]
     crow, col = matrix.crow_indices(), matrix.col_indices()
-    values, lower_crow, lower_col, lower_values, upper_crow, upper_col, upper_values = (
-        native.ilu0_factor(crow, col, matrix.values(), n)
-    )
+    factor = native.ilu0_factor(crow, col, matrix.values(), n)
     extent = max(n, col.numel())  # the width the torch path's pattern picks
 
     def csr(c: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
@@ -166,9 +164,10 @@ def _native_factors(matrix: torch.Tensor, held: ILU0Pattern | None) -> ILU0Facto
             check_invariants=False,
         )
 
-    operator = csr(crow.to(torch.int64), col.to(torch.int64), values)
+    operator = csr(crow.to(torch.int64), col.to(torch.int64), factor.values)
     solves = PreparedTriangularPair(
-        csr(lower_crow, lower_col, lower_values), csr(upper_crow, upper_col, upper_values)
+        csr(factor.lower.crow, factor.lower.col, factor.lower.values),
+        csr(factor.upper.crow, factor.upper.col, factor.upper.values),
     )
     return ILU0Factors(operator, solves, held)
 

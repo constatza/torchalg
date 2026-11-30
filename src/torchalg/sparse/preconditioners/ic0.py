@@ -217,24 +217,22 @@ def _native_factors(matrix: torch.Tensor, held: IC0Pattern | None) -> IC0Factors
         return _torch_factors(matrix, held)
     n = matrix.shape[0]
     try:
-        crow, col, values, upper_crow, upper_col, perm = native.ic0_factor(
-            matrix.crow_indices(), matrix.col_indices(), matrix.values(), n
-        )
+        factor = native.ic0_factor(matrix.crow_indices(), matrix.col_indices(), matrix.values(), n)
     except native.IC0Breakdown as breakdown:
         row, pivot = breakdown.args
         raise _breakdown_error(row, pivot) from None
     extent = max(n, matrix.col_indices().numel())  # the width the torch path's pattern picks
     lower = torch.sparse_csr_tensor(
-        structural_index(crow, extent),
-        structural_index(col, extent),
-        values,
+        structural_index(factor.lower.crow, extent),
+        structural_index(factor.lower.col, extent),
+        factor.lower.values,
         size=matrix.shape,
         check_invariants=False,
     )
     upper = torch.sparse_csr_tensor(
-        structural_index(upper_crow, extent),
-        structural_index(upper_col, extent),
-        values[perm],
+        structural_index(factor.upper_crow, extent),
+        structural_index(factor.upper_col, extent),
+        factor.lower.values[factor.transpose_perm],
         size=matrix.shape,
         check_invariants=False,
     )

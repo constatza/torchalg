@@ -8,6 +8,7 @@ refuses a tensor that requires grad even under ``no_grad``); outputs come back t
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import torch
@@ -18,6 +19,34 @@ from torchalg.utils.grad_mode import tracks_autograd
 
 IC0Breakdown = _rust.IC0Breakdown
 """Raised by ``ic0_factor`` with ``args == (row, pivot)``; a ``ValueError``."""
+
+
+@dataclass(frozen=True, slots=True)
+class CsrArrays:
+    """CSR row pointer, int64 column indices and values of one native output matrix."""
+
+    crow: torch.Tensor
+    col: torch.Tensor
+    values: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class Ic0Arrays:
+    """Native IC(0): the lower factor, its transpose's structure and the value permutation."""
+
+    lower: CsrArrays
+    upper_crow: torch.Tensor
+    upper_col: torch.Tensor
+    transpose_perm: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class Ilu0Arrays:
+    """Native ILU(0): combined factor values in storage order and both solve triangles."""
+
+    values: torch.Tensor
+    lower: CsrArrays
+    upper: CsrArrays
 
 
 def _view(tensor: torch.Tensor) -> NDArray[Any]:
@@ -78,9 +107,7 @@ def depth_neighborhood(
     return torch.from_numpy(out_crow), torch.from_numpy(out_col)
 
 
-def ic0_factor(
-    crow: torch.Tensor, col: torch.Tensor, values: torch.Tensor, n: int
-) -> tuple[torch.Tensor, ...]:
+def ic0_factor(crow: torch.Tensor, col: torch.Tensor, values: torch.Tensor, n: int) -> Ic0Arrays:
     """IC(0) factor of the lower triangle of a CSR matrix, with the transpose's structure.
 
     Args:
@@ -90,13 +117,15 @@ def ic0_factor(
         n: Matrix dimension.
 
     Returns:
-        tuple[torch.Tensor, ...]: ``(lower_crow, lower_col, lower_values, upper_crow,
-            upper_col, transpose_perm)``; indices are int64.
+        Ic0Arrays: The lower factor and its transpose's structure; indices are int64.
 
     Raises:
         IC0Breakdown: On a non-positive pivot; ``args`` are ``(row, pivot)``.
     """
-    return tuple(map(torch.from_numpy, _rust.ic0_factor(_view(crow), _view(col), _view(values), n)))
+    lc, lk, lv, uc, uk, perm = map(
+        torch.from_numpy, _rust.ic0_factor(_view(crow), _view(col), _view(values), n)
+    )
+    return Ic0Arrays(CsrArrays(lc, lk, lv), uc, uk, perm)
 
 
 def standard_aggregation(crow: torch.Tensor, col: torch.Tensor, n: int) -> torch.Tensor:
@@ -159,9 +188,7 @@ def bootcmatch_matching(
     )
 
 
-def ilu0_factor(
-    crow: torch.Tensor, col: torch.Tensor, values: torch.Tensor, n: int
-) -> tuple[torch.Tensor, ...]:
+def ilu0_factor(crow: torch.Tensor, col: torch.Tensor, values: torch.Tensor, n: int) -> Ilu0Arrays:
     """ILU(0) of a CSR matrix on its full stored pattern, with both solve triangles.
 
     Args:
@@ -171,16 +198,16 @@ def ilu0_factor(
         n: Matrix dimension.
 
     Returns:
-        tuple[torch.Tensor, ...]: ``(values, lower_crow, lower_col, lower_values, upper_crow,
-            upper_col, upper_values)``: the combined factor's values in storage order, then the
-            unit-lower (explicit unit diagonal) and upper triangles; indices are int64.
+        Ilu0Arrays: The combined factor's values in storage order, then the unit-lower
+            (explicit unit diagonal) and upper triangles; indices are int64.
 
     Raises:
         ValueError: If a row stores no diagonal entry.
     """
-    return tuple(
-        map(torch.from_numpy, _rust.ilu0_factor(_view(crow), _view(col), _view(values), n))
+    values, lc, lk, lv, uc, uk, uv = map(
+        torch.from_numpy, _rust.ilu0_factor(_view(crow), _view(col), _view(values), n)
     )
+    return Ilu0Arrays(values, CsrArrays(lc, lk, lv), CsrArrays(uc, uk, uv))
 
 
 def csr_diagonal(
