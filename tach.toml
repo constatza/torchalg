@@ -113,7 +113,7 @@ path = "torchalg.sparse.kernels.bootcmatch_matching"
 depends_on = ["torchalg.sparse.kernels.triangular", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.kernels.strength"
-depends_on = ["torchalg.sparse.kernels.diagonal", "torchalg.sparse.kernels.row_max", "torchalg.sparse.kernels.triangular"]
+depends_on = ["torchalg.sparse.kernels.diagonal", "torchalg.sparse.kernels.row_max", "torchalg.sparse.kernels.triangular", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.kernels.prolongation"
 depends_on = []
@@ -149,16 +149,16 @@ path = "torchalg.sparse.preconditioners.amg.transfer"
 depends_on = ["torchalg.utils.csr_index", "torchalg.utils.device"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg.aggregation"
-depends_on = ["torchalg.sparse.kernels.diagonal", "torchalg.sparse.kernels.rowscale", "torchalg.utils.native"]
+depends_on = ["torchalg.sparse.kernels.diagonal", "torchalg.sparse.kernels.rowscale", "torchalg.sparse.kernels.strength", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg.coarsening"
-depends_on = ["torchalg.sparse.kernels.galerkin", "torchalg.sparse.kernels.prolongation", "torchalg.sparse.kernels.strength", "torchalg.sparse.preconditioners.amg.aggregation", "torchalg.sparse.preconditioners.amg._jacobi_omega", "torchalg.sparse.preconditioners.amg.transfer", "torchalg.utils.theta_search"]
+depends_on = ["torchalg.sparse.kernels.galerkin", "torchalg.sparse.kernels.prolongation", "torchalg.sparse.preconditioners.amg.aggregation", "torchalg.sparse.preconditioners.amg._jacobi_omega", "torchalg.sparse.preconditioners.amg.transfer", "torchalg.utils.theta_search"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg.coarse_solve"
 depends_on = ["torchalg.multigrid"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg._node_strength"
-depends_on = ["torchalg.sparse.kernels.triangular"]
+depends_on = ["torchalg.sparse.kernels.triangular", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg._compatible_relaxation"
 depends_on = ["torchalg.sparse.kernels.depth_neighborhood", "torchalg.utils.native"]

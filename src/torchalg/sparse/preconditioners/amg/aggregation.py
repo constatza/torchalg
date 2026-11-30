@@ -19,10 +19,14 @@ References:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
+from types import MappingProxyType
+
 import torch
 
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.sparse.kernels.rowscale import sparse_row_scale
+from torchalg.sparse.kernels.strength import sparse_strength_of_connection
 from torchalg.utils import native
 
 _NEAR_ZERO_DIAGONAL_TOL = 1e-14
@@ -79,6 +83,56 @@ def sparse_standard_aggregation(strength: torch.Tensor) -> torch.Tensor:
         crow.to(index_dtype), col.to(index_dtype), strength.shape[0]
     )
     return aggregate.to(strength.device)
+
+
+def _torch_strong_aggregation(matrix: torch.Tensor, theta: float) -> torch.Tensor:
+    return sparse_standard_aggregation(sparse_strength_of_connection(matrix, theta))
+
+
+def _native_strong_aggregation(matrix: torch.Tensor, theta: float) -> torch.Tensor:
+    if not native.eligible(matrix.values()):
+        return _torch_strong_aggregation(matrix, theta)
+    return native.strength_aggregation(
+        matrix.crow_indices(), matrix.col_indices(), matrix.values(), matrix.shape[0], theta
+    )
+
+
+type StrongAggregationBuilder = Callable[[torch.Tensor, float], torch.Tensor]
+"""Aggregate index per node of the strength graph of a sparse CSR matrix and a threshold."""
+
+STRONG_AGGREGATION_BY_DEVICE: Mapping[str, StrongAggregationBuilder] = MappingProxyType(
+    {"cpu": _native_strong_aggregation}
+)
+"""Device type to fused strength-and-aggregation; unlisted devices run the torch path.
+
+CPU runs one Rust call for float64 values outside autograd (the strength graph is never
+built) and strength then aggregation in torch otherwise."""
+
+
+def sparse_strong_aggregation(matrix: torch.Tensor, theta: float) -> torch.Tensor:
+    """Aggregate index per node of ``sparse_strength_of_connection(matrix, theta)``.
+
+    Equal to ``sparse_standard_aggregation(sparse_strength_of_connection(matrix,
+    theta))``; on the CPU one native call computes both and skips building the
+    strength tensor.
+
+    Cost:
+        Strength ``W = O(z)`` for ``z = nnz`` and aggregation ``W = 0``,
+        ``I = O(n + z_S)``, ``D = 3n + z_S`` with ``z_S`` the strong entries, all
+        host-sequential in one pass: ``D = O(z + n)``, ``L = 1`` native call,
+        ``S = 0`` beyond the ``8n``-byte result.
+
+    Args:
+        matrix (torch.Tensor): Sparse CSR matrix ``A``, shape ``(n, n)``, symmetric.
+        theta (float): Strength-of-connection threshold theta in (0, 1).
+
+    Returns:
+        torch.Tensor: Long tensor of length n, the aggregate index of each node, or
+            ``-1`` for an isolated node.
+    """
+    return STRONG_AGGREGATION_BY_DEVICE.get(matrix.device.type, _torch_strong_aggregation)(
+        matrix, theta
+    )
 
 
 def sparse_smoothed_prolongation(

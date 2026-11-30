@@ -1,0 +1,150 @@
+//! Strength-of-connection graphs of a CSR matrix, with the exact floating-point
+//! expression order of the torch kernels they replace.
+#![forbid(unsafe_code)]
+
+use crate::aggregation;
+use crate::csr;
+use crate::error::NativeError;
+use faer::Index;
+
+/// Diagonal magnitudes below this are read as 1.0 (the torch kernel's constant).
+const NEAR_ZERO_DIAGONAL_TOL: f64 = 1e-14;
+
+/// Strong off-diagonal pattern as a CSR row pointer and column indices.
+pub struct StrongGraph {
+    /// Row pointer, length `n + 1`.
+    pub crow: Vec<usize>,
+    /// Column indices, ascending within a row.
+    pub col: Vec<usize>,
+}
+
+/// Stored value on the diagonal of row `i`, or `0.0` when none is stored.
+fn diagonal<I: Index>(i: usize, crow: &[I], col: &[I], values: &[f64]) -> f64 {
+    let (start, end) = (crow[i].zx(), crow[i + 1].zx());
+    col[start..end]
+        .binary_search_by(|c| c.zx().cmp(&i))
+        .map_or(0.0, |p| values[start + p])
+}
+
+fn keep_where<I: Index>(
+    n: usize,
+    crow: &[I],
+    col: &[I],
+    mut strong: impl FnMut(usize, usize, usize) -> bool,
+) -> StrongGraph {
+    let mut out_crow = Vec::with_capacity(n + 1);
+    let mut out_col = Vec::new();
+    out_crow.push(0);
+    for i in 0..n {
+        let start = crow[i].zx();
+        for (offset, c) in col[start..crow[i + 1].zx()].iter().enumerate() {
+            let j = c.zx();
+            if strong(i, j, start + offset) {
+                out_col.push(j);
+            }
+        }
+        out_crow.push(out_col.len());
+    }
+    StrongGraph {
+        crow: out_crow,
+        col: out_col,
+    }
+}
+
+/// Strong entries `|a_ij| / sqrt(d_i d_j) >= theta` with `d` the diagonal magnitude
+/// (1.0 when below the tolerance), excluding the diagonal and zero values.
+///
+/// # Errors
+/// An invalid CSR structure or a `values` length other than the stored count.
+pub fn strength_of_connection<I: Index>(
+    n: usize,
+    crow: &[I],
+    col: &[I],
+    values: &[f64],
+    theta: f64,
+) -> Result<StrongGraph, NativeError> {
+    csr::csr((n, n), crow, col, values)?;
+    let safe: Vec<f64> = (0..n)
+        .map(|i| {
+            let d = diagonal(i, crow, col, values).abs();
+            if d > NEAR_ZERO_DIAGONAL_TOL { d } else { 1.0 }
+        })
+        .collect();
+    Ok(keep_where(n, crow, col, |i, j, p| {
+        let v = values[p];
+        let normalizer = (safe[i] * safe[j]).sqrt();
+        v.abs() / normalizer >= theta && i != j && v != 0.0
+    }))
+}
+
+/// Strong entries `a_ij^2 >= theta_sq * d_i * d_j` with `d_i = sqrt(a_ii^2)` (zero when
+/// no diagonal is stored), excluding the diagonal and zero squares.
+///
+/// `theta_sq` is `theta ** 2` computed by the caller so both paths share its rounding.
+///
+/// # Errors
+/// An invalid CSR structure or a `values` length other than the stored count.
+pub fn node_strength<I: Index>(
+    n: usize,
+    crow: &[I],
+    col: &[I],
+    values: &[f64],
+    theta_sq: f64,
+) -> Result<StrongGraph, NativeError> {
+    csr::csr((n, n), crow, col, values)?;
+    let diag: Vec<f64> = (0..n)
+        .map(|i| {
+            let d = diagonal(i, crow, col, values);
+            (d * d).sqrt()
+        })
+        .collect();
+    Ok(keep_where(n, crow, col, |i, j, p| {
+        let square = values[p] * values[p];
+        square >= theta_sq * diag[i] * diag[j] && square != 0.0 && i != j
+    }))
+}
+
+/// Aggregate index per node of the strength graph of `values`, without materializing
+/// the graph for the caller.
+///
+/// # Errors
+/// An invalid CSR structure or a `values` length other than the stored count.
+pub fn strength_aggregation<I: Index>(
+    n: usize,
+    crow: &[I],
+    col: &[I],
+    values: &[f64],
+    theta: f64,
+) -> Result<Vec<i64>, NativeError> {
+    let graph = strength_of_connection(n, crow, col, values, theta)?;
+    aggregation::standard_aggregation(n, &graph.crow, &graph.col)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 3 nodes: strong 0-1 coupling, weak 1-2 coupling.
+    const CROW: [u32; 4] = [0, 2, 5, 7];
+    const COL: [u32; 7] = [0, 1, 0, 1, 2, 1, 2];
+    const VALUES: [f64; 7] = [2.0, -1.0, -1.0, 2.0, -0.01, -0.01, 2.0];
+
+    #[test]
+    fn weak_entries_are_dropped() {
+        let g = strength_of_connection(3, &CROW, &COL, &VALUES, 0.25).unwrap();
+        assert_eq!(g.crow, [0, 1, 2, 2]);
+        assert_eq!(g.col, [1, 0]);
+    }
+
+    #[test]
+    fn node_strength_matches_squared_form() {
+        let g = node_strength(3, &CROW, &COL, &VALUES, 0.0625).unwrap();
+        assert_eq!(g.crow, [0, 1, 2, 2]);
+    }
+
+    #[test]
+    fn fused_aggregation_marks_isolated() {
+        let agg = strength_aggregation(3, &CROW, &COL, &VALUES, 0.25).unwrap();
+        assert_eq!(agg, [0, 0, -1]);
+    }
+}

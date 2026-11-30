@@ -244,3 +244,63 @@ def independent_set(
     return torch.from_numpy(
         _rust.independent_set(_view(order), _view(eligible), _view(crow), _view(col))
     )
+
+
+def _graph(crow: NDArray[Any], col: NDArray[Any]) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.from_numpy(crow), torch.from_numpy(col)
+
+
+def strength_of_connection(
+    crow: torch.Tensor, col: torch.Tensor, values: torch.Tensor, n: int, theta: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Strong off-diagonal pattern ``|a_ij| >= theta sqrt(|a_ii a_jj|)`` of a CSR matrix.
+
+    Args:
+        crow: CSR row pointer, on the CPU.
+        col: CSR column indices (strictly ascending per row), same dtype as ``crow``.
+        values: float64 stored values.
+        n: Matrix dimension.
+        theta: Strength threshold.
+
+    Returns:
+        tuple[torch.Tensor, torch.Tensor]: int64 ``crow`` and ``col`` of the strong pattern.
+    """
+    return _graph(*_rust.strength_of_connection(_view(crow), _view(col), _view(values), n, theta))
+
+
+def node_strength(
+    crow: torch.Tensor, col: torch.Tensor, values: torch.Tensor, n: int, theta_sq: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Strong node pattern ``a_ij^2 >= theta^2 |a_ii| |a_jj|`` of a one-dof-per-node CSR matrix.
+
+    Args:
+        crow: CSR row pointer, on the CPU.
+        col: CSR column indices (strictly ascending per row), same dtype as ``crow``.
+        values: float64 stored values.
+        n: Matrix dimension.
+        theta_sq: ``theta ** 2``, computed by the caller so both paths share its rounding.
+
+    Returns:
+        tuple[torch.Tensor, torch.Tensor]: int64 ``crow`` and ``col`` of the strong pattern.
+    """
+    return _graph(*_rust.node_strength(_view(crow), _view(col), _view(values), n, theta_sq))
+
+
+def strength_aggregation(
+    crow: torch.Tensor, col: torch.Tensor, values: torch.Tensor, n: int, theta: float
+) -> torch.Tensor:
+    """Aggregate index per node of the strength graph of a CSR matrix, graph never built.
+
+    Args:
+        crow: CSR row pointer, on the CPU.
+        col: CSR column indices (strictly ascending per row), same dtype as ``crow``.
+        values: float64 stored values.
+        n: Matrix dimension.
+        theta: Strength threshold.
+
+    Returns:
+        torch.Tensor: int64 aggregate index per node, ``-1`` for an isolated node.
+    """
+    return torch.from_numpy(
+        _rust.strength_aggregation(_view(crow), _view(col), _view(values), n, theta)
+    )

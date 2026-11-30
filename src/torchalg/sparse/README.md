@@ -260,6 +260,16 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   (`_strongest_candidates_sparse`, a searchsorted over the distance matrix's row-major
   keys), so the fallback costs one `nonzero` read and one extra row fit, never a host
   read per row.
+- Strength of connection runs native on the CPU for float64 values outside autograd:
+  `STRENGTH_BY_DEVICE` (`sparse_strength_of_connection`), `NODE_STRENGTH_BY_DEVICE`
+  (`sparse_node_strength`, one dof per node; blocks stay torch) and
+  `STRONG_AGGREGATION_BY_DEVICE` (`sparse_strong_aggregation`, strength fused with the
+  native aggregation so the graph is never built; `AggregationCoarsening` and
+  `TargetDimensionCoarsening` call it). torch's vectorized `sqrt` is not correctly
+  rounded (about 1% of f64 inputs are 1 ulp off), so a strength within an ulp of
+  `theta` can flip against the torch path; `tests/native/test_strength_parity.py`
+  requires identical hierarchy sizes and PCG iteration counts instead. The tentative
+  `P0` is built straight as CSR.
 - `form_sparse_sparse` stays on COO: a CSR `P.T @ (A @ P)` is `0.3 ms` faster
   per call at `n = 10 000` but returns unsorted columns, and restoring sorted
   rows costs what the COO path already spends.

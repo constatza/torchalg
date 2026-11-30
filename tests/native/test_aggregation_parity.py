@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-import torchalg.sparse.preconditioners.amg.coarsening as coarsening_module
+import torchalg.sparse.preconditioners.amg.aggregation as aggregation_module
 from tests.support.reference_native import torch_standard_aggregation
 from torchalg.multigrid.hierarchy import build_hierarchy
 from torchalg.sparse.kernels.strength import sparse_strength_of_connection
@@ -46,7 +46,13 @@ def test_hierarchy_level_sizes_match_oracle(
     native_sizes = _level_sizes(csr)
 
     monkeypatch.setattr(
-        coarsening_module, "sparse_standard_aggregation", torch_standard_aggregation
+        aggregation_module,
+        "STRONG_AGGREGATION_BY_DEVICE",
+        {
+            "cpu": lambda matrix, theta: torch_standard_aggregation(
+                sparse_strength_of_connection(matrix, theta)
+            )
+        },
     )
 
     assert _level_sizes(csr) == native_sizes

@@ -12,6 +12,7 @@ mod independent_set;
 mod levels;
 mod matching;
 mod neighborhood;
+mod strength;
 
 use crate::error::NativeError;
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
@@ -87,5 +88,6 @@ fn rust_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     levels::register(m)?;
     matching::register(m)?;
     neighborhood::register(m)?;
+    strength::register(m)?;
     Ok(())
 }

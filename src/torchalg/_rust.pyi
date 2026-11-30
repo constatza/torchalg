@@ -96,3 +96,30 @@ def independent_set(
     col: IndexArray,
 ) -> NDArray[np.bool_]:
     """Return the boolean mask of the greedy independent set visited in ``order``."""
+
+def strength_of_connection(
+    crow: IndexArray,
+    col: IndexArray,
+    values: NDArray[np.float64],
+    n: int,
+    theta: float,
+) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
+    """Return int64 ``(crow, col)`` of the strong off-diagonal pattern."""
+
+def node_strength(
+    crow: IndexArray,
+    col: IndexArray,
+    values: NDArray[np.float64],
+    n: int,
+    theta_sq: float,
+) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
+    """Return int64 ``(crow, col)`` of the strong node pattern (one dof per node)."""
+
+def strength_aggregation(
+    crow: IndexArray,
+    col: IndexArray,
+    values: NDArray[np.float64],
+    n: int,
+    theta: float,
+) -> NDArray[np.int64]:
+    """Return the int64 aggregate index per node of the strength graph (``-1`` isolated)."""

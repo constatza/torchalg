@@ -19,7 +19,12 @@ References:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
+from types import MappingProxyType
+
 import torch
+
+from torchalg.utils import native
 
 from .diagonal import sparse_diagonal
 from .row_max import sparse_row_max
@@ -31,7 +36,7 @@ normalizing strength-of-connection ratios (protects against division by
 near-zero) - matches the dense ``_aggregation.py`` constant."""
 
 
-def sparse_strength_of_connection(matrix: torch.Tensor, theta: float) -> torch.Tensor:
+def _torch_strength_of_connection(matrix: torch.Tensor, theta: float) -> torch.Tensor:
     """Build a sparse strength-of-connection graph from a sparse CSR matrix.
 
     Entry (i, j) is strong if ``|a_ij| >= theta * sqrt(|a_ii| * |a_jj|)`` -
@@ -74,6 +79,54 @@ def sparse_strength_of_connection(matrix: torch.Tensor, theta: float) -> torch.T
         size=(n, n),
         check_invariants=False,
     )
+
+
+def _native_strength_of_connection(matrix: torch.Tensor, theta: float) -> torch.Tensor:
+    """Strength graph through the Rust extension; torch path for autograd and float32."""
+    if not native.eligible(matrix.values()):
+        return _torch_strength_of_connection(matrix, theta)
+    n = matrix.shape[0]
+    crow, col = native.strength_of_connection(
+        matrix.crow_indices(), matrix.col_indices(), matrix.values(), n, theta
+    )
+    return torch.sparse_csr_tensor(
+        crow, col, torch.ones_like(col, dtype=torch.bool), size=(n, n), check_invariants=False
+    )
+
+
+type StrengthBuilder = Callable[[torch.Tensor, float], torch.Tensor]
+"""Strength graph of a sparse CSR matrix for a threshold."""
+
+STRENGTH_BY_DEVICE: Mapping[str, StrengthBuilder] = MappingProxyType(
+    {"cpu": _native_strength_of_connection}
+)
+"""Device type to strength-of-connection builder; unlisted devices run the torch path.
+
+CPU runs the Rust extension for float64 values outside autograd and the torch path
+otherwise; an accelerator keeps the vectorized gather and compare."""
+
+
+def sparse_strength_of_connection(matrix: torch.Tensor, theta: float) -> torch.Tensor:
+    """Build a sparse strength-of-connection graph from a sparse CSR matrix.
+
+    Entry (i, j) is strong if ``|a_ij| >= theta * sqrt(|a_ii| * |a_jj|)``,
+    restricted to ``matrix``'s stored nonzeros with the diagonal excluded; the CPU
+    runs the Rust extension (same expression order as the torch path), see
+    ``_torch_strength_of_connection``.
+
+    Cost:
+        ``W = O(z)`` for ``z = nnz``, ``D = O(1)`` in the torch path (maps) and
+        ``D = z`` in the native path (one sequential pass, ``L = 1`` call, ``S = 0``
+        beyond the data-sized outputs).
+
+    Args:
+        matrix (torch.Tensor): Sparse CSR fine-grid matrix, shape ``(n, n)``.
+        theta (float): Strength-of-connection threshold theta in (0, 1).
+
+    Returns:
+        torch.Tensor: Sparse CSR boolean strength matrix, shape ``(n, n)``.
+    """
+    return STRENGTH_BY_DEVICE.get(matrix.device.type, _torch_strength_of_connection)(matrix, theta)
 
 
 def sparse_strength_graph(
