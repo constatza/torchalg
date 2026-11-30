@@ -48,6 +48,21 @@ class MultigridLevel:
 
 
 @dataclass(frozen=True, slots=True)
+class CoarseLu:
+    """``torch.linalg.lu_factor``'s float64 ``(c, c)`` factors and their int32 1-based pivots."""
+
+    lu: torch.Tensor
+    pivots: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class CoarseInverse:
+    """A float64 ``(c, c)`` (pseudo-)inverse of the coarsest matrix, applied by one product."""
+
+    inverse: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
 class CsrArrays:
     """CSR row pointer, int64 column indices and values of one native output matrix."""
 
@@ -429,10 +444,21 @@ def _csr(matrix: torch.Tensor) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]
     )
 
 
+def _coarse_arg(
+    coarse: CoarseLu | CoarseInverse,
+) -> tuple[NDArray[Any], NDArray[Any]] | NDArray[Any]:
+    # Strided as LAPACK left it: a torch copy to row-major would be one more setup kernel;
+    # the extension reads the matrix in logical order.
+    match coarse:
+        case CoarseLu(lu=lu, pivots=pivots):
+            return lu.detach().numpy(), _view(pivots)
+        case CoarseInverse(inverse=inverse):
+            return inverse.detach().numpy()
+
+
 def multigrid(
     levels: Sequence[MultigridLevel],
-    coarse_lu: torch.Tensor,
-    coarse_pivots: torch.Tensor,
+    coarse: CoarseLu | CoarseInverse,
     gamma: Literal[1, 2],
     n_pre: int,
     n_post: int,
@@ -441,9 +467,7 @@ def multigrid(
 
     Args:
         levels: Non-coarsest levels, finest first.
-        coarse_lu: ``torch.linalg.lu_factor``'s float64 ``(c, c)`` factors of the coarsest
-            matrix.
-        coarse_pivots: Its int32 1-based pivots.
+        coarse: The coarsest solve.
         gamma: Coarse corrections per visit: 1 for the V-cycle, 2 for the W-cycle.
         n_pre: Pre-smoothing steps, from the zero guess.
         n_post: Post-smoothing steps.
@@ -464,9 +488,7 @@ def multigrid(
             )
             for level in levels
         ],
-        # Strided as LAPACK left it: a torch copy to row-major would be one more setup kernel.
-        coarse_lu.detach().numpy(),
-        _view(coarse_pivots),
+        _coarse_arg(coarse),
         gamma,
         n_pre,
         n_post,

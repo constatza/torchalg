@@ -167,7 +167,7 @@ path = "torchalg.sparse.preconditioners.amg._prolongation"
 depends_on = ["torchalg.sparse.kernels.triangular"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg._presets"
-depends_on = ["torchalg.multigrid", "torchalg.sparse.preconditioners.amg.coarse_solve", "torchalg.sparse.preconditioners.amg.smoothers", "torchalg.sparse.preconditioners.amg.transfer"]
+depends_on = ["torchalg.multigrid", "torchalg.sparse.preconditioners.amg._native_cycle", "torchalg.sparse.preconditioners.amg.coarse_solve", "torchalg.sparse.preconditioners.amg.smoothers", "torchalg.sparse.preconditioners.amg.transfer"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg._native_cycle"
 depends_on = ["torchalg.multigrid", "torchalg.sparse.kernels.triangular", "torchalg.utils.native", "torchalg.sparse.preconditioners.amg._gauss_seidel", "torchalg.sparse.preconditioners.amg.transfer"]

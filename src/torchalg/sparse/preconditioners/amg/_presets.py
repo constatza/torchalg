@@ -29,6 +29,7 @@ import torch
 from torchalg.multigrid import VCycle
 from torchalg.multigrid.protocols import MultigridSmoother
 
+from ._native_cycle import export_cycle
 from .coarse_solve import dense_pseudo_inverse_coarse_solver
 from .smoothers import GaussSeidelMemo
 from .transfer import SparseTransferOperator
@@ -65,7 +66,9 @@ def prebuilt_cycle(smoother: MultigridSmoother, n_pre: int = 1, n_post: int = 1)
     """Build the solve-time cycle for a sparse prebuilt-hierarchy preset, V(1,1) by default.
 
     Sparse-CSR sibling of the dense ``_presets.prebuilt_cycle`` - same
-    default and rationale, ``dense_pseudo_inverse_coarse_solver`` coarse solver.
+    default and rationale, ``dense_pseudo_inverse_coarse_solver`` coarse solver. Its
+    hierarchies export to the device's whole-cycle registry (``_native_cycle.export_cycle``):
+    on the CPU a Gauss-Seidel smoothed float64 hierarchy runs as one extension call.
 
     Args:
         smoother (MultigridSmoother): Solve-time smoothing strategy.
@@ -81,6 +84,7 @@ def prebuilt_cycle(smoother: MultigridSmoother, n_pre: int = 1, n_post: int = 1)
         n_pre=n_pre,
         n_post=n_post,
         coarse_solver_factory=dense_pseudo_inverse_coarse_solver,
+        export=export_cycle,
     )
 
 

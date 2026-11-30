@@ -173,6 +173,9 @@ type CsrArrays = tuple[NDArray[np.int32], NDArray[np.int32], NDArray[np.float64]
 type MultigridLevel = tuple[CsrArrays, float, CsrArrays, CsrArrays]
 """``(A, zero_pivot_tol, P, R)`` of one symmetric Gauss-Seidel smoothed level."""
 
+type CoarseArrays = tuple[NDArray[np.float64], NDArray[np.int32]] | NDArray[np.float64]
+"""The coarsest solve: ``getrf``'s ``(lu, 1-based pivots)`` or a dense (pseudo-)inverse."""
+
 class Multigrid:
     """Validated, immutable multigrid hierarchy that applies one cycle per call."""
 
@@ -183,8 +186,7 @@ class Multigrid:
 
 def multigrid(
     levels: list[MultigridLevel],
-    coarse_lu: NDArray[np.float64],
-    coarse_pivots: NDArray[np.int32],
+    coarse: CoarseArrays,
     gamma: int,
     n_pre: int,
     n_post: int,

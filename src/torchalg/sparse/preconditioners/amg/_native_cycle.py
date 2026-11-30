@@ -1,18 +1,23 @@
 """Whole multigrid cycles compiled into one extension call, resolved per device.
 
 ``export_cycle`` is the ``CycleExport`` the sparse presets give their ``VCycle`` or
-``WCycle``. It looks the finest matrix's device type up in ``CYCLE_EXPORT_BY_DEVICE``;
-on the CPU, ``export_native_cycle`` copies a smoothed-aggregation hierarchy into the
-extension when every level exports: float64 CSR matrices and transfers with int32
-indices outside autograd, the native symmetric Gauss-Seidel smoother
-(``NativeSymmetricGaussSeidel``), and the dense LU coarse solve. One level that does not
-export keeps the torch cycle for the whole hierarchy.
+``WCycle`` (``vcycle_amg``, ``wcycle_amg``, and the adaptive SA, bootstrap AMG and
+BootCMatch presets through ``_presets.prebuilt_cycle``). It looks the finest matrix's
+device type up in ``CYCLE_EXPORT_BY_DEVICE``; on the CPU, ``export_native_cycle`` copies
+a hierarchy into the extension when every level exports: float64 CSR matrices and
+transfers with int32 indices outside autograd, the native symmetric Gauss-Seidel
+smoother (``NativeSymmetricGaussSeidel``), and the dense LU or (pseudo-)inverse coarse
+solve. One level that does not export keeps the torch cycle for the whole hierarchy.
+BootCMatch exports each hierarchy of its composite; the products between them stay torch.
 
 Weighted-Jacobi levels do not export. Their sweeps are products, which torch runs on
-several threads and the extension on one: the compiled V-cycle measured 0.85-0.92x the
-torch cycle on the 2-d Laplacian at n = 10 000 and the 27-point box at n = 2744, while
-the Gauss-Seidel levels, a sequential recurrence on either path, gain the launches the
-torch cycle spends around them.
+several threads and the extension on one. Compiled, measured in-process against the
+torch cycle at the 27-point box n = 2744 and the 2-d Laplacian n = 10 000: aggregation
+V(2,2) 0.83x and 0.82x, adaptive SA V(1,1) 0.70x and 1.04-1.09x, bootstrap AMG 0.74-0.78x
+and 0.88-0.92x, BootCMatch 0.76x and 0.61x (its 970-row coarse inverse is one
+single-threaded product). The Gauss-Seidel levels, a sequential recurrence on either
+path, gain the launches the torch cycle spends around them: 1.09-1.19x aggregation,
+1.22-1.28x adaptive SA and bootstrap AMG, 1.07-1.25x BootCMatch.
 """
 
 from __future__ import annotations
@@ -24,7 +29,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from torchalg.multigrid.coarse_solve import LUCoarseSolve
+from torchalg.multigrid.coarse_solve import LUCoarseSolve, PseudoInverseCoarseSolve
 from torchalg.sparse.kernels.triangular import ZERO_PIVOT_TOL
 from torchalg.utils import native
 
@@ -41,14 +46,15 @@ class NativeCycle:
     """A V- or W-cycle whose every level runs in the extension, one call per apply.
 
     Equal to the torch cycle to rounding: the same sweeps (the very core
-    ``NativeSymmetricGaussSeidel`` calls, bitwise), then residuals, transfers and LU
-    substitutions in the same order, with the products summed in another order.
+    ``NativeSymmetricGaussSeidel`` calls, bitwise), then residuals, transfers and the
+    coarse LU substitutions or inverse product in the same order, with the products
+    summed in another order.
 
     Cost:
         Apply, one column, in ``VCycle``'s notation with ``NativeSymmetricGaussSeidel``'s
         sweeps: ``W = sum_l [(a + b)(2z_l + 2n_l) + (z_l - n_l) + 2z_l + n_l + 4p_l + n_l]
         + 2c^2`` (sweeps, ``U x`` once for the post-smoothing, residual, both transfers,
-        correction, LU substitutions), ``Q`` one read of each stored entry per use,
+        correction, LU substitutions or the inverse product), ``Q`` one read of each stored entry per use,
         ``L = 1`` and ``S = 0`` per apply instead of the torch cycle's per-level
         launches. Single-threaded, so ``D = W``.
 
@@ -125,6 +131,18 @@ def _native_level(level: PreparedFineLevel) -> native.MultigridLevel | None:
     return native.MultigridLevel(smoother.matrix, ZERO_PIVOT_TOL, prolongation, restriction)
 
 
+def _native_coarse(coarse: object) -> native.CoarseLu | native.CoarseInverse | None:
+    match coarse:
+        case LUCoarseSolve(lu=lu, pivots=pivots) if (
+            pivots.dtype == torch.int32 and _exportable_dense(lu)
+        ):
+            return native.CoarseLu(lu, pivots)
+        case PseudoInverseCoarseSolve(inverse=inverse) if _exportable_dense(inverse):
+            return native.CoarseInverse(inverse)
+        case _:
+            return None
+
+
 def export_native_cycle(hierarchy: PreparedHierarchy, shape: CycleShape) -> NativeCycle | None:
     """Copy ``hierarchy`` into the extension, or ``None`` when some level does not export.
 
@@ -135,18 +153,14 @@ def export_native_cycle(hierarchy: PreparedHierarchy, shape: CycleShape) -> Nati
     Returns:
         NativeCycle | None: The compiled cycle, or ``None`` to keep the torch cycle.
     """
-    coarse = hierarchy.coarsest.coarse_solve
-    if not isinstance(coarse, LUCoarseSolve) or coarse.pivots.dtype != torch.int32:
-        return None
-    if not _exportable_dense(coarse.lu):
+    coarse = _native_coarse(hierarchy.coarsest.coarse_solve)
+    if coarse is None:
         return None
     levels = [_native_level(level) for level in hierarchy.fine]
     exported = [level for level in levels if level is not None]
     if len(exported) != len(levels):
         return None
-    handle = native.multigrid(
-        exported, coarse.lu, coarse.pivots, shape.gamma, shape.n_pre, shape.n_post
-    )
+    handle = native.multigrid(exported, coarse, shape.gamma, shape.n_pre, shape.n_post)
     return NativeCycle(shape, handle)
 
 

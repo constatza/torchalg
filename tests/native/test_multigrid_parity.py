@@ -2,14 +2,17 @@
 
 One apply of a Gauss-Seidel smoothed V- or W-cycle compiled into the extension must
 equal the torch cycle over the same hierarchy to ``rel <= 1e-12``, and PCG and flexible
-CG must take the same number of iterations. Operands the extension does not take
-(blocks, autograd, float32) and hierarchies it does not export (Jacobi smoothing, moved
+CG must take the same number of iterations. That holds for the aggregation presets (LU
+coarse solve) and for the prebuilt-hierarchy presets (adaptive SA, bootstrap AMG and
+BootCMatch, pseudo-inverse coarse solve). Operands the extension does not take (blocks,
+autograd, float32) and hierarchies it does not export (Jacobi smoothing, moved
 hierarchies) keep the torch cycle.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import partial
 
 import pytest
 import torch
@@ -17,8 +20,12 @@ import torch
 from torchalg import flexible_cg, pcg
 from torchalg.models.result import SolverResult
 from torchalg.multigrid import AMGPreconditioner, PreparedHierarchy
+from torchalg.preconditioners.base import MatrixSetupPreconditioner
 from torchalg.sparse.preconditioners.amg import _native_cycle as native_cycle_module
 from torchalg.sparse.preconditioners.amg._native_cycle import NativeCycle
+from torchalg.sparse.preconditioners.amg.adaptive import AdaptiveSAPreconditioner
+from torchalg.sparse.preconditioners.amg.bootcmatch import BootCMatchPreconditioner
+from torchalg.sparse.preconditioners.amg.bootstrap import BootstrapAMGPreconditioner
 from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelSmoother
 from torchalg.sparse.preconditioners.amg.variants import vcycle_amg, wcycle_amg
 from torchalg.utils import native
@@ -154,11 +161,13 @@ class TestTorchCycleOperands:
         assert _hierarchy(preconditioner).compiled is None
         preconditioner.apply(rhs)
 
-    def test_move_drops_the_compiled_cycle(self, native_amg: AMGPreconditioner) -> None:
-        # The whole Gauss-Seidel hierarchy cannot move yet (its native sweeps have no
-        # ``moved_to``), so the compiled cycle's own move is checked.
-        compiled = _hierarchy(native_amg).compiled
-        assert moved_to(compiled, torch.device("cpu"), torch.float32) is None
+    def test_move_drops_the_compiled_cycle(
+        self, native_amg: AMGPreconditioner, rhs: torch.Tensor
+    ) -> None:
+        assert moved_to(_hierarchy(native_amg), torch.device("cpu"), torch.float64).compiled is None
+        moved = native_amg.to(torch.float32)
+        assert _hierarchy(moved).compiled is None
+        moved.apply(rhs.to(torch.float32))
 
     def test_other_cycle_shape_runs_its_own_recursion(
         self, native_amg: AMGPreconditioner, rhs: torch.Tensor
@@ -168,3 +177,86 @@ class TestTorchCycleOperands:
         other = wcycle_amg if hierarchy.compiled.shape.gamma == 1 else vcycle_amg
         cycle = other(n_levels=_N_LEVELS, theta=_THETA, smoother=GaussSeidelSmoother())._cycle
         cycle.apply(hierarchy, rhs)
+
+
+type Prebuilt = Callable[..., MatrixSetupPreconditioner]
+
+_PREBUILT: dict[str, Prebuilt] = {
+    "adaptive_sa": AdaptiveSAPreconditioner,
+    # The default delta (0.7) leaves the 6^3 box a single level; 0.5 coarsens it.
+    "bootstrap": partial(BootstrapAMGPreconditioner, delta=0.5),
+    "bootcmatch": BootCMatchPreconditioner,
+}
+
+
+@pytest.fixture(params=list(_PREBUILT), ids=list(_PREBUILT))
+def prebuilt(request: pytest.FixtureRequest) -> Prebuilt:
+    """The prebuilt-hierarchy presets, whose cycles solve the coarsest level by pseudo-inverse."""
+    return _PREBUILT[request.param]
+
+
+def _prebuilt_hierarchies(
+    preconditioner: MatrixSetupPreconditioner,
+) -> tuple[PreparedHierarchy, ...]:
+    if isinstance(preconditioner, BootCMatchPreconditioner):
+        return preconditioner.hierarchies
+    assert isinstance(preconditioner, AMGPreconditioner)
+    return (_hierarchy(preconditioner),)
+
+
+def _gauss_seidel_prebuilt(build: Prebuilt, matrix: torch.Tensor) -> MatrixSetupPreconditioner:
+    return build(smoother=GaussSeidelSmoother()).setup(matrix)
+
+
+@pytest.fixture
+def native_prebuilt(prebuilt: Prebuilt, matrix: torch.Tensor) -> MatrixSetupPreconditioner:
+    preconditioner = _gauss_seidel_prebuilt(prebuilt, matrix)
+    hierarchies = _prebuilt_hierarchies(preconditioner)
+    assert all(isinstance(h.compiled, NativeCycle) for h in hierarchies)
+    return preconditioner
+
+
+@pytest.fixture
+def torch_prebuilt(
+    prebuilt: Prebuilt, matrix: torch.Tensor, monkeypatch: pytest.MonkeyPatch
+) -> MatrixSetupPreconditioner:
+    with monkeypatch.context() as patch:
+        patch.setattr(native_cycle_module, "CYCLE_EXPORT_BY_DEVICE", {})
+        preconditioner = _gauss_seidel_prebuilt(prebuilt, matrix)
+    assert all(h.compiled is None for h in _prebuilt_hierarchies(preconditioner))
+    return preconditioner
+
+
+def test_prebuilt_apply_matches_the_torch_cycle(
+    native_prebuilt: MatrixSetupPreconditioner,
+    torch_prebuilt: MatrixSetupPreconditioner,
+    rhs: torch.Tensor,
+) -> None:
+    assert _relative(native_prebuilt.apply(rhs), torch_prebuilt.apply(rhs)) <= _REL_TOL
+
+
+@pytest.mark.parametrize("solve", [pcg, flexible_cg], ids=["pcg", "fcg"])
+def test_prebuilt_solver_iterations_identical(
+    native_prebuilt: MatrixSetupPreconditioner,
+    torch_prebuilt: MatrixSetupPreconditioner,
+    matrix: torch.Tensor,
+    rhs: torch.Tensor,
+    solve: Callable[..., tuple[torch.Tensor, SolverResult]],
+) -> None:
+    def iterations(preconditioner: MatrixSetupPreconditioner) -> int:
+        _, info = solve(
+            matrix, rhs, preconditioner=preconditioner, rtol=_SOLVE_RTOL, maxiter=_MAXITER
+        )
+        return info.iterations
+
+    assert iterations(native_prebuilt) == iterations(torch_prebuilt)
+
+
+@pytest.mark.usefixtures("forbid_native_apply")
+def test_jacobi_prebuilt_does_not_export(
+    prebuilt: Prebuilt, matrix: torch.Tensor, rhs: torch.Tensor
+) -> None:
+    """The default weighted-Jacobi levels measured slower in the extension; they stay torch."""
+    preconditioner = prebuilt().setup(matrix)
+    assert all(h.compiled is None for h in _prebuilt_hierarchies(preconditioner))
+    preconditioner.apply(rhs)

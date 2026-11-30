@@ -4,7 +4,7 @@ use super::slice;
 use crate::error::NativeError;
 use crate::gauss_seidel::SymmetricGaussSeidel;
 use crate::index::unsigned;
-use crate::multigrid::{Csr, FineLevel, Gamma, Hierarchy, Lu};
+use crate::multigrid::{Coarse, Csr, FineLevel, Gamma, Hierarchy, Inverse, Lu};
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::{exceptions::PyValueError, prelude::*};
 
@@ -81,9 +81,35 @@ impl Multigrid {
     }
 }
 
+/// The coarsest solve: `getrf`'s `(lu, 1-based int32 pivots)`, or a dense (pseudo-)inverse.
+#[derive(FromPyObject)]
+enum CoarseArg<'py> {
+    Lu(PyReadonlyArray2<'py, f64>, PyReadonlyArray1<'py, i32>),
+    Inverse(PyReadonlyArray2<'py, f64>),
+}
+
+/// Row-major copy: LAPACK leaves the LU factors column-major, so read in logical order.
+fn row_major(matrix: &PyReadonlyArray2<'_, f64>) -> Vec<f64> {
+    matrix.as_array().iter().copied().collect()
+}
+
+impl CoarseArg<'_> {
+    fn owned(&self) -> Result<Coarse, NativeError> {
+        Ok(match self {
+            CoarseArg::Lu(lu, pivots) => Coarse::Lu(Lu::new(
+                lu.shape()[0],
+                &row_major(lu),
+                slice("coarse_pivots", pivots)?,
+            )?),
+            CoarseArg::Inverse(inverse) => {
+                Coarse::Inverse(Inverse::new(inverse.shape()[0], &row_major(inverse))?)
+            }
+        })
+    }
+}
+
 /// Builds a symmetric Gauss-Seidel smoothed hierarchy from `(A, zero_pivot_tol, P, R)`
-/// levels, finest first, and the coarsest LU factors (`getrf`'s row-major `lu` and
-/// 1-based int32 `pivots`).
+/// levels, finest first, and the coarsest solve.
 ///
 /// `gamma` is 1 (V-cycle) or 2 (W-cycle). Raises `ValueError` on a CSR violation or
 /// levels whose dimensions do not chain.
@@ -91,8 +117,7 @@ impl Multigrid {
 #[pyfunction]
 fn multigrid(
     levels: Vec<LevelArg<'_>>,
-    coarse_lu: PyReadonlyArray2<'_, f64>,
-    coarse_pivots: PyReadonlyArray1<'_, i32>,
+    coarse: CoarseArg<'_>,
     gamma: usize,
     n_pre: usize,
     n_post: usize,
@@ -110,11 +135,7 @@ fn multigrid(
         .iter()
         .map(LevelArg::owned)
         .collect::<Result<Vec<_>, _>>()?;
-    let n = coarse_lu.shape()[0];
-    // LAPACK leaves the factors column-major; reading in logical order copies them row-major.
-    let lu: Vec<f64> = coarse_lu.as_array().iter().copied().collect();
-    let coarsest = Lu::new(n, &lu, slice("coarse_pivots", &coarse_pivots)?)?;
-    let hierarchy = Hierarchy::new(fine, coarsest, gamma, n_pre, n_post)?;
+    let hierarchy = Hierarchy::new(fine, coarse.owned()?, gamma, n_pre, n_post)?;
     Ok(Multigrid { hierarchy })
 }
 

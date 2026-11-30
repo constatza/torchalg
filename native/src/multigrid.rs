@@ -3,8 +3,9 @@
 //! A literal port of the torch cycles (`torchalg.multigrid.cycle`): pre-smooth from the
 //! zero guess, then `gamma` rounds of residual `rhs - A x`, restriction `R r`, the
 //! recursive coarse correction and `x + P e`, then post-smoothing; the coarsest level
-//! solves with the exported LU factors. Every elementwise expression keeps the torch
-//! operand order, so the two paths differ only in the summation order of the products.
+//! solves with the exported LU factors or applies the exported (pseudo-)inverse. Every
+//! elementwise expression keeps the torch operand order, so the two paths differ only in
+//! the summation order of the products.
 //!
 //! Every level smooths with symmetric Gauss-Seidel, a sequential recurrence on either
 //! path. Weighted Jacobi is four products per level, which here run on one thread against
@@ -178,6 +179,56 @@ impl Lu {
     }
 }
 
+/// `inverse @ rhs` with a row-major `n x n` (pseudo-)inverse of the coarsest matrix.
+pub struct Inverse {
+    n: usize,
+    values: Vec<f64>,
+}
+
+impl Inverse {
+    /// Validates the shape.
+    ///
+    /// # Errors
+    /// [`NativeError::Length`] when `values` is not `n * n` long.
+    pub fn new(n: usize, values: &[f64]) -> Result<Self, NativeError> {
+        check("coarse inverse", n * n, values.len())?;
+        Ok(Self {
+            n,
+            values: values.to_vec(),
+        })
+    }
+
+    fn solve(&self, rhs: &[f64]) -> Vec<f64> {
+        (0..self.n)
+            .map(|i| dense_dot(&self.values[i * self.n..(i + 1) * self.n], rhs))
+            .collect()
+    }
+}
+
+/// The direct solve of the coarsest level.
+pub enum Coarse {
+    /// `getrs` with the exported LU factors.
+    Lu(Lu),
+    /// One product with the exported (pseudo-)inverse.
+    Inverse(Inverse),
+}
+
+impl Coarse {
+    fn n(&self) -> usize {
+        match self {
+            Coarse::Lu(lu) => lu.n,
+            Coarse::Inverse(inverse) => inverse.n,
+        }
+    }
+
+    fn solve(&self, rhs: &[f64]) -> Vec<f64> {
+        match self {
+            Coarse::Lu(lu) => lu.solve(rhs),
+            Coarse::Inverse(inverse) => inverse.solve(rhs),
+        }
+    }
+}
+
 /// How many coarse corrections each visit of a level makes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gamma {
@@ -199,7 +250,7 @@ impl Gamma {
 /// A prepared hierarchy and the cycle that applies it.
 pub struct Hierarchy {
     fine: Vec<FineLevel>,
-    coarsest: Lu,
+    coarsest: Coarse,
     gamma: Gamma,
     n_pre: usize,
     n_post: usize,
@@ -219,13 +270,13 @@ fn check(what: &'static str, expected: usize, got: usize) -> Result<(), NativeEr
 
 impl Hierarchy {
     /// Checks that consecutive levels chain: `A` square, `P` is `n x n_next`, `R` is
-    /// `n_next x n`, and the coarsest LU matches the last `n_next`.
+    /// `n_next x n`, and the coarsest solve matches the last `n_next`.
     ///
     /// # Errors
     /// [`NativeError::Length`] at the first dimension that does not chain.
     pub fn new(
         fine: Vec<FineLevel>,
-        coarsest: Lu,
+        coarsest: Coarse,
         gamma: Gamma,
         n_pre: usize,
         n_post: usize,
@@ -244,7 +295,7 @@ impl Hierarchy {
             next = Some(level.p.n_cols);
         }
         if let Some(expected) = next {
-            check("coarsest matrix", expected, coarsest.n)?;
+            check("coarsest matrix", expected, coarsest.n())?;
         }
         Ok(Self {
             fine,
@@ -260,7 +311,7 @@ impl Hierarchy {
     /// # Errors
     /// [`NativeError::Length`] when `rhs` does not have one entry per finest row.
     pub fn apply(&self, rhs: &[f64]) -> Result<Vec<f64>, NativeError> {
-        let n = self.fine.first().map_or(self.coarsest.n, FineLevel::n);
+        let n = self.fine.first().map_or_else(|| self.coarsest.n(), FineLevel::n);
         check("rhs", n, rhs.len())?;
         Ok(self.cycle(0, rhs))
     }
@@ -302,7 +353,7 @@ mod tests {
         // R A P = [[2, -1], [-1, 2]]; getrf: no swap, L21 = -1/2, U = [[2, -1], [0, 3/2]].
         let lu = Lu::new(2, &[2.0, -1.0, -0.5, 1.5], &[1, 2]).unwrap();
         let level = FineLevel::new(a, gauss_seidel(), p, r);
-        Hierarchy::new(vec![level], lu, gamma, n_pre, n_post).unwrap()
+        Hierarchy::new(vec![level], Coarse::Lu(lu), gamma, n_pre, n_post).unwrap()
     }
 
     #[test]
@@ -354,6 +405,24 @@ mod tests {
     }
 
     #[test]
+    fn coarse_inverse_matches_the_coarse_lu() {
+        // (R A P)^-1 = [[2, -1], [-1, 2]]^-1 = [[2, 1], [1, 2]] / 3.
+        let third = 1.0 / 3.0;
+        let inverse = Inverse::new(2, &[2.0 * third, third, third, 2.0 * third]).unwrap();
+        let two_level_lu = two_level(Gamma::V, 1, 2);
+        let FineLevel { a, p, r, .. } = two_level(Gamma::V, 1, 2).fine.remove(0);
+        let level = FineLevel::new(a, gauss_seidel(), p, r);
+        let with_inverse =
+            Hierarchy::new(vec![level], Coarse::Inverse(inverse), Gamma::V, 1, 2).unwrap();
+        let rhs = [1.0, -2.0, 0.5, 3.0];
+        let (got, want) = (
+            with_inverse.apply(&rhs).unwrap(),
+            two_level_lu.apply(&rhs).unwrap(),
+        );
+        assert!(got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-14));
+    }
+
+    #[test]
     fn products_accept_unsorted_rows() {
         let a = Csr::new((1, 3), &[0, 2], &[2, 0], &[1.0, 2.0]).unwrap();
         assert_eq!(a.mul(&[1.0, 0.0, 3.0]), vec![5.0]);
@@ -367,7 +436,7 @@ mod tests {
         let lu = Lu::new(2, &[1.0, 0.0, 0.0, 1.0], &[1, 2]).unwrap();
         let level = FineLevel::new(a, gauss_seidel(), p, r);
         assert_eq!(
-            Hierarchy::new(vec![level], lu, Gamma::V, 1, 1).err(),
+            Hierarchy::new(vec![level], Coarse::Lu(lu), Gamma::V, 1, 1).err(),
             Some(NativeError::Length {
                 what: "coarsest matrix",
                 expected: 1,
@@ -385,6 +454,14 @@ mod tests {
         assert_eq!(
             Lu::new(1, &[1.0], &[0]).err(),
             Some(NativeError::Column { position: 0 })
+        );
+        assert_eq!(
+            Inverse::new(2, &[1.0; 3]).err(),
+            Some(NativeError::Length {
+                what: "coarse inverse",
+                expected: 4,
+                got: 3
+            })
         );
     }
 
