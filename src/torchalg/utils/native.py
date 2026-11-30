@@ -1,0 +1,99 @@
+"""The only Python module importing ``torchalg._rust``: tensor in, tensor out.
+
+Native kernels run from the ``"cpu"`` entry of an operation's device registry. Inputs
+cross as ``tensor.detach().contiguous().numpy()`` views (``detach`` because ``.numpy()``
+refuses a tensor that requires grad even under ``no_grad``); outputs come back through
+``torch.from_numpy`` without a copy.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+import torch
+from numpy.typing import NDArray
+
+from torchalg import _rust
+from torchalg.utils.grad_mode import tracks_autograd
+
+IC0Breakdown = _rust.IC0Breakdown
+"""Raised by ``ic0_factor`` with ``args == (row, pivot)``; a ``ValueError``."""
+
+
+def _view(tensor: torch.Tensor) -> NDArray[Any]:
+    # torch types .numpy() by array only; the extension checks the dtype at the boundary.
+    return tensor.detach().contiguous().numpy()
+
+
+def eligible(values: torch.Tensor) -> bool:
+    """Whether a native kernel may consume ``values``: float64 and outside autograd.
+
+    Args:
+        values: The numeric array about to be factored or applied.
+
+    Returns:
+        bool: ``False`` for float32 and for values autograd would record, which keep the
+            torch path so gradients still flow.
+    """
+    return values.dtype == torch.float64 and not tracks_autograd(values)
+
+
+def level_schedule(
+    dep_row: torch.Tensor,
+    dep_col: torch.Tensor,
+    n: int,
+    direction: Literal["forward", "backward"],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rows by ascending dependency level (stable) and the number of rows per level.
+
+    Args:
+        dep_row: Row of each strict dependency, non-decreasing, on the CPU.
+        dep_col: Column of each strict dependency; ``dep_row`` is cast to its index dtype.
+        n: Matrix dimension.
+        direction: ``"forward"`` for ``col < row`` edges, ``"backward"`` for ``col > row``.
+
+    Returns:
+        tuple[torch.Tensor, torch.Tensor]: int64 ``row_order`` and ``level_sizes``.
+    """
+    rows = dep_row.to(dep_col.dtype)  # row ids are < n, so they fit any column index dtype
+    order, sizes = _rust.level_schedule(_view(rows), _view(dep_col), n, direction)
+    return torch.from_numpy(order), torch.from_numpy(sizes)
+
+
+def depth_neighborhood(
+    crow: torch.Tensor, col: torch.Tensor, n: int, depth: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Off-diagonal pattern of the boolean matrix power ``A ** depth`` as CSR indices.
+
+    Args:
+        crow: CSR row pointer of ``A``, on the CPU.
+        col: CSR column indices of ``A`` (strictly ascending per row), same dtype as ``crow``.
+        n: Matrix dimension.
+        depth: Walk length ``d``; values below 1 act as 1.
+
+    Returns:
+        tuple[torch.Tensor, torch.Tensor]: int64 ``crow`` and ``col``, columns ascending.
+    """
+    out_crow, out_col = _rust.depth_neighborhood(_view(crow), _view(col), n, max(depth, 1))
+    return torch.from_numpy(out_crow), torch.from_numpy(out_col)
+
+
+def ic0_factor(
+    crow: torch.Tensor, col: torch.Tensor, values: torch.Tensor, n: int
+) -> tuple[torch.Tensor, ...]:
+    """IC(0) factor of the lower triangle of a CSR matrix, with the transpose's structure.
+
+    Args:
+        crow: CSR row pointer, on the CPU.
+        col: CSR column indices (strictly ascending per row), same dtype as ``crow``.
+        values: float64 stored values.
+        n: Matrix dimension.
+
+    Returns:
+        tuple[torch.Tensor, ...]: ``(lower_crow, lower_col, lower_values, upper_crow,
+            upper_col, transpose_perm)``; indices are int64.
+
+    Raises:
+        IC0Breakdown: On a non-positive pivot; ``args`` are ``(row, pivot)``.
+    """
+    return tuple(map(torch.from_numpy, _rust.ic0_factor(_view(crow), _view(col), _view(values), n)))

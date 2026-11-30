@@ -31,6 +31,9 @@ updated in one vectorized batch per ``d``.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Self
 
 import torch
@@ -43,12 +46,14 @@ from torchalg.preconditioners.base import (
 )
 from torchalg.sparse.kernels.triangular import _require_csr
 from torchalg.sparse.preconditioners._ic0_pattern import IC0Pattern, analyze_ic0
+from torchalg.sparse.preconditioners._pattern_index import structural_index
 from torchalg.sparse.preconditioners._triangular import (
     PreparedTriangularPair,
-    build_sparse_cholesky_solve_cache,
-    tracks_autograd,
+    transpose_cholesky_factor,
     write_positions,
 )
+from torchalg.utils import native
+from torchalg.utils.grad_mode import tracks_autograd
 
 
 def _factorize(matrix: torch.Tensor, pattern: IC0Pattern) -> torch.Tensor:
@@ -76,7 +81,7 @@ def _factorize(matrix: torch.Tensor, pattern: IC0Pattern) -> torch.Tensor:
     # it in place would bump that storage's version between the forward read
     # and the later backward pass. Without tracking there is nothing to save,
     # and ``values`` is already a private copy (an integer-index gather).
-    in_place = not tracks_autograd(matrix)
+    in_place = not tracks_autograd(matrix.values())
     values = matrix.values()[pattern.lower_positions]
     level_pivots: list[torch.Tensor] = []
 
@@ -137,12 +142,117 @@ def _raise_on_breakdown(pattern: IC0Pattern, level_pivots: list[torch.Tensor]) -
         return
     first = int(non_positive.nonzero(as_tuple=True)[0][0])
     bad = int(torch.cat([level.rows for level in pattern.levels])[first])
-    raise ValueError(
-        f"IC(0) breakdown at pivot {bad}: diagonal value {float(pivots[first])} is "
+    raise _breakdown_error(bad, float(pivots[first]))
+
+
+def _breakdown_error(row: int, pivot: float) -> ValueError:
+    """The exception both factorization paths raise for a non-positive pivot."""
+    return ValueError(
+        f"IC(0) breakdown at pivot {row}: diagonal value {pivot} is "
         "non-positive, so no real factor L exists for this matrix "
         "(Saad, Iterative Methods for Sparse Linear Systems, 2nd ed., "
         "Sec. 10.3) - not every SPD matrix admits an IC(0) factorization."
     )
+
+
+@dataclass(frozen=True, slots=True)
+class IC0Factors:
+    """The IC(0) factor pair of one matrix and the plan that produced it, if any.
+
+    Attributes:
+        lower (torch.Tensor): Sparse CSR lower triangular factor ``L``.
+        upper (torch.Tensor): Sparse CSR ``L.T``.
+        pattern (IC0Pattern | None): Plan the factorization used or was handed
+            (``None`` when native ran with none held), so a later autograd setup reuses it.
+    """
+
+    lower: torch.Tensor
+    upper: torch.Tensor
+    pattern: IC0Pattern | None
+
+
+def _torch_factors(matrix: torch.Tensor, held: IC0Pattern | None) -> IC0Factors:
+    """Level-scheduled torch factorization, reusing ``held`` when it matches ``matrix``.
+
+    Cost:
+        As ``_factorize``, plus ``analyze_ic0`` when ``held`` is absent or stale and one
+        ``O(nnz(L))`` gather for ``L.T``'s values.
+
+    Args:
+        matrix (torch.Tensor): Sparse CSR matrix.
+        held (IC0Pattern | None): Plan kept from an earlier setup.
+
+    Returns:
+        IC0Factors: The pair and the plan used.
+    """
+    pattern = held if held is not None and held.matches(matrix) else analyze_ic0(matrix)
+    lower = _factorize(matrix, pattern)
+    return IC0Factors(lower, transpose_cholesky_factor(lower, pattern), pattern)
+
+
+def _native_factors(matrix: torch.Tensor, held: IC0Pattern | None) -> IC0Factors:
+    """Rust factorization for float64 values outside autograd, else the torch path.
+
+    The extension analyzes and factors in one pass, so ``held`` is only passed through:
+    a later autograd setup (torch path) checks ``held.matches`` itself before reusing it.
+
+    Cost:
+        W: ``sum_{(i,j)} (2 c_ij + 1) + sum_i (2 d_i + 2)`` over the lower pattern, the
+        algorithmic minimum, in one sequential pass with no padding. ``D = n`` (rows in
+        order), ``L = 1`` extension call plus about 10 torch dispatches (two index casts
+        each for ``L`` and ``L.T``, the ``L.T`` value gather, two CSR constructors),
+        ``S = 0``.
+
+    Args:
+        matrix (torch.Tensor): Sparse CSR matrix.
+        held (IC0Pattern | None): Plan kept from an earlier setup, returned unchanged.
+
+    Returns:
+        IC0Factors: The pair and ``held``.
+
+    Raises:
+        ValueError: On a non-positive pivot (IC(0) breakdown).
+    """
+    if not native.eligible(matrix.values()):
+        return _torch_factors(matrix, held)
+    n = matrix.shape[0]
+    try:
+        crow, col, values, upper_crow, upper_col, perm = native.ic0_factor(
+            matrix.crow_indices(), matrix.col_indices(), matrix.values(), n
+        )
+    except native.IC0Breakdown as breakdown:
+        row, pivot = breakdown.args
+        raise _breakdown_error(row, pivot) from None
+    extent = max(n, matrix.col_indices().numel())  # the width the torch path's pattern picks
+    lower = torch.sparse_csr_tensor(
+        structural_index(crow, extent),
+        structural_index(col, extent),
+        values,
+        size=matrix.shape,
+        check_invariants=False,
+    )
+    upper = torch.sparse_csr_tensor(
+        structural_index(upper_crow, extent),
+        structural_index(upper_col, extent),
+        values[perm],
+        size=matrix.shape,
+        check_invariants=False,
+    )
+    return IC0Factors(lower, upper, held)
+
+
+type IC0FactorBuilder = Callable[[torch.Tensor, IC0Pattern | None], IC0Factors]
+"""Factors a sparse CSR matrix given the plan held from an earlier setup, if any."""
+
+IC0_FACTORS_BY_DEVICE: Mapping[str, IC0FactorBuilder] = MappingProxyType({"cpu": _native_factors})
+"""Device type to IC(0) factorization; unlisted devices run the torch path.
+
+CPU runs the Rust extension for float64 values outside autograd and the torch path
+otherwise; an accelerator keeps the level-scheduled torch loop, whose batches suit it."""
+
+
+def _factors(matrix: torch.Tensor, held: IC0Pattern | None) -> IC0Factors:
+    return IC0_FACTORS_BY_DEVICE.get(matrix.device.type, _torch_factors)(matrix, held)
 
 
 def sparse_ic0(matrix: torch.Tensor, pattern: IC0Pattern | None = None) -> torch.Tensor:
@@ -172,13 +282,11 @@ def sparse_ic0(matrix: torch.Tensor, pattern: IC0Pattern | None = None) -> torch
             (IC(0) breakdown).
     """
     _require_csr(matrix, "sparse_ic0")
-    if pattern is None:
-        pattern = analyze_ic0(matrix)
-    elif not pattern.matches(matrix):
+    if pattern is not None and not pattern.matches(matrix):
         raise ValueError(
             "sparse_ic0: pattern does not match the matrix's structure or non-zero mask"
         )
-    return _factorize(matrix, pattern)
+    return _factors(matrix, pattern).lower
 
 
 class IC0Preconditioner(MatrixSetupPreconditioner, nn.Module):
@@ -217,23 +325,28 @@ class IC0Preconditioner(MatrixSetupPreconditioner, nn.Module):
           both prepared solves are built once during setup.
 
     Cost:
-        Setup, once per matrix values (the pattern analysis, ``O(n + nnz)`` host index
-        work, is reused for later matrices of the same structure), ``V = 8`` bytes per
-        ``float64``: algorithmic ``W = sum_{(i,j)} (2 c_ij + 1) + sum_i (2 d_i + 2)``
-        over the lower pattern, with ``c_ij`` the number of common earlier columns of
-        rows ``i`` and ``j`` and ``d_i`` the row degree, and ``Q = 2V nnz(L)``. The
-        executed loop is one batch per (level, degree position): depth
-        ``D = sum over levels of the maximum row degree``, ``L = 12 D_c + 6 (D - D_c) + 6 lv``
-        (twelve kernels per step with common earlier columns, ``D_c`` of them, six per
-        step without, six per level, ``lv`` the dependency levels of the
-        factorization schedule) plus about 60 for the transpose gather and the two
-        prepared solves, and ``S = 11``: the breakdown test after the last level, and
-        per solve direction one zero-pivot read, and three boolean-mask selects and one
-        bincount sizing the triangle extraction in ``prepare_triangular_solve``. The
-        first setup on a structure also pays ``analyze_ic0``: about ``L = 17.5 D`` and
-        ``S = 2.6 D`` (the masked selects and size reads of its per-level plan). The padded gathers and the
-        found-mask make the executed ``W`` a small multiple of the algorithmic count.
-        Setup is latency-bound (``L`` and ``D`` dominate), not flop-bound.
+        Setup, once per matrix values, ``V = 8`` bytes per ``float64``: algorithmic
+        ``W = sum_{(i,j)} (2 c_ij + 1) + sum_i (2 d_i + 2)`` over the lower pattern, with
+        ``c_ij`` the number of common earlier columns of rows ``i`` and ``j`` and ``d_i``
+        the row degree, and ``Q = 2V nnz(L)``. For float64 values outside autograd on the
+        CPU the extension analyzes and factors in one sequential pass over the rows
+        (``D = n``, ``L = 1`` call plus about 60 dispatches for the index casts, the
+        transpose gather and the two prepared solves, ``S = 0`` for the factorization
+        itself; the prepared solves still read their zero pivots and size their triangle
+        extraction, ``S = 10``), with no padding, so executed ``W`` is the algorithmic
+        count. Otherwise (float32, accelerator, autograd) the torch loop runs one batch
+        per (level, degree position): depth ``D = sum over levels of the maximum row
+        degree``, ``L = 12 D_c + 6 (D - D_c) + 6 lv`` (twelve kernels per step with
+        common earlier columns, ``D_c`` of them, six per step without, six per level,
+        ``lv`` the dependency levels of the factorization schedule) plus about 60 for the
+        transpose gather and the two prepared solves, and ``S = 11``: the breakdown test
+        after the last level, and per solve direction one zero-pivot read, and three
+        boolean-mask selects and one bincount sizing the triangle extraction in
+        ``prepare_triangular_solve``. The first torch setup on a structure also pays
+        ``analyze_ic0``: about ``L = 17.5 D`` and ``S = 2.6 D`` (the masked selects and
+        size reads of its per-level plan); its padded gathers and found-mask make the
+        executed ``W`` a small multiple of the algorithmic count and it is latency-bound
+        (``L`` and ``D`` dominate), not flop-bound.
         Apply, ``k`` right-hand-side columns, ``w`` the index width: two sparse
         triangular solves, ``W = 4 nnz(L) k``,
         ``Q = 2 [nnz(L)(V + w) + (n + 1)w + 2Vnk]``, ``D = lv_f + lv_b``
@@ -250,17 +363,21 @@ class IC0Preconditioner(MatrixSetupPreconditioner, nn.Module):
         require a square root of a non-positive diagonal value).
         Construction raises ``ValueError`` as soon as elimination hits a
         non-positive pivot, instead of letting ``nan``/``inf`` propagate
-        silently through ``apply()``.
+        silently through ``apply()``. Both factorization paths name the same row, the
+        first in forward dependency-level order, with the same message.
 
     Pattern reuse:
-        The instance keeps the ``IC0Pattern`` of its last ``setup`` and reuses it
+        The torch path keeps the ``IC0Pattern`` of its last ``setup`` and reuses it
         for the next matrix whose stored structure and non-zero mask are
         unchanged (``IC0Pattern.matches``); otherwise it analyzes anew. Re-running
-        ``setup`` after the values change therefore skips all structural work.
+        ``setup`` after the values change therefore skips all structural work. The
+        native path needs no plan: it keeps whatever pattern is held, possibly ``None``,
+        for a later torch (autograd) setup to check and reuse.
 
     Attributes:
         _operator (torch.Tensor): Sparse CSR lower triangular factor ``L``.
-        _pattern (IC0Pattern | None): Pattern of the last successful ``setup``.
+        _pattern (IC0Pattern | None): Plan held for the torch path; ``None`` until a
+            torch-path ``setup`` has analyzed one.
 
     Example:
         >>> import torch
@@ -295,19 +412,13 @@ class IC0Preconditioner(MatrixSetupPreconditioner, nn.Module):
                 system matrix ``A``, shape ``(n, n)``.
             context (PreconditionerContext | None): Ignored.
         """
-        pattern = self._pattern_for(matrix)
-        operator = _factorize(matrix, pattern)
-        solve_cache = build_sparse_cholesky_solve_cache(operator, pattern)
-        self._pattern = pattern
-        self._operator = operator
+        _require_csr(matrix, "IC0Preconditioner.setup")
+        factors = _factors(matrix, self._pattern)
+        solve_cache = PreparedTriangularPair(factors.lower, factors.upper)
+        self._pattern = factors.pattern
+        self._operator = factors.lower
         self._solve_cache = solve_cache
         return self
-
-    def _pattern_for(self, matrix: torch.Tensor) -> IC0Pattern:
-        """Return the held pattern when it matches ``matrix``, else a fresh analysis."""
-        if self._pattern is not None and self._pattern.matches(matrix):
-            return self._pattern
-        return analyze_ic0(matrix)
 
     @property
     def is_ready(self) -> bool:

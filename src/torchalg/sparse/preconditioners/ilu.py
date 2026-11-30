@@ -38,9 +38,9 @@ from torchalg.sparse.preconditioners._ilu0_pattern import ILU0Pattern, analyze_i
 from torchalg.sparse.preconditioners._triangular import (
     PreparedTriangularPair,
     build_sparse_lu_solve_cache,
-    tracks_autograd,
     write_positions,
 )
+from torchalg.utils.grad_mode import tracks_autograd
 
 
 def _factorize(matrix: torch.Tensor, pattern: ILU0Pattern) -> torch.Tensor:
@@ -60,7 +60,7 @@ def _factorize(matrix: torch.Tensor, pattern: ILU0Pattern) -> torch.Tensor:
     # See ``.ic0._factorize``'s comment on why autograd forces the out-of-place
     # path. In place, ``values`` must be a private copy: ``matrix.values()``
     # aliases the caller's storage.
-    in_place = not tracks_autograd(matrix)
+    in_place = not tracks_autograd(matrix.values())
     values = matrix.values().clone() if in_place else matrix.values()
 
     for step in pattern.steps:

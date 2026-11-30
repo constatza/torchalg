@@ -1,0 +1,15 @@
+//! Native CPU kernels for torchalg.
+//!
+//! Core modules are pure Rust over slices and faer views; `python` is the only
+//! module that touches pyo3, numpy or ndarray, so `cargo test --no-default-features`
+//! runs the core without libpython.
+
+pub mod csr;
+pub mod error;
+pub mod ic0;
+pub mod index;
+pub mod levels;
+pub mod neighborhood;
+
+#[cfg(feature = "python")]
+mod python;

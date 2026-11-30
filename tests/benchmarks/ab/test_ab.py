@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import math
+import zipfile
+from pathlib import Path
 
 import pytest
+import torch
 from benchmarks.cost.recorder import OpCounts
+from benchmarks.harness import time_callable
 
 from benchmarks.ab import (
     Comparison,
@@ -13,6 +17,8 @@ from benchmarks.ab import (
     Side,
     Timing,
     Tolerance,
+    _extract_native,
+    _install_native,
     aggregate,
     chunks_measuring,
     compare,
@@ -197,3 +203,32 @@ def test_schedule_runs_each_chunk_abba_before_the_next() -> None:
         (1, 2, Side.BASE),
         (1, 2, Side.HEAD),
     ]
+
+
+@pytest.fixture
+def fake_wheel(tmp_path: Path) -> Path:
+    wheel = tmp_path / "torchalg-0-cp312-abi3-linux_x86_64.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("torchalg/__init__.py", "")
+        archive.writestr("torchalg/_rust.abi3.so", "binary")
+        archive.writestr("torchalg/_rust.pyi", "stub")
+    return wheel
+
+
+def test_extract_native_unpacks_only_rust_members(fake_wheel: Path, tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    _extract_native(fake_wheel, src)
+    assert sorted(p.name for p in (src / "torchalg").iterdir()) == ["_rust.abi3.so", "_rust.pyi"]
+
+
+def test_install_native_skips_tree_without_manifest(tmp_path: Path) -> None:
+    _install_native(tmp_path, tmp_path)
+    assert not (tmp_path / "dist").exists()
+
+
+def test_timing_refuses_debug_build(monkeypatch: pytest.MonkeyPatch) -> None:
+    from torchalg import _rust
+
+    monkeypatch.setattr(_rust, "build_profile", lambda: "debug")
+    with pytest.raises(RuntimeError, match="debug"):
+        time_callable(lambda: None, device=torch.device("cpu"))

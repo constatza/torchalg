@@ -1,0 +1,141 @@
+"""Seeded sparse fixtures for native-kernel parity tests (no files, no network)."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+
+def _laplacian_1d(side: int) -> torch.Tensor:
+    off = -torch.ones(side - 1, dtype=torch.float64)
+    return (
+        torch.diag(torch.full((side,), 2.0, dtype=torch.float64))
+        + torch.diag(off, 1)
+        + torch.diag(off, -1)
+    )
+
+
+def _kron_sum(*factors: torch.Tensor) -> torch.Tensor:
+    """Kronecker sum of 1-D operators: the lattice Laplacian of their product grid."""
+    sizes = [f.shape[0] for f in factors]
+    total = torch.zeros(torch.Size([int(torch.tensor(sizes).prod())] * 2), dtype=torch.float64)
+    for axis, factor in enumerate(factors):
+        term = torch.ones(1, 1, dtype=torch.float64)
+        for other, size in enumerate(sizes):
+            term = torch.kron(
+                term, factor if other == axis else torch.eye(size, dtype=torch.float64)
+            )
+        total += term
+    return total
+
+
+@pytest.fixture
+def lap2d_dense() -> torch.Tensor:
+    """5-point 2-D Laplacian on a 12 x 12 grid (n = 144)."""
+    return _kron_sum(_laplacian_1d(12), _laplacian_1d(12))
+
+
+@pytest.fixture
+def box3d_dense() -> torch.Tensor:
+    """7-point 3-D Laplacian on a 6 x 6 x 6 grid (n = 216)."""
+    return _kron_sum(_laplacian_1d(6), _laplacian_1d(6), _laplacian_1d(6))
+
+
+@pytest.fixture
+def random_spd_dense() -> torch.Tensor:
+    """Seeded random sparse SPD matrix (n = 120): irregular pattern, diagonally dominant."""
+    generator = torch.Generator().manual_seed(1234)
+    n = 120
+    mask = torch.rand(n, n, generator=generator) < 0.05
+    weights = torch.rand(n, n, generator=generator, dtype=torch.float64) * mask
+    symmetric = -(weights + weights.T)
+    return symmetric + torch.diag(symmetric.abs().sum(dim=1) + 1.0)
+
+
+@pytest.fixture(params=["lap2d", "box3d", "random_spd"])
+def spd_dense(request: pytest.FixtureRequest) -> torch.Tensor:
+    """Each SPD test matrix in dense float64 form."""
+    return request.getfixturevalue(f"{request.param}_dense")
+
+
+@pytest.fixture(params=[torch.int32, torch.int64], ids=["int32", "int64"])
+def index_dtype(request: pytest.FixtureRequest) -> torch.dtype:
+    """CSR index width."""
+    return request.param
+
+
+@pytest.fixture
+def spd_csr(spd_dense: torch.Tensor, index_dtype: torch.dtype) -> torch.Tensor:
+    """``spd_dense`` as CSR with ``index_dtype`` indices."""
+    csr = spd_dense.to_sparse_csr()
+    return torch.sparse_csr_tensor(
+        csr.crow_indices().to(index_dtype),
+        csr.col_indices().to(index_dtype),
+        csr.values(),
+        csr.shape,
+        check_invariants=False,
+    )
+
+
+@pytest.fixture
+def isolated_csr(index_dtype: torch.dtype) -> torch.Tensor:
+    """Path 0-1-2 plus an isolated diagonal-only node 3 and an empty row 4."""
+    dense = torch.tensor(
+        [
+            [2.0, -1.0, 0.0, 0.0, 0.0],
+            [-1.0, 2.0, -1.0, 0.0, 0.0],
+            [0.0, -1.0, 2.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=torch.float64,
+    )
+    csr = dense.to_sparse_csr()
+    return torch.sparse_csr_tensor(
+        csr.crow_indices().to(index_dtype),
+        csr.col_indices().to(index_dtype),
+        csr.values(),
+        csr.shape,
+        check_invariants=False,
+    )
+
+
+@pytest.fixture
+def force_torch_ic0(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Empty ``IC0_FACTORS_BY_DEVICE`` so every IC(0) factorization takes the torch path."""
+    from torchalg.sparse.preconditioners import ic0 as ic0_module
+
+    monkeypatch.setattr(ic0_module, "IC0_FACTORS_BY_DEVICE", {})
+
+
+@pytest.fixture
+def explicit_zero_csr(spd_csr: torch.Tensor) -> torch.Tensor:
+    """``spd_csr`` with every seventh off-diagonal value zeroed but still stored."""
+    row = torch.repeat_interleave(
+        torch.arange(spd_csr.shape[0]), spd_csr.crow_indices().diff().long()
+    )
+    off_diagonal = spd_csr.col_indices().long() != row
+    drop = off_diagonal & (torch.arange(row.numel()) % 7 == 0)
+    return torch.sparse_csr_tensor(
+        spd_csr.crow_indices(),
+        spd_csr.col_indices(),
+        spd_csr.values().masked_fill(drop, 0.0),
+        spd_csr.shape,
+        check_invariants=False,
+    )
+
+
+@pytest.fixture
+def indefinite_csr(spd_csr: torch.Tensor) -> torch.Tensor:
+    """``spd_csr`` with the diagonal of rows 2 and 9 negated: IC(0) breaks down there or earlier."""
+    row = torch.repeat_interleave(
+        torch.arange(spd_csr.shape[0]), spd_csr.crow_indices().diff().long()
+    )
+    flip = (spd_csr.col_indices().long() == row) & ((row == 2) | (row == 9))
+    return torch.sparse_csr_tensor(
+        spd_csr.crow_indices(),
+        spd_csr.col_indices(),
+        torch.where(flip, -spd_csr.values(), spd_csr.values()),
+        spd_csr.shape,
+        check_invariants=False,
+    )

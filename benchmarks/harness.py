@@ -68,6 +68,23 @@ class Measurement:
         return f"{self.level}:{self.name}[{coordinates}]@{self.device}/{self.dtype}"
 
 
+def require_release_build() -> None:
+    """Refuse to time a debug build of the native extension; its numbers mean nothing.
+
+    A tree without the extension (a pure-torch commit compared by ``benchmarks.ab``) has
+    no profile to check and is allowed.
+    """
+    try:
+        from torchalg import _rust
+    except ModuleNotFoundError:  # a broken build raises ImportError and must fail loudly
+        return
+    profile = _rust.build_profile()
+    if profile != "release":
+        raise RuntimeError(
+            f"torchalg._rust is a {profile} build; timing needs release. Run `uv sync`."
+        )
+
+
 def _synchronize(device: torch.device) -> None:
     if device.type == "cuda":
         torch.cuda.synchronize(device)
@@ -86,6 +103,7 @@ def time_callable(
     in a fixture, not here). Warm-up calls absorb one-off lazy work so steady state is
     measured; benchmark lazy first-use cost explicitly by passing ``warmups=0``.
     """
+    require_release_build()
     for _ in range(warmups):
         fn()
     _synchronize(device)

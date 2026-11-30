@@ -903,6 +903,7 @@ name = "torchalg"
 version = "0.2.1"
 source = { editable = "." }
 dependencies = [
+    { name = "numpy" },
     { name = "torch" },
 ]
 
@@ -920,7 +921,10 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "torch", specifier = ">=2.8.0,<3.0" }]
+requires-dist = [
+    { name = "numpy", specifier = ">=2.0,<3" },
+    { name = "torch", specifier = ">=2.8.0,<3.0" },
+]
 
 [package.metadata.requires-dev]
 benchmark = [{ name = "matplotlib", specifier = ">=3.10.0" }]

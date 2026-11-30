@@ -1,0 +1,45 @@
+"""Typed stub for the compiled Rust extension built from ``native/``."""
+
+from typing import Literal
+
+import numpy as np
+from numpy.typing import NDArray
+
+type IndexArray = NDArray[np.int32] | NDArray[np.int64]
+
+def build_profile() -> Literal["release", "debug"]:
+    """Return the Cargo profile the extension was compiled with."""
+
+def level_schedule(
+    dep_row: IndexArray,
+    dep_col: IndexArray,
+    n: int,
+    direction: Literal["forward", "backward"],
+) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
+    """Return ``(row_order, level_sizes)`` for strict dependency edges."""
+
+def depth_neighborhood(
+    crow: IndexArray,
+    col: IndexArray,
+    n: int,
+    depth: int,
+) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
+    """Return int64 ``(crow, col)`` of the off-diagonal depth-``depth`` reach."""
+
+class IC0Breakdown(ValueError):
+    """IC(0) met a non-positive pivot; ``args`` are ``(row, pivot)``."""
+
+def ic0_factor(
+    crow: IndexArray,
+    col: IndexArray,
+    values: NDArray[np.float64],
+    n: int,
+) -> tuple[
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.float64],
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.int64],
+]:
+    """Return ``(crow, col, values, upper_crow, upper_col, transpose_perm)`` of the IC(0) factor."""

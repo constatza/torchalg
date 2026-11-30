@@ -194,7 +194,8 @@ class TestIC0PreconditionerPatternReuse:
 
     @pytest.fixture
     def analysis_calls(self, monkeypatch: pytest.MonkeyPatch) -> list[torch.Tensor]:
-        """Matrices handed to ``analyze_ic0`` through ``ic0``'s own namespace."""
+        """Matrices handed to ``analyze_ic0`` through ``ic0``'s own namespace (torch path)."""
+        monkeypatch.setattr(ic0_module, "IC0_FACTORS_BY_DEVICE", {})
         calls: list[torch.Tensor] = []
 
         def spy(matrix: torch.Tensor) -> IC0Pattern:

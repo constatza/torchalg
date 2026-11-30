@@ -7,13 +7,15 @@ license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
 authors = [{ name = "constatza" }]
 requires-python = ">=3.14,<3.15"
-dependencies = ["torch>=2.8.0,<3.0"]
+dependencies = ["torch>=2.8.0,<3.0", "numpy>=2.0,<3"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
-    "Operating System :: OS Independent",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
     "Topic :: Scientific/Engineering :: Mathematics",
 ]
 
@@ -93,7 +95,23 @@ markers = [
 
 [tool.uv]
 package = true
+# Rebuild the editable extension whenever the crate or toolchain changes.
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "rust-toolchain.toml" },
+    { file = "native/Cargo.toml" },
+    { file = "native/Cargo.lock" },
+    { file = "native/src/**/*.rs" },
+]
 
 [build-system]
-requires = ["uv_build>=0.10", "uv_build<0.15"]
-build-backend = "uv_build"
+requires = ["maturin>=1.16,<2.0"]
+build-backend = "maturin"
+
+[tool.maturin]
+python-source = "src"
+module-name = "torchalg._rust"
+manifest-path = "native/Cargo.toml"
+# Editable dev installs must build optimized: benchmarks refuse a debug extension.
+profile = "release"
+strip = true

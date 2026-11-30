@@ -70,6 +70,29 @@ class PreparedTriangularPair(nn.Module):
         return self.backward_solve.solve(self.forward_solve.solve(residual))
 
 
+def transpose_cholesky_factor(factor: torch.Tensor, pattern: IC0Pattern | None) -> torch.Tensor:
+    """Materialize ``factor.T`` as sparse CSR.
+
+    Args:
+        factor: Sparse CSR lower triangular Cholesky-style factor.
+        pattern: IC(0) plan whose lower structure ``factor`` has; its precomputed
+            transpose permutation replaces the COO round trip. ``None`` transposes
+            ``factor`` generically.
+
+    Returns:
+        Sparse CSR upper triangular ``factor.T``.
+    """
+    if pattern is None:
+        return factor.to_sparse_coo().t().to_sparse_csr()
+    return torch.sparse_csr_tensor(
+        pattern.upper_crow,
+        pattern.upper_col,
+        factor.values()[pattern.transpose_perm],
+        size=factor.shape,
+        check_invariants=False,
+    )
+
+
 def build_sparse_cholesky_solve_cache(
     factor: torch.Tensor, pattern: IC0Pattern | None = None
 ) -> PreparedTriangularPair:
@@ -77,24 +100,13 @@ def build_sparse_cholesky_solve_cache(
 
     Args:
         factor: Sparse CSR lower triangular Cholesky-style factor.
-        pattern: IC(0) plan whose lower structure ``factor`` has; its
-            precomputed transpose permutation replaces the COO round trip.
-            ``None`` transposes ``factor`` generically.
+        pattern: IC(0) plan whose lower structure ``factor`` has (see
+            ``transpose_cholesky_factor``); ``None`` transposes generically.
 
     Returns:
         Reusable solve pair for ``factor @ factor.T``.
     """
-    if pattern is None:
-        upper = factor.to_sparse_coo().t().to_sparse_csr()
-    else:
-        upper = torch.sparse_csr_tensor(
-            pattern.upper_crow,
-            pattern.upper_col,
-            factor.values()[pattern.transpose_perm],
-            size=factor.shape,
-            check_invariants=False,
-        )
-    return PreparedTriangularPair(factor, upper)
+    return PreparedTriangularPair(factor, transpose_cholesky_factor(factor, pattern))
 
 
 def build_sparse_lu_solve_cache(
@@ -158,15 +170,3 @@ def write_positions(
         values[positions] = new_values
         return values
     return values.scatter(0, positions, new_values)
-
-
-def tracks_autograd(matrix: torch.Tensor) -> bool:
-    """Whether a factorization of ``matrix`` must stay out of place for autograd.
-
-    Args:
-        matrix (torch.Tensor): Sparse CSR matrix about to be factored.
-
-    Returns:
-        bool: ``True`` when grad mode is on and the stored values require grad.
-    """
-    return torch.is_grad_enabled() and matrix.values().requires_grad

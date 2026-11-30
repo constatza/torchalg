@@ -72,6 +72,18 @@ Level scheduling is structural preprocessing, dispatched the same way through
 other device the default wavefront traversal with reverse adjacency, so each
 dependency edge is processed once without per-row device scalar reads.
 
+Sparse IC(0) setup is dispatched through `IC0_FACTORS_BY_DEVICE` (`preconditioners/ic0.py`).
+On the CPU, float64 values outside autograd (`utils.native.eligible`) run the Rust
+extension, which analyzes and factors in one sequential pass over the rows (ascending-`k`
+dot products, sequential diagonal accumulator) and returns `L` and the structure and
+permutation of `L.T` at the torch path's index width; the result equals the torch path's
+to rounding (about 1e-16 relative). Float32, accelerators and values autograd records keep
+the level-scheduled torch loop below, which stays the oracle. Both paths raise the same
+`ValueError` for a non-positive pivot, naming the first row in forward dependency-level
+order (the native `IC0Breakdown(row, pivot)` is re-raised through one shared message
+builder). The native path builds no `IC0Pattern`; the preconditioner keeps whatever
+pattern it holds for a later torch setup, which checks `matches` before reusing it.
+
 Sparse IC(0), ICholesky, and ILU preconditioners materialize their lower/upper
 factors and prepare both substitutions during `setup()`. Their repeated
 `apply()` path performs only the two numerical triangular solves and accepts
@@ -93,7 +105,7 @@ factor's input values are gathered by the integer `pattern.lower_positions`, not
 boolean mask, so the gather needs no `nonzero` host sync on an accelerator; each step
 writes its positions in place unless grad mode is on and the matrix values require grad,
 when the out-of-place `scatter` keeps autograd's saved versions valid (shared
-`write_positions`/`tracks_autograd` in `preconditioners/_triangular.py`); `pattern=None` analyzes internally for
+`write_positions` in `preconditioners/_triangular.py` and `tracks_autograd` in `utils/grad_mode.py`); `pattern=None` analyzes internally for
 one-off use. The pattern is the stored lower-triangle entries whose value is not zero
 (`|value| > 0`, so zero and NaN drop out; any other value is pattern and there is no drop
 tolerance), and `pattern.matches(A)` compares
@@ -233,8 +245,8 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   LS-ring neighborhood depends on `A` alone, so it is built once across the
   initial and every improvement hierarchy; coarse matrices are new per
   hierarchy and are dropped with their matrix. `sparse_depth_neighborhood`
-  itself runs CSR products (not COO) and sorts once at the end, because the
-  CSR product leaves columns unsorted and keeps the diagonal.
+  itself is a native host kernel on every device: per row it expands a
+  deduplicated frontier `depth` times, sorts the row and drops the diagonal.
 - `BAMGCoarsening` resolves every empty-interpolatory-set row at once
   (`_strongest_candidates_sparse`, a searchsorted over the distance matrix's row-major
   keys), so the fallback costs one `nonzero` read and one extra row fit, never a host

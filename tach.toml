@@ -4,6 +4,14 @@ source_roots = ["src"]
 # never add an edge merely to bless a current violation.
 
 # Pure leaves and immutable records.
+# Compiled Rust extension (native/); a leaf by construction.
+[[modules]]
+path = "torchalg._rust"
+depends_on = []
+# The only importer of torchalg._rust.
+[[modules]]
+path = "torchalg.utils.native"
+depends_on = ["torchalg._rust", "torchalg.utils.grad_mode"]
 [[modules]]
 path = "torchalg.utils.device"
 depends_on = []
@@ -96,7 +104,7 @@ path = "torchalg.sparse.kernels.galerkin"
 depends_on = []
 [[modules]]
 path = "torchalg.sparse.kernels.triangular"
-depends_on = ["torchalg.sparse.kernels.diagonal"]
+depends_on = ["torchalg.sparse.kernels.diagonal", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.kernels.row_max"
 depends_on = ["torchalg.sparse.kernels.triangular"]
@@ -111,7 +119,7 @@ path = "torchalg.sparse.kernels.prolongation"
 depends_on = []
 [[modules]]
 path = "torchalg.sparse.kernels.depth_neighborhood"
-depends_on = ["torchalg.sparse.kernels.triangular"]
+depends_on = ["torchalg.sparse.kernels.triangular", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.kernels.lsr_correction"
 depends_on = ["torchalg.sparse.kernels.diagonal"]
@@ -195,13 +203,13 @@ path = "torchalg.sparse.preconditioners._triangular"
 depends_on = ["torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners._ic0_pattern", "torchalg.sparse.preconditioners._ilu0_pattern"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.ic0"
-depends_on = ["torchalg.preconditioners.base", "torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners._ic0_pattern", "torchalg.sparse.preconditioners._triangular"]
+depends_on = ["torchalg.preconditioners.base", "torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners._ic0_pattern", "torchalg.sparse.preconditioners._pattern_index", "torchalg.sparse.preconditioners._triangular", "torchalg.utils.grad_mode", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.icholesky"
 depends_on = ["torchalg.preconditioners.base", "torchalg.sparse.preconditioners._triangular"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.ilu"
-depends_on = ["torchalg.preconditioners.base", "torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners._ilu0_pattern", "torchalg.sparse.preconditioners._triangular"]
+depends_on = ["torchalg.preconditioners.base", "torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners._ilu0_pattern", "torchalg.sparse.preconditioners._triangular", "torchalg.utils.grad_mode"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.jacobi"
 depends_on = ["torchalg.preconditioners.base", "torchalg.sparse.kernels.diagonal"]

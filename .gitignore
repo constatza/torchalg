@@ -51,3 +51,8 @@ GEMINI.md
 
 # Variant-comparison scratch space (see benchmarks/README.md)
 benchmarks/tmp/
+
+# Native extension build outputs
+/native/target/
+/src/torchalg/_rust*.so
+/src/torchalg/_rust*.pyd

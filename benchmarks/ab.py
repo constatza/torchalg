@@ -53,6 +53,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import zipfile
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -89,6 +90,8 @@ DEFAULT_MIN_TIME_S = 1e-3
 """Time floor of a verdict. Identical code measured in separate processes differs by 10-30 %
 on 2 us - 100 us cells (CPU, lap2d n = 484), against about 2 % above a millisecond."""
 SUITE_MARKER = "benchmark"
+NATIVE_MANIFEST = Path("native") / "Cargo.toml"
+NATIVE_MEMBER_PREFIX = "torchalg/_rust"
 AB_DIR = RESULTS_DIR / "ab"
 LOG_TAIL_LINES = 15
 """Lines of a failing run's log echoed to the terminal (the full log is kept on disk)."""
@@ -352,6 +355,34 @@ def _checkouts(repo: Path, refs: Mapping[Side, str]) -> Iterator[dict[Side, Path
         for tree in trees.values():
             _git(repo, "worktree", "remove", "--force", str(tree))
         shutil.rmtree(root, ignore_errors=True)
+
+
+def _install_native(repo: Path, tree: Path) -> None:
+    """Build ``tree`` as a wheel and unpack its ``torchalg/_rust*`` into ``tree/src/torchalg``.
+
+    Trees without ``native/Cargo.toml`` are pure torch and left alone. The cargo target
+    directory is shared with the current checkout so each side reuses compiled dependencies.
+    """
+    if not (tree / NATIVE_MANIFEST).is_file():
+        return
+    env = dict(os.environ, CARGO_TARGET_DIR=str(repo / "native" / "target"))
+    wheels = tree / "dist"
+    subprocess.run(
+        ["uv", "build", "--wheel", "--out-dir", str(wheels), str(tree)],
+        cwd=repo,
+        env=env,
+        check=True,
+        capture_output=True,
+    )
+    for wheel in wheels.glob("*.whl"):
+        _extract_native(wheel, tree / "src")
+
+
+def _extract_native(wheel: Path, src: Path) -> None:
+    """Copy the wheel's ``torchalg/_rust*`` members (the compiled module) under ``src``."""
+    with zipfile.ZipFile(wheel) as archive:
+        members = [name for name in archive.namelist() if name.startswith(NATIVE_MEMBER_PREFIX)]
+        archive.extractall(src, members)
 
 
 def _suite_env(tree: Path) -> dict[str, str]:
@@ -619,6 +650,7 @@ def main() -> None:
     tolerance = Tolerance(args.threshold, args.min_time)
     with _checkouts(repo, refs) as trees:
         for tree in trees.values():
+            _install_native(repo, tree)
             _verify_import(repo, tree)
         suite = Suite(repo=repo, refs=refs, trees=trees, pytest_args=pytest_args)
         nodes = _collect(repo, trees[Side.HEAD], pytest_args)

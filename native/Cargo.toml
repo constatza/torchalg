@@ -1,0 +1,38 @@
+[package]
+name = "torchalg-native"
+version = "0.0.0"            # unused: the wheel version comes from pyproject.toml
+edition = "2024"
+rust-version = "1.85"        # pyo3 0.30 MSRV and edition 2024
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "_rust"
+crate-type = ["cdylib", "rlib"]   # rlib: `cargo test --no-default-features` links the core without libpython
+
+[features]
+default = ["python"]
+python = ["dep:pyo3", "dep:numpy", "dep:ndarray", "dep:faer-ext"]
+
+[dependencies]
+# Kernels pass Par::Seq, so rayon, rand and npy stay off.
+faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg"] }
+bytemuck = "1"
+pyo3 = { version = "0.30", features = ["abi3-py314"], optional = true }
+numpy = { version = "0.30", optional = true }
+ndarray = { version = "0.17", optional = true }          # must match numpy 0.30's <=0.17
+faer-ext = { version = "0.8", default-features = false, features = ["ndarray"], optional = true }
+thiserror = "2"
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+# panic stays "unwind": pyo3 turns a Rust panic into PanicException; "abort" kills the interpreter.

@@ -22,6 +22,7 @@ import torch
 from torch import nn
 
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
+from torchalg.utils import native
 
 ZERO_PIVOT_TOL = 1e-14
 """Diagonal magnitude at or below which a triangular row counts as a zero pivot (frozen)."""
@@ -39,40 +40,6 @@ class LevelSchedule:
 
     row_order: torch.Tensor
     level_sizes: torch.Tensor
-
-
-def _cpu_dependency_levels(
-    dep_row: torch.Tensor,
-    dep_col: torch.Tensor,
-    n: int,
-    direction: Literal["forward", "backward"],
-) -> torch.Tensor:
-    """Compute triangular dependency levels with scalar-free tensor access.
-
-    The recurrence is inherently ordered, so on CPU a linear Python pass
-    over native integers avoids the overhead of one scalar tensor operation
-    per dependency while retaining ``O(n + nnz)`` work.
-
-    Args:
-        dep_row: Row owning each strict triangular dependency.
-        dep_col: Dependency column for each entry in ``dep_row``.
-        n: Matrix dimension.
-        direction: Triangular traversal direction.
-
-    Returns:
-        One int64 level per row on the CPU.
-    """
-    boundaries = torch.searchsorted(dep_row, torch.arange(n + 1)).tolist()
-    dependencies = dep_col.tolist()
-    levels = [0] * n
-    row_range = range(n) if direction == "forward" else range(n - 1, -1, -1)
-
-    for row in row_range:
-        start, end = boundaries[row], boundaries[row + 1]
-        if start != end:
-            levels[row] = 1 + max(levels[dependencies[position]] for position in range(start, end))
-
-    return torch.tensor(levels, dtype=torch.int64)
 
 
 def _ragged_positions(starts: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
@@ -249,10 +216,7 @@ def _recurrence_schedule(
     n: int,
     direction: Literal["forward", "backward"],
 ) -> LevelSchedule:
-    level = _cpu_dependency_levels(dep_row, dep_col, n, direction)
-    num_levels = int(level.max()) + 1
-    order = torch.argsort(level, stable=True)
-    level_sizes = torch.bincount(level[order], minlength=num_levels)
+    order, level_sizes = native.level_schedule(dep_row, dep_col, n, direction)
     return LevelSchedule(row_order=order, level_sizes=level_sizes)
 
 
@@ -276,7 +240,7 @@ LEVEL_SCHEDULER_BY_DEVICE: Mapping[str, LevelScheduler] = MappingProxyType(
 )
 """Device type to level-schedule builder; unlisted devices get the wavefront traversal.
 
-CPU walks the rows once with native integers (a host recurrence is cheapest there); an
+CPU walks the rows once in the Rust extension (a host recurrence is cheapest there); an
 accelerator processes one wavefront per level with reverse adjacency, so no per-row
 device scalar is read back."""
 
