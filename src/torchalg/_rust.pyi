@@ -166,3 +166,27 @@ def gauss_seidel(
     zero_pivot_tol: float,
 ) -> GaussSeidel:
     """Return symmetric Gauss-Seidel on a square CSR matrix; small pivots freeze their row."""
+
+type CsrArrays = tuple[NDArray[np.int32], NDArray[np.int32], NDArray[np.float64], int, int]
+"""``(crow, col, values, n_rows, n_cols)`` of an int32-indexed CSR matrix."""
+
+type MultigridLevel = tuple[CsrArrays, float, CsrArrays, CsrArrays]
+"""``(A, zero_pivot_tol, P, R)`` of one symmetric Gauss-Seidel smoothed level."""
+
+class Multigrid:
+    """Validated, immutable multigrid hierarchy that applies one cycle per call."""
+
+    def apply(self, rhs: NDArray[np.float64]) -> NDArray[np.float64]:
+        """Return one cycle from the zero guess for a ``(n,)`` right-hand side."""
+    def __deepcopy__(self, memo: object) -> Self: ...
+    def __copy__(self) -> Self: ...
+
+def multigrid(
+    levels: list[MultigridLevel],
+    coarse_lu: NDArray[np.float64],
+    coarse_pivots: NDArray[np.int32],
+    gamma: int,
+    n_pre: int,
+    n_post: int,
+) -> Multigrid:
+    """Return a Gauss-Seidel smoothed V- (``gamma`` 1) or W-cycle (``gamma`` 2), finest first."""

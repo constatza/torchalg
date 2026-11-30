@@ -17,6 +17,7 @@ pub mod independent_set;
 pub mod index;
 pub mod levels;
 pub mod matching;
+pub mod multigrid;
 pub mod neighborhood;
 pub mod strength;
 pub mod trsv;

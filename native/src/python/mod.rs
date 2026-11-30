@@ -12,6 +12,7 @@ mod ilu0;
 mod independent_set;
 mod levels;
 mod matching;
+mod multigrid;
 mod neighborhood;
 mod strength;
 mod trsv;
@@ -139,6 +140,7 @@ fn rust_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     ilu0::register(m)?;
     levels::register(m)?;
     matching::register(m)?;
+    multigrid::register(m)?;
     neighborhood::register(m)?;
     strength::register(m)?;
     trsv::register(m)?;

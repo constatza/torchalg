@@ -9,13 +9,16 @@ refuses a tensor that requires grad even under ``no_grad``); outputs come back t
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 from numpy.typing import NDArray
 
 from torchalg import _rust
 from torchalg.utils.grad_mode import tracks_autograd
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 IC0Breakdown = _rust.IC0Breakdown
 """Raised by ``ic0_factor`` with ``args == (row, pivot)``; a ``ValueError``."""
@@ -25,6 +28,23 @@ TriangularSolver = _rust.TriangularSolver
 
 GaussSeidel = _rust.GaussSeidel
 """A validated, immutable native copy of a CSR matrix for symmetric Gauss-Seidel."""
+
+Multigrid = _rust.Multigrid
+"""A validated, immutable native multigrid hierarchy; ``deepcopy`` shares it."""
+
+
+@dataclass(frozen=True, slots=True)
+class MultigridLevel:
+    """One Gauss-Seidel smoothed level of a native hierarchy; float64 CSR, int32 indices.
+
+    ``matrix`` stores its columns ascending per row; the transfers may store theirs in any
+    order. ``zero_pivot_tol`` freezes the rows whose diagonal is at most it in magnitude.
+    """
+
+    matrix: torch.Tensor
+    zero_pivot_tol: float
+    prolongation: torch.Tensor
+    restriction: torch.Tensor
 
 
 @dataclass(frozen=True, slots=True)
@@ -396,3 +416,70 @@ def gauss_seidel_smooth(
     start = None if x is None else _view(x)
     mask = None if active is None else _view(active)
     return torch.from_numpy(handle.smooth(_view(rhs), start, steps, mask))
+
+
+def _csr(matrix: torch.Tensor) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], int, int]:
+    rows, cols = matrix.shape
+    return (
+        _view(matrix.crow_indices()),
+        _view(matrix.col_indices()),
+        _view(matrix.values()),
+        rows,
+        cols,
+    )
+
+
+def multigrid(
+    levels: Sequence[MultigridLevel],
+    coarse_lu: torch.Tensor,
+    coarse_pivots: torch.Tensor,
+    gamma: Literal[1, 2],
+    n_pre: int,
+    n_post: int,
+) -> Multigrid:
+    """Native copy of a Gauss-Seidel smoothed hierarchy and the cycle that applies it.
+
+    Args:
+        levels: Non-coarsest levels, finest first.
+        coarse_lu: ``torch.linalg.lu_factor``'s float64 ``(c, c)`` factors of the coarsest
+            matrix.
+        coarse_pivots: Its int32 1-based pivots.
+        gamma: Coarse corrections per visit: 1 for the V-cycle, 2 for the W-cycle.
+        n_pre: Pre-smoothing steps, from the zero guess.
+        n_post: Post-smoothing steps.
+
+    Returns:
+        Multigrid: A handle owning its own copy of every level.
+
+    Raises:
+        ValueError: If a CSR is invalid or the level dimensions do not chain.
+    """
+    return _rust.multigrid(
+        [
+            (
+                _csr(level.matrix),
+                level.zero_pivot_tol,
+                _csr(level.prolongation),
+                _csr(level.restriction),
+            )
+            for level in levels
+        ],
+        _view(coarse_lu),
+        _view(coarse_pivots),
+        gamma,
+        n_pre,
+        n_post,
+    )
+
+
+def multigrid_apply(handle: Multigrid, rhs: torch.Tensor) -> torch.Tensor:
+    """One cycle of ``handle`` from the zero guess.
+
+    Args:
+        handle: Handle from ``multigrid``.
+        rhs: float64 right-hand side, shape ``(n,)``.
+
+    Returns:
+        torch.Tensor: The cycle's result, shape ``(n,)``.
+    """
+    return torch.from_numpy(handle.apply(_view(rhs)))

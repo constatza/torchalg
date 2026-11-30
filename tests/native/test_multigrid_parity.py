@@ -1,0 +1,170 @@
+"""Parity and dispatch of the native multigrid cycle (A3, rounding class).
+
+One apply of a Gauss-Seidel smoothed V- or W-cycle compiled into the extension must
+equal the torch cycle over the same hierarchy to ``rel <= 1e-12``, and PCG and flexible
+CG must take the same number of iterations. Operands the extension does not take
+(blocks, autograd, float32) and hierarchies it does not export (Jacobi smoothing, moved
+hierarchies) keep the torch cycle.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import pytest
+import torch
+
+from torchalg import flexible_cg, pcg
+from torchalg.models.result import SolverResult
+from torchalg.multigrid import AMGPreconditioner, PreparedHierarchy
+from torchalg.sparse.preconditioners.amg import _native_cycle as native_cycle_module
+from torchalg.sparse.preconditioners.amg._native_cycle import NativeCycle
+from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelSmoother
+from torchalg.sparse.preconditioners.amg.variants import vcycle_amg, wcycle_amg
+from torchalg.utils import native
+from torchalg.utils.device import moved_to
+
+_N_LEVELS = 3
+_THETA = 0.02
+_REL_TOL = 1e-12
+_SOLVE_RTOL = 1e-8
+_MAXITER = 500
+
+type Preset = Callable[..., AMGPreconditioner]
+
+
+@pytest.fixture(params=[vcycle_amg, wcycle_amg], ids=["V", "W"])
+def preset(request: pytest.FixtureRequest) -> Preset:
+    return request.param
+
+
+@pytest.fixture
+def matrix(grid_csr: torch.Tensor, index_dtype: torch.dtype) -> torch.Tensor:
+    return torch.sparse_csr_tensor(
+        grid_csr.crow_indices().to(index_dtype),
+        grid_csr.col_indices().to(index_dtype),
+        grid_csr.values(),
+        grid_csr.shape,
+        check_invariants=False,
+    )
+
+
+@pytest.fixture
+def rhs(matrix: torch.Tensor) -> torch.Tensor:
+    generator = torch.Generator().manual_seed(7)
+    return torch.rand(matrix.shape[0], generator=generator, dtype=torch.float64)
+
+
+def _gauss_seidel_amg(preset: Preset, matrix: torch.Tensor) -> AMGPreconditioner:
+    return preset(n_levels=_N_LEVELS, theta=_THETA, smoother=GaussSeidelSmoother()).setup(matrix)
+
+
+def _hierarchy(preconditioner: AMGPreconditioner) -> PreparedHierarchy:
+    assert preconditioner._hierarchy is not None
+    return preconditioner._hierarchy
+
+
+@pytest.fixture
+def native_amg(preset: Preset, matrix: torch.Tensor) -> AMGPreconditioner:
+    preconditioner = _gauss_seidel_amg(preset, matrix)
+    assert isinstance(_hierarchy(preconditioner).compiled, NativeCycle)
+    return preconditioner
+
+
+@pytest.fixture
+def torch_amg(
+    preset: Preset, matrix: torch.Tensor, monkeypatch: pytest.MonkeyPatch
+) -> AMGPreconditioner:
+    with monkeypatch.context() as patch:
+        patch.setattr(native_cycle_module, "CYCLE_EXPORT_BY_DEVICE", {})
+        preconditioner = _gauss_seidel_amg(preset, matrix)
+    assert _hierarchy(preconditioner).compiled is None
+    return preconditioner
+
+
+@pytest.fixture
+def forbid_native_apply(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(handle: native.Multigrid, rhs: torch.Tensor) -> torch.Tensor:
+        raise AssertionError("the native cycle must not run here")
+
+    monkeypatch.setattr(native, "multigrid_apply", refuse)
+
+
+def _relative(got: torch.Tensor, want: torch.Tensor) -> float:
+    return float((got - want).norm() / want.norm())
+
+
+def test_one_apply_matches_the_torch_cycle(
+    native_amg: AMGPreconditioner, torch_amg: AMGPreconditioner, rhs: torch.Tensor
+) -> None:
+    assert _relative(native_amg.apply(rhs), torch_amg.apply(rhs)) <= _REL_TOL
+
+
+def test_single_column_block_takes_the_native_cycle(
+    native_amg: AMGPreconditioner, torch_amg: AMGPreconditioner, rhs: torch.Tensor
+) -> None:
+    got = native_amg.apply(rhs.unsqueeze(-1))
+    assert got.shape == (rhs.shape[0], 1)
+    assert _relative(got, torch_amg.apply(rhs.unsqueeze(-1))) <= _REL_TOL
+
+
+@pytest.mark.parametrize("solve", [pcg, flexible_cg], ids=["pcg", "fcg"])
+def test_solver_iterations_identical(
+    native_amg: AMGPreconditioner,
+    torch_amg: AMGPreconditioner,
+    matrix: torch.Tensor,
+    rhs: torch.Tensor,
+    solve: Callable[..., tuple[torch.Tensor, SolverResult]],
+) -> None:
+    def iterations(preconditioner: AMGPreconditioner) -> int:
+        _, info = solve(
+            matrix, rhs, preconditioner=preconditioner, rtol=_SOLVE_RTOL, maxiter=_MAXITER
+        )
+        return info.iterations
+
+    assert iterations(native_amg) == iterations(torch_amg)
+
+
+@pytest.mark.usefixtures("forbid_native_apply")
+class TestTorchCycleOperands:
+    """Operands and hierarchies the extension does not take run the torch cycle."""
+
+    def test_multi_column_block(self, native_amg: AMGPreconditioner, rhs: torch.Tensor) -> None:
+        block = torch.stack([rhs, 2 * rhs], dim=-1)
+        assert native_amg.apply(block).shape == block.shape
+
+    def test_rhs_tracked_by_autograd(
+        self, native_amg: AMGPreconditioner, rhs: torch.Tensor
+    ) -> None:
+        tracked = rhs.clone().requires_grad_()
+        native_amg.apply(tracked).sum().backward()
+        assert tracked.grad is not None
+
+    def test_float32_hierarchy_does_not_export(
+        self, preset: Preset, matrix: torch.Tensor, rhs: torch.Tensor
+    ) -> None:
+        preconditioner = _gauss_seidel_amg(preset, matrix.to(torch.float32))
+        assert _hierarchy(preconditioner).compiled is None
+        preconditioner.apply(rhs.to(torch.float32))
+
+    def test_jacobi_hierarchy_does_not_export(
+        self, preset: Preset, matrix: torch.Tensor, rhs: torch.Tensor
+    ) -> None:
+        preconditioner = preset(n_levels=_N_LEVELS, theta=_THETA).setup(matrix)
+        assert _hierarchy(preconditioner).compiled is None
+        preconditioner.apply(rhs)
+
+    def test_move_drops_the_compiled_cycle(self, native_amg: AMGPreconditioner) -> None:
+        # The whole Gauss-Seidel hierarchy cannot move yet (its native sweeps have no
+        # ``moved_to``), so the compiled cycle's own move is checked.
+        compiled = _hierarchy(native_amg).compiled
+        assert moved_to(compiled, torch.device("cpu"), torch.float32) is None
+
+    def test_other_cycle_shape_runs_its_own_recursion(
+        self, native_amg: AMGPreconditioner, rhs: torch.Tensor
+    ) -> None:
+        hierarchy = _hierarchy(native_amg)
+        assert isinstance(hierarchy.compiled, NativeCycle)
+        other = wcycle_amg if hierarchy.compiled.shape.gamma == 1 else vcycle_amg
+        cycle = other(n_levels=_N_LEVELS, theta=_THETA, smoother=GaussSeidelSmoother())._cycle
+        cycle.apply(hierarchy, rhs)

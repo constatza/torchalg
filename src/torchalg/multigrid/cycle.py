@@ -10,21 +10,32 @@ throughout the cycle - only the coarsest-level solve is format-committing
 ``torchalg.sparse.preconditioners.amg.coarse_solve`` for the sparse-aware
 adapters). Smoothers and the coarse solve are prepared once per hierarchy by
 ``cycle.prepare``; ``apply`` does no matrix-dependent one-off work.
+
+A cycle may also take an ``export`` (``CycleExport``) that compiles the whole prepared
+hierarchy into one ``CompiledCycle`` at ``prepare`` time; ``apply`` then runs that for
+every right-hand side it takes and recurses through the torch levels otherwise. The
+sparse presets inject the device registry ``sparse.preconditioners.amg.export_cycle``;
+the default keeps the torch cycle.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
 
 from .coarse_solve import CoarseSolverFactory, HierarchyNotPreparedError, lu_coarse_solver
-from .hierarchy import MultigridHierarchy, PreparedHierarchy, prepare_hierarchy
+from .hierarchy import CycleShape, MultigridHierarchy, PreparedHierarchy, prepare_hierarchy
 
 if TYPE_CHECKING:
     from torchalg.preconditioners.base import Placement
 
-    from .protocols import MultigridSmoother
+    from .protocols import CompiledCycle, MultigridSmoother
+
+type CycleExport = Callable[[PreparedHierarchy, CycleShape], CompiledCycle | None]
+"""Compiles a prepared hierarchy into one cycle of the given shape, or ``None``."""
 
 
 _NOT_PREPARED = "Call cycle.prepare(hierarchy) after building a hierarchy and apply the result."
@@ -39,6 +50,34 @@ def _require_prepared(hierarchy: object) -> PreparedHierarchy:
     if not isinstance(hierarchy, PreparedHierarchy):
         raise HierarchyNotPreparedError(_NOT_PREPARED)
     return hierarchy
+
+
+def keep_torch_cycle(hierarchy: PreparedHierarchy, shape: CycleShape) -> None:
+    """The default ``CycleExport``: compile nothing, so every apply runs the torch cycle."""
+    del hierarchy, shape
+
+
+def _compiled(
+    prepared: PreparedHierarchy, shape: CycleShape, export: CycleExport
+) -> PreparedHierarchy:
+    """``prepared`` carrying the export of ``shape``; unchanged when already compiled."""
+    current = prepared.compiled
+    if current is not None and current.shape == shape:
+        return prepared
+    compiled = export(prepared, shape)
+    if compiled is None and current is None:
+        return prepared
+    return replace(prepared, compiled=compiled)
+
+
+def _compiled_for(
+    hierarchy: PreparedHierarchy, shape: CycleShape, rhs: torch.Tensor
+) -> CompiledCycle | None:
+    """The hierarchy's compiled cycle when it was built for ``shape`` and takes ``rhs``."""
+    compiled = hierarchy.compiled
+    if compiled is not None and compiled.shape == shape and compiled.takes(rhs):
+        return compiled
+    return None
 
 
 class VCycle:
@@ -89,6 +128,8 @@ class VCycle:
         n_post (int): Post-smoothing steps.
         coarse_solver_factory (CoarseSolverFactory): Builds the coarsest-level
             solve once per hierarchy (``prepare``); ``lu_coarse_solver`` by default.
+        export (CycleExport): Compiles the prepared hierarchy into one cycle call;
+            ``keep_torch_cycle`` by default.
 
     References:
         - Briggs, W. L., Henson, V. E., & McCormick, S. F. (2000).
@@ -103,6 +144,7 @@ class VCycle:
         n_pre: int = 2,
         n_post: int = 2,
         coarse_solver_factory: CoarseSolverFactory = lu_coarse_solver,
+        export: CycleExport = keep_torch_cycle,
     ) -> None:
         """Store the smoother, pre/post-smoothing step counts and coarse solver.
 
@@ -113,12 +155,15 @@ class VCycle:
             n_post (int): Post-smoothing steps.
             coarse_solver_factory (CoarseSolverFactory): Builds the coarsest-level
                 solve once per hierarchy.
+            export (CycleExport): Compiles the prepared hierarchy into one cycle call.
         """
         self._smoother = smoother
         self.placement: Placement = smoother.placement
         self._n_pre = n_pre
         self._n_post = n_post
         self._coarse_solver_factory = coarse_solver_factory
+        self._export = export
+        self._shape = CycleShape(gamma=1, n_pre=n_pre, n_post=n_post)
 
     def prepare(self, hierarchy: MultigridHierarchy | PreparedHierarchy) -> PreparedHierarchy:
         """Prepare every level once and return the prepared hierarchy.
@@ -135,7 +180,8 @@ class VCycle:
         Returns:
             PreparedHierarchy: Hierarchy that ``apply`` accepts.
         """
-        return prepare_hierarchy(hierarchy, self._smoother, self._coarse_solver_factory)
+        prepared = prepare_hierarchy(hierarchy, self._smoother, self._coarse_solver_factory)
+        return _compiled(prepared, self._shape, self._export)
 
     def apply(self, hierarchy: PreparedHierarchy, rhs: torch.Tensor) -> torch.Tensor:
         """Compute one V-cycle starting from the finest level.
@@ -148,7 +194,11 @@ class VCycle:
             torch.Tensor: Approximate solution after one V-cycle (zero
                 initial guess).
         """
-        return self._vcycle(_require_prepared(hierarchy), rhs, level_idx=0)
+        prepared = _require_prepared(hierarchy)
+        compiled = _compiled_for(prepared, self._shape, rhs)
+        if compiled is not None:
+            return compiled(rhs)
+        return self._vcycle(prepared, rhs, level_idx=0)
 
     def _vcycle(
         self,
@@ -217,6 +267,8 @@ class WCycle:
         coarse_solver_factory (CoarseSolverFactory): Builds the coarsest-level
             solve once per hierarchy (``prepare``); ``lu_coarse_solver`` by
             default (matches ``VCycle``'s equivalent parameter).
+        export (CycleExport): Compiles the prepared hierarchy into one cycle call;
+            ``keep_torch_cycle`` by default.
 
     References:
         - Briggs, W. L., Henson, V. E., & McCormick, S. F. (2000).
@@ -234,6 +286,7 @@ class WCycle:
         n_pre: int = 2,
         n_post: int = 2,
         coarse_solver_factory: CoarseSolverFactory = lu_coarse_solver,
+        export: CycleExport = keep_torch_cycle,
     ) -> None:
         """Store the smoother, pre/post-smoothing step counts and coarse solver.
 
@@ -244,12 +297,15 @@ class WCycle:
             n_post (int): Post-smoothing steps.
             coarse_solver_factory (CoarseSolverFactory): Builds the coarsest-level
                 solve once per hierarchy.
+            export (CycleExport): Compiles the prepared hierarchy into one cycle call.
         """
         self._smoother = smoother
         self.placement: Placement = smoother.placement
         self._n_pre = n_pre
         self._n_post = n_post
         self._coarse_solver_factory = coarse_solver_factory
+        self._export = export
+        self._shape = CycleShape(gamma=2, n_pre=n_pre, n_post=n_post)
 
     def prepare(self, hierarchy: MultigridHierarchy | PreparedHierarchy) -> PreparedHierarchy:
         """Prepare every level once and return the prepared hierarchy.
@@ -266,7 +322,8 @@ class WCycle:
         Returns:
             PreparedHierarchy: Hierarchy that ``apply`` accepts.
         """
-        return prepare_hierarchy(hierarchy, self._smoother, self._coarse_solver_factory)
+        prepared = prepare_hierarchy(hierarchy, self._smoother, self._coarse_solver_factory)
+        return _compiled(prepared, self._shape, self._export)
 
     def apply(self, hierarchy: PreparedHierarchy, rhs: torch.Tensor) -> torch.Tensor:
         """Compute one W-cycle starting from the finest level.
@@ -279,7 +336,11 @@ class WCycle:
             torch.Tensor: Approximate solution after one W-cycle (zero
                 initial guess).
         """
-        return self._wcycle(_require_prepared(hierarchy), rhs, level_idx=0)
+        prepared = _require_prepared(hierarchy)
+        compiled = _compiled_for(prepared, self._shape, rhs)
+        if compiled is not None:
+            return compiled(rhs)
+        return self._wcycle(prepared, rhs, level_idx=0)
 
     def _wcycle(
         self,

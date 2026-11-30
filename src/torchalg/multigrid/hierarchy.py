@@ -21,7 +21,7 @@ cannot be represented. ``levels`` is the read-only fine-then-coarsest view.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from .coarse_solve import CoarseSolve, CoarseSolverFactory
     from .protocols import (
         CoarseningStrategy,
+        CompiledCycle,
         MultigridSmoother,
         PreparedSmoother,
         TransferOperator,
@@ -153,6 +154,21 @@ class MultigridHierarchy:
 
 
 @dataclass(frozen=True, slots=True)
+class CycleShape:
+    """What a cycle does at each level, independent of the hierarchy it runs on.
+
+    Attributes:
+        gamma (Literal[1, 2]): Coarse corrections per visit: 1 for V, 2 for W.
+        n_pre (int): Pre-smoothing steps, from the zero guess.
+        n_post (int): Post-smoothing steps.
+    """
+
+    gamma: Literal[1, 2]
+    n_pre: int
+    n_post: int
+
+
+@dataclass(frozen=True, slots=True)
 class PreparedHierarchy:
     """Hierarchy whose every level is prepared; the only kind a cycle applies.
 
@@ -160,10 +176,14 @@ class PreparedHierarchy:
         fine (tuple[PreparedFineLevel, ...]): Prepared non-coarsest levels, finest
             first (empty for a single-level, direct-solve hierarchy).
         coarsest (PreparedCoarsestLevel): The one prepared coarsest level.
+        compiled (CompiledCycle | None): The whole cycle exported by the cycle that
+            prepared this hierarchy (the native one on the CPU), or ``None`` where no
+            export applies; the levels above stay the source of truth either way.
     """
 
     fine: tuple[PreparedFineLevel, ...]
     coarsest: PreparedCoarsestLevel
+    compiled: CompiledCycle | None = None
 
     def __post_init__(self) -> None:
         """Validate the level kinds once; the cycles trust them."""

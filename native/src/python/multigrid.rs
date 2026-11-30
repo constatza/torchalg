@@ -1,0 +1,125 @@
+//! Bindings for the prepared multigrid cycle.
+
+use super::slice;
+use crate::error::NativeError;
+use crate::gauss_seidel::SymmetricGaussSeidel;
+use crate::index::unsigned;
+use crate::multigrid::{Csr, FineLevel, Gamma, Hierarchy, Lu};
+use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use pyo3::{exceptions::PyValueError, prelude::*};
+
+/// `(crow, col, values, n_rows, n_cols)` of an int32-indexed CSR matrix.
+#[derive(FromPyObject)]
+struct CsrArg<'py>(
+    PyReadonlyArray1<'py, i32>,
+    PyReadonlyArray1<'py, i32>,
+    PyReadonlyArray1<'py, f64>,
+    usize,
+    usize,
+);
+
+impl CsrArg<'_> {
+    fn owned(&self) -> Result<Csr, NativeError> {
+        Csr::new(
+            (self.3, self.4),
+            unsigned("crow", slice("crow", &self.0)?)?,
+            unsigned("col", slice("col", &self.1)?)?,
+            slice("values", &self.2)?,
+        )
+    }
+}
+
+/// `(A, zero_pivot_tol, P, R)` of one non-coarsest level; `A`'s rows ascend.
+#[derive(FromPyObject)]
+struct LevelArg<'py>(CsrArg<'py>, f64, CsrArg<'py>, CsrArg<'py>);
+
+impl LevelArg<'_> {
+    fn owned(&self) -> Result<FineLevel, NativeError> {
+        let a = &self.0;
+        let smoother = SymmetricGaussSeidel::new(
+            a.3,
+            unsigned("crow", slice("crow", &a.0)?)?,
+            unsigned("col", slice("col", &a.1)?)?,
+            slice("values", &a.2)?,
+            self.1,
+        )?;
+        Ok(FineLevel::new(
+            a.owned()?,
+            smoother,
+            self.2.owned()?,
+            self.3.owned()?,
+        ))
+    }
+}
+
+/// A validated, immutable multigrid hierarchy that applies one cycle per call.
+#[pyclass(frozen, name = "Multigrid")]
+pub struct Multigrid {
+    hierarchy: Hierarchy,
+}
+
+#[pymethods]
+impl Multigrid {
+    /// One cycle from the zero guess for a float64 `(n,)` right-hand side.
+    #[allow(clippy::needless_pass_by_value)] // pyo3 extracts arguments by value
+    fn apply<'py>(
+        &self,
+        py: Python<'py>,
+        rhs: PyReadonlyArray1<'py, f64>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let b = slice("rhs", &rhs)?;
+        let x = py.detach(|| self.hierarchy.apply(b))?;
+        Ok(x.into_pyarray(py))
+    }
+
+    fn __deepcopy__(slf: PyRef<'_, Self>, _memo: &Bound<'_, PyAny>) -> Py<Self> {
+        slf.into()
+    }
+
+    fn __copy__(slf: PyRef<'_, Self>) -> Py<Self> {
+        slf.into()
+    }
+}
+
+/// Builds a symmetric Gauss-Seidel smoothed hierarchy from `(A, zero_pivot_tol, P, R)`
+/// levels, finest first, and the coarsest LU factors (`getrf`'s row-major `lu` and
+/// 1-based int32 `pivots`).
+///
+/// `gamma` is 1 (V-cycle) or 2 (W-cycle). Raises `ValueError` on a CSR violation or
+/// levels whose dimensions do not chain.
+#[allow(clippy::needless_pass_by_value)] // pyo3 extracts arguments by value
+#[pyfunction]
+fn multigrid(
+    levels: Vec<LevelArg<'_>>,
+    coarse_lu: PyReadonlyArray2<'_, f64>,
+    coarse_pivots: PyReadonlyArray1<'_, i32>,
+    gamma: usize,
+    n_pre: usize,
+    n_post: usize,
+) -> PyResult<Multigrid> {
+    let gamma = match gamma {
+        1 => Gamma::V,
+        2 => Gamma::W,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "gamma must be 1 or 2, got {other}"
+            )));
+        }
+    };
+    let fine = levels
+        .iter()
+        .map(LevelArg::owned)
+        .collect::<Result<Vec<_>, _>>()?;
+    let n = coarse_lu.shape()[0];
+    let lu = coarse_lu
+        .as_slice()
+        .map_err(|_| NativeError::NotContiguous { what: "coarse_lu" })?;
+    let coarsest = Lu::new(n, lu, slice("coarse_pivots", &coarse_pivots)?)?;
+    let hierarchy = Hierarchy::new(fine, coarsest, gamma, n_pre, n_post)?;
+    Ok(Multigrid { hierarchy })
+}
+
+pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<Multigrid>()?;
+    m.add_function(wrap_pyfunction!(multigrid, m)?)
+}

@@ -250,6 +250,26 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   (`utils.csr_index.compact_csr_indices`): PyTorch's CPU sparse BLAS narrows
   int64 indices on every product, so narrowing once at setup makes SpMV
   1.5-2.5x faster and the AMG V-cycles 1.2-1.8x faster, bit-identical.
+- `vcycle_amg` and `wcycle_amg` give their cycle `export=_native_cycle.export_cycle`,
+  which looks the finest matrix's device type up in `CYCLE_EXPORT_BY_DEVICE`. On the CPU,
+  `cycle.prepare` copies the whole prepared hierarchy into the extension
+  (`NativeCycle`, `utils.native.multigrid`) when every level exports: float64 CSR level
+  matrices and transfers with int32 indices outside autograd, the native Gauss-Seidel
+  smoother and the dense LU coarse solve. `apply` then runs one extension call per
+  single-column float64 right-hand side outside autograd; blocks of `k > 1` columns,
+  autograd and float32 operands, and any hierarchy with a level that does not export
+  keep the torch cycle. The native cycle is a literal port: the Gauss-Seidel levels
+  run the very sweep core `NativeSymmetricGaussSeidel` calls, and residuals, transfers
+  (rows in storage order; torch does not sort them) and LAPACK's row swaps and LU
+  substitutions keep the torch operand order, so one apply matches the torch cycle to
+  rel <= 1e-12 (measured <= 3.1e-15) with identical PCG and flexible-CG iteration counts
+  (`tests/native/test_multigrid_parity.py`). In-process against the torch cycle (3
+  levels, theta 0.02): V 1.13x and W 1.19x at lap2d n = 10 000, V 1.28x and W 1.61x at
+  box3d n = 2 744. Weighted-Jacobi hierarchies do not export: a Jacobi level is four
+  products, which torch runs on several threads and the extension on one, and the
+  compiled V-cycle measured 0.85-0.92x on the same cases. A move (`.to`) drops the
+  compiled cycle (`NativeCycle.moved_to`), and a cycle applies a compiled cycle only of
+  its own gamma and smoothing steps (`CycleShape`).
 - `_jacobi_omega.jacobi_spectral_radius` is a pure function of the matrix,
   memoized per matrix object (`utils.weak_cache.tensor_memo`: entries die with
   the matrix, in-place edits invalidate, inference tensors are never cached).

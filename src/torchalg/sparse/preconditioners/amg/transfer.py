@@ -59,6 +59,16 @@ class SparseTransferOperator:
             self._P = compact_csr_indices(prolongation)
             self._R = compact_csr_indices(prolongation.t().to_sparse_csr())
 
+    @property
+    def prolongation(self) -> torch.Tensor:
+        """``P`` as sparse CSR, int32 indices where they fit."""
+        return self._P
+
+    @property
+    def restriction(self) -> torch.Tensor:
+        """``R = P^T`` as sparse CSR, int32 indices where they fit."""
+        return self._R
+
     def prolongate(self, coarse: torch.Tensor) -> torch.Tensor:
         """Interpolate coarse-grid vector to fine grid.
 
