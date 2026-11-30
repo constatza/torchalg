@@ -75,16 +75,17 @@ from benchmarks.harness import COUNT_ENV, OUTPUT_ENV, RESULTS_DIR
 EXACT_RESULT_FIELDS = ("iterations", "max_iterations", "converged")
 """Measurement outputs compared exactly; residuals are floats and may move with rounding."""
 
-DEFAULT_ROUNDS = 3
-DEFAULT_CONFIRM_ROUNDS = 6
+DEFAULT_ROUNDS = 2
+DEFAULT_CONFIRM_ROUNDS = 3
 """Rounds of the rerun of every flagged cell. A pure-noise cell separates with probability
-``2 / C(2r, r)``: 1/10 at the 3 screen rounds, 1/462 at 6, so it passes both 1 in 4620."""
+``2 / C(2r, r)``: 1/3 at the 2 screen rounds, 1/10 at 3, so it passes both 1 in 30. Sized for
+a proof-of-concept gate of a few minutes; raise both for a release gate."""
 SCREEN_DIR = "screen"
 CONFIRM_DIR = "confirm"
-DEFAULT_CHUNK = 1
-"""Benchmarks per pytest process. One costs ~2 s of start-up per run but measures both refs
-of a cell within seconds of each other: whole-suite runs of identical code drifted 7-15 %
-apart on a shared, loaded machine, which per-run interleaving cannot cancel."""
+DEFAULT_CHUNK = 8
+"""Benchmarks per pytest process. Eight amortize the ~2 s start-up per run. ``--chunk 1``
+measures both refs of a cell within seconds of each other, which matters on a shared,
+loaded machine: whole-suite runs of identical code drifted 7-15 % apart there."""
 DEFAULT_THRESHOLD = 0.05
 DEFAULT_MIN_TIME_S = 1e-3
 """Time floor of a verdict. Identical code measured in separate processes differs by 10-30 %
