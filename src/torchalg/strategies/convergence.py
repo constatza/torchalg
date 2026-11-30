@@ -203,6 +203,16 @@ class CombinedToleranceCriterion(IConvergenceCriterion):
     atol: float
     norm: Norm = field(default=euclidean_norm)
 
+    def __post_init__(self) -> None:
+        """Reject a negative or non-finite tolerance, as the native PCG loop does.
+
+        Raises:
+            ValueError: If ``rtol`` or ``atol`` is negative or not finite.
+        """
+        for name, value in (("rtol", self.rtol), ("atol", self.atol)):
+            if not (math.isfinite(value) and value >= 0.0):
+                raise ValueError(f"{name} must be finite and non-negative, got {value}")
+
     def threshold(self, rhs_norm: torch.Tensor | float) -> torch.Tensor | float:
         """Compute threshold: ``max(rtol * ||b||, atol)`` or tensor equivalent.
 
