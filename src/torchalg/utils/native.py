@@ -649,7 +649,8 @@ def pcg(
         PcgRun: The final state and telemetry.
 
     Raises:
-        ValueError: If the CSR is invalid or an operand has the wrong length.
+        ValueError: If the CSR is invalid, an operand has the wrong length, or ``rtol`` or
+            ``atol`` is negative or not finite.
     """
     x, r, w, d, q, norms, energies, rw, iterations, status = _rust.pcg(
         _csr(matrix),

@@ -118,13 +118,27 @@ impl Preconditioner<'_> {
     }
 }
 
-/// The combined tolerance `max(rtol ||b||, atol)` on the Euclidean residual norm.
+/// The combined tolerance `max(rtol ||b||, atol)` on the Euclidean residual norm, both
+/// finite and non-negative.
 #[derive(Clone, Copy, Debug)]
 pub struct Tolerance {
-    /// Relative tolerance.
-    pub rtol: f64,
-    /// Absolute tolerance.
-    pub atol: f64,
+    rtol: f64,
+    atol: f64,
+}
+
+impl Tolerance {
+    /// Validates both tolerances.
+    ///
+    /// # Errors
+    /// [`NativeError::Tolerance`] for the first one that is negative or not finite.
+    pub fn new(rtol: f64, atol: f64) -> Result<Self, NativeError> {
+        for (what, value) in [("rtol", rtol), ("atol", atol)] {
+            if !(value.is_finite() && value >= 0.0) {
+                return Err(NativeError::Tolerance { what, value });
+            }
+        }
+        Ok(Self { rtol, atol })
+    }
 }
 
 /// Why the loop stopped.
@@ -154,8 +168,8 @@ pub struct Run {
     pub residual_norms: Vec<f64>,
     /// `alpha * (r, w)` of every iteration.
     pub energy_decrements: Vec<f64>,
-    /// The last `(r, w)`, or 0 before any iteration.
-    pub rw: f64,
+    /// The last `(r, w)`; `None` before any iteration.
+    pub rw: Option<f64>,
     /// Iterations run.
     pub iterations: usize,
     /// Outcome.
@@ -202,7 +216,7 @@ pub fn pcg(
     let mut d = w.clone();
     let mut q = vec![0.0; n];
     a.mul_into(&d, &mut q);
-    let mut rw_prev = 0.0;
+    let mut rw_prev: Option<f64> = None;
     let mut iterations = 0;
     let status = loop {
         if converged(residual_norm) {
@@ -215,8 +229,9 @@ pub fn pcg(
             m.apply(&r, &mut w)?;
         }
         let rw = dot(&r, &w);
-        if iterations > 0 {
-            let beta = rw / rw_prev;
+        // Set by every finished iteration, so `Some` exactly when `iterations > 0`.
+        if let Some(previous) = rw_prev {
+            let beta = rw / previous;
             d.par_iter_mut()
                 .zip(&w)
                 .with_min_len(ROW_MIN)
@@ -239,7 +254,7 @@ pub fn pcg(
         energy_decrements.push(alpha * rw);
         residual_norm = norm(&r);
         residual_norms.push(residual_norm);
-        rw_prev = rw;
+        rw_prev = Some(rw);
         iterations += 1;
     };
     Ok(Run {
@@ -280,6 +295,38 @@ mod tests {
         rtol: 1e-10,
         atol: 0.0,
     };
+
+    #[test]
+    fn tolerance_rejects_a_negative_rtol() {
+        assert_eq!(
+            Tolerance::new(-1e-8, 0.0).err(),
+            Some(NativeError::Tolerance {
+                what: "rtol",
+                value: -1e-8
+            })
+        );
+    }
+
+    #[test]
+    fn tolerance_rejects_a_non_finite_atol() {
+        assert!(matches!(
+            Tolerance::new(1e-8, f64::NAN),
+            Err(NativeError::Tolerance { what: "atol", .. })
+        ));
+        assert!(Tolerance::new(1e-8, f64::INFINITY).is_err());
+    }
+
+    #[test]
+    fn tolerance_accepts_zero() {
+        assert!(Tolerance::new(0.0, 0.0).is_ok());
+    }
+
+    #[test]
+    fn rw_is_none_before_any_iteration() {
+        let run = solve(&Preconditioner::Identity, 0);
+        assert_eq!((run.iterations, run.rw), (0, None));
+        assert!(solve(&Preconditioner::Identity, 2).rw.is_some());
+    }
 
     fn solve(m: &Preconditioner<'_>, maxiter: usize) -> Run {
         let a = laplacian(8);
@@ -390,10 +437,7 @@ mod tests {
             None,
             &Preconditioner::Identity,
             0.0,
-            Tolerance {
-                rtol: 1e-8,
-                atol: 1e-12,
-            },
+            Tolerance::new(1e-8, 1e-12).unwrap(),
             10,
         )
         .unwrap();

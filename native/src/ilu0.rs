@@ -56,25 +56,25 @@ fn ilu0<I: Index>(matrix: SparseRowMatRef<'_, I, f64>) -> Result<Ilu0, NativeErr
         crow.push(col.len());
     }
 
-    let mut slot = vec![usize::MAX; n];
+    // `slot[j]`: the position of column `j` in the row being eliminated, if stored there.
+    let mut slot: Vec<Option<usize>> = vec![None; n];
     for i in 0..n {
         let (start, end) = (crow[i], crow[i + 1]);
         for p in start..end {
-            slot[col[p]] = p;
+            slot[col[p]] = Some(p);
         }
         for p in start..diag[i] {
             let k = col[p];
             values[p] /= values[diag[k]];
             let l_ik = values[p];
             for q in diag[k] + 1..crow[k + 1] {
-                let target = slot[col[q]];
-                if target != usize::MAX {
+                if let Some(target) = slot[col[q]] {
                     values[target] -= l_ik * values[q];
                 }
             }
         }
         for p in start..end {
-            slot[col[p]] = usize::MAX;
+            slot[col[p]] = None;
         }
     }
     Ok(split(values, &col, &crow, &diag))

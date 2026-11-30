@@ -1,18 +1,9 @@
 //! Depth-`d` graph reach: the off-diagonal pattern of the boolean matrix power.
 #![forbid(unsafe_code)]
 
-use crate::csr::{self, Order};
+use crate::csr::{self, Order, Pattern};
 use crate::error::NativeError;
 use faer::Index;
-
-/// CSR pattern of the reach: `crow` has `n + 1` entries, `col` ascends within each row.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Reach {
-    /// Row pointer.
-    pub crow: Vec<usize>,
-    /// Column indices.
-    pub col: Vec<usize>,
-}
 
 /// Off-diagonal pattern of `pattern(A) ^ depth`, `pattern(A)` taken off-diagonal.
 ///
@@ -28,13 +19,13 @@ pub fn depth_neighborhood<I: Index>(
     crow: &[I],
     col: &[I],
     depth: usize,
-) -> Result<Reach, NativeError> {
+) -> Result<Pattern, NativeError> {
     let graph = csr::validate((n, n), crow, col, Order::Sorted)?;
     let mut mark = vec![0usize; n]; // generation that last queued the node
     let mut generation = 0;
     let mut frontier: Vec<usize> = Vec::new();
     let mut next: Vec<usize> = Vec::new();
-    let mut out = Reach {
+    let mut out = Pattern {
         crow: Vec::with_capacity(n + 1),
         col: Vec::new(),
     };

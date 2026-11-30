@@ -3,20 +3,12 @@
 #![forbid(unsafe_code)]
 
 use crate::aggregation;
-use crate::csr::{CsrRef, Order};
+use crate::csr::{CsrRef, Order, Pattern};
 use crate::error::NativeError;
 use faer::Index;
 
 /// Diagonal magnitudes below this are read as 1.0 (the torch kernel's constant).
 const NEAR_ZERO_DIAGONAL_TOL: f64 = 1e-14;
-
-/// Strong off-diagonal pattern as a CSR row pointer and column indices.
-pub struct StrongGraph {
-    /// Row pointer, length `n + 1`.
-    pub crow: Vec<usize>,
-    /// Column indices, ascending within a row.
-    pub col: Vec<usize>,
-}
 
 /// Stored value on the diagonal of row `i`, or `0.0` when none is stored.
 fn diagonal<I: Index>(a: CsrRef<'_, I>, i: usize) -> f64 {
@@ -30,7 +22,7 @@ fn diagonal<I: Index>(a: CsrRef<'_, I>, i: usize) -> f64 {
 fn keep_where<I: Index>(
     a: CsrRef<'_, I>,
     mut strong: impl FnMut(usize, usize, usize) -> bool,
-) -> StrongGraph {
+) -> Pattern {
     let structure = a.structure();
     let n = structure.n_rows();
     let mut out_crow = Vec::with_capacity(n + 1);
@@ -46,13 +38,13 @@ fn keep_where<I: Index>(
         }
         out_crow.push(out_col.len());
     }
-    StrongGraph {
+    Pattern {
         crow: out_crow,
         col: out_col,
     }
 }
 
-/// Strong entries `|a_ij| / sqrt(d_i d_j) >= theta` with `d` the diagonal magnitude
+/// The strong off-diagonal pattern: entries `|a_ij| / sqrt(d_i d_j) >= theta` with `d` the diagonal magnitude
 /// (1.0 when below the tolerance), excluding the diagonal and zero values.
 ///
 /// # Errors
@@ -63,7 +55,7 @@ pub fn strength_of_connection<I: Index>(
     col: &[I],
     values: &[f64],
     theta: f64,
-) -> Result<StrongGraph, NativeError> {
+) -> Result<Pattern, NativeError> {
     let a = CsrRef::new((n, n), crow, col, values, Order::Sorted)?;
     let safe: Vec<f64> = (0..n)
         .map(|i| {
@@ -78,7 +70,7 @@ pub fn strength_of_connection<I: Index>(
     }))
 }
 
-/// Strong entries `a_ij^2 >= theta_sq * d_i * d_j` with `d_i = sqrt(a_ii^2)` (zero when
+/// The strong node pattern: entries `a_ij^2 >= theta_sq * d_i * d_j` with `d_i = sqrt(a_ii^2)` (zero when
 /// no diagonal is stored), excluding the diagonal and zero squares.
 ///
 /// `theta_sq` is `theta ** 2` computed by the caller so both paths share its rounding.
@@ -91,7 +83,7 @@ pub fn node_strength<I: Index>(
     col: &[I],
     values: &[f64],
     theta_sq: f64,
-) -> Result<StrongGraph, NativeError> {
+) -> Result<Pattern, NativeError> {
     let a = CsrRef::new((n, n), crow, col, values, Order::Sorted)?;
     let diag: Vec<f64> = (0..n)
         .map(|i| {

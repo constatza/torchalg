@@ -52,7 +52,8 @@ fn into_tuple(py: Python<'_>, run: Run) -> RunTuple<'_> {
         run.q.into_pyarray(py),
         run.residual_norms.into_pyarray(py),
         run.energy_decrements.into_pyarray(py),
-        run.rw,
+        // The torch loop's `rw` starts at 0 before any iteration.
+        run.rw.unwrap_or(0.0),
         run.iterations,
         status_name(run.status),
     )
@@ -61,7 +62,8 @@ fn into_tuple(py: Python<'_>, run: Run) -> RunTuple<'_> {
 /// Runs PCG on the CSR `matrix` from `x0` (zero when `None`) on the shared pool of
 /// `threads` threads.
 ///
-/// Raises `ValueError` on a CSR violation, an operand of the wrong length or zero threads.
+/// Raises `ValueError` on a CSR violation, an operand of the wrong length, a negative or
+/// non-finite tolerance or zero threads.
 #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)] // pyo3 signature
 #[pyfunction]
 fn pcg<'py>(
@@ -92,7 +94,7 @@ fn pcg<'py>(
             Preconditioner::Multigrid(handle.get().hierarchy())
         }
     };
-    let tolerance = Tolerance { rtol, atol };
+    let tolerance = Tolerance::new(rtol, atol)?;
     let run = matrix.with_view(|a| {
         Ok(py.detach(|| {
             install(threads, || {

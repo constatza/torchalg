@@ -63,6 +63,7 @@ impl From<NativeError> for PyErr {
             | NativeError::Order { .. }
             | NativeError::Edge { .. }
             | NativeError::WrongTriangle { .. }
+            | NativeError::Tolerance { .. }
             | NativeError::UnsortedRow { .. }
             | NativeError::MissingDiagonal { .. }
             | NativeError::NotContiguous { .. }

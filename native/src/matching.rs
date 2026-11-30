@@ -5,10 +5,8 @@ use crate::csr::{CsrRef, Order};
 use crate::error::NativeError;
 use faer::Index;
 
-/// `match_of` entry of a vertex that stays unmatched.
-pub const UNMATCHED: i64 = -1;
-
-/// Round-based matching over the stored entries of a CSR weight matrix.
+/// Round-based matching over the stored entries of a CSR weight matrix: each vertex's
+/// partner, `None` for a vertex that stays unmatched.
 ///
 /// Each round every active vertex `v` points at the lowest column among its heaviest
 /// edges to active vertices (self-loops ignored); mutual pointers are matched. A vertex
@@ -22,11 +20,11 @@ pub fn matching<I: Index>(
     col: &[I],
     values: &[f64],
     fine_only: &[bool],
-) -> Result<Vec<i64>, NativeError> {
+) -> Result<Vec<Option<usize>>, NativeError> {
     let n = fine_only.len();
     let a = CsrRef::new((n, n), crow, col, values, Order::Any)?;
     let mut active: Vec<bool> = fine_only.iter().map(|&f| !f).collect();
-    let mut match_of = vec![UNMATCHED; n];
+    let mut match_of: Vec<Option<usize>> = vec![None; n];
     let mut candidate: Vec<Option<usize>> = vec![None; n];
     while active.iter().any(|&a| a) {
         for v in 0..n {
@@ -39,11 +37,11 @@ pub fn matching<I: Index>(
         // Every pointer of the round is fixed above, so deactivation order is irrelevant.
         for v in 0..n {
             if let Some(c) = candidate[v].filter(|&c| candidate[c] == Some(v)) {
-                match_of[v] = i64::try_from(c).map_err(|_| NativeError::IndexOverflow)?;
+                match_of[v] = Some(c);
             }
         }
         for v in 0..n {
-            active[v] = active[v] && candidate[v].is_some() && match_of[v] == UNMATCHED;
+            active[v] = active[v] && candidate[v].is_some() && match_of[v].is_none();
         }
     }
     Ok(match_of)
@@ -90,14 +88,14 @@ mod tests {
     fn matches_the_heavy_edges() {
         let (crow, col, values) = path();
         let m = matching(&crow, &col, &values, &[false; 4]).unwrap();
-        assert_eq!(m, vec![1, 0, 3, 2]);
+        assert_eq!(m, vec![Some(1), Some(0), Some(3), Some(2)]);
     }
 
     #[test]
     fn fine_only_vertices_stay_unmatched() {
         let (crow, col, values) = path();
         let m = matching(&crow, &col, &values, &[false, false, false, true]).unwrap();
-        assert_eq!(m, vec![1, 0, -1, -1]);
+        assert_eq!(m, vec![Some(1), Some(0), None, None]);
     }
 
     #[test]
@@ -105,7 +103,7 @@ mod tests {
         let (crow, col, mut values) = path();
         values[4] = f64::INFINITY;
         let m = matching(&crow, &col, &values, &[false; 4]).unwrap();
-        assert_eq!(m[2], UNMATCHED);
+        assert_eq!(m[2], None);
     }
 
     #[test]

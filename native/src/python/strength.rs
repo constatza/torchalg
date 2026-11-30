@@ -1,9 +1,10 @@
 //! Bindings for strength of connection and its fusion with aggregation.
 
-use super::{IndexPair, Indices, slice, with_pair};
-use crate::strength::{self, StrongGraph};
+use super::{IndexPair, Indices, int64, slice, with_pair};
+use crate::csr::Pattern;
+use crate::strength;
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
-use pyo3::{exceptions::PyValueError, prelude::*};
+use pyo3::prelude::*;
 
 type Pair<'py> = (Bound<'py, PyArray1<i64>>, Bound<'py, PyArray1<i64>>);
 
@@ -17,17 +18,8 @@ macro_rules! with_views {
     }};
 }
 
-fn widen(v: Vec<usize>) -> PyResult<Vec<i64>> {
-    v.into_iter()
-        .map(|x| i64::try_from(x).map_err(|_| PyValueError::new_err("index overflows int64")))
-        .collect()
-}
-
-fn graph_arrays(py: Python<'_>, g: StrongGraph) -> PyResult<Pair<'_>> {
-    Ok((
-        widen(g.crow)?.into_pyarray(py),
-        widen(g.col)?.into_pyarray(py),
-    ))
+fn graph_arrays(py: Python<'_>, g: Pattern) -> PyResult<Pair<'_>> {
+    Ok((int64(py, g.crow)?, int64(py, g.col)?))
 }
 
 /// `(crow, col)` int64 of the strong off-diagonal pattern (`|a_ij| / sqrt(d_i d_j) >= theta`).

@@ -78,6 +78,14 @@ pub enum NativeError {
         /// Offending row.
         row: usize,
     },
+    /// A stopping tolerance is negative or not finite.
+    #[error("{what} must be finite and non-negative, got {value}")]
+    Tolerance {
+        /// Tolerance name.
+        what: &'static str,
+        /// The rejected value.
+        value: f64,
+    },
     /// An array is not contiguous in memory.
     #[error("{what} is not contiguous")]
     NotContiguous {
