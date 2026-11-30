@@ -9,6 +9,7 @@ refuses a tensor that requires grad even under ``no_grad``); outputs come back t
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal
 
 import torch
@@ -506,3 +507,115 @@ def multigrid_apply(handle: Multigrid, rhs: torch.Tensor) -> torch.Tensor:
         torch.Tensor: The cycle's result, shape ``(n,)``.
     """
     return torch.from_numpy(handle.apply(_view(rhs)))
+
+
+@dataclass(frozen=True, slots=True)
+class PcgIdentity:
+    """The unpreconditioned loop: ``w = r``."""
+
+
+@dataclass(frozen=True, slots=True)
+class PcgJacobi:
+    """Sparse Jacobi: ``w = inv_diag * r`` with a float64 ``(n,)`` inverse diagonal."""
+
+    inv_diag: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class PcgTriangularPair:
+    """``w = backward(forward(r))``: the substitutions of an incomplete factorization."""
+
+    forward: TriangularSolver
+    backward: TriangularSolver
+
+
+type PcgPreconditioner = PcgIdentity | PcgJacobi | PcgTriangularPair
+"""A preconditioner the native PCG loop applies without returning to Python."""
+
+
+class PcgStatus(Enum):
+    """Why the native PCG loop stopped."""
+
+    CONVERGED = "converged"
+    MAX_ITERATIONS = "max_iterations"
+    NON_FINITE = "non_finite"
+    """``(r, w)`` or ``(d, q)`` was not finite; the caller reruns the solve in torch."""
+
+
+@dataclass(frozen=True, slots=True)
+class PcgRun:
+    """The native PCG loop's final vectors, per-iteration telemetry and outcome.
+
+    ``residual_norms`` holds iteration 0 and every iteration after it;
+    ``energy_decrements`` one ``alpha * (r, w)`` per iteration; ``rw`` the last
+    ``(r, w)`` (0 before any iteration).
+    """
+
+    x: torch.Tensor
+    r: torch.Tensor
+    w: torch.Tensor
+    d: torch.Tensor
+    q: torch.Tensor
+    residual_norms: torch.Tensor
+    energy_decrements: torch.Tensor
+    rw: float
+    iterations: int
+    status: PcgStatus
+
+
+def _pcg_preconditioner_arg(
+    preconditioner: PcgPreconditioner,
+) -> NDArray[Any] | tuple[TriangularSolver, TriangularSolver] | None:
+    match preconditioner:
+        case PcgIdentity():
+            return None
+        case PcgJacobi(inv_diag=inv_diag):
+            return _view(inv_diag)
+        case PcgTriangularPair(forward=forward, backward=backward):
+            return forward, backward
+
+
+def pcg(
+    matrix: torch.Tensor,
+    b: torch.Tensor,
+    x0: torch.Tensor | None,
+    preconditioner: PcgPreconditioner,
+    rhs_norm: float,
+    rtol: float,
+    atol: float,
+    maxiter: int,
+) -> PcgRun:
+    """Fletcher-Reeves PCG with the combined-tolerance Euclidean stopping test, whole.
+
+    Args:
+        matrix: float64 CPU CSR system matrix with int32 indices.
+        b: float64 right-hand side, shape ``(n,)``.
+        x0: float64 initial guess, or ``None`` for zero.
+        preconditioner: The preconditioner the loop applies.
+        rhs_norm: ``||b||`` as the stopping test measures it.
+        rtol: Relative tolerance of ``||r|| <= max(rtol * rhs_norm, atol)``.
+        atol: Absolute tolerance of that test.
+        maxiter: Iteration limit.
+
+    Returns:
+        PcgRun: The final state and telemetry.
+
+    Raises:
+        ValueError: If the CSR is invalid or an operand has the wrong length.
+    """
+    x, r, w, d, q, norms, energies, rw, iterations, status = _rust.pcg(
+        _csr(matrix),
+        _view(b),
+        None if x0 is None else _view(x0),
+        _pcg_preconditioner_arg(preconditioner),
+        rhs_norm,
+        rtol,
+        atol,
+        maxiter,
+    )
+    return PcgRun(
+        *(torch.from_numpy(v) for v in (x, r, w, d, q, norms, energies)),
+        rw=rw,
+        iterations=iterations,
+        status=PcgStatus(status),
+    )

@@ -1,0 +1,335 @@
+//! The preconditioned conjugate gradient loop, whole, in one call.
+//!
+//! A literal port of the torch loop (`torchalg.conjugate_gradient.PCGSolver` with the
+//! Fletcher-Reeves two-term recurrence and the combined-tolerance stopping test on the
+//! Euclidean norm): `w = M r`, `rw = (r, w)`, `d = w + (rw / rw_prev) d`, `q = A d`,
+//! `alpha = rw / (d, q)`, `x + alpha d`, `r - alpha q`, then the test
+//! `||r|| <= max(rtol ||b||, atol)` with both norms finite. Every elementwise expression
+//! keeps the torch operand order, and the preconditioner applies are the very cores the
+//! standalone preconditioners call, so the two loops differ only in the summation order
+//! of the products, dots and norms.
+//!
+//! The torch loop recomputes an iteration whose `(r, w)` or `(d, q)` is not finite with
+//! rescaled dots; this loop stops there with [`Status::NonFinite`] instead, and the caller
+//! reruns the solve in torch.
+#![forbid(unsafe_code)]
+
+use crate::error::NativeError;
+use crate::multigrid::{Csr, check, dense_dot};
+use crate::trsv::Triangular;
+use faer::{Index, MatMut};
+
+/// A prepared triangular substitution applied in place to one column.
+pub trait Substitution: Sync {
+    /// Overwrites `x` with the solution of `T y = x`.
+    ///
+    /// # Errors
+    /// [`NativeError::Length`] when `x` does not have one entry per row.
+    fn substitute(&self, x: &mut [f64]) -> Result<(), NativeError>;
+}
+
+impl<I: Index> Substitution for Triangular<I>
+where
+    Triangular<I>: Sync,
+{
+    fn substitute(&self, x: &mut [f64]) -> Result<(), NativeError> {
+        let n = x.len();
+        self.solve_in_place(MatMut::from_column_major_slice_mut(x, n, 1))
+    }
+}
+
+/// The preconditioners the loop applies itself.
+pub enum Preconditioner<'a> {
+    /// `w = r`.
+    Identity,
+    /// `w = inv_diag * r`, the sparse Jacobi apply.
+    Jacobi(&'a [f64]),
+    /// `w = U^{-1} (L^{-1} r)`: a forward then a backward substitution.
+    Triangular {
+        /// The lower-triangle substitution, applied first.
+        forward: &'a dyn Substitution,
+        /// The upper-triangle substitution, applied second.
+        backward: &'a dyn Substitution,
+    },
+}
+
+impl Preconditioner<'_> {
+    fn check(&self, n: usize) -> Result<(), NativeError> {
+        match self {
+            Preconditioner::Jacobi(inv_diag) => check("inv_diag", n, inv_diag.len()),
+            Preconditioner::Identity | Preconditioner::Triangular { .. } => Ok(()),
+        }
+    }
+
+    fn apply(&self, r: &[f64], w: &mut [f64]) -> Result<(), NativeError> {
+        match self {
+            Preconditioner::Identity => w.copy_from_slice(r),
+            Preconditioner::Jacobi(inv_diag) => {
+                for ((out, d), x) in w.iter_mut().zip(*inv_diag).zip(r) {
+                    *out = d * x;
+                }
+            }
+            Preconditioner::Triangular { forward, backward } => {
+                w.copy_from_slice(r);
+                forward.substitute(w)?;
+                backward.substitute(w)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The combined tolerance `max(rtol ||b||, atol)` on the Euclidean residual norm.
+#[derive(Clone, Copy, Debug)]
+pub struct Tolerance {
+    /// Relative tolerance.
+    pub rtol: f64,
+    /// Absolute tolerance.
+    pub atol: f64,
+}
+
+/// Why the loop stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// The stopping test passed.
+    Converged,
+    /// `maxiter` iterations ran without passing it.
+    MaxIterations,
+    /// `(r, w)` or `(d, q)` was not finite; the vectors are those before that iteration.
+    NonFinite,
+}
+
+/// The final iterate and vectors, the per-iteration telemetry and the outcome.
+pub struct Run {
+    /// Solution.
+    pub x: Vec<f64>,
+    /// Residual `b - A x` by recurrence.
+    pub r: Vec<f64>,
+    /// Last preconditioned residual.
+    pub w: Vec<f64>,
+    /// Last direction.
+    pub d: Vec<f64>,
+    /// Last `A d`.
+    pub q: Vec<f64>,
+    /// `||r||` at iteration 0 and after every iteration.
+    pub residual_norms: Vec<f64>,
+    /// `alpha * (r, w)` of every iteration.
+    pub energy_decrements: Vec<f64>,
+    /// The last `(r, w)`, or 0 before any iteration.
+    pub rw: f64,
+    /// Iterations run.
+    pub iterations: usize,
+    /// Outcome.
+    pub status: Status,
+}
+
+fn norm(v: &[f64]) -> f64 {
+    dense_dot(v, v).sqrt()
+}
+
+/// Runs PCG on `A x = b` from `x0` (zero when `None`) for at most `maxiter` iterations.
+///
+/// `rhs_norm` is `||b||` as the caller's stopping test measured it.
+///
+/// # Errors
+/// [`NativeError::Length`] when `A` is not square or an operand does not have one entry
+/// per row; a substitution's own errors.
+#[allow(clippy::many_single_char_names)] // the algorithm's own names
+pub fn pcg(
+    a: &Csr,
+    b: &[f64],
+    x0: Option<&[f64]>,
+    m: &Preconditioner<'_>,
+    rhs_norm: f64,
+    tolerance: Tolerance,
+    maxiter: usize,
+) -> Result<Run, NativeError> {
+    let n = a.n_rows();
+    check("A columns", n, a.n_cols())?;
+    check("b", n, b.len())?;
+    m.check(n)?;
+    let (mut x, mut r) = match x0 {
+        None => (vec![0.0; n], b.to_vec()),
+        Some(x0) => {
+            check("x0", n, x0.len())?;
+            (x0.to_vec(), a.residual(b, x0))
+        }
+    };
+    let threshold = (tolerance.rtol * rhs_norm).max(tolerance.atol);
+    let converged = |norm: f64| norm.is_finite() && rhs_norm.is_finite() && norm <= threshold;
+    let mut residual_norm = norm(&r);
+    let mut residual_norms = vec![residual_norm];
+    let mut energy_decrements = Vec::new();
+    let mut w = vec![0.0; n];
+    m.apply(&r, &mut w)?;
+    let mut d = w.clone();
+    let mut q = vec![0.0; n];
+    a.mul_into(&d, &mut q);
+    let mut rw_prev = 0.0;
+    let mut iterations = 0;
+    let status = loop {
+        if converged(residual_norm) {
+            break Status::Converged;
+        }
+        if iterations >= maxiter {
+            break Status::MaxIterations;
+        }
+        if iterations > 0 {
+            m.apply(&r, &mut w)?;
+        }
+        let rw = dense_dot(&r, &w);
+        if iterations > 0 {
+            let beta = rw / rw_prev;
+            for (di, wi) in d.iter_mut().zip(&w) {
+                *di = wi + beta * *di;
+            }
+            a.mul_into(&d, &mut q);
+        }
+        let curvature = dense_dot(&d, &q);
+        if !(rw + curvature).is_finite() {
+            break Status::NonFinite;
+        }
+        let alpha = rw / curvature;
+        for ((xi, ri), (di, qi)) in x.iter_mut().zip(r.iter_mut()).zip(d.iter().zip(&q)) {
+            *xi += alpha * di;
+            *ri -= alpha * qi;
+        }
+        energy_decrements.push(alpha * rw);
+        residual_norm = norm(&r);
+        residual_norms.push(residual_norm);
+        rw_prev = rw;
+        iterations += 1;
+    };
+    Ok(Run {
+        x,
+        r,
+        w,
+        d,
+        q,
+        residual_norms,
+        energy_decrements,
+        rw: rw_prev,
+        iterations,
+        status,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 1-D Laplacian `tridiag(-1, 2, -1)` of size `n`.
+    fn laplacian(n: usize) -> Csr {
+        let (mut crow, mut col, mut values) = (vec![0_u32], Vec::new(), Vec::new());
+        for row in 0..n {
+            for (c, v) in [(row.wrapping_sub(1), -1.0), (row, 2.0), (row + 1, -1.0)] {
+                if c < n {
+                    col.push(u32::try_from(c).unwrap());
+                    values.push(v);
+                }
+            }
+            crow.push(u32::try_from(col.len()).unwrap());
+        }
+        Csr::new((n, n), &crow, &col, &values).unwrap()
+    }
+
+    const TOL: Tolerance = Tolerance {
+        rtol: 1e-10,
+        atol: 0.0,
+    };
+
+    fn solve(m: &Preconditioner<'_>, maxiter: usize) -> Run {
+        let a = laplacian(8);
+        let b = vec![1.0; 8];
+        pcg(&a, &b, None, m, norm(&b), TOL, maxiter).unwrap()
+    }
+
+    #[test]
+    fn cg_converges_in_at_most_n_steps() {
+        let run = solve(&Preconditioner::Identity, 100);
+        assert_eq!(run.status, Status::Converged);
+        assert!(run.iterations <= 8);
+        let a = laplacian(8);
+        let residual = a.residual(&[1.0; 8], &run.x);
+        assert!(norm(&residual) <= 1e-9);
+        assert_eq!(run.residual_norms.len(), run.iterations + 1);
+        assert_eq!(run.energy_decrements.len(), run.iterations);
+    }
+
+    #[test]
+    fn constant_diagonal_jacobi_takes_the_identity_iterations() {
+        let inv_diag = [0.5; 8];
+        let jacobi = solve(&Preconditioner::Jacobi(&inv_diag), 100);
+        assert_eq!(
+            jacobi.iterations,
+            solve(&Preconditioner::Identity, 100).iterations
+        );
+    }
+
+    #[test]
+    fn maxiter_stops_the_loop() {
+        let run = solve(&Preconditioner::Identity, 2);
+        assert_eq!((run.status, run.iterations), (Status::MaxIterations, 2));
+    }
+
+    #[test]
+    fn zero_rhs_converges_at_iteration_zero() {
+        let a = laplacian(4);
+        let run = pcg(
+            &a,
+            &[0.0; 4],
+            None,
+            &Preconditioner::Identity,
+            0.0,
+            Tolerance {
+                rtol: 1e-8,
+                atol: 1e-12,
+            },
+            10,
+        )
+        .unwrap();
+        assert_eq!((run.status, run.iterations), (Status::Converged, 0));
+    }
+
+    /// A zero curvature gives an infinite step (unguarded, as in torch); the next `(r, w)`
+    /// is then non-finite.
+    #[test]
+    fn singular_curvature_is_non_finite() {
+        let zero = Csr::new((2, 2), &[0, 0, 0], &[], &[]).unwrap();
+        let run = pcg(
+            &zero,
+            &[1.0, 1.0],
+            None,
+            &Preconditioner::Identity,
+            2.0_f64.sqrt(),
+            TOL,
+            10,
+        )
+        .unwrap();
+        assert_eq!((run.status, run.iterations), (Status::NonFinite, 1));
+    }
+
+    #[test]
+    fn short_operands_are_rejected() {
+        let a = laplacian(4);
+        let short = pcg(&a, &[1.0; 3], None, &Preconditioner::Identity, 1.0, TOL, 10);
+        assert!(matches!(short, Err(NativeError::Length { what: "b", .. })));
+        let inv_diag = [1.0; 2];
+        let jacobi = pcg(
+            &a,
+            &[1.0; 4],
+            None,
+            &Preconditioner::Jacobi(&inv_diag),
+            2.0,
+            TOL,
+            10,
+        );
+        assert!(matches!(
+            jacobi,
+            Err(NativeError::Length {
+                what: "inv_diag",
+                ..
+            })
+        ));
+    }
+}

@@ -58,8 +58,12 @@ impl Csr {
         })
     }
 
-    fn n_rows(&self) -> usize {
+    pub(crate) fn n_rows(&self) -> usize {
         self.crow.len() - 1
+    }
+
+    pub(crate) fn n_cols(&self) -> usize {
+        self.n_cols
     }
 
     fn row(&self, row: usize, x: &[f64]) -> f64 {
@@ -74,8 +78,15 @@ impl Csr {
         (0..self.n_rows()).map(|row| self.row(row, x)).collect()
     }
 
+    /// `y = A x` into an existing buffer of one entry per row.
+    pub(crate) fn mul_into(&self, x: &[f64], y: &mut [f64]) {
+        for (row, out) in y.iter_mut().enumerate() {
+            *out = self.row(row, x);
+        }
+    }
+
     /// `rhs - A x`, each row's product subtracted as soon as it is summed.
-    fn residual(&self, rhs: &[f64], x: &[f64]) -> Vec<f64> {
+    pub(crate) fn residual(&self, rhs: &[f64], x: &[f64]) -> Vec<f64> {
         rhs.iter()
             .enumerate()
             .map(|(row, b)| b - self.row(row, x))
@@ -84,7 +95,7 @@ impl Csr {
 }
 
 /// `a . b` over four interleaved partial sums, so the loop vectorizes.
-fn dense_dot(a: &[f64], b: &[f64]) -> f64 {
+pub(crate) fn dense_dot(a: &[f64], b: &[f64]) -> f64 {
     let mut lanes = [0.0; 4];
     let (ac, at) = a.split_at(a.len() / 4 * 4);
     let (bc, bt) = b.split_at(ac.len());
@@ -256,7 +267,7 @@ pub struct Hierarchy {
     n_post: usize,
 }
 
-fn check(what: &'static str, expected: usize, got: usize) -> Result<(), NativeError> {
+pub(crate) fn check(what: &'static str, expected: usize, got: usize) -> Result<(), NativeError> {
     if expected == got {
         Ok(())
     } else {

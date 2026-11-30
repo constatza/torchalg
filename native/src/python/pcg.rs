@@ -1,0 +1,94 @@
+//! Bindings for the whole PCG loop.
+
+use super::multigrid::CsrArg;
+use super::slice;
+use super::trsv::TriangularSolver;
+use crate::pcg::{Preconditioner, Run, Status, Tolerance, pcg as run_pcg};
+use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
+use pyo3::prelude::*;
+
+/// A preconditioner the loop applies itself; `None` on the Python side is the identity.
+#[derive(FromPyObject)]
+enum PreconditionerArg<'py> {
+    /// The inverse diagonal of sparse Jacobi.
+    Jacobi(PyReadonlyArray1<'py, f64>),
+    /// `(forward, backward)` substitutions of a triangular pair.
+    Triangular(Bound<'py, TriangularSolver>, Bound<'py, TriangularSolver>),
+}
+
+type Vector<'py> = Bound<'py, PyArray1<f64>>;
+
+/// `(x, r, w, d, q, residual_norms, energy_decrements, rw, iterations, status)`.
+type RunTuple<'py> = (
+    Vector<'py>,
+    Vector<'py>,
+    Vector<'py>,
+    Vector<'py>,
+    Vector<'py>,
+    Vector<'py>,
+    Vector<'py>,
+    f64,
+    usize,
+    &'static str,
+);
+
+fn status_name(status: Status) -> &'static str {
+    match status {
+        Status::Converged => "converged",
+        Status::MaxIterations => "max_iterations",
+        Status::NonFinite => "non_finite",
+    }
+}
+
+fn into_tuple(py: Python<'_>, run: Run) -> RunTuple<'_> {
+    (
+        run.x.into_pyarray(py),
+        run.r.into_pyarray(py),
+        run.w.into_pyarray(py),
+        run.d.into_pyarray(py),
+        run.q.into_pyarray(py),
+        run.residual_norms.into_pyarray(py),
+        run.energy_decrements.into_pyarray(py),
+        run.rw,
+        run.iterations,
+        status_name(run.status),
+    )
+}
+
+/// Runs PCG on the int32-indexed CSR `matrix` from `x0` (zero when `None`).
+///
+/// Raises `ValueError` on a CSR violation or an operand of the wrong length.
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)] // pyo3 signature
+#[pyfunction]
+fn pcg<'py>(
+    py: Python<'py>,
+    matrix: CsrArg<'py>,
+    b: PyReadonlyArray1<'py, f64>,
+    x0: Option<PyReadonlyArray1<'py, f64>>,
+    preconditioner: Option<PreconditionerArg<'py>>,
+    rhs_norm: f64,
+    rtol: f64,
+    atol: f64,
+    maxiter: usize,
+) -> PyResult<RunTuple<'py>> {
+    let a = matrix.owned()?;
+    let b = slice("b", &b)?;
+    let x0 = x0.as_ref().map(|x| slice("x0", x)).transpose()?;
+    let m = match &preconditioner {
+        None => Preconditioner::Identity,
+        Some(PreconditionerArg::Jacobi(inv_diag)) => {
+            Preconditioner::Jacobi(slice("inv_diag", inv_diag)?)
+        }
+        Some(PreconditionerArg::Triangular(forward, backward)) => Preconditioner::Triangular {
+            forward: forward.get().substitution(),
+            backward: backward.get().substitution(),
+        },
+    };
+    let tolerance = Tolerance { rtol, atol };
+    let run = py.detach(|| run_pcg(&a, b, x0, &m, rhs_norm, tolerance, maxiter))?;
+    Ok(into_tuple(py, run))
+}
+
+pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(pcg, m)?)
+}

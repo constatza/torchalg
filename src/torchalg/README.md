@@ -92,6 +92,25 @@ direction `w + beta d` update with fused `addcmul`, which may contract a
 multiply-add, so results agree with the unfused formulation to a few ulp
 rather than bit for bit.
 
+Native PCG loop (`_native_pcg.py`): after placement, `IterativeSolverBase.solve`
+asks `_native_final_state` for the final state before running the torch loop.
+`ConjugateGradientSolver` answers when the pure capability check `pcg_plan` returns a
+plan: Fletcher-Reeves PCG without reorthogonalization, `CombinedToleranceCriterion`
+on the Euclidean norm, `TraceMode` DISABLED or MINIMAL, no `x_exact`, a float64 CSR
+matrix with int32 indices outside autograd on a device in `NATIVE_PCG_BY_DEVICE`
+(`"cpu"`), at most `SEQUENTIAL_NNZ_CAP` stored entries, and a preconditioner that
+exports a `utils.native.PcgPreconditioner` (`Identity`; sparse Jacobi, IC(0), ILU(0)
+and incomplete Cholesky through `native_pcg_preconditioner()`). The extension runs
+the whole loop in one call with the same recurrence, stopping threshold and
+preconditioner cores, and returns `x, r, w, d, q`, every residual norm and energy
+decrement, the iteration count and a status. The histories are logged as the torch
+loop logs them and the final `CGState` goes through the same `_build_result`.
+Iteration counts equal the torch loop's on every benchmark case (box3d n = 2 744 and
+27 000, lap2d n = 10 000 and 40 000); solutions agree to about `1e-15`. A loop that
+meets a non-finite `(r, w)` or `(d, q)` reruns in torch, which recomputes it with
+rescaled dots. The cap exists because the extension's products are single-threaded:
+it wins 1.5-2.4x below it and loses to six torch threads above it.
+
 System-matrix index width: `_place_on_device` narrows a CSR system matrix to
 int32 indices (`utils.csr_index.compact_csr_indices`, a shared leaf so
 `torchalg.base` need not import `torchalg.sparse`) before moving it, so a

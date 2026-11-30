@@ -435,6 +435,17 @@ class IC0Preconditioner(MatrixSetupPreconditioner, nn.Module):
         """
         return "IC0()"
 
+    def native_pcg_preconditioner(self) -> native.PcgTriangularPair | None:
+        """The native PCG loop's copy of the substitution pair ``apply`` runs.
+
+        Returns:
+            native.PcgTriangularPair | None: ``None`` before ``setup`` or when either
+                substitution runs another implementation.
+        """
+        if self._operator is None:
+            return None
+        return self._solve_cache.native_pcg_preconditioner()
+
     def apply(
         self,
         residual: torch.Tensor,

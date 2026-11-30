@@ -1,6 +1,7 @@
 //! Bindings for the prepared triangular solve.
 
 use super::{CsrIndices, Indices, csr_indices, slice};
+use crate::pcg::Substitution;
 use crate::trsv::{Direction, Triangular};
 use faer::Mat;
 use ndarray::Array2;
@@ -27,6 +28,16 @@ fn direction(name: &str) -> PyResult<Direction> {
 #[pyclass(frozen, name = "TriangularSolver")]
 pub struct TriangularSolver {
     handle: Handle,
+}
+
+impl TriangularSolver {
+    /// The owned triangle as an in-place substitution.
+    pub(super) fn substitution(&self) -> &dyn Substitution {
+        match &self.handle {
+            Handle::Narrow(t) => t,
+            Handle::Wide(t) => t,
+        }
+    }
 }
 
 #[pymethods]

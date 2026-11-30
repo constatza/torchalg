@@ -203,19 +203,19 @@ path = "torchalg.sparse.preconditioners._ilu0_pattern"
 depends_on = ["torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners._pattern_index"]
 [[modules]]
 path = "torchalg.sparse.preconditioners._triangular"
-depends_on = ["torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners._ic0_pattern", "torchalg.sparse.preconditioners._ilu0_pattern"]
+depends_on = ["torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners._ic0_pattern", "torchalg.sparse.preconditioners._ilu0_pattern", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.ic0"
 depends_on = ["torchalg.preconditioners.base", "torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners._ic0_pattern", "torchalg.sparse.preconditioners._pattern_index", "torchalg.sparse.preconditioners._triangular", "torchalg.utils.grad_mode", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.icholesky"
-depends_on = ["torchalg.preconditioners.base", "torchalg.sparse.preconditioners._triangular"]
+depends_on = ["torchalg.preconditioners.base", "torchalg.sparse.preconditioners._triangular", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.ilu"
 depends_on = ["torchalg.preconditioners.base", "torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners._ilu0_pattern", "torchalg.sparse.preconditioners._pattern_index", "torchalg.sparse.preconditioners._triangular", "torchalg.utils.grad_mode", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.jacobi"
-depends_on = ["torchalg.preconditioners.base", "torchalg.sparse.kernels.diagonal"]
+depends_on = ["torchalg.preconditioners.base", "torchalg.sparse.kernels.diagonal", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.preconditioners"
 depends_on = ["torchalg.sparse.preconditioners.amg", "torchalg.sparse.preconditioners.ic0", "torchalg.sparse.preconditioners.icholesky", "torchalg.sparse.preconditioners.ilu", "torchalg.sparse.preconditioners.jacobi"]
@@ -320,8 +320,11 @@ depends_on = ["torchalg.preconditioners.base"]
 path = "torchalg.base"
 depends_on = ["torchalg.placement", "torchalg.models.protocols", "torchalg.models.result", "torchalg.models.state", "torchalg.monitoring", "torchalg.preconditioners.base", "torchalg.strategies", "torchalg.utils.csr_index", "torchalg.utils.grad_mode", "torchalg.utils.validation"]
 [[modules]]
+path = "torchalg._native_pcg"
+depends_on = ["torchalg.monitoring", "torchalg.preconditioners.base", "torchalg.strategies", "torchalg.utils.native"]
+[[modules]]
 path = "torchalg.conjugate_gradient"
-depends_on = ["torchalg.base", "torchalg.models.diagnostics", "torchalg.models.history", "torchalg.models.result", "torchalg.models.state", "torchalg.monitoring", "torchalg.preconditioners.base", "torchalg.strategies", "torchalg.utils.cg_kernels", "torchalg.utils.numerics", "torchalg.utils.validation"]
+depends_on = ["torchalg._native_pcg", "torchalg.base", "torchalg.models.diagnostics", "torchalg.models.history", "torchalg.models.result", "torchalg.models.state", "torchalg.monitoring", "torchalg.preconditioners.base", "torchalg.strategies", "torchalg.utils.cg_kernels", "torchalg.utils.native", "torchalg.utils.numerics", "torchalg.utils.validation"]
 [[modules]]
 path = "torchalg.batched_cg"
 depends_on = ["torchalg.base", "torchalg.preconditioners.base", "torchalg.utils.cg_kernels", "torchalg.utils.csr_index", "torchalg.utils.numerics", "torchalg.utils.validation"]

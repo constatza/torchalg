@@ -626,6 +626,11 @@ class NativeTriangularSolve(LibraryTriangularSolve):
         self._handle = self._native_copy()
         return self
 
+    @property
+    def native_copy(self) -> native.TriangularSolver | None:
+        """The extension's copy of ``triangle``, or ``None`` when it does not qualify."""
+        return self._handle
+
     def solve(self, target: torch.Tensor) -> torch.Tensor:
         """Solve the triangular system for ``target`` (``(n,)`` or ``(n, k)``).
 

@@ -108,12 +108,9 @@ class IterativeSolverBase[S: SolverState](ABC):
             maxiter_eff = 10 * b.numel() if maxiter is None else maxiter
             linear_op = self._prepare_operator(A)
 
-            state = self._initialize_state(linear_op, b, x0, maxiter=maxiter_eff)
-            self._log_state(state)
-
-            while not self._check_stopping(state, rtol_eff, atol_eff, maxiter_eff):
-                state = self._iterate_step(linear_op, state)
-                self._log_state(state)
+            state = self._native_final_state(A, b, x0, maxiter_eff)
+            if state is None:
+                state = self._torch_final_state(linear_op, b, x0, rtol_eff, atol_eff, maxiter_eff)
 
             if not isinstance(state, HasVectors):
                 # Internal invariant check, not caller input validation - the loop
@@ -283,6 +280,38 @@ class IterativeSolverBase[S: SolverState](ABC):
             return matrix @ vector
 
         return _matvec
+
+    def _torch_final_state(
+        self,
+        linear_op: Callable[[torch.Tensor], torch.Tensor],
+        b: torch.Tensor,
+        x0: torch.Tensor | None,
+        rtol: float,
+        atol: float,
+        maxiter: int,
+    ) -> S:
+        """Run the iteration loop in torch, logging every state, and return the last."""
+        state = self._initialize_state(linear_op, b, x0, maxiter=maxiter)
+        self._log_state(state)
+        while not self._check_stopping(state, rtol, atol, maxiter):
+            state = self._iterate_step(linear_op, state)
+            self._log_state(state)
+        return state
+
+    def _native_final_state(
+        self,
+        A: LinearSystemOperator,
+        b: torch.Tensor,
+        x0: torch.Tensor | None,
+        maxiter: int,
+    ) -> S | None:
+        """The final state of a loop run whole in the extension, or ``None`` to run torch.
+
+        Called after placement with the placed operands. An override that returns a
+        state has logged every iteration itself.
+        """
+        del A, b, x0, maxiter
+        return None
 
     @abstractmethod
     def _initialize_state(

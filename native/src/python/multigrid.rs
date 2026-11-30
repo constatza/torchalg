@@ -10,7 +10,7 @@ use pyo3::{exceptions::PyValueError, prelude::*};
 
 /// `(crow, col, values, n_rows, n_cols)` of an int32-indexed CSR matrix.
 #[derive(FromPyObject)]
-struct CsrArg<'py>(
+pub(super) struct CsrArg<'py>(
     PyReadonlyArray1<'py, i32>,
     PyReadonlyArray1<'py, i32>,
     PyReadonlyArray1<'py, f64>,
@@ -19,7 +19,7 @@ struct CsrArg<'py>(
 );
 
 impl CsrArg<'_> {
-    fn owned(&self) -> Result<Csr, NativeError> {
+    pub(super) fn owned(&self) -> Result<Csr, NativeError> {
         Csr::new(
             (self.3, self.4),
             unsigned("crow", slice("crow", &self.0)?)?,

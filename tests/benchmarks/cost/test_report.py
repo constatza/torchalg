@@ -17,6 +17,8 @@ from benchmarks.cost.report import (
     report_rows,
 )
 
+from torchalg import _native_pcg
+
 F64 = 8
 
 
@@ -35,6 +37,13 @@ def test_parse_case_rejects_ids_no_case_has(text: str) -> None:
         parse_case(text)
 
 
+@pytest.fixture
+def torch_pcg_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the torch PCG loop: the native loop dispatches no torch op to count."""
+    monkeypatch.setattr(_native_pcg, "NATIVE_PCG_BY_DEVICE", {})
+
+
+@pytest.mark.usefixtures("torch_pcg_loop")
 def test_jacobi_apply_is_one_scaled_copy(jacobi_csr: PreconditionerSpec, report_case_id) -> None:
     case = parse_case(report_case_id)
     counts = phase_counts(jacobi_csr, make_problem(jacobi_csr, case))

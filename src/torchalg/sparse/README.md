@@ -60,6 +60,10 @@ it. Both implementations expose `solve(target)` with results equal to rounding:
   float64 or requires grad takes the inherited path, so the autograd fallback and
   `with_identity_rows` (which rebuilds the copy) are inherited. `.to()` rebuilds the
   copy for the moved triangle or drops it; `copy`/`deepcopy` of the handle share it.
+  `native_copy` exposes that handle: `PreparedTriangularPair.native_pcg_preconditioner()`
+  hands both halves' copies to the native PCG loop (`torchalg._native_pcg`) when both
+  halves hold one, and IC(0), ILU(0) and incomplete Cholesky export through it; sparse
+  Jacobi exports its `inv_diag`.
 - `PreparedTriangularSolve`: level-scheduled substitution, the default for every
   unregistered device type. It handles zero pivots (row frozen to the target)
   and `active` masks. It is launch-bound (about 13 eager ops per dependency

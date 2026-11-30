@@ -18,9 +18,14 @@ from typing import Self
 import torch
 from torch import nn
 
-from torchalg.sparse.kernels.triangular import TriangularSolver, prepare_triangular_solve
+from torchalg.sparse.kernels.triangular import (
+    NativeTriangularSolve,
+    TriangularSolver,
+    prepare_triangular_solve,
+)
 from torchalg.sparse.preconditioners._ic0_pattern import IC0Pattern
 from torchalg.sparse.preconditioners._ilu0_pattern import ILU0Pattern
+from torchalg.utils import native
 
 
 class PreparedTriangularPair(nn.Module):
@@ -68,6 +73,24 @@ class PreparedTriangularPair(nn.Module):
             Preconditioned residual with the same shape as ``residual``.
         """
         return self.backward_solve.solve(self.forward_solve.solve(residual))
+
+    def native_pcg_preconditioner(self) -> native.PcgTriangularPair | None:
+        """Both substitutions' extension copies, when both halves hold one.
+
+        Returns:
+            native.PcgTriangularPair | None: The pair the native PCG loop applies as
+                ``solve`` does, or ``None`` when either half runs another implementation.
+        """
+        forward, backward = self.forward_solve, self.backward_solve
+        if not (
+            isinstance(forward, NativeTriangularSolve)
+            and isinstance(backward, NativeTriangularSolve)
+        ):
+            return None
+        forward_copy, backward_copy = forward.native_copy, backward.native_copy
+        if forward_copy is None or backward_copy is None:
+            return None
+        return native.PcgTriangularPair(forward_copy, backward_copy)
 
 
 def transpose_cholesky_factor(factor: torch.Tensor, pattern: IC0Pattern | None) -> torch.Tensor:

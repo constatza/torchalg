@@ -14,6 +14,7 @@ mod levels;
 mod matching;
 mod multigrid;
 mod neighborhood;
+mod pcg;
 mod strength;
 mod trsv;
 
@@ -142,6 +143,7 @@ fn rust_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     matching::register(m)?;
     multigrid::register(m)?;
     neighborhood::register(m)?;
+    pcg::register(m)?;
     strength::register(m)?;
     trsv::register(m)?;
     Ok(())

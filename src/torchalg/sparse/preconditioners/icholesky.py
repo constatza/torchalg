@@ -26,6 +26,7 @@ from torchalg.sparse.preconditioners._triangular import (
     PreparedTriangularPair,
     build_sparse_cholesky_solve_cache,
 )
+from torchalg.utils import native
 
 
 class ICholeskyPreconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
@@ -122,6 +123,17 @@ class ICholeskyPreconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
             torch.Tensor: ``matrix`` itself - no factorization to compute.
         """
         return matrix
+
+    def native_pcg_preconditioner(self) -> native.PcgTriangularPair | None:
+        """The native PCG loop's copy of the substitution pair ``apply`` runs.
+
+        Returns:
+            native.PcgTriangularPair | None: ``None`` before ``setup`` or when either
+                substitution runs another implementation.
+        """
+        if self._operator is None:
+            return None
+        return self._solve_cache.native_pcg_preconditioner()
 
     def apply(
         self,
