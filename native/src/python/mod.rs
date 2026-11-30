@@ -80,6 +80,56 @@ pub(crate) enum Indices<'py> {
     I64(PyReadonlyArray1<'py, i64>),
 }
 
+/// Two index arrays of one call (`crow` and `col`, or a dependency edge list) as
+/// contiguous, non-negative views of one width.
+pub(crate) enum IndexPair<'a> {
+    /// int32 indices, reinterpreted.
+    U32(&'a [u32], &'a [u32]),
+    /// int64 indices, reinterpreted.
+    U64(&'a [u64], &'a [u64]),
+}
+
+impl<'a> IndexPair<'a> {
+    /// Checks the arrays named `first` and `second` share a width, are contiguous and
+    /// hold no negative entry.
+    pub(crate) fn new(
+        (first, second): (&'static str, &'static str),
+        a: &'a Indices<'_>,
+        b: &'a Indices<'_>,
+    ) -> PyResult<Self> {
+        match (a, b) {
+            (Indices::I32(a), Indices::I32(b)) => Ok(Self::U32(
+                unsigned(first, slice(first, a)?)?,
+                unsigned(second, slice(second, b)?)?,
+            )),
+            (Indices::I64(a), Indices::I64(b)) => Ok(Self::U64(
+                unsigned(first, slice(first, a)?)?,
+                unsigned(second, slice(second, b)?)?,
+            )),
+            _ => Err(PyValueError::new_err(format!(
+                "{first} and {second} must share one index dtype"
+            ))),
+        }
+    }
+
+    /// [`IndexPair::new`] for CSR `crow` and `col`.
+    pub(crate) fn csr(crow: &'a Indices<'_>, col: &'a Indices<'_>) -> PyResult<Self> {
+        Self::new(("crow", "col"), crow, col)
+    }
+}
+
+/// Evaluates `$body` with `$first` and `$second` bound to the two slices of an
+/// [`IndexPair`], once per width, so a generic kernel is written once.
+macro_rules! with_pair {
+    ($pair:expr, |$first:ident, $second:ident| $body:expr) => {
+        match $pair {
+            $crate::python::IndexPair::U32($first, $second) => $body,
+            $crate::python::IndexPair::U64($first, $second) => $body,
+        }
+    };
+}
+pub(crate) use with_pair;
+
 /// CSR index arrays of a prepared operator's owned copy, `u32` whenever `n` and `nnz` fit.
 pub(crate) enum CsrIndices<'a> {
     /// Narrowed or already int32 indices.
@@ -94,36 +144,20 @@ fn narrowed<I: Index>(s: &[I]) -> Result<Vec<u32>, NativeError> {
         .collect()
 }
 
-/// Checks `crow` and `col` are non-negative and share a width, narrowing int64 when it fits.
+/// Checks `crow` and `col` as [`IndexPair::csr`] does, narrowing int64 to `u32` when
+/// `n` (bounding every column) and `nnz` (bounding every row pointer entry) fit.
 pub(crate) fn csr_indices<'a>(
     crow: &'a Indices<'_>,
     col: &'a Indices<'_>,
     n: usize,
 ) -> PyResult<CsrIndices<'a>> {
-    match (crow, col) {
-        (Indices::I32(r), Indices::I32(c)) => Ok(CsrIndices::Narrow(
-            Cow::Borrowed(unsigned("crow", slice("crow", r)?)?),
-            Cow::Borrowed(unsigned("col", slice("col", c)?)?),
-        )),
-        (Indices::I64(r), Indices::I64(c)) => {
-            let (r, c) = (
-                unsigned("crow", slice("crow", r)?)?,
-                unsigned("col", slice("col", c)?)?,
-            );
-            // `n` bounds every column and `nnz` every row pointer entry of a valid CSR.
-            if u32::try_from(n).is_ok() && u32::try_from(c.len()).is_ok() {
-                Ok(CsrIndices::Narrow(
-                    Cow::Owned(narrowed(r)?),
-                    Cow::Owned(narrowed(c)?),
-                ))
-            } else {
-                Ok(CsrIndices::Wide(r, c))
-            }
+    Ok(match IndexPair::csr(crow, col)? {
+        IndexPair::U32(r, c) => CsrIndices::Narrow(Cow::Borrowed(r), Cow::Borrowed(c)),
+        IndexPair::U64(r, c) if u32::try_from(n).is_ok() && u32::try_from(c.len()).is_ok() => {
+            CsrIndices::Narrow(Cow::Owned(narrowed(r)?), Cow::Owned(narrowed(c)?))
         }
-        _ => Err(PyValueError::new_err(
-            "crow and col must share one index dtype",
-        )),
-    }
+        IndexPair::U64(r, c) => CsrIndices::Wide(r, c),
+    })
 }
 
 /// A pool size from Python; zero raises `ValueError`.

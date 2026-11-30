@@ -42,9 +42,11 @@ Multigrid = _rust.Multigrid
 
 @dataclass(frozen=True, slots=True)
 class MultigridLevel:
-    """One Gauss-Seidel smoothed level of a native hierarchy; float64 CSR, int32 indices.
+    """One Gauss-Seidel smoothed level of a native hierarchy; float64 CSR.
 
-    ``matrix`` stores its columns ascending per row; the transfers may store theirs in any
+    Each CSR has int32 or int64 indices, ``crow`` and ``col`` of one dtype; int64 is
+    narrowed to 32 bits and raises ``ValueError`` when a dimension or the stored count
+    does not fit. ``matrix`` stores its columns ascending per row; the transfers may store theirs in any
     order. ``zero_pivot_tol`` freezes the rows whose diagonal is at most it in magnitude.
     """
 
@@ -460,7 +462,7 @@ def arnoldi(
     """``steps`` Arnoldi steps on ``torch.get_num_threads()`` threads, modified Gram-Schmidt.
 
     Args:
-        matrix: Square float64 CSR matrix with int32 indices.
+        matrix: Square float64 CSR matrix with int32 or int64 indices.
         first: float64 unit start vector, shape ``(n,)``.
         steps: Krylov dimension.
 
@@ -634,7 +636,7 @@ def pcg(
     bitwise the same on any thread count.
 
     Args:
-        matrix: float64 CPU CSR system matrix with int32 indices.
+        matrix: float64 CPU CSR system matrix with int32 or int64 indices.
         b: float64 right-hand side, shape ``(n,)``.
         x0: float64 initial guess, or ``None`` for zero.
         preconditioner: The preconditioner the loop applies.

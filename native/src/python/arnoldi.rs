@@ -10,7 +10,7 @@ use pyo3::prelude::*;
 /// The flat basis and Hessenberg arrays.
 type KrylovArrays<'py> = (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>);
 
-/// `steps` Arnoldi steps of the int32-indexed CSR `matrix` from the unit vector `first`
+/// `steps` Arnoldi steps of the CSR `matrix` from the unit vector `first`
 /// on the shared pool of `threads` threads: the row-major basis, `(steps + 1) * n`
 /// entries, and Hessenberg matrix, `(steps + 1) * steps` entries, both flat.
 ///
@@ -26,9 +26,9 @@ fn arnoldi<'py>(
     threads: usize,
 ) -> PyResult<KrylovArrays<'py>> {
     let threads = super::threads(threads)?;
-    let a = matrix.view()?;
     let first = slice("first", &first)?;
-    let krylov = py.detach(|| install(threads, || run(a, first, steps)))?;
+    let krylov =
+        matrix.with_view(|a| Ok(py.detach(|| install(threads, || run(a, first, steps)))?))?;
     Ok((
         krylov.basis.into_pyarray(py),
         krylov.hessenberg.into_pyarray(py),

@@ -1,10 +1,9 @@
 //! Bindings for IC(0).
 
-use super::index::{TorchIndex, unsigned};
-use super::{Indices, int64, slice};
-use crate::ic0::{self, Ic0};
+use super::{IndexPair, Indices, int64, slice, with_pair};
+use crate::ic0;
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
-use pyo3::{exceptions::PyValueError, prelude::*};
+use pyo3::prelude::*;
 
 type Factor<'py> = (
     Bound<'py, PyArray1<i64>>,
@@ -14,19 +13,6 @@ type Factor<'py> = (
     Bound<'py, PyArray1<i64>>,
     Bound<'py, PyArray1<i64>>,
 );
-
-fn run<I: TorchIndex + numpy::Element>(
-    py: Python<'_>,
-    crow: &PyReadonlyArray1<'_, I>,
-    col: &PyReadonlyArray1<'_, I>,
-    values: &PyReadonlyArray1<'_, f64>,
-    n: usize,
-) -> PyResult<Ic0> {
-    let r = unsigned("crow", slice("crow", crow)?)?;
-    let c = unsigned("col", slice("col", col)?)?;
-    let v = slice("values", values)?;
-    Ok(py.detach(|| ic0::ic0_from_parts(n, r, c, v))?)
-}
 
 /// `(crow, col, values, upper_crow, upper_col, transpose_perm)` of the IC(0) factor `L`.
 ///
@@ -40,15 +26,10 @@ fn ic0_factor<'py>(
     values: PyReadonlyArray1<'py, f64>,
     n: usize,
 ) -> PyResult<Factor<'py>> {
-    let f = match (&crow, &col) {
-        (Indices::I32(r), Indices::I32(c)) => run(py, r, c, &values, n)?,
-        (Indices::I64(r), Indices::I64(c)) => run(py, r, c, &values, n)?,
-        _ => {
-            return Err(PyValueError::new_err(
-                "crow and col must share one index dtype",
-            ));
-        }
-    };
+    let pair = IndexPair::csr(&crow, &col)?;
+    let v = slice("values", &values)?;
+    let f = with_pair!(pair, |r, c| py
+        .detach(|| ic0::ic0_from_parts(n, r, c, v))?);
     Ok((
         int64(py, f.crow)?,
         int64(py, f.col)?,

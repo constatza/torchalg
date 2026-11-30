@@ -142,3 +142,126 @@ def test_arnoldi_raises_memory_error_on_an_unallocatable_basis(
     crow, col, values = diagonal_csr
     with pytest.raises(MemoryError):
         _rust.arnoldi((crow, col, values, 2, 2), np.array([1.0, 0.0]), 2**62, 1)
+
+
+@pytest.fixture
+def laplacian_csr() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``(crow, col, values)`` of the 4 x 4 ``tridiag(-1, 2, -1)`` with int32 indices."""
+    return (
+        np.array([0, 2, 5, 8, 10], dtype=np.int32),
+        np.array([0, 1, 0, 1, 2, 1, 2, 3, 2, 3], dtype=np.int32),
+        np.array([2.0, -1.0, -1.0, 2.0, -1.0, -1.0, 2.0, -1.0, -1.0, 2.0]),
+    )
+
+
+@pytest.fixture
+def pair_transfers() -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray], ...]:
+    """``(crow, col, values)`` of ``P`` (4 x 2, rows paired) and ``R = P^T``, int32 indices."""
+    return (
+        (
+            np.array([0, 1, 2, 3, 4], dtype=np.int32),
+            np.array([0, 0, 1, 1], dtype=np.int32),
+            np.ones(4),
+        ),
+        (np.array([0, 2, 4], dtype=np.int32), np.array([0, 1, 2, 3], dtype=np.int32), np.ones(4)),
+    )
+
+
+def _as_index(
+    arrays: tuple[np.ndarray, np.ndarray, np.ndarray], dtype: type[np.integer]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    crow, col, values = arrays
+    return crow.astype(dtype), col.astype(dtype), values
+
+
+@pytest.mark.parametrize("dtype", [np.int32, np.int64], ids=["int32", "int64"])
+def test_pcg_accepts_either_index_width(
+    laplacian_csr: tuple[np.ndarray, np.ndarray, np.ndarray], dtype: type[np.integer]
+) -> None:
+    crow, col, values = _as_index(laplacian_csr, dtype)
+    x, *_, iterations, status = _rust.pcg(
+        (crow, col, values, 4, 4), np.ones(4), None, None, 2.0, 1e-12, 0.0, 10, 1
+    )
+    assert status == "converged"
+    assert iterations <= 4
+    np.testing.assert_allclose(x, [2.0, 3.0, 3.0, 2.0], rtol=1e-12)
+
+
+def test_pcg_matches_bitwise_across_index_widths(
+    laplacian_csr: tuple[np.ndarray, np.ndarray, np.ndarray],
+) -> None:
+    runs = [
+        _rust.pcg(
+            (*_as_index(laplacian_csr, dtype), 4, 4), np.ones(4), None, None, 2.0, 1e-12, 0.0, 10, 1
+        )
+        for dtype in (np.int32, np.int64)
+    ]
+    assert np.array_equal(runs[0][0], runs[1][0])
+    assert np.array_equal(runs[0][5], runs[1][5])
+
+
+def test_arnoldi_matches_bitwise_across_index_widths(
+    laplacian_csr: tuple[np.ndarray, np.ndarray, np.ndarray],
+) -> None:
+    first = np.full(4, 0.5)
+    narrow, wide = (
+        _rust.arnoldi((*_as_index(laplacian_csr, dtype), 4, 4), first, 3, 1)
+        for dtype in (np.int32, np.int64)
+    )
+    assert np.array_equal(narrow[0], wide[0])
+    assert np.array_equal(narrow[1], wide[1])
+
+
+def test_multigrid_matches_bitwise_across_index_widths(
+    laplacian_csr: tuple[np.ndarray, np.ndarray, np.ndarray],
+    pair_transfers: tuple[tuple[np.ndarray, np.ndarray, np.ndarray], ...],
+) -> None:
+    prolongation, restriction = pair_transfers
+    # (R A P)^-1 = [[2, -1], [-1, 2]]^-1.
+    inverse = np.array([[2.0, 1.0], [1.0, 2.0]]) / 3.0
+    rhs = np.array([1.0, -2.0, 0.5, 3.0])
+    narrow, wide = (
+        _rust.multigrid(
+            [
+                (
+                    (*_as_index(laplacian_csr, dtype), 4, 4),
+                    1e-14,
+                    (*_as_index(prolongation, dtype), 4, 2),
+                    (*_as_index(restriction, dtype), 2, 4),
+                )
+            ],
+            inverse,
+            1,
+            1,
+            1,
+        ).apply(rhs, 1)
+        for dtype in (np.int32, np.int64)
+    )
+    assert np.array_equal(narrow, wide)
+
+
+def test_pcg_rejects_mixed_index_widths(
+    laplacian_csr: tuple[np.ndarray, np.ndarray, np.ndarray],
+) -> None:
+    crow, col, values = laplacian_csr
+    with pytest.raises(ValueError, match="share one index dtype"):
+        _rust.pcg(
+            (crow, col.astype(np.int64), values, 4, 4),
+            np.ones(4),
+            None,
+            None,
+            2.0,
+            1e-12,
+            0.0,
+            10,
+            1,
+        )
+
+
+def test_arnoldi_of_an_empty_matrix_returns_a_zero_hessenberg() -> None:
+    empty = np.array([], dtype=np.int32)
+    basis, hessenberg = _rust.arnoldi(
+        (np.zeros(1, dtype=np.int32), empty, np.array([]), 0, 0), np.array([]), 2, 1
+    )
+    assert basis.size == 0
+    assert np.array_equal(hessenberg, np.zeros(6))

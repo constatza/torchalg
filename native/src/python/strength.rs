@@ -1,39 +1,19 @@
 //! Bindings for strength of connection and its fusion with aggregation.
 
-use super::index::unsigned;
-use super::{Indices, slice};
+use super::{IndexPair, Indices, slice, with_pair};
 use crate::strength::{self, StrongGraph};
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
 use pyo3::{exceptions::PyValueError, prelude::*};
 
 type Pair<'py> = (Bound<'py, PyArray1<i64>>, Bound<'py, PyArray1<i64>>);
 
-/// Evaluates `$kernel(r, c, v)` over validated unsigned views of `crow`, `col` and
-/// `values`, for whichever index width the call carries.
+/// Evaluates `$kernel(r, c, v)` under `py.detach` over the validated views of `crow`,
+/// `col` and `values`, for whichever index width the call carries.
 macro_rules! with_views {
     ($py:expr, $crow:expr, $col:expr, $values:expr, $kernel:expr) => {{
         let v = slice("values", &$values)?;
-        match (&$crow, &$col) {
-            (Indices::I32(r), Indices::I32(c)) => {
-                let (r, c) = (
-                    unsigned("crow", slice("crow", r)?)?,
-                    unsigned("col", slice("col", c)?)?,
-                );
-                $py.detach(|| $kernel(r, c, v))?
-            }
-            (Indices::I64(r), Indices::I64(c)) => {
-                let (r, c) = (
-                    unsigned("crow", slice("crow", r)?)?,
-                    unsigned("col", slice("col", c)?)?,
-                );
-                $py.detach(|| $kernel(r, c, v))?
-            }
-            _ => {
-                return Err(PyValueError::new_err(
-                    "crow and col must share one index dtype",
-                ));
-            }
-        }
+        with_pair!(IndexPair::csr(&$crow, &$col)?, |r, c| $py
+            .detach(|| $kernel(r, c, v))?)
     }};
 }
 

@@ -1,38 +1,54 @@
 //! Bindings for the prepared multigrid cycle.
 
-use super::index::unsigned;
-use super::slice;
+use super::{CsrIndices, Indices, csr_indices, slice};
 use crate::csr::{Csr, CsrRef, Order, check};
 use crate::error::NativeError;
 use crate::gauss_seidel::SymmetricGaussSeidel;
 use crate::multigrid::{Coarse, FineLevel, Gamma, Hierarchy, Inverse, Lu};
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::{exceptions::PyValueError, prelude::*};
+use std::borrow::Cow;
 
-/// `(crow, col, values, n_rows, n_cols)` of an int32-indexed CSR matrix.
+/// `u32` `(crow, col)`: borrowed from int32, narrowed from int64.
+type NarrowIndices<'a> = (Cow<'a, [u32]>, Cow<'a, [u32]>);
+
+/// `(crow, col, values, n_rows, n_cols)` of a CSR matrix with int32 or int64 indices.
 #[derive(FromPyObject)]
 pub(super) struct CsrArg<'py>(
-    PyReadonlyArray1<'py, i32>,
-    PyReadonlyArray1<'py, i32>,
+    Indices<'py>,
+    Indices<'py>,
     PyReadonlyArray1<'py, f64>,
     usize,
     usize,
 );
 
 impl CsrArg<'_> {
-    /// The validated borrowed view; columns may come in any order.
-    pub(super) fn view(&self) -> Result<CsrRef<'_>, NativeError> {
-        CsrRef::new(
-            (self.3, self.4),
-            unsigned("crow", slice("crow", &self.0)?)?,
-            unsigned("col", slice("col", &self.1)?)?,
-            slice("values", &self.2)?,
-            Order::Any,
-        )
+    /// `u32` indices: int32 borrowed, int64 narrowed.
+    ///
+    /// The native loops run on `u32` indices only; an int64 matrix whose `n` or `nnz`
+    /// does not fit raises `ValueError`.
+    fn narrow(&self) -> PyResult<NarrowIndices<'_>> {
+        match csr_indices(&self.0, &self.1, self.4)? {
+            CsrIndices::Narrow(crow, col) => Ok((crow, col)),
+            CsrIndices::Wide(..) => Err(NativeError::IndexOverflow.into()),
+        }
     }
 
-    fn owned(&self) -> Result<Csr, NativeError> {
-        Ok(self.view()?.to_owned())
+    /// Runs `f` on the validated borrowed view; columns may come in any order.
+    pub(super) fn with_view<R>(&self, f: impl FnOnce(CsrRef<'_>) -> PyResult<R>) -> PyResult<R> {
+        let (crow, col) = self.narrow()?;
+        let values = slice("values", &self.2)?;
+        f(CsrRef::new(
+            (self.3, self.4),
+            &crow,
+            &col,
+            values,
+            Order::Any,
+        )?)
+    }
+
+    fn owned(&self) -> PyResult<Csr> {
+        self.with_view(|a| Ok(a.to_owned()))
     }
 }
 
@@ -41,16 +57,12 @@ impl CsrArg<'_> {
 struct LevelArg<'py>(CsrArg<'py>, f64, CsrArg<'py>, CsrArg<'py>);
 
 impl LevelArg<'_> {
-    fn owned(&self) -> Result<FineLevel, NativeError> {
+    fn owned(&self) -> PyResult<FineLevel> {
         let a = &self.0;
         check("matrix columns", a.3, a.4)?;
-        let smoother = SymmetricGaussSeidel::new(
-            a.3,
-            unsigned("crow", slice("crow", &a.0)?)?,
-            unsigned("col", slice("col", &a.1)?)?,
-            slice("values", &a.2)?,
-            self.1,
-        )?;
+        let (crow, col) = a.narrow()?;
+        let values = slice("values", &a.2)?;
+        let smoother = SymmetricGaussSeidel::new(a.3, &crow, &col, values, self.1)?;
         Ok(FineLevel::new(smoother, self.2.owned()?, self.3.owned()?))
     }
 }

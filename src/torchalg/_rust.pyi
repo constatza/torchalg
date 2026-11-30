@@ -177,8 +177,10 @@ def gauss_seidel(
 ) -> GaussSeidel:
     """Return symmetric Gauss-Seidel on a square CSR matrix; small pivots freeze their row."""
 
-type CsrArrays = tuple[NDArray[np.int32], NDArray[np.int32], NDArray[np.float64], int, int]
-"""``(crow, col, values, n_rows, n_cols)`` of an int32-indexed CSR matrix."""
+type CsrArrays = tuple[IndexArray, IndexArray, NDArray[np.float64], int, int]
+"""``(crow, col, values, n_rows, n_cols)`` of a CSR matrix; ``crow`` and ``col`` share one
+dtype. int64 indices are narrowed to 32 bits and raise ``ValueError`` when ``n_cols`` or
+the stored count does not fit."""
 
 type MultigridLevel = tuple[CsrArrays, float, CsrArrays, CsrArrays]
 """``(A, zero_pivot_tol, P, R)`` of one symmetric Gauss-Seidel smoothed level."""

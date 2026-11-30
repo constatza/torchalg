@@ -58,8 +58,8 @@ fn into_tuple(py: Python<'_>, run: Run) -> RunTuple<'_> {
     )
 }
 
-/// Runs PCG on the int32-indexed CSR `matrix` from `x0` (zero when `None`) on the shared
-/// pool of `threads` threads.
+/// Runs PCG on the CSR `matrix` from `x0` (zero when `None`) on the shared pool of
+/// `threads` threads.
 ///
 /// Raises `ValueError` on a CSR violation, an operand of the wrong length or zero threads.
 #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)] // pyo3 signature
@@ -77,7 +77,6 @@ fn pcg<'py>(
     threads: usize,
 ) -> PyResult<RunTuple<'py>> {
     let threads = super::threads(threads)?;
-    let a = matrix.view()?;
     let b = slice("b", &b)?;
     let x0 = x0.as_ref().map(|x| slice("x0", x)).transpose()?;
     let m = match &preconditioner {
@@ -94,10 +93,12 @@ fn pcg<'py>(
         }
     };
     let tolerance = Tolerance { rtol, atol };
-    let run = py.detach(|| {
-        install(threads, || {
-            run_pcg(a, b, x0, &m, rhs_norm, tolerance, maxiter)
-        })
+    let run = matrix.with_view(|a| {
+        Ok(py.detach(|| {
+            install(threads, || {
+                run_pcg(a, b, x0, &m, rhs_norm, tolerance, maxiter)
+            })
+        })?)
     })?;
     Ok(into_tuple(py, run))
 }
