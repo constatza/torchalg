@@ -464,7 +464,8 @@ def multigrid(
             )
             for level in levels
         ],
-        _view(coarse_lu),
+        # Strided as LAPACK left it: a torch copy to row-major would be one more setup kernel.
+        coarse_lu.detach().numpy(),
         _view(coarse_pivots),
         gamma,
         n_pre,

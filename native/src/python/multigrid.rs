@@ -111,10 +111,9 @@ fn multigrid(
         .map(LevelArg::owned)
         .collect::<Result<Vec<_>, _>>()?;
     let n = coarse_lu.shape()[0];
-    let lu = coarse_lu
-        .as_slice()
-        .map_err(|_| NativeError::NotContiguous { what: "coarse_lu" })?;
-    let coarsest = Lu::new(n, lu, slice("coarse_pivots", &coarse_pivots)?)?;
+    // LAPACK leaves the factors column-major; reading in logical order copies them row-major.
+    let lu: Vec<f64> = coarse_lu.as_array().iter().copied().collect();
+    let coarsest = Lu::new(n, &lu, slice("coarse_pivots", &coarse_pivots)?)?;
     let hierarchy = Hierarchy::new(fine, coarsest, gamma, n_pre, n_post)?;
     Ok(Multigrid { hierarchy })
 }
