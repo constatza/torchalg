@@ -505,3 +505,15 @@ def arnoldi_matrix(request: pytest.FixtureRequest, test_seed: int) -> torch.Tens
     return torch.diag(
         torch.tensor([1.0, 2.0, 5.0] * (n // 3) + [1.0] * (n % 3), dtype=torch.float64)
     )
+
+
+@pytest.fixture
+def int64_csr_laplacian() -> torch.Tensor:
+    """1D Laplacian as a float64 CSR matrix with torch's default int64 indices."""
+    n = 60
+    dense = (
+        2.0 * torch.eye(n, dtype=torch.float64)
+        - torch.diag(torch.ones(n - 1, dtype=torch.float64), 1)
+        - torch.diag(torch.ones(n - 1, dtype=torch.float64), -1)
+    )
+    return dense.to_sparse_csr()

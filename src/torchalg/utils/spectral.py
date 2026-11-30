@@ -21,6 +21,8 @@ from types import MappingProxyType
 
 import torch
 
+from torchalg.utils.csr_index import compact_csr_indices
+
 
 def _breakdown_tolerance(dtype: torch.dtype) -> float:
     """PyAMG's ``set_tol``: a precision-based Arnoldi breakdown threshold.
@@ -189,7 +191,9 @@ def approximate_spectral_radius(
         ``D = m (ceil(log2 n) + 1) * O(1)`` (block variant; the modified variant adds a factor
         of the basis size), ``L = O(m)`` block against ``O(m^2)`` modified, and ``S = 1`` (the
         Hessenberg copy), so the call costs ``P`` times these with ``P``
-        usually 1 to 2. A call is independent: two calls on one matrix cost
+        usually 1 to 2. A CSR matrix is applied through int32 indices
+        (``compact_csr_indices``), narrowed once per call in ``O(n + nnz)``
+        instead of by each of the ``P m`` SpMVs. A call is independent: two calls on one matrix cost
         twice, so callers memoize per matrix (``jacobi_spectral_radius``).
         Roofline: ``W/Q`` is below 0.2 flop per byte (memory-bound).
         Work-depth: ``W/D`` is large in the basis products; the ``m``-step
@@ -209,6 +213,9 @@ def approximate_spectral_radius(
         torch.Tensor: Largest-magnitude Ritz value, 0-d, ``matrix``'s
             real dtype and device.
     """
+    # Narrowed once: int64 indices would be copied and narrowed again by every SpMV.
+    if not matrix.requires_grad:
+        matrix = compact_csr_indices(matrix)
     start = (draw(matrix.shape[0]) if initial_guess is None else initial_guess).to(
         dtype=matrix.dtype, device=matrix.device
     )

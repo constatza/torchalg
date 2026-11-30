@@ -6,10 +6,12 @@ from types import MappingProxyType
 
 import pytest
 import torch
+from torch.profiler import profile
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from tests.support.arnoldi_reference import reference_spectral_radius
 from torchalg.utils import spectral
+from torchalg.utils.csr_index import compact_csr_indices
 from torchalg.utils.spectral import (
     ORTHOGONALIZER_BY_DEVICE,
     _classical_gram_schmidt,
@@ -104,3 +106,31 @@ class TestArnoldiLaunchBudget:
                 arnoldi_matrix, _seeded_draw(test_seed), restart=0, maxiter=KRYLOV_DIMENSION
             )
         assert counter.count <= MAX_DISPATCHES_PER_KRYLOV_STEP * KRYLOV_DIMENSION
+
+
+class TestArnoldiIndexNarrowing:
+    """A CSR operator is applied through int32 indices, without changing the estimate."""
+
+    def test_int64_and_int32_indices_give_identical_estimates(
+        self, int64_csr_laplacian: torch.Tensor, test_seed: int
+    ) -> None:
+        assert int64_csr_laplacian.crow_indices().dtype == torch.int64
+        narrow = compact_csr_indices(int64_csr_laplacian)
+        wide = approximate_spectral_radius(int64_csr_laplacian, _seeded_draw(test_seed))
+        compact = approximate_spectral_radius(narrow, _seeded_draw(test_seed))
+        assert torch.equal(wide, compact)
+
+    def test_index_copies_do_not_grow_with_the_krylov_dimension(
+        self, int64_csr_laplacian: torch.Tensor, test_seed: int
+    ) -> None:
+        """int64 indices would be re-narrowed by every SpMV (two ``_to_copy`` each)."""
+        counts = []
+        for maxiter in (5, 15):
+            # The MKL SpMV narrows inside the kernel, below the dispatcher, so only the
+            # profiler sees its ``_to_copy`` calls.
+            with profile() as prof:
+                approximate_spectral_radius(
+                    int64_csr_laplacian, _seeded_draw(test_seed), restart=0, maxiter=maxiter
+                )
+            counts.append(sum(e.count for e in prof.key_averages() if e.key == "aten::_to_copy"))
+        assert counts[0] == counts[1]

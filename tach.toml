@@ -27,7 +27,7 @@ path = "torchalg.utils.validation"
 depends_on = []
 [[modules]]
 path = "torchalg.utils.spectral"
-depends_on = []
+depends_on = ["torchalg.utils.csr_index"]
 [[modules]]
 path = "torchalg.utils.theta_search"
 depends_on = []
