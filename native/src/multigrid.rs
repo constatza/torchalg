@@ -12,103 +12,18 @@
 //! torch's several, and measured slower than the torch cycle; it stays there.
 #![forbid(unsafe_code)]
 
+use crate::csr::{Csr, CsrRef, check};
 use crate::error::NativeError;
 use crate::gauss_seidel::SymmetricGaussSeidel;
-use crate::par::dense_dot;
-use crate::par::{DOT_CHUNK, ROW_MIN};
+use crate::par::{DOT_CHUNK, dense_dot};
 use rayon::prelude::*;
 
-/// An owned, validated CSR matrix with `u32` indices, used only in products.
+/// A non-coarsest level: its Gauss-Seidel smoother and transfers to the next level.
 ///
-/// A row's columns may come in any order (torch CSR does not sort the Galerkin products
-/// or prolongators); a product sums them in storage order.
-pub struct Csr {
-    n_cols: usize,
-    crow: Vec<u32>,
-    col: Vec<u32>,
-    values: Vec<f64>,
-}
-
-impl Csr {
-    /// Validates and copies an `n_rows x n_cols` CSR matrix.
-    ///
-    /// # Errors
-    /// A row pointer that is not monotone from 0 to the stored count, a column out of
-    /// range, or arrays of mismatched lengths.
-    pub fn new(
-        (n_rows, n_cols): (usize, usize),
-        crow: &[u32],
-        col: &[u32],
-        values: &[f64],
-    ) -> Result<Self, NativeError> {
-        check("crow", n_rows.saturating_add(1), crow.len())?;
-        if let Some(row) = (0..n_rows).find(|&r| crow[r] > crow[r + 1]) {
-            return Err(NativeError::RowPointer { row });
-        }
-        if crow[0] != 0 {
-            return Err(NativeError::RowPointer { row: 0 });
-        }
-        check("col", crow[n_rows] as usize, col.len())?;
-        check("values", col.len(), values.len())?;
-        if let Some(position) = col.iter().position(|&c| c as usize >= n_cols) {
-            return Err(NativeError::Column { position });
-        }
-        Ok(Self {
-            n_cols,
-            crow: crow.to_vec(),
-            col: col.to_vec(),
-            values: values.to_vec(),
-        })
-    }
-
-    pub(crate) fn n_rows(&self) -> usize {
-        self.crow.len() - 1
-    }
-
-    pub(crate) fn n_cols(&self) -> usize {
-        self.n_cols
-    }
-
-    fn row(&self, row: usize, x: &[f64]) -> f64 {
-        let (start, end) = (self.crow[row] as usize, self.crow[row + 1] as usize);
-        self.col[start..end]
-            .iter()
-            .zip(&self.values[start..end])
-            .fold(0.0, |s, (&c, v)| s + v * x[c as usize])
-    }
-
-    fn mul(&self, x: &[f64]) -> Vec<f64> {
-        (0..self.n_rows())
-            .into_par_iter()
-            .with_min_len(ROW_MIN)
-            .map(|row| self.row(row, x))
-            .collect()
-    }
-
-    /// `y = A x` into an existing buffer of one entry per row.
-    pub(crate) fn mul_into(&self, x: &[f64], y: &mut [f64]) {
-        y.par_iter_mut()
-            .enumerate()
-            .with_min_len(ROW_MIN)
-            .for_each(|(row, out)| *out = self.row(row, x));
-    }
-
-    /// `rhs - A x`, each row's product subtracted as soon as it is summed.
-    pub(crate) fn residual(&self, rhs: &[f64], x: &[f64]) -> Vec<f64> {
-        rhs.par_iter()
-            .enumerate()
-            .with_min_len(ROW_MIN)
-            .map(|(row, b)| b - self.row(row, x))
-            .collect()
-    }
-}
-
-/// A non-coarsest level: its matrix, Gauss-Seidel smoother and transfers to the next level.
-///
-/// The smoother is the same symmetric Gauss-Seidel core the standalone smoother runs, so
+/// The smoother owns the level matrix, so the residual products read the very copy the
+/// sweeps do. It is the same symmetric Gauss-Seidel core the standalone smoother runs, so
 /// the cycle's sweeps equal the torch cycle's bitwise.
 pub struct FineLevel {
-    a: Csr,
     smoother: SymmetricGaussSeidel<u32>,
     p: Csr,
     r: Csr,
@@ -117,12 +32,17 @@ pub struct FineLevel {
 impl FineLevel {
     /// Bundles one level; dimensions are checked by [`Hierarchy::new`].
     #[must_use]
-    pub fn new(a: Csr, smoother: SymmetricGaussSeidel<u32>, p: Csr, r: Csr) -> Self {
-        Self { a, smoother, p, r }
+    pub fn new(smoother: SymmetricGaussSeidel<u32>, p: Csr, r: Csr) -> Self {
+        Self { smoother, p, r }
+    }
+
+    /// The level matrix.
+    fn a(&self) -> CsrRef<'_> {
+        self.smoother.matrix()
     }
 
     fn n(&self) -> usize {
-        self.a.n_rows()
+        self.smoother.n()
     }
 
     /// `steps` symmetric iterations from `x`, or from zero for `None`.
@@ -265,21 +185,9 @@ pub struct Hierarchy {
     n_post: usize,
 }
 
-pub(crate) fn check(what: &'static str, expected: usize, got: usize) -> Result<(), NativeError> {
-    if expected == got {
-        Ok(())
-    } else {
-        Err(NativeError::Length {
-            what,
-            expected,
-            got,
-        })
-    }
-}
-
 impl Hierarchy {
-    /// Checks that consecutive levels chain: `A` square, `P` is `n x n_next`, `R` is
-    /// `n_next x n`, and the coarsest solve matches the last `n_next`.
+    /// Checks that consecutive levels chain: `P` is `n x n_next`, `R` is `n_next x n`, and
+    /// the coarsest solve matches the last `n_next`. Each `A` is square by construction.
     ///
     /// # Errors
     /// [`NativeError::Length`] at the first dimension that does not chain.
@@ -296,12 +204,11 @@ impl Hierarchy {
             if let Some(expected) = next {
                 check("level matrix", expected, n)?;
             }
-            check("matrix columns", n, level.a.n_cols)?;
-            check("gauss-seidel rows", n, level.smoother.n())?;
-            check("prolongation rows", n, level.p.n_rows())?;
-            check("restriction columns", n, level.r.n_cols)?;
-            check("restriction rows", level.p.n_cols, level.r.n_rows())?;
-            next = Some(level.p.n_cols);
+            let (p, r) = (level.p.as_ref(), level.r.as_ref());
+            check("prolongation rows", n, p.n_rows())?;
+            check("restriction columns", n, r.n_cols())?;
+            check("restriction rows", p.n_cols(), r.n_rows())?;
+            next = Some(p.n_cols());
         }
         if let Some(expected) = next {
             check("coarsest matrix", expected, coarsest.n())?;
@@ -338,9 +245,9 @@ impl Hierarchy {
         };
         let mut x = level.smooth(rhs, None, self.n_pre);
         for _ in 0..self.gamma.corrections() {
-            let residual = level.a.residual(rhs, &x);
-            let coarse = self.cycle(depth + 1, &level.r.mul(&residual));
-            for (xi, pe) in x.iter_mut().zip(level.p.mul(&coarse)) {
+            let residual = level.a().residual(rhs, &x);
+            let coarse = self.cycle(depth + 1, &level.r.as_ref().mul(&residual));
+            for (xi, pe) in x.iter_mut().zip(level.p.as_ref().mul(&coarse)) {
                 *xi += pe;
             }
         }
@@ -351,6 +258,7 @@ impl Hierarchy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::csr::Order;
 
     const TOL: f64 = 1e-14;
     // A = tridiag(-1, 2, -1) on 4 rows; P aggregates pairs, R = P^T.
@@ -362,13 +270,22 @@ mod tests {
         SymmetricGaussSeidel::new(4, &CROW, &COL, &VALUES, TOL).unwrap()
     }
 
+    fn csr(shape: (usize, usize), crow: &[u32], col: &[u32], values: &[f64]) -> Csr {
+        Csr::new(shape, crow, col, values, Order::Any).unwrap()
+    }
+
+    fn transfers() -> (Csr, Csr) {
+        (
+            csr((4, 2), &[0, 1, 2, 3, 4], &[0, 0, 1, 1], &[1.0; 4]),
+            csr((2, 4), &[0, 2, 4], &[0, 1, 2, 3], &[1.0; 4]),
+        )
+    }
+
     fn two_level(gamma: Gamma, n_pre: usize, n_post: usize) -> Hierarchy {
-        let a = Csr::new((4, 4), &CROW, &COL, &VALUES).unwrap();
-        let p = Csr::new((4, 2), &[0, 1, 2, 3, 4], &[0, 0, 1, 1], &[1.0; 4]).unwrap();
-        let r = Csr::new((2, 4), &[0, 2, 4], &[0, 1, 2, 3], &[1.0; 4]).unwrap();
+        let (p, r) = transfers();
         // R A P = [[2, -1], [-1, 2]]; getrf: no swap, L21 = -1/2, U = [[2, -1], [0, 3/2]].
         let lu = Lu::new(2, &[2.0, -1.0, -0.5, 1.5], &[1, 2]).unwrap();
-        let level = FineLevel::new(a, gauss_seidel(), p, r);
+        let level = FineLevel::new(gauss_seidel(), p, r);
         Hierarchy::new(vec![level], Coarse::Lu(lu), gamma, n_pre, n_post).unwrap()
     }
 
@@ -408,12 +325,12 @@ mod tests {
         let rhs = [1.0, -2.0, 0.5, 3.0];
         let level = &hierarchy.fine[0];
         let x = gauss_seidel().smooth(&rhs, None, 1, None).unwrap();
-        let ax = level.a.mul(&x);
+        let ax = level.a().mul(&x);
         let r: Vec<f64> = rhs.iter().zip(&ax).map(|(b, a)| b - a).collect();
-        let correction = hierarchy.coarsest.solve(&level.r.mul(&r));
+        let correction = hierarchy.coarsest.solve(&level.r.as_ref().mul(&r));
         let x: Vec<f64> = x
             .iter()
-            .zip(level.p.mul(&correction))
+            .zip(level.p.as_ref().mul(&correction))
             .map(|(x, p)| x + p)
             .collect();
         let want = gauss_seidel().smooth(&rhs, Some(&x), 2, None).unwrap();
@@ -426,8 +343,8 @@ mod tests {
         let third = 1.0 / 3.0;
         let inverse = Inverse::new(2, &[2.0 * third, third, third, 2.0 * third]).unwrap();
         let two_level_lu = two_level(Gamma::V, 1, 2);
-        let FineLevel { a, p, r, .. } = two_level(Gamma::V, 1, 2).fine.remove(0);
-        let level = FineLevel::new(a, gauss_seidel(), p, r);
+        let (p, r) = transfers();
+        let level = FineLevel::new(gauss_seidel(), p, r);
         let with_inverse =
             Hierarchy::new(vec![level], Coarse::Inverse(inverse), Gamma::V, 1, 2).unwrap();
         let rhs = [1.0, -2.0, 0.5, 3.0];
@@ -439,18 +356,11 @@ mod tests {
     }
 
     #[test]
-    fn products_accept_unsorted_rows() {
-        let a = Csr::new((1, 3), &[0, 2], &[2, 0], &[1.0, 2.0]).unwrap();
-        assert_eq!(a.mul(&[1.0, 0.0, 3.0]), vec![5.0]);
-    }
-
-    #[test]
     fn rejects_levels_that_do_not_chain() {
-        let a = Csr::new((4, 4), &CROW, &COL, &VALUES).unwrap();
-        let p = Csr::new((4, 1), &[0, 1, 2, 3, 4], &[0; 4], &[1.0; 4]).unwrap();
-        let r = Csr::new((1, 4), &[0, 4], &[0, 1, 2, 3], &[1.0; 4]).unwrap();
+        let p = csr((4, 1), &[0, 1, 2, 3, 4], &[0; 4], &[1.0; 4]);
+        let r = csr((1, 4), &[0, 4], &[0, 1, 2, 3], &[1.0; 4]);
         let lu = Lu::new(2, &[1.0, 0.0, 0.0, 1.0], &[1, 2]).unwrap();
-        let level = FineLevel::new(a, gauss_seidel(), p, r);
+        let level = FineLevel::new(gauss_seidel(), p, r);
         assert_eq!(
             Hierarchy::new(vec![level], Coarse::Lu(lu), Gamma::V, 1, 1).err(),
             Some(NativeError::Length {
@@ -462,11 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_out_of_range_columns_and_pivots() {
-        assert_eq!(
-            Csr::new((1, 2), &[0, 1], &[2], &[1.0]).err(),
-            Some(NativeError::Column { position: 0 })
-        );
+    fn rejects_out_of_range_pivots_and_coarse_shapes() {
         assert_eq!(
             Lu::new(1, &[1.0], &[0]).err(),
             Some(NativeError::Pivot { position: 0 })

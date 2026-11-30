@@ -53,8 +53,9 @@ def _native_diagonal(matrix: torch.Tensor) -> torch.Tensor:
         return _torch_diagonal(matrix)
     crow, col = matrix.crow_indices(), matrix.col_indices()
     index_dtype = torch.promote_types(crow.dtype, col.dtype)  # a derived matrix may mix widths
+    n_rows, n_cols = matrix.shape
     return native.csr_diagonal(
-        crow.to(index_dtype), col.to(index_dtype), matrix.values(), matrix.shape[0]
+        crow.to(index_dtype), col.to(index_dtype), matrix.values(), n_rows, n_cols
     )
 
 

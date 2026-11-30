@@ -1,7 +1,7 @@
 //! Greedy three-pass aggregation of Vanek, Mandel and Brezina (1996).
 #![forbid(unsafe_code)]
 
-use crate::csr;
+use crate::csr::{self, Order};
 use crate::error::NativeError;
 use faer::Index;
 
@@ -20,8 +20,8 @@ pub fn standard_aggregation<I: Index>(
     crow: &[I],
     col: &[I],
 ) -> Result<Vec<i64>, NativeError> {
-    csr::structure((n, n), crow, col)?;
-    let neighbors = |i: usize| &col[crow[i].zx()..crow[i + 1].zx()];
+    let graph = csr::validate((n, n), crow, col, Order::Sorted)?;
+    let neighbors = |i: usize| graph.row(i);
     let isolated_marker = -i64::try_from(n).map_err(|_| NativeError::IndexOverflow)?;
     let mut state = vec![0i64; n]; // 0 = unmarked
     let mut next_aggregate = 1i64;

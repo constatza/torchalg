@@ -26,9 +26,9 @@ fn arnoldi<'py>(
     threads: usize,
 ) -> PyResult<KrylovArrays<'py>> {
     let threads = super::threads(threads)?;
-    let a = matrix.owned()?;
+    let a = matrix.view()?;
     let first = slice("first", &first)?;
-    let krylov = py.detach(|| install(threads, || run(&a, first, steps)))?;
+    let krylov = py.detach(|| install(threads, || run(a, first, steps)))?;
     Ok((
         krylov.basis.into_pyarray(py),
         krylov.hessenberg.into_pyarray(py),

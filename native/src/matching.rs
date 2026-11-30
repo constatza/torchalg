@@ -1,6 +1,7 @@
 //! `BootCMatch` locally-dominant-edge matching: the torch round loop, sequentially.
 #![forbid(unsafe_code)]
 
+use crate::csr::{CsrRef, Order};
 use crate::error::NativeError;
 use faer::Index;
 
@@ -15,7 +16,7 @@ pub const UNMATCHED: i64 = -1;
 /// deactivated, exactly as the torch loop's `isfinite(row_max)` does.
 ///
 /// # Errors
-/// A length mismatch, a non-monotone row pointer, or a column out of range.
+/// A CSR violation (columns in any order) of an `n x n` matrix, `n = fine_only.len()`.
 pub fn matching<I: Index>(
     crow: &[I],
     col: &[I],
@@ -23,14 +24,14 @@ pub fn matching<I: Index>(
     fine_only: &[bool],
 ) -> Result<Vec<i64>, NativeError> {
     let n = fine_only.len();
-    check(crow, col, values, n)?;
+    let a = CsrRef::new((n, n), crow, col, values, Order::Any)?;
     let mut active: Vec<bool> = fine_only.iter().map(|&f| !f).collect();
     let mut match_of = vec![UNMATCHED; n];
     let mut candidate: Vec<Option<usize>> = vec![None; n];
     while active.iter().any(|&a| a) {
         for v in 0..n {
             candidate[v] = if active[v] {
-                heaviest(v, crow, col, values, &active)
+                heaviest(a, v, &active)
             } else {
                 None
             };
@@ -50,14 +51,9 @@ pub fn matching<I: Index>(
 
 /// Lowest column among the heaviest edges of `v` to active vertices, or `None` when
 /// that heaviest weight is not finite.
-fn heaviest<I: Index>(
-    v: usize,
-    crow: &[I],
-    col: &[I],
-    values: &[f64],
-    active: &[bool],
-) -> Option<usize> {
-    let range = crow[v].zx()..crow[v + 1].zx();
+fn heaviest<I: Index>(a: CsrRef<'_, I>, v: usize, active: &[bool]) -> Option<usize> {
+    let (col, values) = (a.structure().col(), a.values());
+    let range = a.structure().range(v);
     let valid = |e: usize| {
         let c = col[e].zx();
         c != v && active[c]
@@ -75,36 +71,6 @@ fn heaviest<I: Index>(
     #[allow(clippy::float_cmp)]
     let achiever = |e: usize| valid(e) && values[e] == best;
     range.filter(|&e| achiever(e)).map(|e| col[e].zx()).min()
-}
-
-fn check<I: Index>(crow: &[I], col: &[I], values: &[f64], n: usize) -> Result<(), NativeError> {
-    if crow.len() != n.saturating_add(1) {
-        return Err(NativeError::Length {
-            what: "crow",
-            expected: n.saturating_add(1),
-            got: crow.len(),
-        });
-    }
-    if values.len() != col.len() {
-        return Err(NativeError::Length {
-            what: "values",
-            expected: col.len(),
-            got: values.len(),
-        });
-    }
-    if crow[0].zx() != 0 {
-        return Err(NativeError::RowPointer { row: 0 });
-    }
-    for row in 0..n {
-        let (start, end) = (crow[row].zx(), crow[row + 1].zx());
-        if end < start || end > col.len() {
-            return Err(NativeError::RowPointer { row });
-        }
-    }
-    match col.iter().position(|c| c.zx() >= n) {
-        Some(position) => Err(NativeError::Column { position }),
-        None => Ok(()),
-    }
 }
 
 #[cfg(test)]

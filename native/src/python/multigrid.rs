@@ -2,9 +2,10 @@
 
 use super::index::unsigned;
 use super::slice;
+use crate::csr::{Csr, CsrRef, Order, check};
 use crate::error::NativeError;
 use crate::gauss_seidel::SymmetricGaussSeidel;
-use crate::multigrid::{Coarse, Csr, FineLevel, Gamma, Hierarchy, Inverse, Lu};
+use crate::multigrid::{Coarse, FineLevel, Gamma, Hierarchy, Inverse, Lu};
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::{exceptions::PyValueError, prelude::*};
 
@@ -19,13 +20,19 @@ pub(super) struct CsrArg<'py>(
 );
 
 impl CsrArg<'_> {
-    pub(super) fn owned(&self) -> Result<Csr, NativeError> {
-        Csr::new(
+    /// The validated borrowed view; columns may come in any order.
+    pub(super) fn view(&self) -> Result<CsrRef<'_>, NativeError> {
+        CsrRef::new(
             (self.3, self.4),
             unsigned("crow", slice("crow", &self.0)?)?,
             unsigned("col", slice("col", &self.1)?)?,
             slice("values", &self.2)?,
+            Order::Any,
         )
+    }
+
+    fn owned(&self) -> Result<Csr, NativeError> {
+        Ok(self.view()?.to_owned())
     }
 }
 
@@ -36,6 +43,7 @@ struct LevelArg<'py>(CsrArg<'py>, f64, CsrArg<'py>, CsrArg<'py>);
 impl LevelArg<'_> {
     fn owned(&self) -> Result<FineLevel, NativeError> {
         let a = &self.0;
+        check("matrix columns", a.3, a.4)?;
         let smoother = SymmetricGaussSeidel::new(
             a.3,
             unsigned("crow", slice("crow", &a.0)?)?,
@@ -43,12 +51,7 @@ impl LevelArg<'_> {
             slice("values", &a.2)?,
             self.1,
         )?;
-        Ok(FineLevel::new(
-            a.owned()?,
-            smoother,
-            self.2.owned()?,
-            self.3.owned()?,
-        ))
+        Ok(FineLevel::new(smoother, self.2.owned()?, self.3.owned()?))
     }
 }
 

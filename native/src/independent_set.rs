@@ -1,6 +1,7 @@
 //! Greedy independent set of the compatible-relaxation coarsening.
 #![forbid(unsafe_code)]
 
+use crate::csr::{self, Order};
 use crate::error::NativeError;
 use faer::Index;
 
@@ -11,8 +12,8 @@ use faer::Index;
 /// the adjacency is read, so the graph acts as undirected.
 ///
 /// # Errors
-/// An `eligible` of length other than `n`, a `crow` that is not a monotone row
-/// pointer into `col`, or an `order` or `col` entry outside `0..n`.
+/// An `eligible` of length other than `n`, a CSR violation of `(crow, col)` (columns in
+/// any order), or an `order` entry outside `0..n`.
 pub fn independent_set<I: Index>(
     n: usize,
     order: &[usize],
@@ -27,21 +28,7 @@ pub fn independent_set<I: Index>(
             got: eligible.len(),
         });
     }
-    if crow.len() != n.saturating_add(1) {
-        return Err(NativeError::Length {
-            what: "crow",
-            expected: n.saturating_add(1),
-            got: crow.len(),
-        });
-    }
-    for row in 0..n {
-        if crow[row + 1].zx() < crow[row].zx() || crow[row + 1].zx() > col.len() {
-            return Err(NativeError::RowPointer { row });
-        }
-    }
-    if let Some(position) = col.iter().position(|c| c.zx() >= n) {
-        return Err(NativeError::Column { position });
-    }
+    let graph = csr::validate((n, n), crow, col, Order::Any)?;
     if let Some(position) = order.iter().position(|&i| i >= n) {
         return Err(NativeError::Order { position });
     }
@@ -53,7 +40,7 @@ pub fn independent_set<I: Index>(
         }
         selected[i] = true;
         open[i] = false;
-        for c in &col[crow[i].zx()..crow[i + 1].zx()] {
+        for c in graph.row(i) {
             open[c.zx()] = false;
         }
     }

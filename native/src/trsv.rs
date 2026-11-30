@@ -11,7 +11,7 @@
 //! implementation reads the last entry (`next_back`), which is what is used here.
 #![forbid(unsafe_code)]
 
-use crate::csr;
+use crate::csr::{CsrRef, Order};
 use crate::error::NativeError;
 use faer::sparse::linalg::triangular_solve::{
     solve_lower_triangular_transpose_in_place, solve_upper_triangular_transpose_in_place,
@@ -59,9 +59,10 @@ impl<I: Index> Triangular<I> {
         col: &[I],
         values: &[f64],
     ) -> Result<Self, NativeError> {
-        csr::csr((n, n), crow, col, values)?;
+        let a = CsrRef::new((n, n), crow, col, values, Order::Sorted)?;
+        let structure = a.structure();
         for row in 0..n {
-            let cols = &col[crow[row].zx()..crow[row + 1].zx()];
+            let cols = structure.row(row);
             let diagonal = match triangle {
                 Triangle::Lower => cols.last(),
                 Triangle::Upper => cols.first(),
@@ -70,11 +71,17 @@ impl<I: Index> Triangular<I> {
                 return Err(NativeError::MissingDiagonal { row });
             }
         }
-        // Cannot panic: `csr::csr` checked every invariant `new_checked` asserts.
-        let symbolic = SymbolicSparseRowMat::new_checked(n, n, crow.to_vec(), None, col.to_vec());
+        // Cannot panic: the sorted validation checked every invariant `new_checked` asserts.
+        let symbolic = SymbolicSparseRowMat::new_checked(
+            n,
+            n,
+            structure.crow().to_vec(),
+            None,
+            structure.col().to_vec(),
+        );
         Ok(Self {
             triangle,
-            matrix: SparseRowMat::new(symbolic, values.to_vec()),
+            matrix: SparseRowMat::new(symbolic, a.values().to_vec()),
         })
     }
 

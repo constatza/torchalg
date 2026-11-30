@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use crate::aggregation;
-use crate::csr;
+use crate::csr::{CsrRef, Order};
 use crate::error::NativeError;
 use faer::Index;
 
@@ -19,25 +19,26 @@ pub struct StrongGraph {
 }
 
 /// Stored value on the diagonal of row `i`, or `0.0` when none is stored.
-fn diagonal<I: Index>(i: usize, crow: &[I], col: &[I], values: &[f64]) -> f64 {
-    let (start, end) = (crow[i].zx(), crow[i + 1].zx());
-    col[start..end]
+fn diagonal<I: Index>(a: CsrRef<'_, I>, i: usize) -> f64 {
+    let start = a.structure().range(i).start;
+    a.structure()
+        .row(i)
         .binary_search_by(|c| c.zx().cmp(&i))
-        .map_or(0.0, |p| values[start + p])
+        .map_or(0.0, |p| a.values()[start + p])
 }
 
 fn keep_where<I: Index>(
-    n: usize,
-    crow: &[I],
-    col: &[I],
+    a: CsrRef<'_, I>,
     mut strong: impl FnMut(usize, usize, usize) -> bool,
 ) -> StrongGraph {
+    let structure = a.structure();
+    let n = structure.n_rows();
     let mut out_crow = Vec::with_capacity(n + 1);
     let mut out_col = Vec::new();
     out_crow.push(0);
     for i in 0..n {
-        let start = crow[i].zx();
-        for (offset, c) in col[start..crow[i + 1].zx()].iter().enumerate() {
+        let start = structure.range(i).start;
+        for (offset, c) in structure.row(i).iter().enumerate() {
             let j = c.zx();
             if strong(i, j, start + offset) {
                 out_col.push(j);
@@ -63,15 +64,15 @@ pub fn strength_of_connection<I: Index>(
     values: &[f64],
     theta: f64,
 ) -> Result<StrongGraph, NativeError> {
-    csr::csr((n, n), crow, col, values)?;
+    let a = CsrRef::new((n, n), crow, col, values, Order::Sorted)?;
     let safe: Vec<f64> = (0..n)
         .map(|i| {
-            let d = diagonal(i, crow, col, values).abs();
+            let d = diagonal(a, i).abs();
             if d > NEAR_ZERO_DIAGONAL_TOL { d } else { 1.0 }
         })
         .collect();
-    Ok(keep_where(n, crow, col, |i, j, p| {
-        let v = values[p];
+    Ok(keep_where(a, |i, j, p| {
+        let v = a.values()[p];
         let normalizer = (safe[i] * safe[j]).sqrt();
         v.abs() / normalizer >= theta && i != j && v != 0.0
     }))
@@ -91,15 +92,15 @@ pub fn node_strength<I: Index>(
     values: &[f64],
     theta_sq: f64,
 ) -> Result<StrongGraph, NativeError> {
-    csr::csr((n, n), crow, col, values)?;
+    let a = CsrRef::new((n, n), crow, col, values, Order::Sorted)?;
     let diag: Vec<f64> = (0..n)
         .map(|i| {
-            let d = diagonal(i, crow, col, values);
+            let d = diagonal(a, i);
             (d * d).sqrt()
         })
         .collect();
-    Ok(keep_where(n, crow, col, |i, j, p| {
-        let square = values[p] * values[p];
+    Ok(keep_where(a, |i, j, p| {
+        let square = a.values()[p] * a.values()[p];
         square >= theta_sq * diag[i] * diag[j] && square != 0.0 && i != j
     }))
 }

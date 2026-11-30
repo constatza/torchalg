@@ -16,20 +16,28 @@
 //! value for the whole call. A block of right-hand sides sweeps one column at a time.
 #![forbid(unsafe_code)]
 
-use crate::csr;
+use crate::csr::{Csr, CsrRef, Order, check};
 use crate::error::NativeError;
 use faer::Index;
 
-/// An owned, validated CSR matrix with its diagonal and zero-pivot rows resolved.
+/// How a sweep resolves one row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Pivot {
+    /// The diagonal is missing or at most `zero_pivot_tol` in magnitude: the row takes its
+    /// target unscaled.
+    Frozen,
+    /// Divide by the stored diagonal.
+    Divide(f64),
+}
+
+/// An owned, validated CSR matrix with its diagonal split and pivots resolved.
 pub struct SymmetricGaussSeidel<I: Index> {
-    col: Vec<I>,
-    values: Vec<f64>,
+    a: Csr<I>,
     /// Per row, the stored positions `start..lower_end` hold `j < i` and
     /// `upper_start..end` hold `j > i`; precomputed so a sweep never branches per entry.
     lower: Vec<(usize, usize)>,
     upper: Vec<(usize, usize)>,
-    diagonal: Vec<f64>,
-    frozen: Vec<bool>,
+    pivots: Vec<Pivot>,
 }
 
 fn dot<I: Index>(col: &[I], values: &[f64], x: &[f64]) -> f64 {
@@ -46,7 +54,7 @@ fn dot<I: Index>(col: &[I], values: &[f64], x: &[f64]) -> f64 {
 }
 
 impl<I: Index> SymmetricGaussSeidel<I> {
-    /// Validates and copies the matrix.
+    /// Validates and copies the square matrix; its rows must ascend.
     ///
     /// # Errors
     /// A CSR violation.
@@ -57,48 +65,43 @@ impl<I: Index> SymmetricGaussSeidel<I> {
         values: &[f64],
         zero_pivot_tol: f64,
     ) -> Result<Self, NativeError> {
-        csr::csr((n, n), crow, col, values)?;
+        let a = CsrRef::new((n, n), crow, col, values, Order::Sorted)?;
+        let structure = a.structure();
         let mut lower = Vec::with_capacity(n);
         let mut upper = Vec::with_capacity(n);
-        let mut diagonal = vec![0.0; n];
-        for (row, d) in diagonal.iter_mut().enumerate() {
-            let (start, end) = (crow[row].zx(), crow[row + 1].zx());
+        let mut pivots = Vec::with_capacity(n);
+        for row in 0..n {
+            let range = structure.range(row);
             // Columns ascend, so the diagonal, if stored, is the first column `>= row`.
-            let split = start + col[start..end].partition_point(|c| c.zx() < row);
-            let stored = split < end && col[split].zx() == row;
-            if stored {
-                *d = values[split];
-            }
-            lower.push((start, split));
-            upper.push((split + usize::from(stored), end));
+            let split = range.start + structure.row(row).partition_point(|c| c.zx() < row);
+            let stored = split < range.end && structure.col()[split].zx() == row;
+            let diagonal = if stored { a.values()[split] } else { 0.0 };
+            lower.push((range.start, split));
+            upper.push((split + usize::from(stored), range.end));
+            pivots.push(if diagonal.abs() <= zero_pivot_tol {
+                Pivot::Frozen
+            } else {
+                Pivot::Divide(diagonal)
+            });
         }
-        let frozen = diagonal.iter().map(|d| d.abs() <= zero_pivot_tol).collect();
         Ok(Self {
-            col: col.to_vec(),
-            values: values.to_vec(),
+            a: a.to_owned(),
             lower,
             upper,
-            diagonal,
-            frozen,
+            pivots,
         })
     }
 
     /// The number of rows.
     #[must_use]
     pub fn n(&self) -> usize {
-        self.diagonal.len()
+        self.pivots.len()
     }
 
-    fn check(&self, what: &'static str, len: usize) -> Result<(), NativeError> {
-        if len == self.n() {
-            Ok(())
-        } else {
-            Err(NativeError::Length {
-                what,
-                expected: self.n(),
-                got: len,
-            })
-        }
+    /// The owned matrix.
+    #[must_use]
+    pub fn matrix(&self) -> CsrRef<'_, I> {
+        self.a.as_ref()
     }
 
     /// Applies `steps` symmetric iterations in place to the column `x`.
@@ -114,15 +117,15 @@ impl<I: Index> SymmetricGaussSeidel<I> {
         steps: usize,
         active: Option<&[bool]>,
     ) -> Result<Vec<f64>, NativeError> {
-        self.check("rhs", rhs.len())?;
+        check("rhs", self.n(), rhs.len())?;
         if let Some(mask) = active {
-            self.check("active", mask.len())?;
+            check("active", self.n(), mask.len())?;
         }
         // `carried[i]` holds the half-row product the next sweep reuses: `upper_i` before a
         // forward sweep, `lower_i` before a backward one (see `sweep`).
         let (mut x, mut carried) = match x {
             Some(start) => {
-                self.check("x", start.len())?;
+                check("x", self.n(), start.len())?;
                 let upper = self.upper.iter().map(|&r| self.part(r, start)).collect();
                 (start.to_vec(), upper)
             }
@@ -136,7 +139,8 @@ impl<I: Index> SymmetricGaussSeidel<I> {
     }
 
     fn part(&self, (start, end): (usize, usize), x: &[f64]) -> f64 {
-        dot(&self.col[start..end], &self.values[start..end], x)
+        let a = self.a.as_ref();
+        dot(&a.structure().col()[start..end], &a.values()[start..end], x)
     }
 
     /// One sweep, computing only the half-row product whose columns it has updated.
@@ -166,10 +170,9 @@ impl<I: Index> SymmetricGaussSeidel<I> {
             let fresh = self.part(fresh_range, x);
             let first = carried[row];
             carried[row] = fresh;
-            x[row] = if self.frozen[row] {
-                rhs[row] - first
-            } else {
-                ((rhs[row] - first) - fresh) / self.diagonal[row]
+            x[row] = match self.pivots[row] {
+                Pivot::Frozen => rhs[row] - first,
+                Pivot::Divide(diagonal) => ((rhs[row] - first) - fresh) / diagonal,
             };
         };
         match direction {
@@ -247,7 +250,7 @@ mod tests {
             TOL,
         )
         .unwrap();
-        assert!(gs.frozen.contains(&true));
+        assert!(gs.pivots.contains(&Pivot::Frozen));
         let x = gs.smooth(&[1.0; 3], None, 1, None).unwrap();
         // Forward: x0 = 1/4, x1 = 1, x2 = 2/4. Backward: x2 = 2/4,
         // x1 = b1 - lower = 1 + 1/4, x0 = (1 + 5/4)/4.
@@ -258,7 +261,7 @@ mod tests {
     fn missing_diagonal_is_a_zero_pivot() {
         let gs =
             SymmetricGaussSeidel::<u32>::new(2, &[0, 1, 2], &[1, 1], &[1.0, 2.0], TOL).unwrap();
-        assert!(gs.frozen.contains(&true));
+        assert!(gs.pivots.contains(&Pivot::Frozen));
     }
 
     /// The textbook sweep: both half-row products computed fresh for every row.
@@ -284,10 +287,9 @@ mod tests {
                     } else {
                         (upper, lower)
                     };
-                    x[row] = if gs.frozen[row] {
-                        rhs[row] - first
-                    } else {
-                        ((rhs[row] - first) - second) / gs.diagonal[row]
+                    x[row] = match gs.pivots[row] {
+                        Pivot::Frozen => rhs[row] - first,
+                        Pivot::Divide(diagonal) => ((rhs[row] - first) - second) / diagonal,
                     };
                 }
             }

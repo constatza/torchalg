@@ -259,7 +259,7 @@ def ilu0_factor(crow: torch.Tensor, col: torch.Tensor, values: torch.Tensor, n: 
 
 
 def csr_diagonal(
-    crow: torch.Tensor, col: torch.Tensor, values: torch.Tensor, n: int
+    crow: torch.Tensor, col: torch.Tensor, values: torch.Tensor, n_rows: int, n_cols: int
 ) -> torch.Tensor:
     """Diagonal of a CSR matrix; a row with no stored diagonal entry reads ``0.0``.
 
@@ -267,12 +267,15 @@ def csr_diagonal(
         crow: CSR row pointer, on the CPU.
         col: CSR column indices, same dtype as ``crow``.
         values: float64 stored values.
-        n: Number of rows.
+        n_rows: Number of rows.
+        n_cols: Number of columns.
 
     Returns:
-        torch.Tensor: float64 ``(n,)`` diagonal.
+        torch.Tensor: float64 ``(n_rows,)`` diagonal.
     """
-    return torch.from_numpy(_rust.csr_diagonal(_view(crow), _view(col), _view(values), n))
+    return torch.from_numpy(
+        _rust.csr_diagonal(_view(crow), _view(col), _view(values), n_rows, n_cols)
+    )
 
 
 def independent_set(

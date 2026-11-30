@@ -77,7 +77,7 @@ fn pcg<'py>(
     threads: usize,
 ) -> PyResult<RunTuple<'py>> {
     let threads = super::threads(threads)?;
-    let a = matrix.owned()?;
+    let a = matrix.view()?;
     let b = slice("b", &b)?;
     let x0 = x0.as_ref().map(|x| slice("x0", x)).transpose()?;
     let m = match &preconditioner {
@@ -96,7 +96,7 @@ fn pcg<'py>(
     let tolerance = Tolerance { rtol, atol };
     let run = py.detach(|| {
         install(threads, || {
-            run_pcg(&a, b, x0, &m, rhs_norm, tolerance, maxiter)
+            run_pcg(a, b, x0, &m, rhs_norm, tolerance, maxiter)
         })
     })?;
     Ok(into_tuple(py, run))

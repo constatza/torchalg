@@ -9,8 +9,8 @@
 //! the start draw, the breakdown scan, the small eigenproblem and the restarts.
 #![forbid(unsafe_code)]
 
+use crate::csr::{CsrRef, check};
 use crate::error::{NativeError, zeros};
-use crate::multigrid::{Csr, check};
 use crate::par::{ROW_MIN, dot, norm};
 use rayon::prelude::*;
 
@@ -29,7 +29,7 @@ pub struct Krylov {
 /// [`NativeError::Length`] when `a` is not square or `first` does not have one entry per
 /// row; [`NativeError::Allocation`] when the basis or Hessenberg size overflows or cannot
 /// be allocated.
-pub fn arnoldi(a: &Csr, first: &[f64], steps: usize) -> Result<Krylov, NativeError> {
+pub fn arnoldi(a: CsrRef<'_>, first: &[f64], steps: usize) -> Result<Krylov, NativeError> {
     let n = a.n_rows();
     check("columns", n, a.n_cols())?;
     check("first", n, first.len())?;
@@ -41,7 +41,9 @@ pub fn arnoldi(a: &Csr, first: &[f64], steps: usize) -> Result<Krylov, NativeErr
     for j in 0..steps {
         let (done, rest) = basis.split_at_mut((j + 1) * n);
         a.mul_into(&done[j * n..], &mut w);
-        for (i, vector) in done.chunks_exact(n).enumerate() {
+        // Sliced by index, not `chunks_exact(n)`, which panics on an empty matrix.
+        for i in 0..=j {
+            let vector = &done[i * n..(i + 1) * n];
             let coefficient = dot(vector, &w);
             w.par_iter_mut()
                 .zip(vector)
@@ -64,6 +66,7 @@ pub fn arnoldi(a: &Csr, first: &[f64], steps: usize) -> Result<Krylov, NativeErr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::csr::{Csr, Order};
 
     /// 1-D Laplacian of `n` rows.
     fn laplacian(n: usize) -> Csr {
@@ -77,7 +80,7 @@ mod tests {
             }
             crow.push(u32::try_from(col.len()).unwrap());
         }
-        Csr::new((n, n), &crow, &col, &values).unwrap()
+        Csr::new((n, n), &crow, &col, &values, Order::Any).unwrap()
     }
 
     fn unit(n: usize) -> Vec<f64> {
@@ -89,7 +92,7 @@ mod tests {
     #[test]
     fn basis_is_orthonormal() {
         let (n, steps) = (40, 8);
-        let k = arnoldi(&laplacian(n), &unit(n), steps).unwrap();
+        let k = arnoldi(laplacian(n).as_ref(), &unit(n), steps).unwrap();
         for i in 0..=steps {
             for j in 0..=steps {
                 let g = dot(&k.basis[i * n..(i + 1) * n], &k.basis[j * n..(j + 1) * n]);
@@ -104,10 +107,10 @@ mod tests {
         // A V_m = V_{m+1} H: column j of A v_j equals sum_i h_ij v_i.
         let (n, steps) = (30, 6);
         let a = laplacian(n);
-        let k = arnoldi(&a, &unit(n), steps).unwrap();
+        let k = arnoldi(a.as_ref(), &unit(n), steps).unwrap();
         for j in 0..steps {
             let mut av = vec![0.0; n];
-            a.mul_into(&k.basis[j * n..(j + 1) * n], &mut av);
+            a.as_ref().mul_into(&k.basis[j * n..(j + 1) * n], &mut av);
             for (row, &got) in av.iter().enumerate() {
                 let want: f64 = (0..=steps)
                     .map(|i| k.hessenberg[i * steps + j] * k.basis[i * n + row])
@@ -122,28 +125,41 @@ mod tests {
         // The identity exhausts the Krylov space after one step: w = 0, h_10 = 0.
         let n = 5;
         let ids: Vec<u32> = (0..=5).collect();
-        let a = Csr::new((n, n), &ids, &ids[..n], &[1.0; 5]).unwrap();
-        let k = arnoldi(&a, &unit(n), 2).unwrap();
+        let a = Csr::new((n, n), &ids, &ids[..n], &[1.0; 5], Order::Any).unwrap();
+        let k = arnoldi(a.as_ref(), &unit(n), 2).unwrap();
         assert!(k.hessenberg[2].abs() < 1e-15);
         assert!(k.basis[n..2 * n].iter().all(|x| x.abs() < 1e-15));
     }
 
     #[test]
     fn wrong_start_length_is_rejected() {
-        assert!(arnoldi(&laplacian(4), &[1.0; 3], 2).is_err());
+        assert!(arnoldi(laplacian(4).as_ref(), &[1.0; 3], 2).is_err());
     }
 
     #[test]
     fn non_square_is_rejected() {
-        let a = Csr::new((2, 3), &[0, 1, 2], &[0, 2], &[1.0, 1.0]).unwrap();
-        assert!(arnoldi(&a, &[1.0, 0.0], 1).is_err());
+        let a = Csr::new((2, 3), &[0, 1, 2], &[0, 2], &[1.0, 1.0], Order::Any).unwrap();
+        assert!(arnoldi(a.as_ref(), &[1.0, 0.0], 1).is_err());
+    }
+
+    #[test]
+    fn empty_matrix_gives_a_zero_hessenberg() {
+        let a = Csr::<u32>::new((0, 0), &[0], &[], &[], Order::Any).unwrap();
+        let k = arnoldi(a.as_ref(), &[], 3).unwrap();
+        assert_eq!(
+            k,
+            Krylov {
+                basis: vec![],
+                hessenberg: vec![0.0; 12]
+            }
+        );
     }
 
     #[test]
     fn unallocatable_step_counts_are_rejected() {
         for steps in [usize::MAX, usize::MAX / 4] {
             assert_eq!(
-                arnoldi(&laplacian(4), &unit(4), steps),
+                arnoldi(laplacian(4).as_ref(), &unit(4), steps),
                 Err(NativeError::Allocation {
                     what: "arnoldi basis"
                 })

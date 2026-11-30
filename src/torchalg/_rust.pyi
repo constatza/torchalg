@@ -94,7 +94,8 @@ def csr_diagonal(
     crow: IndexArray,
     col: IndexArray,
     values: NDArray[np.float64],
-    n: int,
+    n_rows: int,
+    n_cols: int,
 ) -> NDArray[np.float64]:
     """Return the float64 diagonal of a CSR matrix (``0.0`` where none is stored)."""
 

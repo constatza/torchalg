@@ -14,8 +14,9 @@
 //! reruns the solve in torch.
 #![forbid(unsafe_code)]
 
+use crate::csr::{CsrRef, check};
 use crate::error::NativeError;
-use crate::multigrid::{Csr, Hierarchy, check};
+use crate::multigrid::Hierarchy;
 use crate::par::{ROW_MIN, dot, norm};
 use crate::trsv::{Triangle, Triangular};
 use faer::{Index, MatMut};
@@ -172,7 +173,7 @@ pub struct Run {
 /// per row; a substitution's own errors.
 #[allow(clippy::many_single_char_names)] // the algorithm's own names
 pub fn pcg(
-    a: &Csr,
+    a: CsrRef<'_>,
     b: &[f64],
     x0: Option<&[f64]>,
     m: &Preconditioner<'_>,
@@ -258,6 +259,7 @@ pub fn pcg(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::csr::{Csr, Order};
 
     /// 1-D Laplacian `tridiag(-1, 2, -1)` of size `n`.
     fn laplacian(n: usize) -> Csr {
@@ -271,7 +273,7 @@ mod tests {
             }
             crow.push(u32::try_from(col.len()).unwrap());
         }
-        Csr::new((n, n), &crow, &col, &values).unwrap()
+        Csr::new((n, n), &crow, &col, &values, Order::Any).unwrap()
     }
 
     const TOL: Tolerance = Tolerance {
@@ -282,7 +284,7 @@ mod tests {
     fn solve(m: &Preconditioner<'_>, maxiter: usize) -> Run {
         let a = laplacian(8);
         let b = vec![1.0; 8];
-        pcg(&a, &b, None, m, norm(&b), TOL, maxiter).unwrap()
+        pcg(a.as_ref(), &b, None, m, norm(&b), TOL, maxiter).unwrap()
     }
 
     #[test]
@@ -291,7 +293,7 @@ mod tests {
         assert_eq!(run.status, Status::Converged);
         assert!(run.iterations <= 8);
         let a = laplacian(8);
-        let residual = a.residual(&[1.0; 8], &run.x);
+        let residual = a.as_ref().residual(&[1.0; 8], &run.x);
         assert!(norm(&residual) <= 1e-9);
         assert_eq!(run.residual_norms.len(), run.iterations + 1);
         assert_eq!(run.energy_decrements.len(), run.iterations);
@@ -317,7 +319,7 @@ mod tests {
         let run = |threads: usize| {
             crate::par::install(crate::par::Threads::new(threads).unwrap(), || {
                 pcg(
-                    &a,
+                    a.as_ref(),
                     &b,
                     None,
                     &Preconditioner::Jacobi(&inv_diag),
@@ -345,7 +347,7 @@ mod tests {
         let exact = Hierarchy::new(vec![], Coarse::Inverse(inverse), Gamma::V, 1, 1).unwrap();
         let b = [1.0, -2.0];
         let run = pcg(
-            &laplacian(2),
+            laplacian(2).as_ref(),
             &b,
             None,
             &Preconditioner::Multigrid(&exact),
@@ -356,7 +358,7 @@ mod tests {
         .unwrap();
         assert_eq!((run.status, run.iterations), (Status::Converged, 1));
         let short = pcg(
-            &laplacian(3),
+            laplacian(3).as_ref(),
             &[1.0; 3],
             None,
             &Preconditioner::Multigrid(&exact),
@@ -383,7 +385,7 @@ mod tests {
     fn zero_rhs_converges_at_iteration_zero() {
         let a = laplacian(4);
         let run = pcg(
-            &a,
+            a.as_ref(),
             &[0.0; 4],
             None,
             &Preconditioner::Identity,
@@ -402,9 +404,9 @@ mod tests {
     /// is then non-finite.
     #[test]
     fn singular_curvature_is_non_finite() {
-        let zero = Csr::new((2, 2), &[0, 0, 0], &[], &[]).unwrap();
+        let zero = Csr::new((2, 2), &[0, 0, 0], &[], &[], Order::Any).unwrap();
         let run = pcg(
-            &zero,
+            zero.as_ref(),
             &[1.0, 1.0],
             None,
             &Preconditioner::Identity,
@@ -427,7 +429,7 @@ mod tests {
         backward: &Triangular<u32>,
     ) -> Result<Run, NativeError> {
         let m = Preconditioner::Triangular { forward, backward };
-        pcg(&laplacian(4), &[1.0; 4], None, &m, 2.0, TOL, 10)
+        pcg(laplacian(4).as_ref(), &[1.0; 4], None, &m, 2.0, TOL, 10)
     }
 
     #[test]
@@ -465,11 +467,19 @@ mod tests {
     #[test]
     fn short_operands_are_rejected() {
         let a = laplacian(4);
-        let short = pcg(&a, &[1.0; 3], None, &Preconditioner::Identity, 1.0, TOL, 10);
+        let short = pcg(
+            a.as_ref(),
+            &[1.0; 3],
+            None,
+            &Preconditioner::Identity,
+            1.0,
+            TOL,
+            10,
+        );
         assert!(matches!(short, Err(NativeError::Length { what: "b", .. })));
         let inv_diag = [1.0; 2];
         let jacobi = pcg(
-            &a,
+            a.as_ref(),
             &[1.0; 4],
             None,
             &Preconditioner::Jacobi(&inv_diag),

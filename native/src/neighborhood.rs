@@ -1,7 +1,7 @@
 //! Depth-`d` graph reach: the off-diagonal pattern of the boolean matrix power.
 #![forbid(unsafe_code)]
 
-use crate::csr;
+use crate::csr::{self, Order};
 use crate::error::NativeError;
 use faer::Index;
 
@@ -29,7 +29,7 @@ pub fn depth_neighborhood<I: Index>(
     col: &[I],
     depth: usize,
 ) -> Result<Reach, NativeError> {
-    csr::structure((n, n), crow, col)?;
+    let graph = csr::validate((n, n), crow, col, Order::Sorted)?;
     let mut mark = vec![0usize; n]; // generation that last queued the node
     let mut generation = 0;
     let mut frontier: Vec<usize> = Vec::new();
@@ -46,7 +46,7 @@ pub fn depth_neighborhood<I: Index>(
             generation += 1;
             next.clear();
             for &node in &frontier {
-                for &c in &col[crow[node].zx()..crow[node + 1].zx()] {
+                for &c in graph.row(node) {
                     let c = c.zx();
                     if c != node && mark[c] != generation {
                         mark[c] = generation;
