@@ -19,6 +19,7 @@ pub mod levels;
 pub mod matching;
 pub mod multigrid;
 pub mod neighborhood;
+pub mod par;
 pub mod pcg;
 pub mod strength;
 pub mod trsv;

@@ -497,7 +497,7 @@ def multigrid(
 
 
 def multigrid_apply(handle: Multigrid, rhs: torch.Tensor) -> torch.Tensor:
-    """One cycle of ``handle`` from the zero guess.
+    """One cycle of ``handle`` from the zero guess, on ``torch.get_num_threads()`` threads.
 
     Args:
         handle: Handle from ``multigrid``.
@@ -506,7 +506,7 @@ def multigrid_apply(handle: Multigrid, rhs: torch.Tensor) -> torch.Tensor:
     Returns:
         torch.Tensor: The cycle's result, shape ``(n,)``.
     """
-    return torch.from_numpy(handle.apply(_view(rhs)))
+    return torch.from_numpy(handle.apply(_view(rhs), torch.get_num_threads()))
 
 
 @dataclass(frozen=True, slots=True)
@@ -587,6 +587,9 @@ def pcg(
 ) -> PcgRun:
     """Fletcher-Reeves PCG with the combined-tolerance Euclidean stopping test, whole.
 
+    Runs on the extension's pool of ``torch.get_num_threads()`` threads; the result is
+    bitwise the same on any thread count.
+
     Args:
         matrix: float64 CPU CSR system matrix with int32 indices.
         b: float64 right-hand side, shape ``(n,)``.
@@ -612,6 +615,7 @@ def pcg(
         rtol,
         atol,
         maxiter,
+        torch.get_num_threads(),
     )
     return PcgRun(
         *(torch.from_numpy(v) for v in (x, r, w, d, q, norms, energies)),

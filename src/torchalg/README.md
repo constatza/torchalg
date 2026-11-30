@@ -98,7 +98,7 @@ asks `_native_final_state` for the final state before running the torch loop.
 plan: Fletcher-Reeves PCG without reorthogonalization, `CombinedToleranceCriterion`
 on the Euclidean norm, `TraceMode` DISABLED or MINIMAL, no `x_exact`, a float64 CSR
 matrix with int32 indices outside autograd on a device in `NATIVE_PCG_BY_DEVICE`
-(`"cpu"`), at most `SEQUENTIAL_NNZ_CAP` stored entries, and a preconditioner that
+(`"cpu"`), and a preconditioner that
 exports a `utils.native.PcgPreconditioner` (`Identity`; sparse Jacobi, IC(0), ILU(0)
 and incomplete Cholesky through `native_pcg_preconditioner()`). The extension runs
 the whole loop in one call with the same recurrence, stopping threshold and
@@ -108,8 +108,12 @@ loop logs them and the final `CGState` goes through the same `_build_result`.
 Iteration counts equal the torch loop's on every benchmark case (box3d n = 2 744 and
 27 000, lap2d n = 10 000 and 40 000); solutions agree to about `1e-15`. A loop that
 meets a non-finite `(r, w)` or `(d, q)` reruns in torch, which recomputes it with
-rescaled dots. The cap exists because the extension's products are single-threaded:
-it wins 1.5-2.4x below it and loses to six torch threads above it.
+rescaled dots. The extension runs its products, dots and vector updates on a pool of
+`torch.get_num_threads()` threads: rows split freely, dots sum fixed 4096-entry chunks
+in order, so results are bitwise the same on any thread count. It takes every size:
+against torch at the same thread count it wins 1.3-3.7x up to lap2d n = 10 000,
+1.4-1.6x at lap2d n = 40 000 on four to six threads, and is at parity at box3d
+n = 27 000 (0.92-1.24x across one to six threads).
 
 System-matrix index width: `_place_on_device` narrows a CSR system matrix to
 int32 indices (`utils.csr_index.compact_csr_indices`, a shared leaf so

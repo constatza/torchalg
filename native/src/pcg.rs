@@ -15,9 +15,11 @@
 #![forbid(unsafe_code)]
 
 use crate::error::NativeError;
-use crate::multigrid::{Csr, check, dense_dot};
+use crate::multigrid::{Csr, check};
+use crate::par::{ROW_MIN, dot, norm};
 use crate::trsv::Triangular;
 use faer::{Index, MatMut};
+use rayon::prelude::*;
 
 /// A prepared triangular substitution applied in place to one column.
 pub trait Substitution: Sync {
@@ -65,9 +67,11 @@ impl Preconditioner<'_> {
         match self {
             Preconditioner::Identity => w.copy_from_slice(r),
             Preconditioner::Jacobi(inv_diag) => {
-                for ((out, d), x) in w.iter_mut().zip(*inv_diag).zip(r) {
-                    *out = d * x;
-                }
+                w.par_iter_mut()
+                    .zip(*inv_diag)
+                    .zip(r)
+                    .with_min_len(ROW_MIN)
+                    .for_each(|((out, d), x)| *out = d * x);
             }
             Preconditioner::Triangular { forward, backward } => {
                 w.copy_from_slice(r);
@@ -123,13 +127,11 @@ pub struct Run {
     pub status: Status,
 }
 
-fn norm(v: &[f64]) -> f64 {
-    dense_dot(v, v).sqrt()
-}
-
 /// Runs PCG on `A x = b` from `x0` (zero when `None`) for at most `maxiter` iterations.
 ///
-/// `rhs_norm` is `||b||` as the caller's stopping test measured it.
+/// `rhs_norm` is `||b||` as the caller's stopping test measured it. Products, dots and
+/// vector updates run on the current rayon pool ([`crate::par::install`]); the result is
+/// bitwise the same on any pool size.
 ///
 /// # Errors
 /// [`NativeError::Length`] when `A` is not square or an operand does not have one entry
@@ -177,23 +179,28 @@ pub fn pcg(
         if iterations > 0 {
             m.apply(&r, &mut w)?;
         }
-        let rw = dense_dot(&r, &w);
+        let rw = dot(&r, &w);
         if iterations > 0 {
             let beta = rw / rw_prev;
-            for (di, wi) in d.iter_mut().zip(&w) {
-                *di = wi + beta * *di;
-            }
+            d.par_iter_mut()
+                .zip(&w)
+                .with_min_len(ROW_MIN)
+                .for_each(|(di, wi)| *di = wi + beta * *di);
             a.mul_into(&d, &mut q);
         }
-        let curvature = dense_dot(&d, &q);
+        let curvature = dot(&d, &q);
         if !(rw + curvature).is_finite() {
             break Status::NonFinite;
         }
         let alpha = rw / curvature;
-        for ((xi, ri), (di, qi)) in x.iter_mut().zip(r.iter_mut()).zip(d.iter().zip(&q)) {
-            *xi += alpha * di;
-            *ri -= alpha * qi;
-        }
+        x.par_iter_mut()
+            .zip(r.par_iter_mut())
+            .zip(d.par_iter().zip(&q))
+            .with_min_len(ROW_MIN)
+            .for_each(|((xi, ri), (di, qi))| {
+                *xi += alpha * di;
+                *ri -= alpha * qi;
+            });
         energy_decrements.push(alpha * rw);
         residual_norm = norm(&r);
         residual_norms.push(residual_norm);
@@ -264,6 +271,36 @@ mod tests {
             jacobi.iterations,
             solve(&Preconditioner::Identity, 100).iterations
         );
+    }
+
+    #[test]
+    fn runs_are_bitwise_equal_on_every_pool_size() {
+        let n = 50_000;
+        let a = laplacian(n);
+        #[allow(clippy::cast_precision_loss)]
+        let b: Vec<f64> = (0..n).map(|i| ((i * 7919) % 101) as f64 - 50.0).collect();
+        let inv_diag = vec![0.5; n];
+        let run = |threads: usize| {
+            crate::par::install(crate::par::Threads::new(threads).unwrap(), || {
+                pcg(
+                    &a,
+                    &b,
+                    None,
+                    &Preconditioner::Jacobi(&inv_diag),
+                    norm(&b),
+                    TOL,
+                    200,
+                )
+            })
+            .unwrap()
+        };
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let one = run(1);
+        for threads in [2, 3, 7] {
+            let many = run(threads);
+            assert_eq!(bits(&one.x), bits(&many.x), "{threads} threads");
+            assert_eq!(bits(&one.residual_norms), bits(&many.residual_norms));
+        }
     }
 
     #[test]

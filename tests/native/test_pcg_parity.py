@@ -11,7 +11,8 @@ reorthogonalized PCG. A loop that meets a non-finite value reruns in torch.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from typing import Any
 
 import pytest
@@ -124,6 +125,47 @@ def test_native_loop_matches_torch(
     assert _histories_close(got.residual_history_abs, want.residual_history_abs)
     assert _histories_close(got.energy_decrements, want.energy_decrements)
     assert (got.info, got.stopping_criterion) == (want.info, want.stopping_criterion)
+
+
+@pytest.fixture
+def with_threads() -> Iterator[Callable[[int], AbstractContextManager[None]]]:
+    """Runs a block under ``torch.set_num_threads(count)``; restores the count after."""
+    saved = torch.get_num_threads()
+
+    @contextmanager
+    def threads(count: int) -> Iterator[None]:
+        torch.set_num_threads(count)
+        try:
+            yield
+        finally:
+            torch.set_num_threads(saved)
+
+    yield threads
+    torch.set_num_threads(saved)
+
+
+_PARALLEL_ITERATIONS = 50
+
+
+def test_native_loop_is_bitwise_equal_across_thread_counts(
+    lap2d_10k_csr: torch.Tensor,
+    native_calls: list[int],
+    with_threads: Callable[[int], AbstractContextManager[None]],
+) -> None:
+    """n = 10 000 splits its rows and dots across threads; the result must not move."""
+    matrix = lap2d_10k_csr.to_sparse_csr()
+    rhs = torch.linspace(-1.0, 1.0, matrix.shape[0], dtype=torch.float64)
+    jacobi = JacobiPreconditioner().setup(matrix)
+    runs = []
+    for count in (1, 4):
+        with with_threads(count):
+            runs.append(
+                pcg(matrix, rhs, preconditioner=jacobi, rtol=0.0, maxiter=_PARALLEL_ITERATIONS)
+            )
+    (x_one, one), (x_four, four) = runs
+    assert native_calls == [1, 1]
+    assert torch.equal(x_one, x_four)
+    assert one.residual_history_abs == four.residual_history_abs
 
 
 def test_native_loop_with_initial_guess(
@@ -244,12 +286,6 @@ class TestTorchLoopFallbacks:
 
     def test_reorthogonalized_pcg(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
         assert pcg(matrix, rhs, rtol=_SOLVE_RTOL, m_max=2)[1].converged
-
-    def test_matrix_above_the_sequential_cap(
-        self, matrix: torch.Tensor, rhs: torch.Tensor, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(_native_pcg, "SEQUENTIAL_NNZ_CAP", matrix.values().numel() - 1)
-        assert pcg(matrix, rhs, rtol=_SOLVE_RTOL)[1].converged
 
     def test_float32_preconditioner(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
         jacobi = JacobiPreconditioner().setup(matrix.to(torch.float32))

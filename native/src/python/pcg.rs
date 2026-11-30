@@ -3,6 +3,7 @@
 use super::multigrid::CsrArg;
 use super::slice;
 use super::trsv::TriangularSolver;
+use crate::par::install;
 use crate::pcg::{Preconditioner, Run, Status, Tolerance, pcg as run_pcg};
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
 use pyo3::prelude::*;
@@ -55,9 +56,10 @@ fn into_tuple(py: Python<'_>, run: Run) -> RunTuple<'_> {
     )
 }
 
-/// Runs PCG on the int32-indexed CSR `matrix` from `x0` (zero when `None`).
+/// Runs PCG on the int32-indexed CSR `matrix` from `x0` (zero when `None`) on the shared
+/// pool of `threads` threads.
 ///
-/// Raises `ValueError` on a CSR violation or an operand of the wrong length.
+/// Raises `ValueError` on a CSR violation, an operand of the wrong length or zero threads.
 #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)] // pyo3 signature
 #[pyfunction]
 fn pcg<'py>(
@@ -70,7 +72,9 @@ fn pcg<'py>(
     rtol: f64,
     atol: f64,
     maxiter: usize,
+    threads: usize,
 ) -> PyResult<RunTuple<'py>> {
+    let threads = super::threads(threads)?;
     let a = matrix.owned()?;
     let b = slice("b", &b)?;
     let x0 = x0.as_ref().map(|x| slice("x0", x)).transpose()?;
@@ -85,7 +89,11 @@ fn pcg<'py>(
         },
     };
     let tolerance = Tolerance { rtol, atol };
-    let run = py.detach(|| run_pcg(&a, b, x0, &m, rhs_norm, tolerance, maxiter))?;
+    let run = py.detach(|| {
+        install(threads, || {
+            run_pcg(&a, b, x0, &m, rhs_norm, tolerance, maxiter)
+        })
+    })?;
     Ok(into_tuple(py, run))
 }
 

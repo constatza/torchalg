@@ -4,16 +4,18 @@ A CG solve runs its loop in the extension, one call, when ``pcg_plan`` returns a
 the Fletcher-Reeves two-term recurrence without reorthogonalization, the
 ``CombinedToleranceCriterion`` on the Euclidean norm, ``TraceMode`` DISABLED or MINIMAL
 without ``x_exact``, a float64 CSR matrix with int32 indices outside autograd on a device
-listed in ``NATIVE_PCG_BY_DEVICE`` storing at most ``SEQUENTIAL_NNZ_CAP`` entries, and a
-preconditioner that exports a
+listed in ``NATIVE_PCG_BY_DEVICE``, and a preconditioner that exports a
 ``native.PcgPreconditioner`` (the identity directly; others through
 ``ExportsPcgPreconditioner``). Anything else keeps the torch loop.
 
 Why: per iteration the torch loop spends 50-115 us on Python dispatch, launches and its
 host read outside the SpMV and the preconditioner (measured CPU, float64, six torch
 threads, at the 27-point box n = 2744 and the 2-d Laplacian n = 10 000), more than the
-SpMV itself. The extension runs every product on one thread; it wins 1.5-2.4x at those
-sizes (identity, Jacobi, IC(0), ILU(0)) and loses on larger systems, hence the cap.
+SpMV itself. The extension runs its products, dots and vector updates on a pool of
+``torch.get_num_threads()`` threads, with results bitwise independent of that count. No
+size cap: against torch at the same thread count it wins 1.3-3.7x at those sizes and
+1.4-1.6x on the 2-d Laplacian n = 40 000 at four to six threads, and is at parity on the
+27-point box n = 27 000 (0.92-1.24x across one to six threads; IC(0) 1.07-1.18x).
 """
 
 from __future__ import annotations
@@ -90,18 +92,6 @@ def _run_extension(plan: PcgPlan, rhs_norm: float, maxiter: int) -> native.PcgRu
 NATIVE_PCG_BY_DEVICE: Mapping[str, NativePcg] = MappingProxyType({"cpu": _run_extension})
 """Device types with a native PCG loop; an unlisted device keeps the torch loop."""
 
-SEQUENTIAL_NNZ_CAP = 100_000
-"""Largest stored-entry count the single-threaded loop takes.
-
-The loop's products run on one thread against torch's several, so the per-iteration
-dispatch it saves stops paying once they dominate. Measured against six torch threads:
-the 2-d Laplacian breaks even with identity and Jacobi near ``nnz = 100 000``
-(``n = 19 881``: 1.05x and 0.86x) and loses above (``n = 25 600``: 0.74x; ``n = 40 000``:
-0.61-0.69x), the 27-point box at ``n = 27 000`` (``nnz = 729 000``) loses 0.32x and, with
-IC(0), 0.85x. shortcut: one cap for every preconditioner; a deterministic row-parallel
-loop would lift it.
-"""
-
 
 def _native_operand(tensor: torch.Tensor, device: torch.device) -> bool:
     return tensor.device == device and native.eligible(tensor)
@@ -144,7 +134,6 @@ def pcg_plan(
         or matrix.layout != torch.sparse_csr
         or matrix.device.type not in NATIVE_PCG_BY_DEVICE
         or matrix.crow_indices().dtype != torch.int32
-        or matrix.values().numel() > SEQUENTIAL_NNZ_CAP
         or not _native_operand(matrix.values(), matrix.device)
         or not _native_operand(b, matrix.device)
         or (x0 is not None and not _native_operand(x0, matrix.device))

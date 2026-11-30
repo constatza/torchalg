@@ -55,6 +55,12 @@ pub enum NativeError {
     /// An output index does not fit the index dtype.
     #[error("an output index does not fit the index dtype")]
     IndexOverflow,
+    /// The OS refused the threads of the shared pool.
+    #[error("could not start a pool of {threads} threads")]
+    ThreadPool {
+        /// Requested pool size.
+        threads: usize,
+    },
     /// IC(0) met a non-positive pivot; `row` is the first in dependency-level order.
     #[error("IC(0) breakdown at row {row}: pivot {pivot} is non-positive")]
     Ic0Breakdown {

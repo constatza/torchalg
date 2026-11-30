@@ -14,6 +14,9 @@
 
 use crate::error::NativeError;
 use crate::gauss_seidel::SymmetricGaussSeidel;
+pub(crate) use crate::par::dense_dot;
+use crate::par::{DOT_CHUNK, ROW_MIN};
+use rayon::prelude::*;
 
 /// An owned, validated CSR matrix with `u32` indices, used only in products.
 ///
@@ -75,37 +78,29 @@ impl Csr {
     }
 
     fn mul(&self, x: &[f64]) -> Vec<f64> {
-        (0..self.n_rows()).map(|row| self.row(row, x)).collect()
+        (0..self.n_rows())
+            .into_par_iter()
+            .with_min_len(ROW_MIN)
+            .map(|row| self.row(row, x))
+            .collect()
     }
 
     /// `y = A x` into an existing buffer of one entry per row.
     pub(crate) fn mul_into(&self, x: &[f64], y: &mut [f64]) {
-        for (row, out) in y.iter_mut().enumerate() {
-            *out = self.row(row, x);
-        }
+        y.par_iter_mut()
+            .enumerate()
+            .with_min_len(ROW_MIN)
+            .for_each(|(row, out)| *out = self.row(row, x));
     }
 
     /// `rhs - A x`, each row's product subtracted as soon as it is summed.
     pub(crate) fn residual(&self, rhs: &[f64], x: &[f64]) -> Vec<f64> {
-        rhs.iter()
+        rhs.par_iter()
             .enumerate()
+            .with_min_len(ROW_MIN)
             .map(|(row, b)| b - self.row(row, x))
             .collect()
     }
-}
-
-/// `a . b` over four interleaved partial sums, so the loop vectorizes.
-pub(crate) fn dense_dot(a: &[f64], b: &[f64]) -> f64 {
-    let mut lanes = [0.0; 4];
-    let (ac, at) = a.split_at(a.len() / 4 * 4);
-    let (bc, bt) = b.split_at(ac.len());
-    for (x, y) in ac.chunks_exact(4).zip(bc.chunks_exact(4)) {
-        for l in 0..4 {
-            lanes[l] += x[l] * y[l];
-        }
-    }
-    let tail = at.iter().zip(bt).fold(0.0, |s, (x, y)| s + x * y);
-    ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3])) + tail
 }
 
 /// A non-coarsest level: its matrix, Gauss-Seidel smoother and transfers to the next level.
@@ -210,7 +205,10 @@ impl Inverse {
     }
 
     fn solve(&self, rhs: &[f64]) -> Vec<f64> {
+        // Each task takes at least DOT_CHUNK entries' worth of rows.
         (0..self.n)
+            .into_par_iter()
+            .with_min_len((DOT_CHUNK / self.n.max(1)).max(1))
             .map(|i| dense_dot(&self.values[i * self.n..(i + 1) * self.n], rhs))
             .collect()
     }
@@ -322,7 +320,10 @@ impl Hierarchy {
     /// # Errors
     /// [`NativeError::Length`] when `rhs` does not have one entry per finest row.
     pub fn apply(&self, rhs: &[f64]) -> Result<Vec<f64>, NativeError> {
-        let n = self.fine.first().map_or_else(|| self.coarsest.n(), FineLevel::n);
+        let n = self
+            .fine
+            .first()
+            .map_or_else(|| self.coarsest.n(), FineLevel::n);
         check("rhs", n, rhs.len())?;
         Ok(self.cycle(0, rhs))
     }

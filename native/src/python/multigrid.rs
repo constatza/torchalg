@@ -60,15 +60,18 @@ pub struct Multigrid {
 
 #[pymethods]
 impl Multigrid {
-    /// One cycle from the zero guess for a float64 `(n,)` right-hand side.
+    /// One cycle from the zero guess for a float64 `(n,)` right-hand side, on the shared
+    /// pool of `threads` threads.
     #[allow(clippy::needless_pass_by_value)] // pyo3 extracts arguments by value
     fn apply<'py>(
         &self,
         py: Python<'py>,
         rhs: PyReadonlyArray1<'py, f64>,
+        threads: usize,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let threads = super::threads(threads)?;
         let b = slice("rhs", &rhs)?;
-        let x = py.detach(|| self.hierarchy.apply(b))?;
+        let x = py.detach(|| crate::par::install(threads, || self.hierarchy.apply(b)))?;
         Ok(x.into_pyarray(py))
     }
 

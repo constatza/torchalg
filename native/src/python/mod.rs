@@ -22,7 +22,11 @@ use crate::error::NativeError;
 use crate::index::unsigned;
 use faer::Index;
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
-use pyo3::{create_exception, exceptions::PyValueError, prelude::*};
+use pyo3::{
+    create_exception,
+    exceptions::{PyRuntimeError, PyValueError},
+    prelude::*,
+};
 use std::borrow::Cow;
 
 create_exception!(
@@ -36,6 +40,7 @@ impl From<NativeError> for PyErr {
     fn from(e: NativeError) -> Self {
         match e {
             NativeError::Ic0Breakdown { row, pivot } => IC0Breakdown::new_err((row, pivot)),
+            NativeError::ThreadPool { .. } => PyRuntimeError::new_err(e.to_string()),
             other => PyValueError::new_err(other.to_string()),
         }
     }
@@ -94,6 +99,12 @@ pub(crate) fn csr_indices<'a>(
             "crow and col must share one index dtype",
         )),
     }
+}
+
+/// A pool size from Python; zero raises `ValueError`.
+pub(crate) fn threads(count: usize) -> PyResult<crate::par::Threads> {
+    crate::par::Threads::new(count)
+        .ok_or_else(|| PyValueError::new_err("threads must be at least 1"))
 }
 
 /// Contiguous slice view of a 1-D array.
