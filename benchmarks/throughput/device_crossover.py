@@ -31,7 +31,7 @@ CASES = (
     box3d_case(2744),
     lap2d_case(10000),
     box3d_case(27000),
-    lap2d_case(90000),
+    lap2d_case(40000),
     lap2d_case(250000),
 )
 DENSE_MAX_N = 12000

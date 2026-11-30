@@ -24,7 +24,7 @@ Two permanent tiers, so a regression or win can be attributed to either level:
   setup plus PCG on `k` distinct right-hand sides, the amortized cost of a shared
   matrix. `amg_gs` is aggregation AMG with a symmetric Gauss-Seidel smoother, the only
   cell tracking solve-time Gauss-Seidel. Besides the default ladder, the CSR tree runs
-  the large cases of `cases.large_csr_cases` (box3d n = 27 000, lap2d n = 90 000); they
+  the large cases of `cases.large_csr_cases` (box3d n = 27 000, lap2d n = 40 000); they
   are marked `slow`, so `-m "benchmark and not slow"` skips them.
 
 `tmp/` (git-ignored) holds throwaway `compare_<topic>.py` scripts that put a

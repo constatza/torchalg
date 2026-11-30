@@ -100,8 +100,8 @@ def default_cases() -> tuple[MatrixCase, ...]:
 
 
 LARGE_BOX3D_N = 27000
-LARGE_LAP2D_N = 90000
-"""CSR-only scale: dense float64 storage is 5.8 GB at n = 27 000 and 65 GB at n = 90 000."""
+LARGE_LAP2D_N = 40000
+"""CSR-only scale: dense float64 storage is 5.8 GB at n = 27 000 and 12.8 GB at n = 40 000."""
 
 
 def large_csr_cases() -> tuple[MatrixCase, ...]:
