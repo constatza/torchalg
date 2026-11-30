@@ -47,6 +47,12 @@ jobs:
       - name: Run cargo test
         run: cargo test --manifest-path native/Cargo.toml --no-default-features
 
+      # The binding tests (python/index.rs) compile only with the python feature.
+      - name: Run cargo test with the Python bindings
+        env:
+          PYO3_PYTHON: ${{ github.workspace }}/.venv/bin/python
+        run: cargo test --manifest-path native/Cargo.toml --all-features
+
       - name: Run Ruff lint
         run: uv run ruff check .
 
