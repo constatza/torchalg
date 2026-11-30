@@ -5,7 +5,8 @@
 //! recursive coarse correction and `x + P e`, then post-smoothing; the coarsest level
 //! solves with the exported LU factors or applies the exported (pseudo-)inverse. Every
 //! elementwise expression keeps the torch operand order, so the two paths differ only in
-//! the summation order of the products.
+//! the summation order of the products. A cycle writes into a [`Workspace`] allocated once
+//! per hierarchy user (a PCG solve, one Python apply), not into fresh vectors per level.
 //!
 //! Every level smooths with symmetric Gauss-Seidel, a sequential recurrence on either
 //! path. Weighted Jacobi is four products per level, which here run on one thread against
@@ -14,7 +15,7 @@
 
 use crate::csr::{Csr, CsrRef, check};
 use crate::error::NativeError;
-use crate::gauss_seidel::SymmetricGaussSeidel;
+use crate::gauss_seidel::{Start, SymmetricGaussSeidel};
 use crate::par::{DOT_CHUNK, dense_dot};
 use rayon::prelude::*;
 
@@ -45,11 +46,11 @@ impl FineLevel {
         self.smoother.n()
     }
 
-    /// `steps` symmetric iterations from `x`, or from zero for `None`.
-    fn smooth(&self, rhs: &[f64], x: Option<&[f64]>, steps: usize) -> Vec<f64> {
+    /// `steps` symmetric iterations in place on `x` from `start`.
+    fn smooth(&self, rhs: &[f64], x: &mut [f64], start: Start, steps: usize, carried: &mut [f64]) {
         self.smoother
-            .smooth(rhs, x, steps, None)
-            .expect("level lengths are checked at construction")
+            .smooth_into(rhs, x, start, steps, None, carried)
+            .expect("level and workspace lengths are checked before a cycle");
     }
 }
 
@@ -86,10 +87,10 @@ impl Lu {
         })
     }
 
-    /// `getrs`: the row swaps, then the unit-lower and upper substitutions.
-    fn solve(&self, rhs: &[f64]) -> Vec<f64> {
+    /// `getrs` into `b`: the row swaps, then the unit-lower and upper substitutions.
+    fn solve_into(&self, rhs: &[f64], b: &mut [f64]) {
         let n = self.n;
-        let mut b = rhs.to_vec();
+        b.copy_from_slice(rhs);
         for (i, &p) in self.pivots.iter().enumerate() {
             b.swap(i, p);
         }
@@ -101,7 +102,6 @@ impl Lu {
             let row = &self.factors[i * n..(i + 1) * n];
             b[i] = (b[i] - dense_dot(&row[i + 1..], &b[i + 1..])) / row[i];
         }
-        b
     }
 }
 
@@ -124,13 +124,12 @@ impl Inverse {
         })
     }
 
-    fn solve(&self, rhs: &[f64]) -> Vec<f64> {
+    fn solve_into(&self, rhs: &[f64], out: &mut [f64]) {
         // Each task takes at least DOT_CHUNK entries' worth of rows.
-        (0..self.n)
-            .into_par_iter()
+        out.par_iter_mut()
+            .enumerate()
             .with_min_len((DOT_CHUNK / self.n.max(1)).max(1))
-            .map(|i| dense_dot(&self.values[i * self.n..(i + 1) * self.n], rhs))
-            .collect()
+            .for_each(|(i, o)| *o = dense_dot(&self.values[i * self.n..(i + 1) * self.n], rhs));
     }
 }
 
@@ -150,10 +149,10 @@ impl Coarse {
         }
     }
 
-    fn solve(&self, rhs: &[f64]) -> Vec<f64> {
+    fn solve_into(&self, rhs: &[f64], out: &mut [f64]) {
         match self {
-            Coarse::Lu(lu) => lu.solve(rhs),
-            Coarse::Inverse(inverse) => inverse.solve(rhs),
+            Coarse::Lu(lu) => lu.solve_into(rhs, out),
+            Coarse::Inverse(inverse) => inverse.solve_into(rhs, out),
         }
     }
 }
@@ -174,6 +173,21 @@ impl Gamma {
             Gamma::W => 2,
         }
     }
+}
+
+/// One fine level's scratch: its smoother's carried products and residual, and the next
+/// level's right-hand side and solution.
+struct LevelWork {
+    carried: Vec<f64>,
+    residual: Vec<f64>,
+    coarse_rhs: Vec<f64>,
+    coarse_x: Vec<f64>,
+}
+
+/// Every vector one cycle needs, sized to one hierarchy by [`Hierarchy::workspace`], so a
+/// solve allocates it once instead of about seven vectors per level per cycle.
+pub struct Workspace {
+    levels: Vec<LevelWork>,
 }
 
 /// A prepared hierarchy and the cycle that applies it.
@@ -230,28 +244,146 @@ impl Hierarchy {
             .map_or_else(|| self.coarsest.n(), FineLevel::n)
     }
 
+    /// The scratch [`Self::apply_into`] needs for this hierarchy.
+    #[must_use]
+    pub fn workspace(&self) -> Workspace {
+        let levels = self
+            .fine
+            .iter()
+            .map(|level| {
+                let (n, next) = (level.n(), level.p.as_ref().n_cols());
+                LevelWork {
+                    carried: vec![0.0; n],
+                    residual: vec![0.0; n],
+                    coarse_rhs: vec![0.0; next],
+                    coarse_x: vec![0.0; next],
+                }
+            })
+            .collect();
+        Workspace { levels }
+    }
+
     /// One cycle from the zero guess.
     ///
     /// # Errors
     /// [`NativeError::Length`] when `rhs` does not have one entry per finest row.
     pub fn apply(&self, rhs: &[f64]) -> Result<Vec<f64>, NativeError> {
         check("rhs", self.n(), rhs.len())?;
-        Ok(self.cycle(0, rhs))
+        let mut out = vec![0.0; self.n()];
+        self.apply_into(&mut self.workspace(), rhs, &mut out)?;
+        Ok(out)
     }
 
-    fn cycle(&self, depth: usize, rhs: &[f64]) -> Vec<f64> {
-        let Some(level) = self.fine.get(depth) else {
-            return self.coarsest.solve(rhs);
-        };
-        let mut x = level.smooth(rhs, None, self.n_pre);
-        for _ in 0..self.gamma.corrections() {
-            let residual = level.a().residual(rhs, &x);
-            let coarse = self.cycle(depth + 1, &level.r.as_ref().mul(&residual));
-            for (xi, pe) in x.iter_mut().zip(level.p.as_ref().mul(&coarse)) {
-                *xi += pe;
-            }
+    /// One cycle from the zero guess into `out`, all scratch taken from `work`.
+    ///
+    /// # Errors
+    /// [`NativeError::Length`] when `rhs` or `out` does not have one entry per finest row,
+    /// or `work` was built for another hierarchy.
+    pub fn apply_into(
+        &self,
+        work: &mut Workspace,
+        rhs: &[f64],
+        out: &mut [f64],
+    ) -> Result<(), NativeError> {
+        check("rhs", self.n(), rhs.len())?;
+        check("out", self.n(), out.len())?;
+        check("workspace levels", self.fine.len(), work.levels.len())?;
+        for (level, scratch) in self.fine.iter().zip(&work.levels) {
+            check("workspace rows", level.n(), scratch.carried.len())?;
+            check(
+                "workspace coarse rows",
+                level.p.as_ref().n_cols(),
+                scratch.coarse_x.len(),
+            )?;
         }
-        level.smooth(rhs, Some(&x), self.n_post)
+        self.cycle(&self.fine, &mut work.levels, rhs, out);
+        Ok(())
+    }
+
+    /// The cycle from `levels[0]` down, written into `x`; `work` pairs with `levels`.
+    fn cycle(&self, levels: &[FineLevel], work: &mut [LevelWork], rhs: &[f64], x: &mut [f64]) {
+        let (Some((level, coarser)), Some((here, deeper))) =
+            (levels.split_first(), work.split_first_mut())
+        else {
+            self.coarsest.solve_into(rhs, x);
+            return;
+        };
+        level.smooth(rhs, x, Start::Zero, self.n_pre, &mut here.carried);
+        for _ in 0..self.gamma.corrections() {
+            level.a().residual_into(rhs, x, &mut here.residual);
+            level
+                .r
+                .as_ref()
+                .mul_into(&here.residual, &mut here.coarse_rhs);
+            self.cycle(coarser, deeper, &here.coarse_rhs, &mut here.coarse_x);
+            level.p.as_ref().mul_add_into(&here.coarse_x, x);
+        }
+        level.smooth(rhs, x, Start::Current, self.n_post, &mut here.carried);
+    }
+}
+
+/// Hierarchies for tests across the crate.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use crate::csr::Order;
+
+    /// Rows of `tridiag(-1, 2, -1)` of size `n`.
+    fn laplacian(n: usize) -> SymmetricGaussSeidel<u32> {
+        let (mut crow, mut col, mut values) = (vec![0_u32], Vec::new(), Vec::new());
+        for row in 0..n {
+            for (c, v) in [(row.wrapping_sub(1), -1.0), (row, 2.0), (row + 1, -1.0)] {
+                if c < n {
+                    col.push(u32::try_from(c).unwrap());
+                    values.push(v);
+                }
+            }
+            crow.push(u32::try_from(col.len()).unwrap());
+        }
+        SymmetricGaussSeidel::new(n, &crow, &col, &values, 1e-14).unwrap()
+    }
+
+    /// Prolongation and restriction aggregating runs of 8 rows.
+    fn transfers(n: usize) -> (Csr, Csr) {
+        let coarse = n.div_ceil(8);
+        let index = |i: usize| u32::try_from(i).unwrap();
+        let crow: Vec<u32> = (0..=n).map(index).collect();
+        let to_coarse: Vec<u32> = (0..n).map(|i| index(i / 8)).collect();
+        let p = Csr::new((n, coarse), &crow, &to_coarse, &vec![1.0; n], Order::Any).unwrap();
+        let r_crow: Vec<u32> = (0..=coarse).map(|j| index((8 * j).min(n))).collect();
+        let r_col: Vec<u32> = (0..n).map(index).collect();
+        let r = Csr::new((coarse, n), &r_crow, &r_col, &vec![0.125; n], Order::Any).unwrap();
+        (p, r)
+    }
+
+    /// Two Gauss-Seidel levels of `n` and `ceil(n / 8)` rows over a dense coarsest level
+    /// of `ceil(n / 64)`: LU factors with row swaps when `lu`, else an inverse.
+    pub(crate) fn three_level(n: usize, gamma: Gamma, lu: bool) -> Hierarchy {
+        let mid = n.div_ceil(8);
+        let nc = mid.div_ceil(8);
+        #[allow(clippy::cast_precision_loss)]
+        let dense: Vec<f64> = (0..nc * nc)
+            .map(|k| match (k / nc, k % nc) {
+                (i, j) if i == j => 2.0 + (i % 5) as f64,
+                (i, j) => 0.1 * ((i + 2 * j) % 3) as f64 - 0.1,
+            })
+            .collect();
+        let coarsest = if lu {
+            let pivots: Vec<i32> = (0..nc)
+                .map(|i| i32::try_from(if i % 2 == 0 { (i + 2).min(nc) } else { i + 1 }).unwrap())
+                .collect();
+            Coarse::Lu(Lu::new(nc, &dense, &pivots).unwrap())
+        } else {
+            Coarse::Inverse(Inverse::new(nc, &dense).unwrap())
+        };
+        let levels = [n, mid]
+            .into_iter()
+            .map(|size| {
+                let (p, r) = transfers(size);
+                FineLevel::new(laplacian(size), p, r)
+            })
+            .collect();
+        Hierarchy::new(levels, coarsest, gamma, 1, 2).unwrap()
     }
 }
 
@@ -292,7 +424,8 @@ mod tests {
     #[test]
     fn coarse_lu_solves_the_galerkin_system() {
         let lu = Lu::new(2, &[2.0, -1.0, -0.5, 1.5], &[1, 2]).unwrap();
-        let x = lu.solve(&[1.0, 1.0]);
+        let mut x = [0.0; 2];
+        lu.solve_into(&[1.0, 1.0], &mut x);
         assert!((x[0] - 1.0).abs() < 1e-15 && (x[1] - 1.0).abs() < 1e-15);
     }
 
@@ -301,7 +434,8 @@ mod tests {
         // A = [[0, 1], [2, 3]]: getrf swaps rows 1 and 2, L21 = 0, U = [[2, 3], [0, 1]].
         let lu = Lu::new(2, &[2.0, 3.0, 0.0, 1.0], &[2, 2]).unwrap();
         // A x = [1, 5] has x = [1, 1].
-        let x = lu.solve(&[1.0, 5.0]);
+        let mut x = [0.0; 2];
+        lu.solve_into(&[1.0, 5.0], &mut x);
         assert!((x[0] - 1.0).abs() < 1e-15 && (x[1] - 1.0).abs() < 1e-15);
     }
 
@@ -327,7 +461,10 @@ mod tests {
         let x = gauss_seidel().smooth(&rhs, None, 1, None).unwrap();
         let ax = level.a().mul(&x);
         let r: Vec<f64> = rhs.iter().zip(&ax).map(|(b, a)| b - a).collect();
-        let correction = hierarchy.coarsest.solve(&level.r.as_ref().mul(&r));
+        let mut correction = vec![0.0; 2];
+        hierarchy
+            .coarsest
+            .solve_into(&level.r.as_ref().mul(&r), &mut correction);
         let x: Vec<f64> = x
             .iter()
             .zip(level.p.as_ref().mul(&correction))
@@ -393,6 +530,94 @@ mod tests {
                 got: 3
             })
         );
+    }
+
+    /// The allocating cycle as it was before workspaces: the oracle `apply_into` must
+    /// reproduce bitwise.
+    fn reference_cycle(h: &Hierarchy, depth: usize, rhs: &[f64]) -> Vec<f64> {
+        let Some(level) = h.fine.get(depth) else {
+            return match &h.coarsest {
+                Coarse::Lu(lu) => {
+                    let n = lu.n;
+                    let mut b = rhs.to_vec();
+                    for (i, &p) in lu.pivots.iter().enumerate() {
+                        b.swap(i, p);
+                    }
+                    for i in 0..n {
+                        let row = &lu.factors[i * n..i * n + i];
+                        b[i] -= dense_dot(row, &b[..i]);
+                    }
+                    for i in (0..n).rev() {
+                        let row = &lu.factors[i * n..(i + 1) * n];
+                        b[i] = (b[i] - dense_dot(&row[i + 1..], &b[i + 1..])) / row[i];
+                    }
+                    b
+                }
+                Coarse::Inverse(inverse) => (0..inverse.n)
+                    .map(|i| dense_dot(&inverse.values[i * inverse.n..(i + 1) * inverse.n], rhs))
+                    .collect(),
+            };
+        };
+        let mut x = level.smoother.smooth(rhs, None, h.n_pre, None).unwrap();
+        for _ in 0..h.gamma.corrections() {
+            let residual = level.a().residual(rhs, &x);
+            let coarse = reference_cycle(h, depth + 1, &level.r.as_ref().mul(&residual));
+            for (xi, pe) in x.iter_mut().zip(level.p.as_ref().mul(&coarse)) {
+                *xi += pe;
+            }
+        }
+        level
+            .smoother
+            .smooth(rhs, Some(&x), h.n_post, None)
+            .unwrap()
+    }
+
+    fn bits(v: &[f64]) -> Vec<u64> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn workspace_cycles_equal_the_allocating_cycle_bitwise() {
+        let n = 3 * DOT_CHUNK + 5;
+        #[allow(clippy::cast_precision_loss)]
+        let rhs: Vec<f64> = (0..n).map(|i| ((i * 7919) % 101) as f64 - 50.0).collect();
+        for (gamma, lu) in [(Gamma::V, true), (Gamma::W, false)] {
+            let h = testing::three_level(n, gamma, lu);
+            let want = bits(&reference_cycle(&h, 0, &rhs));
+            let mut work = h.workspace();
+            for threads in [1, 3, 7] {
+                let got = crate::par::install(crate::par::Threads::new(threads).unwrap(), || {
+                    let mut out = vec![f64::NAN; n];
+                    // Twice through one workspace: a stale workspace must not leak in.
+                    h.apply_into(&mut work, &rhs, &mut out)?;
+                    h.apply_into(&mut work, &rhs, &mut out)?;
+                    Ok(out)
+                })
+                .unwrap();
+                assert_eq!(bits(&got), want, "{gamma:?}, {threads} threads");
+            }
+            assert_eq!(bits(&h.apply(&rhs).unwrap()), want);
+        }
+    }
+
+    #[test]
+    fn rejects_another_hierarchys_workspace() {
+        let h = two_level(Gamma::V, 1, 1);
+        let other = testing::three_level(64, Gamma::V, true);
+        let mut out = [0.0; 4];
+        assert_eq!(
+            h.apply_into(&mut other.workspace(), &[1.0; 4], &mut out),
+            Err(NativeError::Length {
+                what: "workspace levels",
+                expected: 1,
+                got: 2
+            })
+        );
+        let mut short = [0.0; 3];
+        assert!(matches!(
+            h.apply_into(&mut h.workspace(), &[1.0; 4], &mut short),
+            Err(NativeError::Length { what: "out", .. })
+        ));
     }
 
     #[test]

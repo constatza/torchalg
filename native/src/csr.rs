@@ -212,29 +212,47 @@ impl<'a, I: Index> CsrRef<'a, I> {
     /// `A x`, rows split over the current pool.
     #[must_use]
     pub fn mul(&self, x: &[f64]) -> Vec<f64> {
-        (0..self.n_rows())
-            .into_par_iter()
-            .with_min_len(ROW_MIN)
-            .map(|row| self.row(row, x))
-            .collect()
+        let mut y = vec![0.0; self.n_rows()];
+        self.mul_into(x, &mut y);
+        y
     }
 
     /// `y = A x` into an existing buffer of one entry per row.
     pub fn mul_into(&self, x: &[f64], y: &mut [f64]) {
+        self.mul_rows_into(0, x, y);
+    }
+
+    /// `y = (A x)[first..first + y.len()]`: one block of rows, split over the current pool.
+    pub fn mul_rows_into(&self, first: usize, x: &[f64], y: &mut [f64]) {
         y.par_iter_mut()
             .enumerate()
             .with_min_len(ROW_MIN)
-            .for_each(|(row, out)| *out = self.row(row, x));
+            .for_each(|(i, out)| *out = self.row(first + i, x));
+    }
+
+    /// `y += A x`, each row's product added as soon as it is summed.
+    pub fn mul_add_into(&self, x: &[f64], y: &mut [f64]) {
+        y.par_iter_mut()
+            .enumerate()
+            .with_min_len(ROW_MIN)
+            .for_each(|(row, out)| *out += self.row(row, x));
     }
 
     /// `rhs - A x`, each row's product subtracted as soon as it is summed.
     #[must_use]
     pub fn residual(&self, rhs: &[f64], x: &[f64]) -> Vec<f64> {
-        rhs.par_iter()
+        let mut out = vec![0.0; self.n_rows()];
+        self.residual_into(rhs, x, &mut out);
+        out
+    }
+
+    /// [`Self::residual`] into an existing buffer of one entry per row.
+    pub fn residual_into(&self, rhs: &[f64], x: &[f64], out: &mut [f64]) {
+        out.par_iter_mut()
+            .zip(rhs)
             .enumerate()
             .with_min_len(ROW_MIN)
-            .map(|(row, b)| b - self.row(row, x))
-            .collect()
+            .for_each(|(row, (out, b))| *out = b - self.row(row, x));
     }
 }
 

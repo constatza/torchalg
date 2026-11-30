@@ -117,25 +117,60 @@ impl<I: Index> SymmetricGaussSeidel<I> {
         steps: usize,
         active: Option<&[bool]>,
     ) -> Result<Vec<f64>, NativeError> {
+        let (mut out, start) = match x {
+            Some(start) => (start.to_vec(), Start::Current),
+            None => (vec![0.0; self.n()], Start::Zero),
+        };
+        self.smooth_into(
+            rhs,
+            &mut out,
+            start,
+            steps,
+            active,
+            &mut vec![0.0; self.n()],
+        )?;
+        Ok(out)
+    }
+
+    /// [`Self::smooth`] in place: `x` holds the start under [`Start::Current`] and the
+    /// result after; `carried` is scratch of one entry per row.
+    ///
+    /// # Errors
+    /// [`NativeError::Length`] when `rhs`, `active`, `x` or `carried` do not have one entry
+    /// per row.
+    pub fn smooth_into(
+        &self,
+        rhs: &[f64],
+        x: &mut [f64],
+        start: Start,
+        steps: usize,
+        active: Option<&[bool]>,
+        carried: &mut [f64],
+    ) -> Result<(), NativeError> {
         check("rhs", self.n(), rhs.len())?;
         if let Some(mask) = active {
             check("active", self.n(), mask.len())?;
         }
+        check("x", self.n(), x.len())?;
+        check("carried", self.n(), carried.len())?;
         // `carried[i]` holds the half-row product the next sweep reuses: `upper_i` before a
         // forward sweep, `lower_i` before a backward one (see `sweep`).
-        let (mut x, mut carried) = match x {
-            Some(start) => {
-                check("x", self.n(), start.len())?;
-                let upper = self.upper.iter().map(|&r| self.part(r, start)).collect();
-                (start.to_vec(), upper)
+        match start {
+            Start::Current => {
+                for (c, &range) in carried.iter_mut().zip(&self.upper) {
+                    *c = self.part(range, x);
+                }
             }
-            None => (vec![0.0; self.n()], vec![0.0; self.n()]),
-        };
-        for _ in 0..steps {
-            self.sweep(Sweep::Forward, rhs, &mut x, &mut carried, active);
-            self.sweep(Sweep::Backward, rhs, &mut x, &mut carried, active);
+            Start::Zero => {
+                x.fill(0.0);
+                carried.fill(0.0);
+            }
         }
-        Ok(x)
+        for _ in 0..steps {
+            self.sweep(Sweep::Forward, rhs, x, carried, active);
+            self.sweep(Sweep::Backward, rhs, x, carried, active);
+        }
+        Ok(())
     }
 
     fn part(&self, (start, end): (usize, usize), x: &[f64]) -> f64 {
@@ -180,6 +215,15 @@ impl<I: Index> SymmetricGaussSeidel<I> {
             Sweep::Backward => (0..self.n()).rev().for_each(&mut visit),
         }
     }
+}
+
+/// Where [`SymmetricGaussSeidel::smooth_into`] starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start {
+    /// From zero, which skips the first `U x` product.
+    Zero,
+    /// From the values already in `x`.
+    Current,
 }
 
 /// Which way a sweep runs through the rows.
