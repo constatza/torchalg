@@ -75,10 +75,10 @@ def require_release_build() -> None:
     no profile to check and is allowed.
     """
     try:
-        from torchalg import _rust
+        import torchalg._rust  # a from-import of a missing submodule raises plain ImportError
     except ModuleNotFoundError:  # a broken build raises ImportError and must fail loudly
         return
-    profile = _rust.build_profile()
+    profile = torchalg._rust.build_profile()
     if profile != "release":
         raise RuntimeError(
             f"torchalg._rust is a {profile} build; timing needs release. Run `uv sync`."
