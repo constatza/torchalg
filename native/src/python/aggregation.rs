@@ -1,8 +1,8 @@
 //! Bindings for greedy aggregation.
 
+use super::index::{TorchIndex, unsigned};
 use super::{Indices, slice};
 use crate::aggregation;
-use crate::index::{TorchIndex, unsigned};
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
 use pyo3::prelude::*;
 

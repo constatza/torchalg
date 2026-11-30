@@ -2,6 +2,16 @@
 //!
 //! Each kernel's bindings live in their own submodule exposing
 //! `register(m)`; shared conversion helpers live here.
+//!
+//! # Borrowed inputs under `py.detach`
+//!
+//! Input arrays cross as numpy views of the caller's torch memory, not copies, and
+//! kernels read them after `py.detach` has released the GIL. The caller must therefore
+//! not mutate an array passed in, from another thread, until the call returns: such a
+//! write is a data race on the slice the kernel reads. Copying every input first would
+//! make the contract unnecessary but add O(n) or O(nnz) to every hot-path call, so the
+//! contract stands instead. Prepared operators (`TriangularSolver`, `GaussSeidel`,
+//! `Multigrid`) own validated copies, so later mutation of their source tensors is safe.
 
 mod aggregation;
 mod arnoldi;
@@ -11,6 +21,7 @@ mod gauss_seidel;
 mod ic0;
 mod ilu0;
 mod independent_set;
+mod index;
 mod levels;
 mod matching;
 mod multigrid;
@@ -20,12 +31,12 @@ mod strength;
 mod trsv;
 
 use crate::error::NativeError;
-use crate::index::unsigned;
 use faer::Index;
+use index::unsigned;
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
 use pyo3::{
     create_exception,
-    exceptions::{PyRuntimeError, PyValueError},
+    exceptions::{PyMemoryError, PyRuntimeError, PyValueError},
     prelude::*,
 };
 use std::borrow::Cow;
@@ -38,11 +49,24 @@ create_exception!(
 );
 
 impl From<NativeError> for PyErr {
+    // Exhaustive, so a new variant must choose its Python exception.
     fn from(e: NativeError) -> Self {
         match e {
             NativeError::Ic0Breakdown { row, pivot } => IC0Breakdown::new_err((row, pivot)),
             NativeError::ThreadPool { .. } => PyRuntimeError::new_err(e.to_string()),
-            other => PyValueError::new_err(other.to_string()),
+            NativeError::Allocation { .. } => PyMemoryError::new_err(e.to_string()),
+            NativeError::Length { .. }
+            | NativeError::NegativeIndex { .. }
+            | NativeError::RowPointer { .. }
+            | NativeError::Column { .. }
+            | NativeError::Pivot { .. }
+            | NativeError::Order { .. }
+            | NativeError::Edge { .. }
+            | NativeError::WrongTriangle { .. }
+            | NativeError::UnsortedRow { .. }
+            | NativeError::MissingDiagonal { .. }
+            | NativeError::NotContiguous { .. }
+            | NativeError::IndexOverflow => PyValueError::new_err(e.to_string()),
         }
     }
 }

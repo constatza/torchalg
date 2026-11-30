@@ -2,7 +2,7 @@
 
 use super::{CsrIndices, Indices, csr_indices, slice};
 use crate::pcg::Substitution;
-use crate::trsv::{Direction, Triangular};
+use crate::trsv::{Triangle, Triangular};
 use faer::Mat;
 use ndarray::Array2;
 use numpy::{IntoPyArray, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
@@ -14,10 +14,11 @@ enum Handle {
     Wide(Triangular<u64>),
 }
 
-fn direction(name: &str) -> PyResult<Direction> {
+/// The triangle a Python direction name selects: `"forward"` lower, `"backward"` upper.
+pub(super) fn triangle(name: &str) -> PyResult<Triangle> {
     match name {
-        "forward" => Ok(Direction::Lower),
-        "backward" => Ok(Direction::Upper),
+        "forward" => Ok(Triangle::Lower),
+        "backward" => Ok(Triangle::Upper),
         other => Err(PyValueError::new_err(format!(
             "direction must be 'forward' or 'backward', got {other:?}"
         ))),
@@ -80,7 +81,7 @@ fn triangular_solver(
     n: usize,
     direction_name: &str,
 ) -> PyResult<TriangularSolver> {
-    let dir = direction(direction_name)?;
+    let dir = triangle(direction_name)?;
     let v = slice("values", &values)?;
     let handle = match csr_indices(&crow, &col, n)? {
         CsrIndices::Narrow(r, c) => Handle::Narrow(Triangular::new(dir, n, &r, &c, v)?),

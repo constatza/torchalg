@@ -99,7 +99,7 @@ struct Flagged {
 /// the smallest `(level, row)` (a pivot `<= 0.0`; NaN is not flagged), `level` being the
 /// row's forward dependency level; [`NativeError::MissingDiagonal`] for a missing
 /// diagonal whose NaN pivot escaped the breakdown flag.
-pub fn ic0<I: Index>(matrix: SparseRowMatRef<'_, I, f64>) -> Result<Ic0, NativeError> {
+fn ic0<I: Index>(matrix: SparseRowMatRef<'_, I, f64>) -> Result<Ic0, NativeError> {
     let n = matrix.nrows();
     let mut lower = lower_pattern(matrix);
     let mut level = vec![0_usize; n];

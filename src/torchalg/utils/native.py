@@ -4,6 +4,12 @@ Native kernels run from the ``"cpu"`` entry of an operation's device registry. I
 cross as ``tensor.detach().contiguous().numpy()`` views (``detach`` because ``.numpy()``
 refuses a tensor that requires grad even under ``no_grad``); outputs come back through
 ``torch.from_numpy`` without a copy.
+
+Those views share the tensors' memory and the kernels read them with the GIL released,
+so no other thread may write a tensor in place while a call that received it runs.
+Copying every input would lift the rule but add a full pass to every hot-path call.
+Prepared handles (``TriangularSolver``, ``GaussSeidel``, ``Multigrid``) hold their own
+copies and are unaffected.
 """
 
 from __future__ import annotations

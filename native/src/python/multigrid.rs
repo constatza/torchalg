@@ -1,9 +1,9 @@
 //! Bindings for the prepared multigrid cycle.
 
+use super::index::unsigned;
 use super::slice;
 use crate::error::NativeError;
 use crate::gauss_seidel::SymmetricGaussSeidel;
-use crate::index::unsigned;
 use crate::multigrid::{Coarse, Csr, FineLevel, Gamma, Hierarchy, Inverse, Lu};
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::{exceptions::PyValueError, prelude::*};

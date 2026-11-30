@@ -27,10 +27,10 @@ pub fn independent_set<I: Index>(
             got: eligible.len(),
         });
     }
-    if crow.len() != n + 1 {
+    if crow.len() != n.saturating_add(1) {
         return Err(NativeError::Length {
             what: "crow",
-            expected: n + 1,
+            expected: n.saturating_add(1),
             got: crow.len(),
         });
     }
@@ -43,7 +43,7 @@ pub fn independent_set<I: Index>(
         return Err(NativeError::Column { position });
     }
     if let Some(position) = order.iter().position(|&i| i >= n) {
-        return Err(NativeError::Column { position });
+        return Err(NativeError::Order { position });
     }
     let mut open = eligible.to_vec();
     let mut selected = vec![false; n];
@@ -82,6 +82,9 @@ mod tests {
 
     #[test]
     fn rejects_out_of_range_order() {
-        assert!(independent_set(1, &[1], &[true], &[0_u32, 0], &[]).is_err());
+        assert_eq!(
+            independent_set(1, &[1], &[true], &[0_u32, 0], &[]),
+            Err(NativeError::Order { position: 0 })
+        );
     }
 }

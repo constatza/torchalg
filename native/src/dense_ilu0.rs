@@ -14,10 +14,10 @@ use crate::error::NativeError;
 /// # Errors
 /// [`NativeError::Length`] when `a.len() != n * n`.
 pub fn dense_ilu0(a: &[f64], n: usize) -> Result<Vec<f64>, NativeError> {
-    if a.len() != n * n {
+    if a.len() != n.saturating_mul(n) {
         return Err(NativeError::Length {
             what: "matrix",
-            expected: n * n,
+            expected: n.saturating_mul(n),
             got: a.len(),
         });
     }

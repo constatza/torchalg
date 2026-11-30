@@ -1,9 +1,9 @@
 //! Bindings for the compatible-relaxation independent set.
 
+use super::index::{TorchIndex, unsigned};
 use super::{Indices, slice};
 use crate::error::NativeError;
 use crate::independent_set as core;
-use crate::index::{TorchIndex, unsigned};
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
 use pyo3::prelude::*;
 

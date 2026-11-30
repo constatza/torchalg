@@ -1,7 +1,7 @@
 //! Bindings for the depth neighbourhood.
 
+use super::index::{TorchIndex, unsigned};
 use super::{Indices, int64, slice};
-use crate::index::{TorchIndex, unsigned};
 use crate::neighborhood::{self, Reach};
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::prelude::*;

@@ -34,7 +34,7 @@ pub struct Ilu0 {
 /// # Errors
 /// An invalid CSR structure; [`NativeError::MissingDiagonal`] for the first row that
 /// stores no diagonal entry.
-pub fn ilu0<I: Index>(matrix: SparseRowMatRef<'_, I, f64>) -> Result<Ilu0, NativeError> {
+fn ilu0<I: Index>(matrix: SparseRowMatRef<'_, I, f64>) -> Result<Ilu0, NativeError> {
     let n = matrix.nrows();
     let mut values: Vec<f64> = Vec::with_capacity(matrix.val().len());
     let mut col: Vec<usize> = Vec::with_capacity(matrix.val().len());

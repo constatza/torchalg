@@ -89,12 +89,6 @@ impl<I: Index> SymmetricGaussSeidel<I> {
         self.diagonal.len()
     }
 
-    /// Whether any row is frozen as a zero pivot.
-    #[must_use]
-    pub fn has_zero_pivot(&self) -> bool {
-        self.frozen.iter().any(|&f| f)
-    }
-
     fn check(&self, what: &'static str, len: usize) -> Result<(), NativeError> {
         if len == self.n() {
             Ok(())
@@ -253,7 +247,7 @@ mod tests {
             TOL,
         )
         .unwrap();
-        assert!(gs.has_zero_pivot());
+        assert!(gs.frozen.contains(&true));
         let x = gs.smooth(&[1.0; 3], None, 1, None).unwrap();
         // Forward: x0 = 1/4, x1 = 1, x2 = 2/4. Backward: x2 = 2/4,
         // x1 = b1 - lower = 1 + 1/4, x0 = (1 + 5/4)/4.
@@ -264,7 +258,7 @@ mod tests {
     fn missing_diagonal_is_a_zero_pivot() {
         let gs =
             SymmetricGaussSeidel::<u32>::new(2, &[0, 1, 2], &[1, 1], &[1.0, 2.0], TOL).unwrap();
-        assert!(gs.has_zero_pivot());
+        assert!(gs.frozen.contains(&true));
     }
 
     /// The textbook sweep: both half-row products computed fresh for every row.

@@ -16,10 +16,10 @@ use crate::error::NativeError;
 /// first pivot that is `<= 0.0` (NaN is not flagged), which also covers a zero or missing
 /// diagonal.
 pub fn dense_ic0(a: &[f64], n: usize) -> Result<Vec<f64>, NativeError> {
-    if a.len() != n * n {
+    if a.len() != n.saturating_mul(n) {
         return Err(NativeError::Length {
             what: "matrix",
-            expected: n * n,
+            expected: n.saturating_mul(n),
             got: a.len(),
         });
     }

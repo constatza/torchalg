@@ -15,7 +15,6 @@ pub mod gauss_seidel;
 pub mod ic0;
 pub mod ilu0;
 pub mod independent_set;
-pub mod index;
 pub mod levels;
 pub mod matching;
 pub mod multigrid;

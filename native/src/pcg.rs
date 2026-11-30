@@ -17,12 +17,18 @@
 use crate::error::NativeError;
 use crate::multigrid::{Csr, Hierarchy, check};
 use crate::par::{ROW_MIN, dot, norm};
-use crate::trsv::Triangular;
+use crate::trsv::{Triangle, Triangular};
 use faer::{Index, MatMut};
 use rayon::prelude::*;
 
 /// A prepared triangular substitution applied in place to one column.
 pub trait Substitution: Sync {
+    /// The triangle it solves.
+    fn triangle(&self) -> Triangle;
+
+    /// The number of rows.
+    fn n(&self) -> usize;
+
     /// Overwrites `x` with the solution of `T y = x`.
     ///
     /// # Errors
@@ -34,6 +40,14 @@ impl<I: Index> Substitution for Triangular<I>
 where
     Triangular<I>: Sync,
 {
+    fn triangle(&self) -> Triangle {
+        Triangular::triangle(self)
+    }
+
+    fn n(&self) -> usize {
+        Triangular::n(self)
+    }
+
     fn substitute(&self, x: &mut [f64]) -> Result<(), NativeError> {
         let n = x.len();
         self.solve_in_place(MatMut::from_column_major_slice_mut(x, n, 1))
@@ -60,9 +74,25 @@ pub enum Preconditioner<'a> {
 impl Preconditioner<'_> {
     fn check(&self, n: usize) -> Result<(), NativeError> {
         match self {
+            Preconditioner::Identity => Ok(()),
             Preconditioner::Jacobi(inv_diag) => check("inv_diag", n, inv_diag.len()),
+            Preconditioner::Triangular { forward, backward } => {
+                for (what, s, expected) in [
+                    ("forward", forward, Triangle::Lower),
+                    ("backward", backward, Triangle::Upper),
+                ] {
+                    if s.triangle() != expected {
+                        return Err(NativeError::WrongTriangle {
+                            what,
+                            expected,
+                            got: s.triangle(),
+                        });
+                    }
+                }
+                check("forward rows", n, forward.n())?;
+                check("backward rows", n, backward.n())
+            }
             Preconditioner::Multigrid(hierarchy) => check("multigrid rows", n, hierarchy.n()),
-            Preconditioner::Identity | Preconditioner::Triangular { .. } => Ok(()),
         }
     }
 
@@ -384,6 +414,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!((run.status, run.iterations), (Status::NonFinite, 1));
+    }
+
+    /// `diag(2, ..., 2)` of `n` rows as the given triangle.
+    fn diagonal(triangle: Triangle, n: usize) -> Triangular<u32> {
+        let crow: Vec<u32> = (0..=u32::try_from(n).unwrap()).collect();
+        Triangular::new(triangle, n, &crow, &crow[..n], &vec![2.0; n]).unwrap()
+    }
+
+    fn triangular_pair(
+        forward: &Triangular<u32>,
+        backward: &Triangular<u32>,
+    ) -> Result<Run, NativeError> {
+        let m = Preconditioner::Triangular { forward, backward };
+        pcg(&laplacian(4), &[1.0; 4], None, &m, 2.0, TOL, 10)
+    }
+
+    #[test]
+    fn triangular_pair_runs_lower_then_upper() {
+        let run = triangular_pair(&diagonal(Triangle::Lower, 4), &diagonal(Triangle::Upper, 4));
+        assert_eq!(run.unwrap().status, Status::Converged);
+    }
+
+    #[test]
+    fn swapped_triangular_pair_is_rejected() {
+        let swapped = triangular_pair(&diagonal(Triangle::Upper, 4), &diagonal(Triangle::Lower, 4));
+        assert_eq!(
+            swapped.err(),
+            Some(NativeError::WrongTriangle {
+                what: "forward",
+                expected: Triangle::Lower,
+                got: Triangle::Upper
+            })
+        );
+    }
+
+    #[test]
+    fn triangular_pair_of_another_size_is_rejected() {
+        let short = triangular_pair(&diagonal(Triangle::Lower, 4), &diagonal(Triangle::Upper, 3));
+        assert_eq!(
+            short.err(),
+            Some(NativeError::Length {
+                what: "backward rows",
+                expected: 4,
+                got: 3
+            })
+        );
     }
 
     #[test]

@@ -1,8 +1,10 @@
 //! Bindings for the level schedule.
 
+use super::index::{TorchIndex, unsigned};
+use super::trsv::triangle;
 use super::{Indices, int64, slice};
-use crate::index::{TorchIndex, unsigned};
-use crate::levels::{self, Direction};
+use crate::levels;
+use crate::trsv::Triangle;
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::{exceptions::PyValueError, prelude::*};
 
@@ -13,11 +15,11 @@ fn run<I: TorchIndex + numpy::Element>(
     dep_row: &PyReadonlyArray1<'_, I>,
     dep_col: &PyReadonlyArray1<'_, I>,
     n: usize,
-    direction: Direction,
+    triangle: Triangle,
 ) -> PyResult<levels::Schedule> {
     let r = unsigned("dep_row", slice("dep_row", dep_row)?)?;
     let c = unsigned("dep_col", slice("dep_col", dep_col)?)?;
-    Ok(py.detach(|| levels::schedule(r, c, n, direction))?)
+    Ok(py.detach(|| levels::schedule(r, c, n, triangle))?)
 }
 
 /// `(row_order, level_sizes)` as int64 arrays for the strict dependency edges.
@@ -30,18 +32,10 @@ fn level_schedule<'py>(
     n: usize,
     direction: &str,
 ) -> PyResult<Int64Pair<'py>> {
-    let direction = match direction {
-        "forward" => Direction::Forward,
-        "backward" => Direction::Backward,
-        other => {
-            return Err(PyValueError::new_err(format!(
-                "direction must be 'forward' or 'backward', got {other:?}"
-            )));
-        }
-    };
+    let triangle = triangle(direction)?;
     let s = match (&dep_row, &dep_col) {
-        (Indices::I32(r), Indices::I32(c)) => run(py, r, c, n, direction)?,
-        (Indices::I64(r), Indices::I64(c)) => run(py, r, c, n, direction)?,
+        (Indices::I32(r), Indices::I32(c)) => run(py, r, c, n, triangle)?,
+        (Indices::I64(r), Indices::I64(c)) => run(py, r, c, n, triangle)?,
         _ => {
             return Err(PyValueError::new_err(
                 "dep_row and dep_col must share one index dtype",

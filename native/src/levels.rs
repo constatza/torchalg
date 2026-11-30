@@ -1,17 +1,9 @@
 //! Triangular level schedule: the CPU dependency-level recurrence.
 #![forbid(unsafe_code)]
 
-use crate::error::NativeError;
+use crate::error::{NativeError, zeros};
+use crate::trsv::Triangle;
 use faer::Index;
-
-/// Which triangle's strict dependencies are scheduled.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Direction {
-    /// Lower triangle: row `r` depends on columns `c < r`.
-    Forward,
-    /// Upper triangle: row `r` depends on columns `c > r`.
-    Backward,
-}
 
 /// Rows by ascending level, ties by row: equals `argsort(level, stable=True)`.
 #[derive(Debug, PartialEq, Eq)]
@@ -25,16 +17,16 @@ pub struct Schedule {
 /// Builds the level schedule of the strict dependency edges `(dep_row, dep_col)`.
 ///
 /// `dep_row` is non-decreasing (CSR row order) and every edge is strict for
-/// `direction`. A row's level is one more than the largest level it depends on.
+/// `triangle`. A row's level is one more than the largest level it depends on.
 ///
 /// # Errors
-/// A length mismatch, or an edge that is out of range, out of row order or not
-/// strict for `direction`.
+/// A length mismatch, an edge that is out of range, out of row order or not strict for
+/// `triangle`, or an `n` too large to allocate.
 pub fn schedule<I: Index>(
     dep_row: &[I],
     dep_col: &[I],
     n: usize,
-    direction: Direction,
+    triangle: Triangle,
 ) -> Result<Schedule, NativeError> {
     if dep_col.len() != dep_row.len() {
         return Err(NativeError::Length {
@@ -43,16 +35,16 @@ pub fn schedule<I: Index>(
             got: dep_col.len(),
         });
     }
-    let mut bounds = vec![0usize; n + 1];
+    let mut bounds: Vec<usize> = zeros("level bounds", n.checked_add(1))?;
     let mut previous = 0;
     for (position, (&r, &c)) in dep_row.iter().zip(dep_col).enumerate() {
         let (r, c) = (r.zx(), c.zx());
-        let strict = match direction {
-            Direction::Forward => c < r,
-            Direction::Backward => c > r,
+        let strict = match triangle {
+            Triangle::Lower => c < r,
+            Triangle::Upper => c > r,
         };
         if r < previous || r >= n || c >= n || !strict {
-            return Err(NativeError::Column { position });
+            return Err(NativeError::Edge { position });
         }
         previous = r;
         bounds[r + 1] += 1;
@@ -60,7 +52,7 @@ pub fn schedule<I: Index>(
     for r in 0..n {
         bounds[r + 1] += bounds[r];
     }
-    let mut level = vec![0usize; n];
+    let mut level: Vec<usize> = zeros("levels", Some(n))?;
     let mut visit = |row: usize| {
         if let Some(d) = dep_col[bounds[row]..bounds[row + 1]]
             .iter()
@@ -70,9 +62,9 @@ pub fn schedule<I: Index>(
             level[row] = d + 1;
         }
     };
-    match direction {
-        Direction::Forward => (0..n).for_each(&mut visit),
-        Direction::Backward => (0..n).rev().for_each(&mut visit),
+    match triangle {
+        Triangle::Lower => (0..n).for_each(&mut visit),
+        Triangle::Upper => (0..n).rev().for_each(&mut visit),
     }
     let num_levels = level.iter().max().map_or(0, |&m| m + 1);
     let mut level_sizes = vec![0usize; num_levels];
@@ -88,7 +80,7 @@ pub fn schedule<I: Index>(
             Some(start)
         })
         .collect();
-    let mut row_order = vec![0usize; n];
+    let mut row_order: Vec<usize> = zeros("row order", Some(n))?;
     for (row, &l) in level.iter().enumerate() {
         row_order[next[l]] = row;
         next[l] += 1;
@@ -105,7 +97,7 @@ mod tests {
 
     #[test]
     fn chain_puts_one_row_per_level() {
-        let s = schedule::<u32>(&[1, 2], &[0, 1], 3, Direction::Forward).unwrap();
+        let s = schedule::<u32>(&[1, 2], &[0, 1], 3, Triangle::Lower).unwrap();
         assert_eq!(
             s,
             Schedule {
@@ -117,7 +109,7 @@ mod tests {
 
     #[test]
     fn backward_runs_from_the_last_row() {
-        let s = schedule::<u32>(&[0, 1], &[1, 2], 3, Direction::Backward).unwrap();
+        let s = schedule::<u32>(&[0, 1], &[1, 2], 3, Triangle::Upper).unwrap();
         assert_eq!(
             s,
             Schedule {
@@ -129,7 +121,7 @@ mod tests {
 
     #[test]
     fn independent_rows_share_level_zero() {
-        let s = schedule::<u32>(&[], &[], 3, Direction::Forward).unwrap();
+        let s = schedule::<u32>(&[], &[], 3, Triangle::Lower).unwrap();
         assert_eq!(
             s,
             Schedule {
@@ -142,8 +134,20 @@ mod tests {
     #[test]
     fn rejects_a_non_strict_edge() {
         assert_eq!(
-            schedule::<u32>(&[1], &[1], 3, Direction::Forward),
-            Err(NativeError::Column { position: 0 })
+            schedule::<u32>(&[1], &[1], 3, Triangle::Lower),
+            Err(NativeError::Edge { position: 0 })
         );
+    }
+
+    #[test]
+    fn rejects_an_unallocatable_size() {
+        for n in [usize::MAX, usize::MAX / 4] {
+            assert_eq!(
+                schedule::<u32>(&[], &[], n, Triangle::Lower),
+                Err(NativeError::Allocation {
+                    what: "level bounds"
+                })
+            );
+        }
     }
 }

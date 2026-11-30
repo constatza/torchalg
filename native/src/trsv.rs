@@ -19,29 +19,41 @@ use faer::sparse::linalg::triangular_solve::{
 use faer::sparse::{SparseRowMat, SymbolicSparseRowMat};
 use faer::{Conj, Index, MatMut, Par};
 
-/// Which half of the matrix is stored.
+/// Which triangle of a square matrix, and so which way its rows are resolved.
+///
+/// The Python boundary names them `"forward"` and `"backward"`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Direction {
-    /// Lower triangle, diagonal last in each row: solves `L x = b`.
+pub enum Triangle {
+    /// Row `i` depends on columns `j < i`: resolved forward, from the first row.
     Lower,
-    /// Upper triangle, diagonal first in each row: solves `U x = b`.
+    /// Row `i` depends on columns `j > i`: resolved backward, from the last row.
     Upper,
+}
+
+impl std::fmt::Display for Triangle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Triangle::Lower => "lower",
+            Triangle::Upper => "upper",
+        })
+    }
 }
 
 /// An owned, validated CSR triangle with every diagonal entry stored.
 pub struct Triangular<I: Index> {
-    direction: Direction,
+    triangle: Triangle,
     matrix: SparseRowMat<I, f64>,
 }
 
 impl<I: Index> Triangular<I> {
-    /// Validates and copies the triangle.
+    /// Validates and copies the triangle: a lower one stores its diagonal last in each
+    /// row and solves `L x = b`, an upper one stores it first and solves `U x = b`.
     ///
     /// # Errors
     /// A CSR violation, or a row whose diagonal is not stored at the end (lower) or
     /// start (upper) of the row.
     pub fn new(
-        direction: Direction,
+        triangle: Triangle,
         n: usize,
         crow: &[I],
         col: &[I],
@@ -50,9 +62,9 @@ impl<I: Index> Triangular<I> {
         csr::csr((n, n), crow, col, values)?;
         for row in 0..n {
             let cols = &col[crow[row].zx()..crow[row + 1].zx()];
-            let diagonal = match direction {
-                Direction::Lower => cols.last(),
-                Direction::Upper => cols.first(),
+            let diagonal = match triangle {
+                Triangle::Lower => cols.last(),
+                Triangle::Upper => cols.first(),
             };
             if diagonal.is_none_or(|c| c.zx() != row) {
                 return Err(NativeError::MissingDiagonal { row });
@@ -61,9 +73,21 @@ impl<I: Index> Triangular<I> {
         // Cannot panic: `csr::csr` checked every invariant `new_checked` asserts.
         let symbolic = SymbolicSparseRowMat::new_checked(n, n, crow.to_vec(), None, col.to_vec());
         Ok(Self {
-            direction,
+            triangle,
             matrix: SparseRowMat::new(symbolic, values.to_vec()),
         })
+    }
+
+    /// The stored triangle.
+    #[must_use]
+    pub fn triangle(&self) -> Triangle {
+        self.triangle
+    }
+
+    /// The number of rows.
+    #[must_use]
+    pub fn n(&self) -> usize {
+        self.matrix.nrows()
     }
 
     /// Solves in place for every column of `x`.
@@ -80,11 +104,11 @@ impl<I: Index> Triangular<I> {
             });
         }
         let transposed = self.matrix.as_ref().transpose();
-        match self.direction {
-            Direction::Lower => {
+        match self.triangle {
+            Triangle::Lower => {
                 solve_upper_triangular_transpose_in_place(transposed, Conj::No, x, Par::Seq);
             }
-            Direction::Upper => {
+            Triangle::Upper => {
                 solve_lower_triangular_transpose_in_place(transposed, Conj::No, x, Par::Seq);
             }
         }
@@ -100,7 +124,7 @@ mod tests {
     // L = [[2, 0, 0], [1, 3, 0], [0, 4, 5]], diagonal last per row.
     fn lower() -> Triangular<u32> {
         Triangular::new(
-            Direction::Lower,
+            Triangle::Lower,
             3,
             &[0, 1, 3, 5],
             &[0, 0, 1, 1, 2],
@@ -112,7 +136,7 @@ mod tests {
     // U = [[2, 1, 0], [0, 3, 4], [0, 0, 5]], diagonal first per row.
     fn upper() -> Triangular<u32> {
         Triangular::new(
-            Direction::Upper,
+            Triangle::Upper,
             3,
             &[0, 2, 4, 5],
             &[0, 1, 1, 2, 2],
@@ -150,7 +174,7 @@ mod tests {
     #[test]
     fn rejects_a_row_without_its_diagonal_in_place() {
         // Lower triangle whose row 1 stores only column 0.
-        let err = Triangular::<u32>::new(Direction::Lower, 2, &[0, 1, 2], &[0, 0], &[1.0, 1.0])
+        let err = Triangular::<u32>::new(Triangle::Lower, 2, &[0, 1, 2], &[0, 0], &[1.0, 1.0])
             .err()
             .unwrap();
         assert_eq!(err, NativeError::MissingDiagonal { row: 1 });

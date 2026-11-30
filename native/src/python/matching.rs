@@ -1,7 +1,7 @@
 //! Bindings for the `BootCMatch` matching.
 
+use super::index::{TorchIndex, unsigned};
 use super::{Indices, slice};
-use crate::index::{TorchIndex, unsigned};
 use crate::matching;
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
 use pyo3::{exceptions::PyValueError, prelude::*};

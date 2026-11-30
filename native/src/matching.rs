@@ -78,10 +78,10 @@ fn heaviest<I: Index>(
 }
 
 fn check<I: Index>(crow: &[I], col: &[I], values: &[f64], n: usize) -> Result<(), NativeError> {
-    if crow.len() != n + 1 {
+    if crow.len() != n.saturating_add(1) {
         return Err(NativeError::Length {
             what: "crow",
-            expected: n + 1,
+            expected: n.saturating_add(1),
             got: crow.len(),
         });
     }

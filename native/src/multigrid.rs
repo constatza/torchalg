@@ -14,7 +14,7 @@
 
 use crate::error::NativeError;
 use crate::gauss_seidel::SymmetricGaussSeidel;
-pub(crate) use crate::par::dense_dot;
+use crate::par::dense_dot;
 use crate::par::{DOT_CHUNK, ROW_MIN};
 use rayon::prelude::*;
 
@@ -41,7 +41,7 @@ impl Csr {
         col: &[u32],
         values: &[f64],
     ) -> Result<Self, NativeError> {
-        check("crow", n_rows + 1, crow.len())?;
+        check("crow", n_rows.saturating_add(1), crow.len())?;
         if let Some(row) = (0..n_rows).find(|&r| crow[r] > crow[r + 1]) {
             return Err(NativeError::RowPointer { row });
         }
@@ -146,17 +146,17 @@ impl Lu {
     /// Validates the factors; `pivots` are LAPACK's 1-based row swaps.
     ///
     /// # Errors
-    /// [`NativeError::Length`] on a shape mismatch, [`NativeError::Column`] on a pivot
+    /// [`NativeError::Length`] on a shape mismatch, [`NativeError::Pivot`] on a pivot
     /// outside `1..=n`.
     pub fn new(n: usize, lu: &[f64], pivots: &[i32]) -> Result<Self, NativeError> {
-        check("coarse lu", n * n, lu.len())?;
+        check("coarse lu", n.saturating_mul(n), lu.len())?;
         check("coarse pivots", n, pivots.len())?;
         let pivots = pivots
             .iter()
             .enumerate()
             .map(|(position, &p)| match usize::try_from(p) {
                 Ok(p) if (1..=n).contains(&p) => Ok(p - 1),
-                _ => Err(NativeError::Column { position }),
+                _ => Err(NativeError::Pivot { position }),
             })
             .collect::<Result<_, _>>()?;
         Ok(Self {
@@ -197,7 +197,7 @@ impl Inverse {
     /// # Errors
     /// [`NativeError::Length`] when `values` is not `n * n` long.
     pub fn new(n: usize, values: &[f64]) -> Result<Self, NativeError> {
-        check("coarse inverse", n * n, values.len())?;
+        check("coarse inverse", n.saturating_mul(n), values.len())?;
         Ok(Self {
             n,
             values: values.to_vec(),
@@ -469,7 +469,15 @@ mod tests {
         );
         assert_eq!(
             Lu::new(1, &[1.0], &[0]).err(),
-            Some(NativeError::Column { position: 0 })
+            Some(NativeError::Pivot { position: 0 })
+        );
+        assert_eq!(
+            Lu::new(usize::MAX, &[], &[]).err(),
+            Some(NativeError::Length {
+                what: "coarse lu",
+                expected: usize::MAX,
+                got: 0
+            })
         );
         assert_eq!(
             Inverse::new(2, &[1.0; 3]).err(),

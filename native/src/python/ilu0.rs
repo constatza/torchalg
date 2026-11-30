@@ -1,8 +1,8 @@
 //! Bindings for ILU(0).
 
+use super::index::{TorchIndex, unsigned};
 use super::{Indices, int64, slice};
 use crate::ilu0::{self, Ilu0};
-use crate::index::{TorchIndex, unsigned};
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
 use pyo3::{exceptions::PyValueError, prelude::*};
 

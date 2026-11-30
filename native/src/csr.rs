@@ -16,10 +16,11 @@ pub fn structure<'a, I: Index>(
     crow: &'a [I],
     col: &'a [I],
 ) -> Result<SymbolicSparseRowMatRef<'a, I>, NativeError> {
-    if crow.len() != n_rows + 1 {
+    // A saturated size equals no slice length, so an overflow reports as a mismatch.
+    if crow.len() != n_rows.saturating_add(1) {
         return Err(NativeError::Length {
             what: "crow",
-            expected: n_rows + 1,
+            expected: n_rows.saturating_add(1),
             got: crow.len(),
         });
     }
@@ -97,6 +98,18 @@ mod tests {
         assert_eq!(
             structure::<u32>((1, 2), &[0, 1], &[2]).unwrap_err(),
             NativeError::Column { position: 0 }
+        );
+    }
+
+    #[test]
+    fn rejects_a_row_count_whose_pointer_length_overflows() {
+        assert_eq!(
+            structure::<u32>((usize::MAX, 1), &[0], &[]).unwrap_err(),
+            NativeError::Length {
+                what: "crow",
+                expected: usize::MAX,
+                got: 1
+            }
         );
     }
 

@@ -9,7 +9,7 @@
 //! the start draw, the breakdown scan, the small eigenproblem and the restarts.
 #![forbid(unsafe_code)]
 
-use crate::error::NativeError;
+use crate::error::{NativeError, zeros};
 use crate::multigrid::{Csr, check};
 use crate::par::{ROW_MIN, dot, norm};
 use rayon::prelude::*;
@@ -27,13 +27,15 @@ pub struct Krylov {
 ///
 /// # Errors
 /// [`NativeError::Length`] when `a` is not square or `first` does not have one entry per
-/// row.
+/// row; [`NativeError::Allocation`] when the basis or Hessenberg size overflows or cannot
+/// be allocated.
 pub fn arnoldi(a: &Csr, first: &[f64], steps: usize) -> Result<Krylov, NativeError> {
     let n = a.n_rows();
     check("columns", n, a.n_cols())?;
     check("first", n, first.len())?;
-    let mut basis = vec![0.0; (steps + 1) * n];
-    let mut hessenberg = vec![0.0; (steps + 1) * steps];
+    let rows = steps.checked_add(1);
+    let mut basis = zeros("arnoldi basis", rows.and_then(|r| r.checked_mul(n)))?;
+    let mut hessenberg = zeros("hessenberg", rows.and_then(|r| r.checked_mul(steps)))?;
     basis[..n].copy_from_slice(first);
     let mut w = vec![0.0; n];
     for j in 0..steps {
@@ -135,5 +137,17 @@ mod tests {
     fn non_square_is_rejected() {
         let a = Csr::new((2, 3), &[0, 1, 2], &[0, 2], &[1.0, 1.0]).unwrap();
         assert!(arnoldi(&a, &[1.0, 0.0], 1).is_err());
+    }
+
+    #[test]
+    fn unallocatable_step_counts_are_rejected() {
+        for steps in [usize::MAX, usize::MAX / 4] {
+            assert_eq!(
+                arnoldi(&laplacian(4), &unit(4), steps),
+                Err(NativeError::Allocation {
+                    what: "arnoldi basis"
+                })
+            );
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! Bindings for strength of connection and its fusion with aggregation.
 
+use super::index::unsigned;
 use super::{Indices, slice};
-use crate::index::unsigned;
 use crate::strength::{self, StrongGraph};
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
 use pyo3::{exceptions::PyValueError, prelude::*};

@@ -1,4 +1,13 @@
-"""Typed stub for the compiled Rust extension built from ``native/``."""
+"""Typed stub for the compiled Rust extension built from ``native/``.
+
+Array arguments are borrowed, not copied: kernels read them with the GIL released. No
+other thread may mutate an array passed in until the call returns, or the kernel reads
+torn data. Prepared operators (``TriangularSolver``, ``GaussSeidel``, ``Multigrid``) own
+validated copies, so their source arrays may change after construction.
+
+Invalid input raises ``ValueError``; a size that overflows or cannot be allocated raises
+``MemoryError``.
+"""
 
 from typing import Literal, Self
 
