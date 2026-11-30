@@ -97,12 +97,30 @@ pub fn dot(a: &[f64], b: &[f64]) -> f64 {
     if a.len() <= DOT_CHUNK {
         return dense_dot(a, b);
     }
-    let partials: Vec<f64> = a
-        .par_chunks(DOT_CHUNK)
-        .zip(b.par_chunks(DOT_CHUNK))
-        .map(|(x, y)| dense_dot(x, y))
-        .collect();
-    partials.into_iter().reduce(|s, p| s + p).unwrap_or(0.0)
+    dot_with(a, b, &mut vec![0.0; chunks(a.len())])
+}
+
+/// The number of [`DOT_CHUNK`] chunks, so of partials, of an `n`-entry reduction.
+#[must_use]
+pub fn chunks(n: usize) -> usize {
+    n.div_ceil(DOT_CHUNK)
+}
+
+/// [`dot`] with its chunk partials written to `partials`, one per chunk, so a loop
+/// reuses one buffer.
+pub fn dot_with(a: &[f64], b: &[f64], partials: &mut [f64]) -> f64 {
+    debug_assert_eq!(partials.len(), chunks(a.len()));
+    partials
+        .par_iter_mut()
+        .zip(a.par_chunks(DOT_CHUNK).zip(b.par_chunks(DOT_CHUNK)))
+        .for_each(|(p, (x, y))| *p = dense_dot(x, y));
+    sum(partials)
+}
+
+/// Chunk partials added in chunk order, as every reduction here adds them; zero for none.
+#[must_use]
+pub fn sum(partials: &[f64]) -> f64 {
+    partials.iter().copied().reduce(|s, p| s + p).unwrap_or(0.0)
 }
 
 /// `||v||` through [`dot`].

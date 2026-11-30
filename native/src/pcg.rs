@@ -9,6 +9,18 @@
 //! standalone preconditioners call, so the two loops differ only in the summation order
 //! of the products, dots and norms.
 //!
+//! An iteration runs in three or four parallel passes instead of six. Each pass works on
+//! the [`DOT_CHUNK`]-entry chunks every reduction already splits on, and finishes a chunk
+//! with that chunk's dot partial: the product `q = A d` with its `(d, q)` partial, and the
+//! update of `x` and `r` with its `(r, r)` partial. A Jacobi or identity preconditioner
+//! runs one iteration ahead inside the update pass, writing the next `w` and its `(r, w)`
+//! partial; a triangular or multigrid apply cannot be split by rows, so it keeps its own
+//! `(r, w)` pass. The direction update `d = w + beta d` stays its own pass: `beta` needs
+//! the whole `(r, w)` and the product reads `d` across chunks. Partials are summed in
+//! chunk order and every entry keeps its expression, so the result is bitwise the one of
+//! six separate passes, on any pool size. Scratch, the multigrid workspace included, is
+//! allocated once per solve.
+//!
 //! The torch loop recomputes an iteration whose `(r, w)` or `(d, q)` is not finite with
 //! rescaled dots; this loop stops there with [`Status::NonFinite`] instead, and the caller
 //! reruns the solve in torch.
@@ -16,8 +28,8 @@
 
 use crate::csr::{CsrRef, check};
 use crate::error::NativeError;
-use crate::multigrid::Hierarchy;
-use crate::par::{ROW_MIN, dot, norm};
+use crate::multigrid::{Hierarchy, Workspace};
+use crate::par::{DOT_CHUNK, ROW_MIN, chunks, dense_dot, dot_with, sum};
 use crate::trsv::{Triangle, Triangular};
 use faer::{Index, MatMut};
 use rayon::prelude::*;
@@ -72,7 +84,7 @@ pub enum Preconditioner<'a> {
     Multigrid(&'a Hierarchy),
 }
 
-impl Preconditioner<'_> {
+impl<'a> Preconditioner<'a> {
     fn check(&self, n: usize) -> Result<(), NativeError> {
         match self {
             Preconditioner::Identity => Ok(()),
@@ -97,24 +109,194 @@ impl Preconditioner<'_> {
         }
     }
 
-    fn apply(&self, r: &[f64], w: &mut [f64]) -> Result<(), NativeError> {
+    /// The preconditioner prepared for one solve of `n` rows, its buffers allocated once.
+    fn stage(&self, n: usize) -> Stage<'a> {
+        let ahead = |m| Stage::Ahead {
+            m,
+            w_next: vec![0.0; n],
+            rw: vec![0.0; chunks(n)],
+        };
+        match *self {
+            Preconditioner::Identity => ahead(Pointwise::Identity),
+            Preconditioner::Jacobi(inv_diag) => ahead(Pointwise::Jacobi(inv_diag)),
+            Preconditioner::Triangular { forward, backward } => {
+                Stage::Triangular { forward, backward }
+            }
+            Preconditioner::Multigrid(hierarchy) => Stage::Multigrid {
+                hierarchy,
+                work: hierarchy.workspace(),
+            },
+        }
+    }
+}
+
+/// A preconditioner applied entry by entry, so the update pass can apply it per chunk.
+#[derive(Clone, Copy)]
+enum Pointwise<'a> {
+    Identity,
+    Jacobi(&'a [f64]),
+}
+
+impl Pointwise<'_> {
+    /// `w = M r` on the chunk starting at row `first`, returning its `(r, w)` partial;
+    /// `rr` is the chunk's `(r, r)` partial.
+    fn chunk(self, first: usize, r: &[f64], w: &mut [f64], rr: f64) -> f64 {
         match self {
-            Preconditioner::Identity => w.copy_from_slice(r),
-            Preconditioner::Jacobi(inv_diag) => {
+            Pointwise::Identity => {
+                w.copy_from_slice(r);
+                // `w` is `r` bit for bit, so `(r, w)` is the very sum `(r, r)` was.
+                rr
+            }
+            Pointwise::Jacobi(inv_diag) => {
+                for ((out, d), x) in w.iter_mut().zip(&inv_diag[first..]).zip(r) {
+                    *out = d * x;
+                }
+                dense_dot(r, w)
+            }
+        }
+    }
+}
+
+/// A preconditioner during one solve, with the buffers its apply reuses.
+enum Stage<'a> {
+    /// Applied by the update pass one iteration ahead: `w_next` and its `(r, w)` chunk
+    /// partials `rw` wait there for the next iteration.
+    Ahead {
+        m: Pointwise<'a>,
+        w_next: Vec<f64>,
+        rw: Vec<f64>,
+    },
+    /// Two substitutions at the start of each iteration.
+    Triangular {
+        forward: &'a dyn Substitution,
+        backward: &'a dyn Substitution,
+    },
+    /// One cycle at the start of each iteration, through one workspace.
+    Multigrid {
+        hierarchy: &'a Hierarchy,
+        work: Workspace,
+    },
+}
+
+impl Stage<'_> {
+    /// `w = M r` and `(r, w)`, computed now: before the loop, and every iteration for a
+    /// stage that does not run ahead.
+    fn apply(
+        &mut self,
+        r: &[f64],
+        w: &mut [f64],
+        partials: &mut [f64],
+    ) -> Result<f64, NativeError> {
+        match self {
+            Stage::Ahead {
+                m: Pointwise::Identity,
+                ..
+            } => w.copy_from_slice(r),
+            Stage::Ahead {
+                m: Pointwise::Jacobi(inv_diag),
+                ..
+            } => {
                 w.par_iter_mut()
                     .zip(*inv_diag)
                     .zip(r)
                     .with_min_len(ROW_MIN)
                     .for_each(|((out, d), x)| *out = d * x);
             }
-            Preconditioner::Triangular { forward, backward } => {
+            Stage::Triangular { forward, backward } => {
                 w.copy_from_slice(r);
                 forward.substitute(w)?;
                 backward.substitute(w)?;
             }
-            Preconditioner::Multigrid(hierarchy) => w.copy_from_slice(&hierarchy.apply(r)?),
+            Stage::Multigrid { hierarchy, work } => hierarchy.apply_into(work, r, w)?,
         }
-        Ok(())
+        Ok(dot_with(r, w, partials))
+    }
+
+    /// `w = M r` and `(r, w)` at the start of an iteration: an ahead stage swaps in what
+    /// the last update pass wrote.
+    fn next(
+        &mut self,
+        r: &[f64],
+        w: &mut Vec<f64>,
+        partials: &mut [f64],
+    ) -> Result<f64, NativeError> {
+        match self {
+            Stage::Ahead { w_next, rw, .. } => {
+                std::mem::swap(w, w_next);
+                Ok(sum(rw))
+            }
+            Stage::Triangular { .. } | Stage::Multigrid { .. } => self.apply(r, w, partials),
+        }
+    }
+}
+
+/// `q = A d` chunk by chunk, each chunk's `(d, q)` partial taken as soon as its rows are
+/// done; returns `(d, q)`.
+fn product(a: CsrRef<'_>, d: &[f64], q: &mut [f64], partials: &mut [f64]) -> f64 {
+    (
+        q.par_chunks_mut(DOT_CHUNK),
+        d.par_chunks(DOT_CHUNK),
+        partials.par_iter_mut(),
+    )
+        .into_par_iter()
+        .enumerate()
+        .for_each(|(k, (q, d_chunk, partial))| {
+            a.mul_rows_into(k * DOT_CHUNK, d, q);
+            *partial = dense_dot(d_chunk, q);
+        });
+    sum(partials)
+}
+
+/// `x += alpha d` and `r -= alpha q` chunk by chunk, each chunk's `(r, r)` partial into
+/// `rr`; an ahead stage also writes the next `w = M r` and its `(r, w)` partials.
+#[allow(clippy::many_single_char_names)] // the algorithm's own names
+fn update(
+    stage: &mut Stage<'_>,
+    alpha: f64,
+    (x, r): (&mut [f64], &mut [f64]),
+    (d, q): (&[f64], &[f64]),
+    rr: &mut [f64],
+) {
+    let step = |x: &mut [f64], r: &mut [f64], d: &[f64], q: &[f64]| {
+        x.par_iter_mut()
+            .zip(r.par_iter_mut())
+            .zip(d.par_iter().zip(q))
+            .with_min_len(ROW_MIN)
+            .for_each(|((xi, ri), (di, qi))| {
+                *xi += alpha * di;
+                *ri -= alpha * qi;
+            });
+    };
+    let (x, r) = (x.par_chunks_mut(DOT_CHUNK), r.par_chunks_mut(DOT_CHUNK));
+    let (d, q) = (d.par_chunks(DOT_CHUNK), q.par_chunks(DOT_CHUNK));
+    match stage {
+        Stage::Ahead { m, w_next, rw } => {
+            let m = *m;
+            (
+                x,
+                r,
+                d,
+                q,
+                rr.par_iter_mut(),
+                w_next.par_chunks_mut(DOT_CHUNK),
+            )
+                .into_par_iter()
+                .zip(rw.par_iter_mut())
+                .enumerate()
+                .for_each(|(k, ((x, r, d, q, rr, w), rw))| {
+                    step(x, r, d, q);
+                    *rr = dense_dot(r, r);
+                    *rw = m.chunk(k * DOT_CHUNK, r, w, *rr);
+                });
+        }
+        Stage::Triangular { .. } | Stage::Multigrid { .. } => {
+            (x, r, d, q, rr.par_iter_mut())
+                .into_par_iter()
+                .for_each(|(x, r, d, q, rr)| {
+                    step(x, r, d, q);
+                    *rr = dense_dot(r, r);
+                });
+        }
     }
 }
 
@@ -208,14 +390,18 @@ pub fn pcg(
     };
     let threshold = (tolerance.rtol * rhs_norm).max(tolerance.atol);
     let converged = |norm: f64| norm.is_finite() && rhs_norm.is_finite() && norm <= threshold;
-    let mut residual_norm = norm(&r);
+    // One partial per chunk, reused by every reduction but the ahead stage's `(r, w)`.
+    let mut partials = vec![0.0; chunks(n)];
+    let mut residual_norm = dot_with(&r, &r, &mut partials).sqrt();
     let mut residual_norms = vec![residual_norm];
     let mut energy_decrements = Vec::new();
+    let mut stage = m.stage(n);
     let mut w = vec![0.0; n];
-    m.apply(&r, &mut w)?;
+    // `(r, w)` and `(d, q)` of the next iteration, computed as soon as their vectors are.
+    let mut rw = stage.apply(&r, &mut w, &mut partials)?;
     let mut d = w.clone();
     let mut q = vec![0.0; n];
-    a.mul_into(&d, &mut q);
+    let mut curvature = product(a, &d, &mut q, &mut partials);
     let mut rw_prev: Option<f64> = None;
     let mut iterations = 0;
     let status = loop {
@@ -225,34 +411,23 @@ pub fn pcg(
         if iterations >= maxiter {
             break Status::MaxIterations;
         }
-        if iterations > 0 {
-            m.apply(&r, &mut w)?;
-        }
-        let rw = dot(&r, &w);
         // Set by every finished iteration, so `Some` exactly when `iterations > 0`.
         if let Some(previous) = rw_prev {
+            rw = stage.next(&r, &mut w, &mut partials)?;
             let beta = rw / previous;
             d.par_iter_mut()
                 .zip(&w)
                 .with_min_len(ROW_MIN)
                 .for_each(|(di, wi)| *di = wi + beta * *di);
-            a.mul_into(&d, &mut q);
+            curvature = product(a, &d, &mut q, &mut partials);
         }
-        let curvature = dot(&d, &q);
         if !(rw + curvature).is_finite() {
             break Status::NonFinite;
         }
         let alpha = rw / curvature;
-        x.par_iter_mut()
-            .zip(r.par_iter_mut())
-            .zip(d.par_iter().zip(&q))
-            .with_min_len(ROW_MIN)
-            .for_each(|((xi, ri), (di, qi))| {
-                *xi += alpha * di;
-                *ri -= alpha * qi;
-            });
+        update(&mut stage, alpha, (&mut x, &mut r), (&d, &q), &mut partials);
         energy_decrements.push(alpha * rw);
-        residual_norm = norm(&r);
+        residual_norm = sum(&partials).sqrt();
         residual_norms.push(residual_norm);
         rw_prev = Some(rw);
         iterations += 1;
@@ -275,6 +450,7 @@ pub fn pcg(
 mod tests {
     use super::*;
     use crate::csr::{Csr, Order};
+    use crate::par::{dot, norm};
 
     /// 1-D Laplacian `tridiag(-1, 2, -1)` of size `n`.
     fn laplacian(n: usize) -> Csr {
@@ -384,6 +560,230 @@ mod tests {
             assert_eq!(bits(&one.x), bits(&many.x), "{threads} threads");
             assert_eq!(bits(&one.residual_norms), bits(&many.residual_norms));
         }
+    }
+
+    /// The preconditioner apply of the unfused loop.
+    fn reference_apply(m: &Preconditioner<'_>, r: &[f64], w: &mut [f64]) {
+        match m {
+            Preconditioner::Identity => w.copy_from_slice(r),
+            Preconditioner::Jacobi(inv_diag) => {
+                w.par_iter_mut()
+                    .zip(*inv_diag)
+                    .zip(r)
+                    .with_min_len(ROW_MIN)
+                    .for_each(|((out, d), x)| *out = d * x);
+            }
+            Preconditioner::Triangular { forward, backward } => {
+                w.copy_from_slice(r);
+                forward.substitute(w).unwrap();
+                backward.substitute(w).unwrap();
+            }
+            Preconditioner::Multigrid(hierarchy) => w.copy_from_slice(&hierarchy.apply(r).unwrap()),
+        }
+    }
+
+    /// The loop as it was before fusion: six passes per iteration, each reduction through
+    /// [`crate::par::dot`]. The oracle [`pcg`] must reproduce bitwise.
+    #[allow(clippy::many_single_char_names)]
+    fn reference_pcg(
+        a: CsrRef<'_>,
+        b: &[f64],
+        x0: Option<&[f64]>,
+        m: &Preconditioner<'_>,
+        rhs_norm: f64,
+        tolerance: Tolerance,
+        maxiter: usize,
+    ) -> Run {
+        let n = a.n_rows();
+        let (mut x, mut r) = match x0 {
+            None => (vec![0.0; n], b.to_vec()),
+            Some(x0) => (x0.to_vec(), a.residual(b, x0)),
+        };
+        let threshold = (tolerance.rtol * rhs_norm).max(tolerance.atol);
+        let converged = |norm: f64| norm.is_finite() && rhs_norm.is_finite() && norm <= threshold;
+        let mut residual_norm = norm(&r);
+        let mut residual_norms = vec![residual_norm];
+        let mut energy_decrements = Vec::new();
+        let mut w = vec![0.0; n];
+        reference_apply(m, &r, &mut w);
+        let mut d = w.clone();
+        let mut q = vec![0.0; n];
+        a.mul_into(&d, &mut q);
+        let mut rw_prev: Option<f64> = None;
+        let mut iterations = 0;
+        let status = loop {
+            if converged(residual_norm) {
+                break Status::Converged;
+            }
+            if iterations >= maxiter {
+                break Status::MaxIterations;
+            }
+            if iterations > 0 {
+                reference_apply(m, &r, &mut w);
+            }
+            let rw = dot(&r, &w);
+            if let Some(previous) = rw_prev {
+                let beta = rw / previous;
+                d.par_iter_mut()
+                    .zip(&w)
+                    .with_min_len(ROW_MIN)
+                    .for_each(|(di, wi)| *di = wi + beta * *di);
+                a.mul_into(&d, &mut q);
+            }
+            let curvature = dot(&d, &q);
+            if !(rw + curvature).is_finite() {
+                break Status::NonFinite;
+            }
+            let alpha = rw / curvature;
+            x.par_iter_mut()
+                .zip(r.par_iter_mut())
+                .zip(d.par_iter().zip(&q))
+                .with_min_len(ROW_MIN)
+                .for_each(|((xi, ri), (di, qi))| {
+                    *xi += alpha * di;
+                    *ri -= alpha * qi;
+                });
+            energy_decrements.push(alpha * rw);
+            residual_norm = norm(&r);
+            residual_norms.push(residual_norm);
+            rw_prev = Some(rw);
+            iterations += 1;
+        };
+        Run {
+            x,
+            r,
+            w,
+            d,
+            q,
+            residual_norms,
+            energy_decrements,
+            rw: rw_prev,
+            iterations,
+            status,
+        }
+    }
+
+    fn bits(v: &[f64]) -> Vec<u64> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    fn assert_bitwise(got: &Run, want: &Run, case: &str) {
+        for (name, g, w) in [
+            ("x", &got.x, &want.x),
+            ("r", &got.r, &want.r),
+            ("w", &got.w, &want.w),
+            ("d", &got.d, &want.d),
+            ("q", &got.q, &want.q),
+            ("residual_norms", &got.residual_norms, &want.residual_norms),
+            (
+                "energy_decrements",
+                &got.energy_decrements,
+                &want.energy_decrements,
+            ),
+        ] {
+            assert_eq!(bits(g), bits(w), "{case}: {name}");
+        }
+        assert_eq!(
+            got.rw.map(f64::to_bits),
+            want.rw.map(f64::to_bits),
+            "{case}"
+        );
+        assert_eq!(
+            (got.iterations, got.status),
+            (want.iterations, want.status),
+            "{case}"
+        );
+    }
+
+    /// `L = tril(A)` and `U = triu(A)` of the 1-D Laplacian: a Gauss-Seidel-like pair.
+    fn laplacian_triangles(n: usize) -> (Triangular<u32>, Triangular<u32>) {
+        let index = |i: usize| u32::try_from(i).unwrap();
+        let (mut lower_col, mut upper_col) = (Vec::new(), Vec::new());
+        let (mut lower_values, mut upper_values) = (Vec::new(), Vec::new());
+        let (mut lower_crow, mut upper_crow) = (vec![0], vec![0]);
+        for row in 0..n {
+            if row > 0 {
+                lower_col.push(index(row - 1));
+                lower_values.push(-1.0);
+            }
+            lower_col.push(index(row));
+            lower_values.push(2.0);
+            upper_col.push(index(row));
+            upper_values.push(2.0);
+            if row + 1 < n {
+                upper_col.push(index(row + 1));
+                upper_values.push(-1.0);
+            }
+            lower_crow.push(index(lower_col.len()));
+            upper_crow.push(index(upper_col.len()));
+        }
+        (
+            Triangular::new(Triangle::Lower, n, &lower_crow, &lower_col, &lower_values).unwrap(),
+            Triangular::new(Triangle::Upper, n, &upper_crow, &upper_col, &upper_values).unwrap(),
+        )
+    }
+
+    #[test]
+    fn fused_loop_equals_the_unfused_loop_bitwise() {
+        use crate::multigrid::{Gamma, testing::three_level};
+        use crate::par::DOT_CHUNK;
+        for n in [1000, 3 * DOT_CHUNK + 5] {
+            let a = laplacian(n);
+            #[allow(clippy::cast_precision_loss)]
+            let b: Vec<f64> = (0..n).map(|i| ((i * 7919) % 101) as f64 - 50.0).collect();
+            #[allow(clippy::cast_precision_loss)]
+            let inv_diag: Vec<f64> = (0..n).map(|i| 0.4 + 0.1 * (i % 3) as f64).collect();
+            #[allow(clippy::cast_precision_loss)]
+            let x0: Vec<f64> = (0..n).map(|i| ((i % 7) as f64) * 0.25).collect();
+            let (forward, backward) = laplacian_triangles(n);
+            let hierarchy = three_level(n, Gamma::V, true);
+            let preconditioners = [
+                ("identity", Preconditioner::Identity),
+                ("jacobi", Preconditioner::Jacobi(&inv_diag)),
+                (
+                    "triangular",
+                    Preconditioner::Triangular {
+                        forward: &forward,
+                        backward: &backward,
+                    },
+                ),
+                ("multigrid", Preconditioner::Multigrid(&hierarchy)),
+            ];
+            let rhs_norm = norm(&b);
+            for (name, m) in &preconditioners {
+                for (start, x0) in [("zero", None), ("x0", Some(x0.as_slice()))] {
+                    // 40 stops on maxiter; 0 returns the pre-loop vectors.
+                    for maxiter in [0, 40] {
+                        let want = reference_pcg(a.as_ref(), &b, x0, m, rhs_norm, TOL, maxiter);
+                        for threads in [1, 3, 7] {
+                            let got = crate::par::install(
+                                crate::par::Threads::new(threads).unwrap(),
+                                || pcg(a.as_ref(), &b, x0, m, rhs_norm, TOL, maxiter),
+                            )
+                            .unwrap();
+                            let case = format!("{name}, n {n}, {start}, {maxiter}, {threads}");
+                            assert_bitwise(&got, &want, &case);
+                        }
+                    }
+                }
+            }
+            // A converged run: loose enough that every preconditioner stops in the loop.
+            let loose = Tolerance::new(0.5, 0.0).unwrap();
+            for (name, m) in &preconditioners {
+                let want = reference_pcg(a.as_ref(), &b, None, m, rhs_norm, loose, 5000);
+                assert_eq!(want.status, Status::Converged, "{name}");
+                let got = crate::par::install(crate::par::Threads::new(3).unwrap(), || {
+                    pcg(a.as_ref(), &b, None, m, rhs_norm, loose, 5000)
+                })
+                .unwrap();
+                assert_bitwise(&got, &want, name);
+            }
+        }
+        let zero = Csr::new((2, 2), &[0, 0, 0], &[], &[], Order::Any).unwrap();
+        let identity = Preconditioner::Identity;
+        let want = reference_pcg(zero.as_ref(), &[1.0; 2], None, &identity, 2.0, TOL, 10);
+        let got = pcg(zero.as_ref(), &[1.0; 2], None, &identity, 2.0, TOL, 10).unwrap();
+        assert_bitwise(&got, &want, "non-finite");
     }
 
     #[test]
