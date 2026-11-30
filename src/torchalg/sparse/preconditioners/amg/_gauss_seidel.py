@@ -340,7 +340,8 @@ class NativeSymmetricGaussSeidel:
 
     Same sweeps as ``PreparedSymmetricGaussSeidel``, equal to rounding: each row reads
     its strict-triangle products off the previous sweep, so one iteration streams every
-    stored entry once, and a call is one extension call however many steps it takes.
+    stored entry once for all ``k`` columns, and a call is one extension call however many
+    steps it takes.
     ``products`` does not change the native sweep; it only selects the torch path that
     ``fallback`` builds for operands the extension does not take (values autograd would
     record), on the first such call.
@@ -349,7 +350,8 @@ class NativeSymmetricGaussSeidel:
         Apply, one symmetric iteration, ``k`` columns, ``z = nnz``, ``V = 8`` bytes per
         ``float64``, ``w`` the index width: ``W = 2(z - n)k + 4nk`` (each off-diagonal
         entry once, plus the row updates), plus ``(z - n)k`` once per ``smooth`` call for
-        ``U x``; ``Q = z(V + w)k`` per iteration plus ``O(Vnk)`` copies in and out,
+        ``U x``; ``Q = z(V + w) + zVk`` per iteration (each stored entry loaded once for
+        all ``k`` columns, one gathered iterate value per column) plus ``O(Vnk)`` copies,
         ``D = 2n`` (the rows are a sequential recurrence), ``L = 1`` per call and
         ``S = 0``. Masking ``rows=`` adds one ``O(n)`` boolean scatter.
         Roofline: ``W/Q`` is about 0.17 flop per byte (memory-bound).
