@@ -367,6 +367,12 @@ def _install_native(repo: Path, tree: Path) -> None:
     if not (tree / NATIVE_MANIFEST).is_file():
         return
     env = dict(os.environ, CARGO_TARGET_DIR=str(repo / "native" / "target"))
+    # Cargo's fingerprint is mtime-based and path-independent in the shared target
+    # directory: sources checked out before the other side's build would look fresh and
+    # reuse its stale library. Touching them forces this side's own build.
+    for source in (tree / "native").rglob("*"):
+        if source.is_file() and "target" not in source.parts:
+            source.touch()
     wheels = tree / "dist"
     subprocess.run(
         ["uv", "build", "--wheel", "--out-dir", str(wheels), str(tree)],
