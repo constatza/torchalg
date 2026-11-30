@@ -81,3 +81,60 @@ def torch_depth_neighborhood(matrix: torch.Tensor, depth: int) -> torch.Tensor:
     # int64 keys: the row * n product overflows the compact int32 index width
     keys = torch.sort(reach_row[keep].long() * n + reach_col[keep].long()).values
     return _csr_of_ones(keys // n, keys % n, n, torch.bool)
+
+
+def torch_standard_aggregation(strength: torch.Tensor) -> torch.Tensor:
+    """VMB96 three-pass greedy aggregation (the former Python body of the library kernel)."""
+    n = strength.shape[0]
+    crow = strength.crow_indices().tolist()
+    col = strength.col_indices().tolist()
+    neighbor_lists: list[list[int]] = [col[crow[i] : crow[i + 1]] for i in range(n)]
+
+    isolated_marker = -n
+    state = [0] * n  # 0 = unmarked
+    next_aggregate = 1
+
+    # Pass 1.
+    for i in range(n):
+        if state[i]:
+            continue
+        neighbors = neighbor_lists[i]
+        if not neighbors:
+            state[i] = isolated_marker
+            continue
+        has_aggregated_neighbor = any(state[j] for j in neighbors)
+        if not has_aggregated_neighbor:
+            state[i] = next_aggregate
+            for j in neighbors:
+                state[j] = next_aggregate
+            next_aggregate += 1
+
+    # Pass 2.
+    for i in range(n):
+        if state[i]:
+            continue
+        for j in neighbor_lists[i]:
+            if state[j] > 0:
+                state[i] = -state[j]
+                break
+
+    next_aggregate -= 1
+
+    # Pass 3.
+    for i in range(n):
+        current = state[i]
+        if current != 0:
+            if current > 0:
+                state[i] = current - 1
+            elif current == isolated_marker:
+                state[i] = -1
+            else:
+                state[i] = -current - 1
+            continue
+        state[i] = next_aggregate
+        for j in neighbor_lists[i]:
+            if state[j] == 0:
+                state[j] = next_aggregate
+        next_aggregate += 1
+
+    return torch.tensor(state, dtype=torch.long, device=strength.device)

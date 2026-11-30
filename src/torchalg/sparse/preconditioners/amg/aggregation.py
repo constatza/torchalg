@@ -23,6 +23,7 @@ import torch
 
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.sparse.kernels.rowscale import sparse_row_scale
+from torchalg.utils import native
 
 _NEAR_ZERO_DIAGONAL_TOL = 1e-14
 """Diagonal entries with magnitude below this are treated as 1.0 when
@@ -44,19 +45,19 @@ def sparse_standard_aggregation(strength: torch.Tensor) -> torch.Tensor:
 
     Identical three-pass algorithm to the dense
     ``_aggregation.standard_aggregation`` (see that function's docstring for
-    the full description of each pass); only the neighbor-list construction
-    changes, reading CSR's already row-grouped ``col_indices()`` directly
-    instead of scanning a dense boolean matrix.
+    the full description of each pass), run in the native extension over
+    CSR's already row-grouped indices instead of scanning a dense boolean
+    matrix.
 
     Cost:
         With ``s = nnz`` of ``strength``: ``W = 0`` and ``I = O(n + s)`` (the
-        three passes visit each node and neighbor a constant number of times,
-        the dense version's ``O(n^2)`` scan is gone), ``D = 3n + s`` (a pass
-        reads the markers its own earlier picks wrote, so each is a
-        sequential recurrence), ``Q = O(s w)`` for the one host copy of the
-        index arrays, ``L = 0`` tensor kernels in the loop and ``S = O(1)``
-        (the bulk ``tolist`` reads and the final upload). The step runs on
-        the host at any device placement.
+        three passes visit each node and neighbor a constant number of times),
+        ``D = 3n + s`` (a pass reads the markers its own earlier picks wrote,
+        so each is a sequential recurrence), ``Q = O(s w)`` for the index
+        copies to the host and ``8n`` bytes for the int64 result back,
+        ``L = 1`` native call (the loop is compiled, no per-node tensor or
+        interpreter work) and ``S = 0`` host syncs beyond the index copies. The
+        step runs on the host at any device placement.
         Work-depth: ``I/D`` is about 1, essentially no parallelism; a
         parallel MIS aggregation is a different algorithm with a different
         hierarchy.
@@ -70,59 +71,14 @@ def sparse_standard_aggregation(strength: torch.Tensor) -> torch.Tensor:
         torch.Tensor: Long tensor of length n where entry i is the
             aggregate index of node i, or ``-1`` if node i is isolated.
     """
-    n = strength.shape[0]
-    crow = strength.crow_indices().tolist()
-    col = strength.col_indices().tolist()
-    neighbor_lists: list[list[int]] = [col[crow[i] : crow[i + 1]] for i in range(n)]
-
-    isolated_marker = -n
-    state = [0] * n  # 0 = unmarked
-    next_aggregate = 1
-
-    # Pass 1.
-    for i in range(n):
-        if state[i]:
-            continue
-        neighbors = neighbor_lists[i]
-        if not neighbors:
-            state[i] = isolated_marker
-            continue
-        has_aggregated_neighbor = any(state[j] for j in neighbors)
-        if not has_aggregated_neighbor:
-            state[i] = next_aggregate
-            for j in neighbors:
-                state[j] = next_aggregate
-            next_aggregate += 1
-
-    # Pass 2.
-    for i in range(n):
-        if state[i]:
-            continue
-        for j in neighbor_lists[i]:
-            if state[j] > 0:
-                state[i] = -state[j]
-                break
-
-    next_aggregate -= 1
-
-    # Pass 3.
-    for i in range(n):
-        current = state[i]
-        if current != 0:
-            if current > 0:
-                state[i] = current - 1
-            elif current == isolated_marker:
-                state[i] = -1
-            else:
-                state[i] = -current - 1
-            continue
-        state[i] = next_aggregate
-        for j in neighbor_lists[i]:
-            if state[j] == 0:
-                state[j] = next_aggregate
-        next_aggregate += 1
-
-    return torch.tensor(state, dtype=torch.long, device=strength.device)
+    # integer-only graph work: runs on the host on every device (docs/rust-native.md section 2)
+    crow = strength.crow_indices().cpu()
+    col = strength.col_indices().cpu()
+    index_dtype = torch.promote_types(crow.dtype, col.dtype)  # a derived strength may mix widths
+    aggregate = native.standard_aggregation(
+        crow.to(index_dtype), col.to(index_dtype), strength.shape[0]
+    )
+    return aggregate.to(strength.device)
 
 
 def sparse_smoothed_prolongation(

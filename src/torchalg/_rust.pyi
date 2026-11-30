@@ -43,3 +43,10 @@ def ic0_factor(
     NDArray[np.int64],
 ]:
     """Return ``(crow, col, values, upper_crow, upper_col, transpose_perm)`` of the IC(0) factor."""
+
+def standard_aggregation(
+    crow: IndexArray,
+    col: IndexArray,
+    n: int,
+) -> NDArray[np.int64]:
+    """Return the int64 aggregate index per node of a strength graph (``-1`` for isolated)."""

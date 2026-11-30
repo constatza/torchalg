@@ -3,6 +3,7 @@
 //! Each kernel's bindings live in their own submodule exposing
 //! `register(m)`; shared conversion helpers live here.
 
+mod aggregation;
 mod ic0;
 mod levels;
 mod neighborhood;
@@ -72,6 +73,7 @@ fn build_profile() -> &'static str {
 fn rust_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(build_profile, m)?)?;
     m.add("IC0Breakdown", m.py().get_type::<IC0Breakdown>())?;
+    aggregation::register(m)?;
     ic0::register(m)?;
     levels::register(m)?;
     neighborhood::register(m)?;

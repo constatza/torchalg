@@ -129,8 +129,8 @@ class AggregationCoarsening:
             at ``m = 15``) plus 81 for the other stages; ``S = P + 11``: on a memo
             miss the Hessenberg copy of each Arnoldi pass and the row expansion of
             its scaled matrix, then four data-sized outputs in the strength filter
-            (a row expansion, two mask gathers, a ``bincount``), the two ``tolist``
-            copies of the aggregation, three reads sizing the tentative
+            (a row expansion, two mask gathers, a ``bincount``), the two host index
+            copies of the aggregation (native call), three reads sizing the tentative
             prolongation (a count read and two mask gathers) and the row expansion
             of the ``AP0`` scaling (a GPU's sparse products and coalesces add their
             own sizing reads). A fixed ``omega`` or a memo hit drops the ``P + 1``
@@ -315,7 +315,7 @@ class TargetDimensionCoarsening:
             (``bt``, that method's Cost; a cache hit with ``cache_candidates`` skips
             it). A probe is one strength filter and one host aggregation, ``z = nnz(A)``,
             ``z_S`` its strong entries: ``W = O(z)``, ``D = 3n + z_S + O(log z)``,
-            ``L = 37`` and ``S = 7`` (four data-sized strength outputs, two ``tolist``
+            ``L = 37`` and ``S = 7`` (four data-sized strength outputs, two host index
             copies and the realized-dimension read). Totals:
             ``W = T O(z) + W_bt``, ``D = T (3n + z_S) + D_bt`` (the probes run one
             after another, though they are independent), ``L = 37 T + L_bt`` and

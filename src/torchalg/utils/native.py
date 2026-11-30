@@ -97,3 +97,17 @@ def ic0_factor(
         IC0Breakdown: On a non-positive pivot; ``args`` are ``(row, pivot)``.
     """
     return tuple(map(torch.from_numpy, _rust.ic0_factor(_view(crow), _view(col), _view(values), n)))
+
+
+def standard_aggregation(crow: torch.Tensor, col: torch.Tensor, n: int) -> torch.Tensor:
+    """Greedy three-pass aggregate index per node of a strength graph.
+
+    Args:
+        crow: CSR row pointer of the strength graph, on the CPU.
+        col: CSR column indices (strictly ascending per row), same dtype as ``crow``.
+        n: Number of nodes.
+
+    Returns:
+        torch.Tensor: int64 aggregate index per node, ``-1`` for an isolated node.
+    """
+    return torch.from_numpy(_rust.standard_aggregation(_view(crow), _view(col), n))
