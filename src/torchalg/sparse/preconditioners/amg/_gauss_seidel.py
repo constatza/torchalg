@@ -340,22 +340,22 @@ class NativeSymmetricGaussSeidel:
 
     Same sweeps as ``PreparedSymmetricGaussSeidel``, equal to rounding: each row reads
     its strict-triangle products off the previous sweep, so one iteration streams every
-    stored entry once for all ``k`` columns, and a call is one extension call however many
-    steps it takes.
+    stored entry once, and a call is one extension call however many steps it takes.
     ``products`` does not change the native sweep; it only selects the torch path that
-    ``fallback`` builds for operands the extension does not take (values autograd would
-    record), on the first such call.
+    ``fallback`` builds, on the first such call, for operands the extension does not
+    take: values autograd would record, and blocks of more than one column, which the
+    library's multi-column solves sweep faster (one load of each entry for all columns).
 
     Cost:
-        Apply, one symmetric iteration, ``k`` columns, ``z = nnz``, ``V = 8`` bytes per
-        ``float64``, ``w`` the index width: ``W = 2(z - n)k + 4nk`` (each off-diagonal
-        entry once, plus the row updates), plus ``(z - n)k`` once per ``smooth`` call for
-        ``U x``; ``Q = z(V + w) + zVk`` per iteration (each stored entry loaded once for
-        all ``k`` columns, one gathered iterate value per column) plus ``O(Vnk)`` copies,
-        ``D = 2n`` (the rows are a sequential recurrence), ``L = 1`` per call and
-        ``S = 0``. Masking ``rows=`` adds one ``O(n)`` boolean scatter.
+        Apply, one symmetric iteration of one column (blocks take the torch sweeps),
+        ``z = nnz``, ``V = 8`` bytes per ``float64``, ``w`` the index width:
+        ``W = 2(z - n) + 4n`` (each off-diagonal entry once, plus the row updates), plus
+        ``z - n`` once per ``smooth`` call for ``U x``; ``Q = z(V + w)`` per iteration
+        plus ``O(Vn)`` copies in and out, ``D = 2n`` (the rows are a sequential
+        recurrence), ``L = 1`` per call and ``S = 0``. Masking ``rows=`` adds one
+        ``O(n)`` boolean scatter.
         Roofline: ``W/Q`` is about 0.17 flop per byte (memory-bound).
-        Work-depth: ``W/D = (z - n)k / n``, one row's dot per step.
+        Work-depth: ``W/D = (z - n) / n``, one row's dot per step.
 
     Attributes:
         matrix (torch.Tensor): The sparse CSR matrix ``A`` with int32 indices where it
@@ -382,7 +382,12 @@ class NativeSymmetricGaussSeidel:
         return rhs - self.matrix @ x
 
     def _takes(self, *operands: torch.Tensor) -> bool:
-        return all(t.device.type == "cpu" and native.eligible(t) for t in operands)
+        # A block of several columns keeps the torch sweeps: the library's multi-column
+        # solve loads each entry once for all columns, which the row sweep here does not.
+        return all(
+            t.device.type == "cpu" and native.eligible(t) and (t.ndim == 1 or t.shape[-1] == 1)
+            for t in operands
+        )
 
     def _sweep(
         self,

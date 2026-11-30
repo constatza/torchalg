@@ -14,6 +14,7 @@ from torchalg.sparse.preconditioners.amg._gauss_seidel import (
     SweepProducts,
     prepare_csr_gauss_seidel,
 )
+from torchalg.utils import native as native_module
 
 REL_TOL = 1e-12
 STEPS = 3
@@ -191,3 +192,30 @@ def test_deepcopy_and_copy_share_the_native_handle(spd_csr: torch.Tensor) -> Non
     native = _native(spd_csr, SweepProducts.FROM_SOLVES)
     assert copy.deepcopy(native.handle) is native.handle
     assert copy.copy(native.handle) is native.handle
+
+
+@pytest.fixture
+def native_sweeps(monkeypatch: pytest.MonkeyPatch) -> list[torch.Tensor]:
+    """Right-hand sides handed to the native sweep."""
+    calls: list[torch.Tensor] = []
+    real = native_module.gauss_seidel_smooth
+
+    def spy(handle, rhs, x, steps, active=None):
+        calls.append(rhs)
+        return real(handle, rhs, x, steps, active)
+
+    monkeypatch.setattr(native_module, "gauss_seidel_smooth", spy)
+    return calls
+
+
+def test_single_columns_go_native_and_blocks_stay_torch(
+    spd_csr: torch.Tensor, native_sweeps: list[torch.Tensor]
+) -> None:
+    generator = torch.Generator().manual_seed(2)
+    n = spd_csr.shape[0]
+    native = _native(spd_csr, SweepProducts.FROM_SOLVES)
+    native.smooth_from_zero(torch.randn(n, generator=generator, dtype=torch.float64), 1)
+    native.smooth_from_zero(torch.randn(n, 1, generator=generator, dtype=torch.float64), 1)
+    assert len(native_sweeps) == 2
+    native.smooth_from_zero(torch.randn(n, 4, generator=generator, dtype=torch.float64), 1)
+    assert len(native_sweeps) == 2

@@ -32,46 +32,17 @@ pub struct SymmetricGaussSeidel<I: Index> {
     frozen: Vec<bool>,
 }
 
-/// Writes `Σ_p a_p x[j_p, c]` for every column `c` of the row-major `(n, k)` block `x`
-/// into `out` (length `k`), loading each stored entry once for all columns.
-///
-/// Each column sums in four interleaved lanes plus a sequential tail, combined in a fixed
-/// order, so a column's value does not depend on `k`.
-fn dot_block<I: Index>(
-    col: &[I],
-    values: &[f64],
-    x: &[f64],
-    k: usize,
-    lanes: &mut [f64],
-    out: &mut [f64],
-) {
-    lanes.fill(0.0);
-    out.fill(0.0);
+fn dot<I: Index>(col: &[I], values: &[f64], x: &[f64]) -> f64 {
+    let mut lanes = [0.0; 4];
     let (cc, ct) = col.split_at(col.len() / 4 * 4);
     let (vc, vt) = values.split_at(cc.len());
     for (c, v) in cc.chunks_exact(4).zip(vc.chunks_exact(4)) {
         for l in 0..4 {
-            let xs = &x[c[l].zx() * k..][..k];
-            for (acc, xv) in lanes[l * k..][..k].iter_mut().zip(xs) {
-                *acc += v[l] * xv;
-            }
+            lanes[l] += v[l] * x[c[l].zx()];
         }
     }
-    for (j, a) in ct.iter().zip(vt) {
-        for (acc, xv) in out.iter_mut().zip(&x[j.zx() * k..][..k]) {
-            *acc += a * xv;
-        }
-    }
-    for (column, tail) in out.iter_mut().enumerate() {
-        let lane = |l: usize| lanes[l * k + column];
-        *tail += (lane(0) + lane(1)) + (lane(2) + lane(3));
-    }
-}
-
-/// Per-call scratch for `dot_block`.
-struct Scratch {
-    lanes: Vec<f64>,
-    fresh: Vec<f64>,
+    let tail = ct.iter().zip(vt).fold(0.0, |s, (j, a)| s + a * x[j.zx()]);
+    ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3])) + tail
 }
 
 impl<I: Index> SymmetricGaussSeidel<I> {
@@ -124,101 +95,57 @@ impl<I: Index> SymmetricGaussSeidel<I> {
         self.frozen.iter().any(|&f| f)
     }
 
-    /// Applies `steps` symmetric iterations to the row-major `(n, k)` block `x`.
-    ///
-    /// `x` of `None` starts from zero, which skips the first `U x` product. Columns are
-    /// independent; every row's entries are loaded once for all `k` of them.
-    ///
-    /// # Errors
-    /// [`NativeError::Length`] when `rhs` or `x` do not hold `n * k` entries or `active`
-    /// does not hold `n`.
-    pub fn smooth(
-        &self,
-        rhs: &[f64],
-        x: Option<&[f64]>,
-        k: usize,
-        steps: usize,
-        active: Option<&[bool]>,
-    ) -> Result<Vec<f64>, NativeError> {
-        let n = self.n();
-        Self::check("rhs", rhs.len(), n * k)?;
-        if let Some(mask) = active {
-            Self::check("active", mask.len(), n)?;
-        }
-        let mut scratch = Scratch {
-            lanes: vec![0.0; 4 * k],
-            fresh: vec![0.0; k],
-        };
-        // Row `i` of `carried` holds the half-row products the next sweep reuses: `upper_i`
-        // before a forward sweep, `lower_i` before a backward one (see `sweep`).
-        let mut carried = vec![0.0; n * k];
-        let mut x = match x {
-            Some(start) => {
-                Self::check("x", start.len(), n * k)?;
-                for (row, out) in carried.chunks_exact_mut(k.max(1)).enumerate().take(n) {
-                    self.part(self.upper[row], start, k, &mut scratch.lanes, out);
-                }
-                start.to_vec()
-            }
-            None => vec![0.0; n * k],
-        };
-        if k == 0 {
-            return Ok(x);
-        }
-        for _ in 0..steps {
-            self.sweep(
-                Sweep::Forward,
-                rhs,
-                &mut x,
-                &mut carried,
-                k,
-                &mut scratch,
-                active,
-            );
-            self.sweep(
-                Sweep::Backward,
-                rhs,
-                &mut x,
-                &mut carried,
-                k,
-                &mut scratch,
-                active,
-            );
-        }
-        Ok(x)
-    }
-
-    fn check(what: &'static str, got: usize, expected: usize) -> Result<(), NativeError> {
-        if got == expected {
+    fn check(&self, what: &'static str, len: usize) -> Result<(), NativeError> {
+        if len == self.n() {
             Ok(())
         } else {
             Err(NativeError::Length {
                 what,
-                expected,
-                got,
+                expected: self.n(),
+                got: len,
             })
         }
     }
 
-    fn part(
+    /// Applies `steps` symmetric iterations in place to the column `x`.
+    ///
+    /// `x` of `None` starts from zero, which skips the first `U x` product.
+    ///
+    /// # Errors
+    /// [`NativeError::Length`] when `rhs`, `x` or `active` do not have one entry per row.
+    pub fn smooth(
         &self,
-        (start, end): (usize, usize),
-        x: &[f64],
-        k: usize,
-        lanes: &mut [f64],
-        out: &mut [f64],
-    ) {
-        dot_block(
-            &self.col[start..end],
-            &self.values[start..end],
-            x,
-            k,
-            lanes,
-            out,
-        );
+        rhs: &[f64],
+        x: Option<&[f64]>,
+        steps: usize,
+        active: Option<&[bool]>,
+    ) -> Result<Vec<f64>, NativeError> {
+        self.check("rhs", rhs.len())?;
+        if let Some(mask) = active {
+            self.check("active", mask.len())?;
+        }
+        // `carried[i]` holds the half-row product the next sweep reuses: `upper_i` before a
+        // forward sweep, `lower_i` before a backward one (see `sweep`).
+        let (mut x, mut carried) = match x {
+            Some(start) => {
+                self.check("x", start.len())?;
+                let upper = self.upper.iter().map(|&r| self.part(r, start)).collect();
+                (start.to_vec(), upper)
+            }
+            None => (vec![0.0; self.n()], vec![0.0; self.n()]),
+        };
+        for _ in 0..steps {
+            self.sweep(Sweep::Forward, rhs, &mut x, &mut carried, active);
+            self.sweep(Sweep::Backward, rhs, &mut x, &mut carried, active);
+        }
+        Ok(x)
     }
 
-    /// One sweep, computing only the half-row products whose columns it has updated.
+    fn part(&self, (start, end): (usize, usize), x: &[f64]) -> f64 {
+        dot(&self.col[start..end], &self.values[start..end], x)
+    }
+
+    /// One sweep, computing only the half-row product whose columns it has updated.
     ///
     /// Forward row `i` reads `upper_i = Σ_{j>i} a_ij x_j` from `carried`: those rows last
     /// changed in the previous backward sweep, which computed exactly this sum after
@@ -226,15 +153,12 @@ impl<I: Index> SymmetricGaussSeidel<I> {
     /// `carried`, where the backward sweep finds it unchanged: rows `j < i` are updated
     /// only after row `i` going backward. The backward sweep mirrors this, so each
     /// iteration touches every stored entry once and each value equals a fresh product.
-    #[allow(clippy::too_many_arguments)]
     fn sweep(
         &self,
         direction: Sweep,
         rhs: &[f64],
         x: &mut [f64],
         carried: &mut [f64],
-        k: usize,
-        scratch: &mut Scratch,
         active: Option<&[bool]>,
     ) {
         let mut visit = |row: usize| {
@@ -245,21 +169,14 @@ impl<I: Index> SymmetricGaussSeidel<I> {
                 Sweep::Forward => self.lower[row],
                 Sweep::Backward => self.upper[row],
             };
-            self.part(fresh_range, x, k, &mut scratch.lanes, &mut scratch.fresh);
-            let block = row * k..(row + 1) * k;
-            let rows = x[block.clone()]
-                .iter_mut()
-                .zip(&mut carried[block.clone()])
-                .zip(&rhs[block])
-                .zip(&scratch.fresh);
-            for (((xi, first), b), &fresh) in rows {
-                *xi = if self.frozen[row] {
-                    b - *first
-                } else {
-                    ((b - *first) - fresh) / self.diagonal[row]
-                };
-                *first = fresh;
-            }
+            let fresh = self.part(fresh_range, x);
+            let first = carried[row];
+            carried[row] = fresh;
+            x[row] = if self.frozen[row] {
+                rhs[row] - first
+            } else {
+                ((rhs[row] - first) - fresh) / self.diagonal[row]
+            };
         };
         match direction {
             Sweep::Forward => (0..self.n()).for_each(&mut visit),
@@ -305,7 +222,7 @@ mod tests {
         // Backward: x2 = (1 + 5/16)/4 = 21/64, x1 = (1 + 1/4 + 21/64)/4 = 101/256,
         // x0 = (1 + 101/256)/4 = 357/1024.
         let gs = tridiagonal();
-        let x = gs.smooth(&[1.0; 3], None, 1, 1, None).unwrap();
+        let x = gs.smooth(&[1.0; 3], None, 1, None).unwrap();
         assert_close(&x, &[357.0 / 1024.0, 101.0 / 256.0, 21.0 / 64.0]);
     }
 
@@ -316,7 +233,6 @@ mod tests {
             .smooth(
                 &[1.0; 3],
                 Some(&[7.0, 0.0, 0.0]),
-                1,
                 3,
                 Some(&[false, true, true]),
             )
@@ -338,7 +254,7 @@ mod tests {
         )
         .unwrap();
         assert!(gs.has_zero_pivot());
-        let x = gs.smooth(&[1.0; 3], None, 1, 1, None).unwrap();
+        let x = gs.smooth(&[1.0; 3], None, 1, None).unwrap();
         // Forward: x0 = 1/4, x1 = 1, x2 = 2/4. Backward: x2 = 2/4,
         // x1 = b1 - lower = 1 + 1/4, x0 = (1 + 5/4)/4.
         assert_close(&x, &[9.0 / 16.0, 1.25, 0.5]);
@@ -349,12 +265,6 @@ mod tests {
         let gs =
             SymmetricGaussSeidel::<u32>::new(2, &[0, 1, 2], &[1, 1], &[1.0, 2.0], TOL).unwrap();
         assert!(gs.has_zero_pivot());
-    }
-
-    fn scalar(gs: &SymmetricGaussSeidel<u32>, range: (usize, usize), x: &[f64]) -> f64 {
-        let (mut lanes, mut out) = ([0.0; 4], [0.0]);
-        gs.part(range, x, 1, &mut lanes, &mut out);
-        out[0]
     }
 
     /// The textbook sweep: both half-row products computed fresh for every row.
@@ -373,8 +283,8 @@ mod tests {
                     (0..gs.n()).collect()
                 };
                 for row in rows.into_iter().filter(|&r| active[r]) {
-                    let lower = scalar(gs, gs.lower[row], x);
-                    let upper = scalar(gs, gs.upper[row], x);
+                    let lower = gs.part(gs.lower[row], x);
+                    let upper = gs.part(gs.upper[row], x);
                     let (first, second) = if backward {
                         (lower, upper)
                     } else {
@@ -404,51 +314,17 @@ mod tests {
         let active = [true, true, true, false, true];
         let mut want = start;
         naive(&gs, &rhs, &mut want, 4, &active);
-        let got = gs.smooth(&rhs, Some(&start), 1, 4, Some(&active)).unwrap();
+        let got = gs.smooth(&rhs, Some(&start), 4, Some(&active)).unwrap();
         assert_eq!(got, want);
         let mut from_zero = [0.0; 5];
         naive(&gs, &rhs, &mut from_zero, 4, &[true; 5]);
-        assert_eq!(gs.smooth(&rhs, None, 1, 4, None).unwrap(), from_zero);
-    }
-
-    #[test]
-    fn block_columns_equal_single_column_sweeps_bitwise() {
-        // 6 x 6 band with 5 entries in the middle rows: exercises the four lanes and the tail.
-        let (n, k): (usize, usize) = (6, 3);
-        let mut crow = vec![0_u32];
-        let (mut col, mut values) = (vec![], vec![]);
-        for row in 0_usize..n {
-            for c in row.saturating_sub(2)..(row + 3).min(n) {
-                col.push(u32::try_from(c).unwrap());
-                values.push(if c == row {
-                    6.0
-                } else {
-                    -0.3 - 0.1 * f64::from(col[col.len() - 1])
-                });
-            }
-            crow.push(u32::try_from(col.len()).unwrap());
-        }
-        let gs = SymmetricGaussSeidel::<u32>::new(n, &crow, &col, &values, TOL).unwrap();
-        let rhs: Vec<f64> = (0..n * k)
-            .map(|i| f64::from(u32::try_from(i).unwrap()).sin())
-            .collect();
-        let start: Vec<f64> = (0..n * k)
-            .map(|i| f64::from(u32::try_from(i).unwrap()).cos())
-            .collect();
-        let block = gs.smooth(&rhs, Some(&start), k, 3, None).unwrap();
-        for column in 0..k {
-            let pick = |a: &[f64]| (0..n).map(|r| a[r * k + column]).collect::<Vec<_>>();
-            let single = gs
-                .smooth(&pick(&rhs), Some(&pick(&start)), 1, 3, None)
-                .unwrap();
-            assert_eq!(pick(&block), single);
-        }
+        assert_eq!(gs.smooth(&rhs, None, 4, None).unwrap(), from_zero);
     }
 
     #[test]
     fn rejects_mismatched_lengths() {
         assert_eq!(
-            tridiagonal().smooth(&[1.0; 3], Some(&[0.0; 2]), 1, 1, None),
+            tridiagonal().smooth(&[1.0; 3], Some(&[0.0; 2]), 1, None),
             Err(NativeError::Length {
                 what: "x",
                 expected: 3,
