@@ -210,7 +210,10 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   at lap2d n = 484 and 1.2 times at box3d n = 2 744, at parity from n = 10 000, where both
   are bound by streaming `A` once per iteration on one thread. `residual` stays the torch
   SpMV on the int32-compacted `A`, which is multithreaded. An operand autograd would
-  record runs the torch sweeps, built on first use. Everything below describes those
+  record runs the torch sweeps, built on first use. Either kind moves (`.to()`, through
+  `moved_to`) by preparing its matrix again through `GAUSS_SEIDEL_BY_DEVICE` on the
+  target: a CPU float64 hierarchy moved to CUDA or to float32 gets the torch sweeps, and a
+  torch-sweep level moved back to the CPU in float64 gets the native ones. Everything below describes those
   torch sweeps (`PreparedSymmetricGaussSeidel`), which every other device uses.
   Preparation compacts `A` to int32 indices once,
   splits it into strict-upper and strict-lower CSR triangles and prepares `D + L` and

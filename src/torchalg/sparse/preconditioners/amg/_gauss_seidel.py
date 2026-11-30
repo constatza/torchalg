@@ -63,6 +63,7 @@ from torchalg.sparse.kernels.triangular import (
 )
 from torchalg.utils import native
 from torchalg.utils.csr_index import compact_csr_indices
+from torchalg.utils.device import moved_tensor
 
 
 def _strict_triangle(
@@ -333,6 +334,23 @@ class PreparedSymmetricGaussSeidel:
             x = backward.solve(torch.where(keep, x_forward, rhs - self.lower @ x_forward))
         return x
 
+    def moved_to(self, device: torch.device, dtype: torch.dtype) -> SymmetricGaussSeidel:
+        """Prepare the matrix again on ``device`` in ``dtype`` (see ``_reprepared``).
+
+        Args:
+            device (torch.device): Target device.
+            dtype (torch.dtype): Target floating dtype.
+
+        Returns:
+            SymmetricGaussSeidel: The sweeps registered for the target.
+        """
+        products = (
+            SweepProducts.FROM_SOLVES
+            if isinstance(self.products, _ProductsFromSolves)
+            else SweepProducts.EXPLICIT
+        )
+        return _reprepared(self.matrix, products, device, dtype)
+
 
 @dataclass(frozen=True, slots=True)
 class NativeSymmetricGaussSeidel:
@@ -361,12 +379,15 @@ class NativeSymmetricGaussSeidel:
         matrix (torch.Tensor): The sparse CSR matrix ``A`` with int32 indices where it
             fits, for ``residual``.
         handle (native.GaussSeidel): The extension's validated copy of ``A``.
+        products (SweepProducts): The products the torch sweeps were asked for, kept so a
+            move prepares the same sweeps on its target.
         fallback (Callable[[], PreparedSymmetricGaussSeidel]): Builds, once, the torch
             sweeps for operands the extension does not take.
     """
 
     matrix: torch.Tensor
     handle: native.GaussSeidel
+    products: SweepProducts
     fallback: Callable[[], PreparedSymmetricGaussSeidel]
 
     def residual(self, rhs: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
@@ -448,6 +469,18 @@ class NativeSymmetricGaussSeidel:
             return self.fallback().smooth_from_zero(rhs, steps)
         return self._sweep(rhs, None, steps, None)
 
+    def moved_to(self, device: torch.device, dtype: torch.dtype) -> SymmetricGaussSeidel:
+        """Prepare the matrix again on ``device`` in ``dtype`` (see ``_reprepared``).
+
+        Args:
+            device (torch.device): Target device.
+            dtype (torch.dtype): Target floating dtype.
+
+        Returns:
+            SymmetricGaussSeidel: The sweeps registered for the target.
+        """
+        return _reprepared(self.matrix, self.products, device, dtype)
+
 
 SymmetricGaussSeidel = PreparedSymmetricGaussSeidel | NativeSymmetricGaussSeidel
 """Any prepared symmetric Gauss-Seidel: both expose ``residual``, ``smooth`` and
@@ -494,6 +527,7 @@ def _prepare_native(matrix: torch.Tensor, products: SweepProducts) -> SymmetricG
     return NativeSymmetricGaussSeidel(
         matrix=compact_csr_indices(matrix),
         handle=native.gauss_seidel(matrix, ZERO_PIVOT_TOL),
+        products=products,
         fallback=cache(partial(_prepare_torch, matrix, products)),
     )
 
@@ -508,6 +542,27 @@ registered triangular solves. ``"cpu"`` runs ``NativeSymmetricGaussSeidel`` for 
 matrix outside autograd: one extension call per ``smooth`` instead of about five torch
 kernels per iteration, and a prepare that copies ``A`` once instead of extracting four
 triangles. Callers never branch on the device; they call ``prepare_csr_gauss_seidel``."""
+
+
+def _reprepared(
+    matrix: torch.Tensor, products: SweepProducts, device: torch.device, dtype: torch.dtype
+) -> SymmetricGaussSeidel:
+    """Prepare ``matrix`` moved to ``device`` in ``dtype`` through ``GAUSS_SEIDEL_BY_DEVICE``.
+
+    A move cannot carry the prepared state across: the extension's copy of ``A`` lives on
+    the host in float64 only, and the target device may register the other implementation
+    (a CPU float64 hierarchy moved to CUDA or to float32 gets the torch sweeps, and back).
+
+    Args:
+        matrix (torch.Tensor): Sparse CSR matrix ``A`` of the prepared sweeps.
+        products (SweepProducts): How the torch sweeps get their strict-triangle products.
+        device (torch.device): Target device.
+        dtype (torch.dtype): Target floating dtype.
+
+    Returns:
+        SymmetricGaussSeidel: The sweeps registered for the target.
+    """
+    return prepare_csr_gauss_seidel(moved_tensor(matrix, device, dtype), products)
 
 
 def prepare_csr_gauss_seidel(matrix: torch.Tensor, products: SweepProducts) -> SymmetricGaussSeidel:

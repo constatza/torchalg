@@ -15,6 +15,7 @@ from torchalg.sparse.preconditioners.amg._gauss_seidel import (
     prepare_csr_gauss_seidel,
 )
 from torchalg.utils import native as native_module
+from torchalg.utils.device import moved_to
 
 REL_TOL = 1e-12
 STEPS = 3
@@ -219,3 +220,38 @@ def test_single_columns_go_native_and_blocks_stay_torch(
     assert len(native_sweeps) == 2
     native.smooth_from_zero(torch.randn(n, 4, generator=generator, dtype=torch.float64), 1)
     assert len(native_sweeps) == 2
+
+
+def test_float32_move_resolves_the_torch_sweeps(
+    spd_csr: torch.Tensor, vector: tuple[torch.Tensor, ...]
+) -> None:
+    rhs, _ = vector
+    moved = moved_to(
+        _native(spd_csr, SweepProducts.FROM_SOLVES), torch.device("cpu"), torch.float32
+    )
+    assert isinstance(moved, PreparedSymmetricGaussSeidel)
+    expected = _torch(spd_csr.to(torch.float32), SweepProducts.FROM_SOLVES)
+    assert torch.equal(
+        moved.smooth_from_zero(rhs.float(), STEPS), expected.smooth_from_zero(rhs.float(), STEPS)
+    )
+
+
+def test_float64_host_move_resolves_the_native_sweeps(
+    spd_csr: torch.Tensor, vector: tuple[torch.Tensor, ...]
+) -> None:
+    rhs, x = vector
+    torch_path = _torch(spd_csr, SweepProducts.FROM_SOLVES)
+    moved = moved_to(torch_path, torch.device("cpu"), torch.float64)
+    assert isinstance(moved, NativeSymmetricGaussSeidel)
+    assert _close(moved.smooth(rhs, x, STEPS), torch_path.smooth(rhs, x, STEPS))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_gpu_move_resolves_the_torch_sweeps(
+    spd_csr: torch.Tensor, vector: tuple[torch.Tensor, ...]
+) -> None:
+    rhs, x = vector
+    native = _native(spd_csr, SweepProducts.FROM_SOLVES)
+    moved = moved_to(native, torch.device("cuda"), torch.float64)
+    assert isinstance(moved, PreparedSymmetricGaussSeidel)
+    assert _close(moved.smooth(rhs.cuda(), x.cuda(), STEPS).cpu(), native.smooth(rhs, x, STEPS))
