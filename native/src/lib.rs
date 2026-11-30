@@ -18,6 +18,7 @@ pub mod levels;
 pub mod matching;
 pub mod neighborhood;
 pub mod strength;
+pub mod trsv;
 
 #[cfg(feature = "python")]
 mod python;

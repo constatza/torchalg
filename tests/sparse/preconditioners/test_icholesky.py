@@ -18,7 +18,11 @@ from torchalg.preconditioners.implementations import (
     ICholeskyPreconditioner as DenseICholeskyPreconditioner,
 )
 from torchalg.sparse.kernels import triangular as triangular_kernel
-from torchalg.sparse.kernels.triangular import LibraryTriangularSolve, PreparedTriangularSolve
+from torchalg.sparse.kernels.triangular import (
+    LibraryTriangularSolve,
+    NativeTriangularSolve,
+    PreparedTriangularSolve,
+)
 from torchalg.sparse.preconditioners.ic0 import sparse_ic0
 from torchalg.sparse.preconditioners.icholesky import ICholeskyPreconditioner
 
@@ -91,7 +95,11 @@ class TestICholeskyPreconditionerShapes:
         residual = torch.ones(poisson_1d_csr.shape[0], 3, dtype=factor.dtype)
         precond = ICholeskyPreconditioner().setup(factor)
         calls: list[tuple[int, ...]] = []
-        for solver_class in (PreparedTriangularSolve, LibraryTriangularSolve):
+        for solver_class in (
+            PreparedTriangularSolve,
+            LibraryTriangularSolve,
+            NativeTriangularSolve,
+        ):
             original = solver_class.solve
 
             def counting(self: Any, target: torch.Tensor, _original=original, **kwargs: Any):

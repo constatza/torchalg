@@ -1,6 +1,6 @@
 """Typed stub for the compiled Rust extension built from ``native/``."""
 
-from typing import Literal
+from typing import Literal, Self
 
 import numpy as np
 from numpy.typing import NDArray
@@ -123,3 +123,20 @@ def strength_aggregation(
     theta: float,
 ) -> NDArray[np.int64]:
     """Return the int64 aggregate index per node of the strength graph (``-1`` isolated)."""
+
+class TriangularSolver:
+    """Validated, immutable native copy of one CSR triangle."""
+
+    def solve(self, rhs: NDArray[np.float64]) -> NDArray[np.float64]:
+        """Return the solution of ``T x = rhs`` for ``(n, k)`` right-hand sides."""
+    def __deepcopy__(self, memo: object) -> Self: ...
+    def __copy__(self) -> Self: ...
+
+def triangular_solver(
+    crow: IndexArray,
+    col: IndexArray,
+    values: NDArray[np.float64],
+    n: int,
+    direction_name: Literal["forward", "backward"],
+) -> TriangularSolver:
+    """Return the solver of a CSR lower (``"forward"``) or upper (``"backward"``) triangle."""

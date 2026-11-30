@@ -176,3 +176,15 @@ def force_torch_ilu0(monkeypatch: pytest.MonkeyPatch) -> None:
     from torchalg.sparse.preconditioners import ilu as ilu_module
 
     monkeypatch.setattr(ilu_module, "ILU0_FACTORS_BY_DEVICE", {})
+
+
+@pytest.fixture
+def force_library_triangular(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Route every CPU triangular solve to MKL ``torch.triangular_solve``, the pre-native path."""
+    from torchalg.sparse.kernels import triangular
+
+    monkeypatch.setattr(
+        triangular,
+        "TRIANGULAR_SOLVER_BY_DEVICE",
+        {"cpu": triangular._library_unless_zero_pivot},
+    )

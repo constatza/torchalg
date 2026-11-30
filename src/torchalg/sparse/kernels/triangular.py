@@ -16,7 +16,7 @@ import itertools
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, Self
 
 import torch
 from torch import nn
@@ -516,7 +516,7 @@ class LibraryTriangularSolve(nn.Module):
         # A submodule once built, so ``.to()`` moves it with the triangle.
         self._autograd_fallback: PreparedTriangularSolve | None = None
 
-    def with_identity_rows(self, frozen: torch.Tensor) -> LibraryTriangularSolve:
+    def with_identity_rows(self, frozen: torch.Tensor) -> Self:
         """This substitution with the ``frozen`` rows replaced by identity rows.
 
         A frozen row solves to its target (PyAMG's ``gauss_seidel_indexed`` skip) and the
@@ -535,13 +535,13 @@ class LibraryTriangularSolve(nn.Module):
             frozen (torch.Tensor): Boolean mask of rows replaced by identity rows, ``(n,)``.
 
         Returns:
-            LibraryTriangularSolve: A new substitution; this one is unchanged.
+            Self: A new substitution; this one is unchanged.
         """
         triangle = self.triangle
         row = _expand_row_index(triangle)
         col = triangle.col_indices()
         values = torch.where(frozen[row], (col == row).to(triangle.dtype), triangle.values())
-        masked = LibraryTriangularSolve.__new__(LibraryTriangularSolve)
+        masked = type(self).__new__(type(self))
         nn.Module.__init__(masked)
         # Same pattern as ``triangle``, which is already valid.
         masked._hold(
@@ -580,7 +580,74 @@ class LibraryTriangularSolve(nn.Module):
         return solution if target.ndim == 2 else solution.squeeze(-1)
 
 
-TriangularSolver = LibraryTriangularSolve | PreparedTriangularSolve
+class NativeTriangularSolve(LibraryTriangularSolve):
+    """``LibraryTriangularSolve`` whose library call is a faer substitution on the host.
+
+    Only the call differs: it holds a validated copy of the triangle in the extension
+    (``u32`` indices when they fit) and solves ``k`` columns with one sequential sparse
+    substitution, equal to the MKL solve to rounding. Everything else is inherited: the
+    autograd fallback, ``with_identity_rows`` (which rebuilds the copy for its new values)
+    and the contract that every pivot is nonzero. The copy exists only for a float64
+    triangle outside autograd; otherwise, and for a target that is not float64 or
+    requires grad, ``solve`` takes the inherited path. ``.to()`` rebuilds the copy for
+    the moved triangle, or drops it when the triangle no longer qualifies.
+
+    Cost:
+        One ``solve``, ``k`` columns, ``T`` the stored triangle with ``nnz(T)``
+        entries, ``w`` the index width, ``V = 8`` bytes per ``float64``: ``W = 2 nnz(T)
+        k``, ``Q = nnz(T)(V + w) + (n + 1)w + 2Vnk`` with ``w = 4`` once the copy is
+        narrowed, ``L = 1`` (one call) and ``S = 0``. The substitution is sequential, so
+        the depth is ``D = n`` rows; the per-row dot is vectorised, not the rows. The
+        call also copies the right-hand side into column-major storage and back:
+        ``Q`` grows by ``4Vnk``. Construction validates and copies the triangle:
+        ``W = 0``, ``I = O(nnz(T))``.
+        Roofline: ``W/Q`` is about 0.17 flop per byte (memory-bound).
+        Work-depth: ``W/D = 2 nnz(T) k / n``, one row's dot per step.
+
+    Args:
+        matrix (torch.Tensor): Sparse CSR matrix, shape ``(n, n)``.
+        direction (Literal["forward", "backward"]): Which triangular half to solve.
+    """
+
+    def _hold(self, triangle: torch.Tensor, direction: Literal["forward", "backward"]) -> None:
+        """Bind the triangle and its native copy."""
+        super()._hold(triangle, direction)
+        self._handle = self._native_copy()
+
+    def _native_copy(self) -> native.TriangularSolver | None:
+        """The extension's copy of ``triangle``, or ``None`` when it does not qualify."""
+        triangle = self.triangle
+        if triangle.device.type != "cpu" or not native.eligible(triangle.values()):
+            return None
+        return native.triangular_solver(triangle, self._direction)
+
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> Self:
+        super()._apply(fn, recurse)
+        self._handle = self._native_copy()
+        return self
+
+    def solve(self, target: torch.Tensor) -> torch.Tensor:
+        """Solve the triangular system for ``target`` (``(n,)`` or ``(n, k)``).
+
+        Args:
+            target (torch.Tensor): Right-hand side, shape ``(n,)`` or ``(n, k)``.
+
+        Returns:
+            torch.Tensor: Solution, same shape as ``target``.
+        """
+        if (
+            self._handle is None
+            or target.device.type != "cpu"
+            or not native.eligible(target)
+            or target.shape[0] != self.triangle.shape[0]
+        ):
+            return super().solve(target)
+        column = target if target.ndim == 2 else target.unsqueeze(-1)
+        solution = native.triangular_solve(self._handle, column)
+        return solution if target.ndim == 2 else solution.squeeze(-1)
+
+
+TriangularSolver = NativeTriangularSolve | LibraryTriangularSolve | PreparedTriangularSolve
 """Any prepared substitution: both expose ``solve(target)`` with identical results."""
 
 TriangularSolverFactory = Callable[
@@ -595,26 +662,45 @@ def _level_scheduled(
     return PreparedTriangularSolve(matrix, direction, diagonal_tol)
 
 
-def _library_unless_zero_pivot(
-    matrix: torch.Tensor, direction: Literal["forward", "backward"], diagonal_tol: float
+def _unless_zero_pivot(
+    matrix: torch.Tensor,
+    direction: Literal["forward", "backward"],
+    diagonal_tol: float,
+    solver_class: type[LibraryTriangularSolve],
 ) -> TriangularSolver:
     # One host read at setup; the library call has no zero-pivot freeze.
     if matrix.shape[0] == 0 or bool((sparse_diagonal(matrix).abs() <= diagonal_tol).any()):
         return _level_scheduled(matrix, direction, diagonal_tol)
-    return LibraryTriangularSolve(matrix, direction)
+    return solver_class(matrix, direction)
+
+
+def _library_unless_zero_pivot(
+    matrix: torch.Tensor, direction: Literal["forward", "backward"], diagonal_tol: float
+) -> TriangularSolver:
+    return _unless_zero_pivot(matrix, direction, diagonal_tol, LibraryTriangularSolve)
+
+
+def _native_unless_zero_pivot(
+    matrix: torch.Tensor, direction: Literal["forward", "backward"], diagonal_tol: float
+) -> TriangularSolver:
+    # Float32 and autograd operands keep the library call: the extension is float64-only.
+    if not native.eligible(matrix.values()):
+        return _library_unless_zero_pivot(matrix, direction, diagonal_tol)
+    return _unless_zero_pivot(matrix, direction, diagonal_tol, NativeTriangularSolve)
 
 
 TRIANGULAR_SOLVER_BY_DEVICE: Mapping[str, TriangularSolverFactory] = MappingProxyType(
-    {"cpu": _library_unless_zero_pivot, "cuda": _library_unless_zero_pivot}
+    {"cpu": _native_unless_zero_pivot, "cuda": _library_unless_zero_pivot}
 )
 """The one place that maps a device type to its triangular-solve implementation.
 
-Unlisted device types get the level-scheduled ``PreparedTriangularSolve``. Both listed
-types use ``torch.triangular_solve`` on CSR: MKL on CPU (0.28 ms against 14.7 ms per
-IC(0) apply at n = 10000, equal to rounding) and cuSPARSE ``SpSV`` on CUDA, which runs the
-whole substitution in one call instead of about 13 launches per dependency level. ROCm
-also reports as ``"cuda"`` and is unsupported: its library solve faults on the second
-call (gfx1030, rocm7.2). Callers never branch on the device; they call
+Unlisted device types get the level-scheduled ``PreparedTriangularSolve``. ``"cpu"`` runs
+``NativeTriangularSolve`` (a faer substitution in the extension) for a float64 operand
+outside autograd and ``torch.triangular_solve`` (MKL) otherwise; ``"cuda"`` uses cuSPARSE
+``SpSV``, which runs the whole substitution in one call instead of about 13 launches per
+dependency level. The library solves are 0.28 ms against 14.7 ms level-scheduled per IC(0)
+apply at n = 10000, equal to rounding. ROCm also reports as ``"cuda"`` and is unsupported:
+its library solve faults on the second call (gfx1030, rocm7.2). Callers never branch on the device; they call
 ``prepare_triangular_solve``."""
 
 

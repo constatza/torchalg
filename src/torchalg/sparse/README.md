@@ -39,8 +39,9 @@ implementations; callers never branch on the device, and `solve` never consults
 it. Both implementations expose `solve(target)` with results equal to rounding:
 
 - `LibraryTriangularSolve`: one `torch.triangular_solve` call on the CSR triangle
-  (MKL on CPU, cuSPARSE `SpSV` on CUDA). Registered for `"cpu"` and `"cuda"`,
-  used when no pivot is within `diagonal_tol` of zero (checked once at setup). At n = 10000 (5-point Laplacian, 199 dependency
+  (MKL on CPU, cuSPARSE `SpSV` on CUDA). Registered for `"cuda"`, and for `"cpu"`
+  when the operand is float32 or tracks autograd; used when no pivot is within
+  `diagonal_tol` of zero (checked once at setup). At n = 10000 (5-point Laplacian, 199 dependency
   levels) an IC(0) apply takes 0.28 ms against 14.7 ms level-scheduled. A target
   that requires grad falls back to the level-scheduled solve, since the library
   call has no autograd. That fallback is built on the first such call and kept as a
@@ -49,6 +50,16 @@ it. Both implementations expose `solve(target)` with results equal to rounding:
   is then rebuilt per call. The triangle's `crow_indices` take the operand's
   `col_indices` dtype, so an int32 operand stays int32 end to end (MKL then does not
   narrow int64 indices on every call).
+- `NativeTriangularSolve(LibraryTriangularSolve)`: the `"cpu"` entry for a float64
+  operand outside autograd. It overrides only the library call: `_hold` stores a
+  validated copy of the triangle in the Rust extension (`utils.native.triangular_solver`,
+  `u32` indices when they fit), and `solve` runs one sequential faer substitution over
+  all `k` columns (CSR read as CSC, so the transpose solves apply with no copy; the
+  diagonal is last per row of a lower triangle and first per row of an upper one, which
+  the extension checks). Equal to MKL to rounding (rel <= 1e-12). A target that is not
+  float64 or requires grad takes the inherited path, so the autograd fallback and
+  `with_identity_rows` (which rebuilds the copy) are inherited. `.to()` rebuilds the
+  copy for the moved triangle or drops it; `copy`/`deepcopy` of the handle share it.
 - `PreparedTriangularSolve`: level-scheduled substitution, the default for every
   unregistered device type. It handles zero pivots (row frozen to the target)
   and `active` masks. It is launch-bound (about 13 eager ops per dependency
@@ -187,7 +198,7 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   splits it into strict-upper and strict-lower CSR triangles and prepares `D + L` and
   `D + U` with `kernels.triangular.prepare_triangular_solve` from the compacted matrix,
   so the substitution is the vendor solve registered for the device
-  (`TRIANGULAR_SOLVER_BY_DEVICE`: MKL on CPU, cuSPARSE on CUDA) with launches independent
+  (`TRIANGULAR_SOLVER_BY_DEVICE`: faer on CPU, cuSPARSE on CUDA) with launches independent
   of the dependency depth, and MKL never narrows int64 triangle indices per call (161 to
   137 us per solve at lap2d n = 10 000). The caller chooses how a sweep gets its
   strict-triangle products (`SweepProducts`). The solve-time smoother takes

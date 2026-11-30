@@ -36,6 +36,7 @@ COST_DOCUMENTED = [
     ("torchalg.sparse.kernels.triangular", "level_schedule"),
     ("torchalg.sparse.kernels.triangular", "PreparedTriangularSolve"),
     ("torchalg.sparse.kernels.triangular", "LibraryTriangularSolve"),
+    ("torchalg.sparse.kernels.triangular", "NativeTriangularSolve"),
     ("torchalg.sparse.kernels.galerkin", "form_sparse_sparse"),
     ("torchalg.sparse.kernels.depth_neighborhood", "sparse_depth_neighborhood"),
     ("torchalg.multigrid.coarse_solve", "LUCoarseSolve"),

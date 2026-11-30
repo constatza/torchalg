@@ -20,6 +20,9 @@ from torchalg.utils.grad_mode import tracks_autograd
 IC0Breakdown = _rust.IC0Breakdown
 """Raised by ``ic0_factor`` with ``args == (row, pivot)``; a ``ValueError``."""
 
+TriangularSolver = _rust.TriangularSolver
+"""A validated, immutable native copy of one CSR triangle; ``deepcopy`` shares it."""
+
 
 @dataclass(frozen=True, slots=True)
 class CsrArrays:
@@ -304,3 +307,41 @@ def strength_aggregation(
     return torch.from_numpy(
         _rust.strength_aggregation(_view(crow), _view(col), _view(values), n, theta)
     )
+
+
+def triangular_solver(
+    triangle: torch.Tensor, direction: Literal["forward", "backward"]
+) -> TriangularSolver:
+    """Native copy of a CSR triangle that stores every diagonal entry.
+
+    Args:
+        triangle: float64 sparse CSR lower (``"forward"``) or upper (``"backward"``)
+            triangle on the CPU, columns strictly ascending per row.
+        direction: Which half ``triangle`` holds.
+
+    Returns:
+        TriangularSolver: A handle owning its own copy of the structure and values.
+
+    Raises:
+        ValueError: If the CSR is invalid or a row does not store its diagonal.
+    """
+    return _rust.triangular_solver(
+        _view(triangle.crow_indices()),
+        _view(triangle.col_indices()),
+        _view(triangle.values()),
+        triangle.shape[0],
+        direction,
+    )
+
+
+def triangular_solve(solver: TriangularSolver, rhs: torch.Tensor) -> torch.Tensor:
+    """Solve ``T x = rhs`` for every column of ``rhs``.
+
+    Args:
+        solver: Handle from ``triangular_solver``.
+        rhs: float64 right-hand sides, shape ``(n, k)``.
+
+    Returns:
+        torch.Tensor: The solution, shape ``(n, k)``.
+    """
+    return torch.from_numpy(solver.solve(_view(rhs)))
