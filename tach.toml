@@ -110,7 +110,7 @@ path = "torchalg.sparse.kernels.row_max"
 depends_on = ["torchalg.sparse.kernels.triangular"]
 [[modules]]
 path = "torchalg.sparse.kernels.bootcmatch_matching"
-depends_on = ["torchalg.sparse.kernels.triangular"]
+depends_on = ["torchalg.sparse.kernels.triangular", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.kernels.strength"
 depends_on = ["torchalg.sparse.kernels.diagonal", "torchalg.sparse.kernels.row_max", "torchalg.sparse.kernels.triangular"]

@@ -51,7 +51,12 @@ References:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
+from types import MappingProxyType
+
 import torch
+
+from torchalg.utils import native
 
 from .triangular import _expand_row_index, _require_csr
 
@@ -87,6 +92,19 @@ def bootcmatch_parallel_matching(
         ``match_of[match_of[v]] == v`` whenever ``match_of[v] != -1``.
     """
     _require_csr(weights, "bootcmatch_parallel_matching")
+    return MATCHING_BY_DEVICE.get(weights.device.type, _torch_matching)(weights, fine_only_mask)
+
+
+def _native_matching(weights: torch.Tensor, fine_only_mask: torch.Tensor) -> torch.Tensor:
+    if not native.eligible(weights.values()):
+        return _torch_matching(weights, fine_only_mask)
+    return native.bootcmatch_matching(
+        weights.crow_indices(), weights.col_indices(), weights.values(), fine_only_mask
+    )
+
+
+def _torch_matching(weights: torch.Tensor, fine_only_mask: torch.Tensor) -> torch.Tensor:
+    """The torch round loop: the oracle the native kernel must equal exactly."""
     n = weights.shape[0]
     device = weights.device
     arange = torch.arange(n, device=device)
@@ -144,3 +162,13 @@ def bootcmatch_parallel_matching(
         round_index += 1
 
     return match_of
+
+
+type Matching = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+"""Matches a CSR weight matrix under a fine-only mask; returns ``match_of``."""
+
+MATCHING_BY_DEVICE: Mapping[str, Matching] = MappingProxyType({"cpu": _native_matching})
+"""Device type to matching; unlisted devices run the torch round loop.
+
+CPU runs the rounds in the Rust extension (float64 outside autograd, else torch); an
+accelerator keeps the vectorized scatter loop, whose rounds are data parallel."""

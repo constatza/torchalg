@@ -12,6 +12,7 @@ pub mod error;
 pub mod ic0;
 pub mod index;
 pub mod levels;
+pub mod matching;
 pub mod neighborhood;
 
 #[cfg(feature = "python")]

@@ -138,3 +138,22 @@ def dense_ilu0_factor(matrix: torch.Tensor) -> torch.Tensor:
         torch.Tensor: ``L`` (unit diagonal implied) below and ``U`` on and above the diagonal.
     """
     return torch.from_numpy(_rust.dense_ilu0_factor(_view(matrix)))
+
+
+def bootcmatch_matching(
+    crow: torch.Tensor, col: torch.Tensor, values: torch.Tensor, fine_only: torch.Tensor
+) -> torch.Tensor:
+    """Round-based locally-dominant-edge matching of a CSR weight matrix.
+
+    Args:
+        crow: CSR row pointer, on the CPU.
+        col: CSR column indices, same dtype as ``crow``.
+        values: float64 edge weights.
+        fine_only: Bool ``(n,)``; ``True`` vertices are never matched.
+
+    Returns:
+        torch.Tensor: int64 ``(n,)``; ``match_of[v]`` is ``v``'s partner or ``-1``.
+    """
+    return torch.from_numpy(
+        _rust.bootcmatch_matching(_view(crow), _view(col), _view(values), _view(fine_only))
+    )

@@ -56,3 +56,11 @@ def dense_ic0_factor(matrix: NDArray[np.float64]) -> NDArray[np.float64]:
 
 def dense_ilu0_factor(matrix: NDArray[np.float64]) -> NDArray[np.float64]:
     """Return the dense packed ILU(0) factor."""
+
+def bootcmatch_matching(
+    crow: IndexArray,
+    col: IndexArray,
+    values: NDArray[np.float64],
+    fine_only: NDArray[np.bool_],
+) -> NDArray[np.int64]:
+    """Return ``match_of`` (``-1`` unmatched) of the locally-dominant-edge matching."""

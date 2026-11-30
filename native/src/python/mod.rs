@@ -7,6 +7,7 @@ mod aggregation;
 mod dense;
 mod ic0;
 mod levels;
+mod matching;
 mod neighborhood;
 
 use crate::error::NativeError;
@@ -78,6 +79,7 @@ fn rust_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     dense::register(m)?;
     ic0::register(m)?;
     levels::register(m)?;
+    matching::register(m)?;
     neighborhood::register(m)?;
     Ok(())
 }
