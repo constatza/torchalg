@@ -22,7 +22,7 @@
 use crate::csr::{Csr, Order, Structure, check, faer_shape};
 use crate::error::NativeError;
 use crate::levels::{self, Schedule};
-use crate::par::ROW_MIN;
+use crate::par::{ROW_MIN, entries, groups, with_width};
 use faer::sparse::linalg::triangular_solve::{
     solve_lower_triangular_transpose_in_place, solve_upper_triangular_transpose_in_place,
 };
@@ -183,6 +183,106 @@ impl<I: Index> Triangular<I> {
         self.solve_in_place(MatMut::from_column_major_slice_mut(x, n, 1))
     }
 
+    /// Solves in place for the row-major `(n, k)` block `x`: each row's stored entries are
+    /// read once for all columns, and column `j` is bitwise [`Self::solve_column`] of
+    /// column `j`, since every column keeps faer's one-column expression
+    /// `(b_i - acc) * (1 / d_i)` and summation order. Level by level when that pays.
+    ///
+    /// # Errors
+    /// [`NativeError::Length`] when `x` does not have `n * k` entries.
+    pub fn solve_block(&self, x: &mut [f64], k: usize) -> Result<(), NativeError> {
+        check("rhs", self.n().saturating_mul(k), x.len())?;
+        if k == 0 {
+            return Ok(());
+        }
+        if levels::parallel()
+            && let Some(levels) = self.levels()
+        {
+            let load = |v: &AtomicU64| f64::from_bits(v.load(Ordering::Relaxed));
+            let xs: Vec<AtomicU64> = x
+                .par_iter()
+                .with_min_len(ROW_MIN)
+                .map(|v| AtomicU64::new(v.to_bits()))
+                .collect();
+            levels.for_each_row(|row| {
+                for (s, w) in groups(k) {
+                    with_width!(w, W => {
+                        let at = row * k + s;
+                        let value = self.resolve_group::<W>(
+                            row,
+                            std::array::from_fn(|j| load(&xs[at + j])),
+                            |c| std::array::from_fn(|j| load(&xs[c * k + s + j])),
+                        );
+                        for (j, v) in value.iter().enumerate() {
+                            xs[at + j].store(v.to_bits(), Ordering::Relaxed);
+                        }
+                    });
+                }
+            });
+            x.par_iter_mut()
+                .zip(&xs)
+                .with_min_len(ROW_MIN)
+                .for_each(|(v, s)| *v = load(s));
+            return Ok(());
+        }
+        let mut visit = |row: usize| {
+            for (s, w) in groups(k) {
+                with_width!(w, W => {
+                    let at = row * k + s;
+                    let value =
+                        self.resolve_group::<W>(row, entries(x, at), |c| entries(x, c * k + s));
+                    x[at..at + W].copy_from_slice(&value);
+                });
+            }
+        };
+        match self.triangle {
+            Triangle::Lower => (0..self.n()).for_each(&mut visit),
+            Triangle::Upper => (0..self.n()).rev().for_each(&mut visit),
+        }
+        Ok(())
+    }
+
+    /// Row `row`'s solution for `W` columns at once, given their targets and the block
+    /// read through `x` (column index to that row's `W` entries): faer's expression per
+    /// column, off-diagonal entries summed from zero ascending (lower) or descending
+    /// (upper).
+    fn resolve_group<const W: usize>(
+        &self,
+        row: usize,
+        target: [f64; W],
+        x: impl Fn(usize) -> [f64; W],
+    ) -> [f64; W] {
+        let a = self.matrix.as_ref();
+        let range = a.row_ptr()[row].zx()..a.row_ptr()[row + 1].zx();
+        let (cols, vals) = (&a.col_idx()[range.clone()], &a.val()[range]);
+        let mut acc = [0.0; W];
+        let mut term = |c: &I, v: &f64| {
+            let xr = x(c.zx());
+            for j in 0..W {
+                acc[j] += v * xr[j];
+            }
+        };
+        // `new` checked the diagonal is stored, so neither split can fail.
+        let diagonal = match self.triangle {
+            Triangle::Lower => {
+                let (d, rest) = vals.split_last().expect("diagonal stored");
+                cols.iter().zip(rest).for_each(|(c, v)| term(c, v));
+                d
+            }
+            Triangle::Upper => {
+                let (d, rest) = vals.split_first().expect("diagonal stored");
+                cols[1..]
+                    .iter()
+                    .zip(rest)
+                    .rev()
+                    .for_each(|(c, v)| term(c, v));
+                d
+            }
+        };
+        let inverse = diagonal.recip();
+        std::array::from_fn(|j| (target[j] - acc[j]) * inverse)
+    }
+
     /// The level schedule when wide, built once on first use, so setup and single-thread
     /// solves never pay its `O(nnz)` recurrence (measured +70 % on construction at lap2d
     /// n = 40 000). An allocation failure keeps faer.
@@ -334,6 +434,41 @@ mod tests {
                 assert_eq!(bits(&got), bits(&want), "{triangle}, {threads} threads");
             });
         }
+    }
+
+    #[test]
+    fn block_substitution_columns_equal_faer_bitwise() {
+        for triangle in [Triangle::Lower, Triangle::Upper] {
+            // Levels forced on: pools of more than one thread take the level path.
+            let t = gated_grid_triangle(triangle);
+            for k in [1, 3, 8, 11] {
+                let rhs = seeded(1200 * k, 8);
+                let want: Vec<Vec<u64>> = (0..k)
+                    .map(|j| {
+                        let mut column: Vec<f64> = rhs.iter().skip(j).step_by(k).copied().collect();
+                        t.solve_in_place(MatMut::from_column_major_slice_mut(&mut column, 1200, 1))
+                            .unwrap();
+                        bits(&column)
+                    })
+                    .collect();
+                each_pool(&[1, 3, 7], |threads| {
+                    let mut got = rhs.clone();
+                    t.solve_block(&mut got, k).unwrap();
+                    for (j, want) in want.iter().enumerate() {
+                        let column: Vec<f64> = got.iter().skip(j).step_by(k).copied().collect();
+                        assert_eq!(
+                            &bits(&column),
+                            want,
+                            "{triangle}, k {k}, column {j}, {threads} threads"
+                        );
+                    }
+                });
+            }
+        }
+        assert!(matches!(
+            lower().solve_block(&mut [0.0; 5], 2),
+            Err(NativeError::Length { what: "rhs", .. })
+        ));
     }
 
     #[test]

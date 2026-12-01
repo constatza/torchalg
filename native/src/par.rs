@@ -163,21 +163,32 @@ pub(crate) use with_width;
 /// `dense_dot(a, b_j)`.
 #[must_use]
 pub fn dot_group<const W: usize>(a: &[f64], b: impl Fn(usize) -> [f64; W]) -> [f64; W] {
+    dot_pairs(a.len(), |m| [a[m]; W], b)
+}
+
+/// `W` dots of length `len` at once, `a(m)` and `b(m)` entry `m` of every column: column
+/// `j` is bitwise [`dense_dot`] of `a_j` and `b_j`, the same lanes, tail and combine.
+#[must_use]
+pub fn dot_pairs<const W: usize>(
+    len: usize,
+    a: impl Fn(usize) -> [f64; W],
+    b: impl Fn(usize) -> [f64; W],
+) -> [f64; W] {
     let mut lanes = [[0.0; W]; LANES];
-    let (ac, at) = a.as_chunks::<LANES>();
-    for (c, x) in ac.iter().enumerate() {
-        for l in 0..LANES {
-            let y = b(c * LANES + l);
+    let body = len - len % LANES;
+    for m in (0..body).step_by(LANES) {
+        for (l, lane) in lanes.iter_mut().enumerate() {
+            let (x, y) = (a(m + l), b(m + l));
             for j in 0..W {
-                lanes[l][j] += x[l] * y[j];
+                lane[j] += x[j] * y[j];
             }
         }
     }
     let mut tail = [0.0; W];
-    for (m, x) in at.iter().enumerate() {
-        let y = b(ac.len() * LANES + m);
+    for m in body..len {
+        let (x, y) = (a(m), b(m));
         for j in 0..W {
-            tail[j] += x * y[j];
+            tail[j] += x[j] * y[j];
         }
     }
     std::array::from_fn(|j| ((lanes[0][j] + lanes[1][j]) + (lanes[2][j] + lanes[3][j])) + tail[j])
@@ -278,6 +289,102 @@ impl<A: Chunks, B: Chunks> Chunks for (A, B) {
 
     fn parallel(self) -> impl IndexedParallelIterator<Item = Self::Chunk> {
         self.0.parallel().zip(self.1.parallel())
+    }
+}
+
+/// A row-major block of `.1` columns split into [`DOT_CHUNK`]-row chunks, so chunk `c`
+/// of every block operand holds the same rows; `.1` must be positive.
+pub struct Block<T>(pub T, pub usize);
+
+impl<'a> Chunks for Block<&'a [f64]> {
+    type Chunk = &'a [f64];
+
+    fn sequential(self) -> impl Iterator<Item = Self::Chunk> {
+        self.0.chunks(DOT_CHUNK * self.1)
+    }
+
+    fn parallel(self) -> impl IndexedParallelIterator<Item = Self::Chunk> {
+        self.0.par_chunks(DOT_CHUNK * self.1)
+    }
+}
+
+impl<'a> Chunks for Block<&'a mut [f64]> {
+    type Chunk = &'a mut [f64];
+
+    fn sequential(self) -> impl Iterator<Item = Self::Chunk> {
+        self.0.chunks_mut(DOT_CHUNK * self.1)
+    }
+
+    fn parallel(self) -> impl IndexedParallelIterator<Item = Self::Chunk> {
+        self.0.par_chunks_mut(DOT_CHUNK * self.1)
+    }
+}
+
+/// [`pass`] over the [`DOT_CHUNK`]-row chunks of `k`-column block operands: `body(c,
+/// chunk c, partials of chunk c)` writes one dot partial per column, and `sums[j]` adds
+/// column `j`'s partials in chunk order. Column `j` is therefore bitwise the one-column
+/// [`pass`] on any pool size. `partials` holds `k` entries per chunk; `k` is positive.
+pub fn block_pass<C: Chunks>(
+    operands: C,
+    k: usize,
+    partials: &mut [f64],
+    sums: &mut [f64],
+    body: impl Fn(usize, C::Chunk, &mut [f64]) + Sync,
+) {
+    block_partials(operands, k, partials, body);
+    column_sums(partials, k, sums);
+}
+
+/// [`block_pass`] that leaves the partials for a later [`column_sums`].
+pub fn block_partials<C: Chunks>(
+    operands: C,
+    k: usize,
+    partials: &mut [f64],
+    body: impl Fn(usize, C::Chunk, &mut [f64]) + Sync,
+) {
+    if serial(partials.len() / k) {
+        for (c, (chunk, partial)) in operands
+            .sequential()
+            .zip(partials.chunks_mut(k))
+            .enumerate()
+        {
+            body(c, chunk, partial);
+        }
+    } else {
+        operands
+            .parallel()
+            .zip(partials.par_chunks_mut(k))
+            .enumerate()
+            .for_each(|(c, (chunk, partial))| body(c, chunk, partial));
+    }
+}
+
+/// Column `j`'s chunk partials, `k` per chunk, added in chunk order as [`sum`] adds them.
+pub fn column_sums(partials: &[f64], k: usize, sums: &mut [f64]) {
+    for (j, out) in sums.iter_mut().enumerate() {
+        *out = sum_strided(partials, j, k);
+    }
+}
+
+fn sum_strided(partials: &[f64], j: usize, k: usize) -> f64 {
+    partials
+        .iter()
+        .skip(j)
+        .step_by(k)
+        .copied()
+        .reduce(|s, p| s + p)
+        .unwrap_or(0.0)
+}
+
+/// `(a_j, b_j)` for every column `j` of the `k`-column chunks `a` and `b` into
+/// `partials`: [`dense_dot`] per column.
+pub fn block_dot_chunk(a: &[f64], b: &[f64], k: usize, partials: &mut [f64]) {
+    let rows = a.len() / k;
+    for (s, w) in groups(k) {
+        with_width!(w, W => {
+            let dots = dot_pairs::<W>(rows, |m| entries(a, m * k + s), |m| entries(b, m * k + s));
+            partials[s..s + W].copy_from_slice(&dots);
+        });
     }
 }
 

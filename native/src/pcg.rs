@@ -24,12 +24,21 @@
 //! The torch loop recomputes an iteration whose `(r, w)` or `(d, q)` is not finite with
 //! rescaled dots; this loop stops there with [`Status::NonFinite`] instead, and the caller
 //! reruns the solve in torch.
+//!
+//! [`pcg_block`] is the batched loop of the torch `BatchedPCGSolver`: a fixed number of
+//! iterations from zero on the `k` columns of a row-major `(n, k)` block, the same passes
+//! widened to `k` columns. Each product and preconditioner apply reads its matrices once
+//! for the block, and every dot is taken per column in the same chunk order, so column `j`
+//! is bitwise [`pcg`] on that column with [`Stop::Never`].
 #![forbid(unsafe_code)]
 
 use crate::csr::{CsrRef, check};
 use crate::error::NativeError;
 use crate::multigrid::{Hierarchy, Workspace};
-use crate::par::{DOT_CHUNK, ROW_MIN, Slots, chunks, dense_dot, dot_with, pass, sum};
+use crate::par::{
+    Block, DOT_CHUNK, ROW_MIN, Slots, block_dot_chunk, block_partials, block_pass, block_row_min,
+    chunks, column_sums, dense_dot, dot_with, pass, sum,
+};
 use crate::trsv::{Triangle, Triangular};
 use faer::Index;
 use rayon::prelude::*;
@@ -47,6 +56,13 @@ pub trait Substitution: Sync {
     /// # Errors
     /// [`NativeError::Length`] when `x` does not have one entry per row.
     fn substitute(&self, x: &mut [f64]) -> Result<(), NativeError>;
+
+    /// [`Self::substitute`] on a row-major `(n, k)` block, column `j` bitwise the
+    /// one-column substitution of column `j`.
+    ///
+    /// # Errors
+    /// [`NativeError::Length`] when `x` does not have `n * k` entries.
+    fn substitute_block(&self, x: &mut [f64], k: usize) -> Result<(), NativeError>;
 }
 
 impl<I: Index> Substitution for Triangular<I>
@@ -63,6 +79,10 @@ where
 
     fn substitute(&self, x: &mut [f64]) -> Result<(), NativeError> {
         self.solve_column(x)
+    }
+
+    fn substitute_block(&self, x: &mut [f64], k: usize) -> Result<(), NativeError> {
+        self.solve_block(x, k)
     }
 }
 
@@ -518,6 +538,266 @@ fn energy_error(
     (if quadratic < 0.0 { 0.0 } else { quadratic }).sqrt()
 }
 
+/// A preconditioner during one block solve, with the buffers its apply reuses.
+enum BlockStage<'a> {
+    /// Applied by the update pass one iteration ahead, as [`Stage::Ahead`]: `w_next` and
+    /// its `(r, w)` chunk partials, `k` per chunk, wait there for the next iteration.
+    Ahead {
+        m: Pointwise<'a>,
+        w_next: Vec<f64>,
+        rw: Vec<f64>,
+    },
+    /// Two block substitutions at the start of each iteration.
+    Triangular {
+        forward: &'a dyn Substitution,
+        backward: &'a dyn Substitution,
+    },
+    /// One k-wide cycle at the start of each iteration, through one block workspace.
+    Multigrid {
+        hierarchy: &'a Hierarchy,
+        work: Workspace,
+    },
+}
+
+impl Pointwise<'_> {
+    /// `w = M r` on the `k`-column chunk starting at row `first`.
+    fn block_chunk(self, first: usize, r: &[f64], w: &mut [f64], k: usize) {
+        match self {
+            Pointwise::Identity => w.copy_from_slice(r),
+            Pointwise::Jacobi(inv_diag) => {
+                for (row, (out, x)) in w.chunks_mut(k).zip(r.chunks(k)).enumerate() {
+                    let d = inv_diag[first + row];
+                    for (o, x) in out.iter_mut().zip(x) {
+                        *o = d * x;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<'a> Preconditioner<'a> {
+    /// The preconditioner prepared for one solve of `k` columns of `n` rows.
+    fn block_stage(&self, n: usize, k: usize) -> BlockStage<'a> {
+        let ahead = |m| BlockStage::Ahead {
+            m,
+            w_next: vec![0.0; n * k],
+            rw: vec![0.0; chunks(n) * k],
+        };
+        match *self {
+            Preconditioner::Identity => ahead(Pointwise::Identity),
+            Preconditioner::Jacobi(inv_diag) => ahead(Pointwise::Jacobi(inv_diag)),
+            Preconditioner::Triangular { forward, backward } => {
+                BlockStage::Triangular { forward, backward }
+            }
+            Preconditioner::Multigrid(hierarchy) => BlockStage::Multigrid {
+                hierarchy,
+                work: hierarchy.block_workspace(k),
+            },
+        }
+    }
+}
+
+impl BlockStage<'_> {
+    /// `w = M r` and `(r, w)` per column into `rw`, computed now.
+    fn apply(
+        &mut self,
+        r: &[f64],
+        w: &mut [f64],
+        k: usize,
+        partials: &mut [f64],
+        rw: &mut [f64],
+    ) -> Result<(), NativeError> {
+        match self {
+            BlockStage::Ahead { m, .. } => {
+                let m = *m;
+                w.par_chunks_mut(DOT_CHUNK * k)
+                    .zip(r.par_chunks(DOT_CHUNK * k))
+                    .enumerate()
+                    .for_each(|(c, (w, r))| m.block_chunk(c * DOT_CHUNK, r, w, k));
+            }
+            BlockStage::Triangular { forward, backward } => {
+                w.copy_from_slice(r);
+                forward.substitute_block(w, k)?;
+                backward.substitute_block(w, k)?;
+            }
+            BlockStage::Multigrid { hierarchy, work } => {
+                hierarchy.apply_block_into(work, r, w, k)?;
+            }
+        }
+        block_pass(
+            (Block(r, k), Block(&*w, k)),
+            k,
+            partials,
+            rw,
+            |_, (r, w), p| {
+                block_dot_chunk(r, w, k, p);
+            },
+        );
+        Ok(())
+    }
+
+    /// `w = M r` and `(r, w)` at the start of an iteration: an ahead stage swaps in what
+    /// the last update pass wrote.
+    fn next(
+        &mut self,
+        r: &[f64],
+        w: &mut Vec<f64>,
+        k: usize,
+        partials: &mut [f64],
+        rw: &mut [f64],
+    ) -> Result<(), NativeError> {
+        match self {
+            BlockStage::Ahead {
+                w_next,
+                rw: pending,
+                ..
+            } => {
+                std::mem::swap(w, w_next);
+                column_sums(pending, k, rw);
+                Ok(())
+            }
+            BlockStage::Triangular { .. } | BlockStage::Multigrid { .. } => {
+                self.apply(r, w, k, partials, rw)
+            }
+        }
+    }
+}
+
+/// Batched PCG on the `k` columns of the row-major `(n, k)` block `b`: exactly
+/// `iterations` steps of the loop of [`pcg`] from `x0 = 0` on every column, with no
+/// stopping test, calling `observe(r, x)` at iteration 0 and after every iteration.
+/// Returns the final `x`.
+///
+/// Every column keeps its own `alpha` and `beta`; each product reads `A` once for all
+/// columns, each preconditioner apply reads its matrices once (k-wide substitutions and
+/// cycle), and every dot is taken per column in [`DOT_CHUNK`] chunk order. Column `j` is
+/// therefore bitwise [`pcg`] on `b_j` with [`Stop::Never`] and `maxiter = iterations`,
+/// on any pool size, for as long as that loop runs.
+///
+/// Non-finite values: as the torch `BatchedPCGSolver`, the step lengths are unguarded,
+/// so a column whose `(r, w)` or `(d, q)` is zero or not finite turns non-finite in that
+/// column only and the run continues; [`pcg`] stops there with [`Status::NonFinite`].
+///
+/// # Errors
+/// [`NativeError::Length`] when `A` is not square, `b` does not have `n * k` entries or
+/// a preconditioner operand does not match `n`; [`NativeError::WrongTriangle`] for a
+/// swapped triangular pair; a substitution's or cycle's own errors.
+#[allow(clippy::many_single_char_names)] // the algorithm's own names
+pub fn pcg_block(
+    a: CsrRef<'_>,
+    b: &[f64],
+    k: usize,
+    m: &Preconditioner<'_>,
+    iterations: usize,
+    mut observe: impl FnMut(&[f64], &[f64]),
+) -> Result<Vec<f64>, NativeError> {
+    let n = a.n_rows();
+    check("A columns", n, a.n_cols())?;
+    check("b", n.saturating_mul(k), b.len())?;
+    m.check(n)?;
+    let (mut x, mut r) = (vec![0.0; n * k], b.to_vec());
+    observe(&r, &x);
+    if k == 0 {
+        return Ok(x);
+    }
+    let mut partials = vec![0.0; chunks(n) * k];
+    let mut stage = m.block_stage(n, k);
+    let mut w = vec![0.0; n * k];
+    let (mut rw, mut rw_next, mut curvature, mut step) =
+        (vec![0.0; k], vec![0.0; k], vec![0.0; k], vec![0.0; k]);
+    stage.apply(&r, &mut w, k, &mut partials, &mut rw)?;
+    let mut d = w.clone();
+    let mut q = vec![0.0; n * k];
+    block_product(a, &d, &mut q, k, &mut partials, &mut curvature);
+    for iteration in 0..iterations {
+        if iteration > 0 {
+            stage.next(&r, &mut w, k, &mut partials, &mut rw_next)?;
+            for ((beta, now), previous) in step.iter_mut().zip(&rw_next).zip(&rw) {
+                *beta = now / previous;
+            }
+            std::mem::swap(&mut rw, &mut rw_next);
+            let beta = &step;
+            d.par_chunks_mut(k)
+                .zip(w.par_chunks(k))
+                .with_min_len(block_row_min(k))
+                .for_each(|(d, w)| {
+                    for ((di, wi), beta) in d.iter_mut().zip(w).zip(beta) {
+                        *di = wi + beta * *di;
+                    }
+                });
+            block_product(a, &d, &mut q, k, &mut partials, &mut curvature);
+        }
+        for ((alpha, rw), dq) in step.iter_mut().zip(&rw).zip(&curvature) {
+            *alpha = rw / dq;
+        }
+        block_update(&mut stage, &step, (&mut x, &mut r), (&d, &q), k);
+        observe(&r, &x);
+    }
+    Ok(x)
+}
+
+/// `q = A d` on `k`-column blocks chunk by chunk, each chunk's `(d, q)` partials taken as
+/// soon as its rows are done, into `curvature`.
+fn block_product(
+    a: CsrRef<'_>,
+    d: &[f64],
+    q: &mut [f64],
+    k: usize,
+    partials: &mut [f64],
+    curvature: &mut [f64],
+) {
+    block_pass(
+        (Block(q, k), Block(d, k)),
+        k,
+        partials,
+        curvature,
+        |c, (q, d_chunk), p| {
+            a.mul_rows_block_into(c * DOT_CHUNK, d, k, q);
+            block_dot_chunk(d_chunk, q, k, p);
+        },
+    );
+}
+
+/// `x += alpha d` and `r -= alpha q` per column, chunk by chunk; an ahead stage also
+/// writes the next `w = M r` and its `(r, w)` partials.
+#[allow(clippy::many_single_char_names)] // the algorithm's own names
+fn block_update(
+    stage: &mut BlockStage<'_>,
+    alpha: &[f64],
+    (x, r): (&mut [f64], &mut [f64]),
+    (d, q): (&[f64], &[f64]),
+    k: usize,
+) {
+    let step = |x: &mut [f64], r: &mut [f64], d: &[f64], q: &[f64]| {
+        x.par_chunks_mut(k)
+            .zip(r.par_chunks_mut(k))
+            .zip(d.par_chunks(k).zip(q.par_chunks(k)))
+            .with_min_len(block_row_min(k))
+            .for_each(|((x, r), (d, q))| {
+                for j in 0..k {
+                    x[j] += alpha[j] * d[j];
+                    r[j] -= alpha[j] * q[j];
+                }
+            });
+    };
+    match stage {
+        BlockStage::Ahead { m, w_next, rw } => {
+            let m = *m;
+            let operands = ((Block(x, k), Block(r, k)), (Block(d, k), Block(q, k)));
+            let partials = (operands, Block(&mut w_next[..], k));
+            block_partials(partials, k, rw, |c, (((x, r), (d, q)), w), p| {
+                step(x, r, d, q);
+                m.block_chunk(c * DOT_CHUNK, r, w, k);
+                block_dot_chunk(r, w, k, p);
+            });
+        }
+        BlockStage::Triangular { .. } | BlockStage::Multigrid { .. } => {
+            step(x, r, d, q);
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "pcg_reference.rs"]
 mod reference;
@@ -873,6 +1153,141 @@ mod tests {
         let want = reference::pcg(zero.as_ref(), &[1.0; 2], None, &identity, stop, 10);
         let got = pcg(zero.as_ref(), &[1.0; 2], None, &identity, stop, 10, None).unwrap();
         assert_bitwise(&got, &want, "non-finite");
+    }
+
+    /// Column `j` of a row-major `k`-column block.
+    fn column(block: &[f64], k: usize, j: usize) -> Vec<f64> {
+        block.iter().skip(j).step_by(k).copied().collect()
+    }
+
+    #[test]
+    fn block_columns_equal_single_column_runs_bitwise() {
+        // Several chunks only at one width: the large case is the slow one.
+        for (n, widths) in [(1000, &[1, 3, 9][..]), (3 * DOT_CHUNK + 5, &[9][..])] {
+            let problem = Problem::new(n);
+            let a = problem.a.as_ref();
+            for &k in widths {
+                let b = crate::testing::seeded(n * k, 21);
+                for (name, m) in &problem.preconditioners() {
+                    for iterations in [0, 1, 25] {
+                        let want: Vec<Run> = (0..k)
+                            .map(|j| {
+                                let run = pcg(
+                                    a,
+                                    &column(&b, k, j),
+                                    None,
+                                    m,
+                                    Stop::Never,
+                                    iterations,
+                                    None,
+                                )
+                                .unwrap();
+                                assert_eq!(
+                                    run.iterations, iterations,
+                                    "{name}: the gate needs finite runs"
+                                );
+                                run
+                            })
+                            .collect();
+                        each_pool(&[1, 3, 7], |threads| {
+                            let mut steps = 0;
+                            let mut last_r = Vec::new();
+                            let x = pcg_block(a, &b, k, m, iterations, |r, _| {
+                                steps += 1;
+                                last_r = r.to_vec();
+                            })
+                            .unwrap();
+                            assert_eq!(steps, iterations + 1);
+                            for (j, run) in want.iter().enumerate() {
+                                let case = format!(
+                                    "{name}, n {n}, k {k}, {iterations} its, column {j}, {threads} threads"
+                                );
+                                assert_eq!(bits(&column(&x, k, j)), bits(&run.x), "{case}: x");
+                                assert_eq!(bits(&column(&last_r, k, j)), bits(&run.r), "{case}: r");
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn block_trace_records_every_iterate() {
+        let problem = Problem::new(1000);
+        let (a, k) = (problem.a.as_ref(), 4);
+        let b = crate::testing::seeded(1000 * k, 22);
+        let m = Preconditioner::Jacobi(&problem.inv_diag);
+        let mut trace = Vec::new();
+        pcg_block(a, &b, k, &m, 12, |r, x| {
+            trace.push((r.to_vec(), x.to_vec()));
+        })
+        .unwrap();
+        assert_eq!(trace.len(), 13);
+        assert_eq!(
+            (bits(&trace[0].0), trace[0].1.iter().all(|&v| v == 0.0)),
+            (bits(&b), true)
+        );
+        for step in [1, 7] {
+            for j in 0..k {
+                let run = pcg(a, &column(&b, k, j), None, &m, Stop::Never, step, None).unwrap();
+                assert_eq!(bits(&column(&trace[step].0, k, j)), bits(&run.r));
+                assert_eq!(bits(&column(&trace[step].1, k, j)), bits(&run.x));
+            }
+        }
+    }
+
+    /// As the torch `BatchedPCGSolver`, a breakdown turns only its own column non-finite.
+    #[test]
+    fn block_breakdown_stays_in_its_column() {
+        let a = laplacian(4);
+        // Column 0 is zero: (r, w) = 0 and (d, q) = 0 give alpha = NaN.
+        let b = [0.0, 1.0, 0.0, 2.0, 0.0, 3.0, 0.0, 4.0];
+        let x = pcg_block(a.as_ref(), &b, 2, &Preconditioner::Identity, 3, |_, _| {}).unwrap();
+        assert!(column(&x, 2, 0).iter().all(|v| v.is_nan()));
+        let want = pcg(
+            a.as_ref(),
+            &column(&b, 2, 1),
+            None,
+            &Preconditioner::Identity,
+            Stop::Never,
+            3,
+            None,
+        )
+        .unwrap();
+        assert_eq!(bits(&column(&x, 2, 1)), bits(&want.x));
+    }
+
+    #[test]
+    fn block_operands_are_checked() {
+        let a = laplacian(4);
+        let short = pcg_block(
+            a.as_ref(),
+            &[1.0; 7],
+            2,
+            &Preconditioner::Identity,
+            1,
+            |_, _| {},
+        );
+        assert!(matches!(short, Err(NativeError::Length { what: "b", .. })));
+        let inv_diag = [1.0; 3];
+        let jacobi = pcg_block(
+            a.as_ref(),
+            &[1.0; 8],
+            2,
+            &Preconditioner::Jacobi(&inv_diag),
+            1,
+            |_, _| {},
+        );
+        assert!(matches!(
+            jacobi,
+            Err(NativeError::Length {
+                what: "inv_diag",
+                ..
+            })
+        ));
+        let empty = pcg_block(a.as_ref(), &[], 0, &Preconditioner::Identity, 5, |_, _| {});
+        assert_eq!(empty.unwrap(), Vec::<f64>::new());
     }
 
     #[test]
