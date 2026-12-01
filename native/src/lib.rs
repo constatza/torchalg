@@ -24,5 +24,8 @@ pub mod pcg;
 pub mod strength;
 pub mod trsv;
 
+#[cfg(test)]
+mod testing;
+
 #[cfg(feature = "python")]
 mod python;

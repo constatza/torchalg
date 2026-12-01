@@ -83,7 +83,8 @@ pub fn arnoldi(a: CsrRef<'_>, first: &[f64], steps: usize) -> Result<Krylov, Nat
 mod tests {
     use super::*;
     use crate::csr::{Csr, Order};
-    use crate::par::{Threads, dot, install, norm};
+    use crate::par::{dot, norm};
+    use crate::testing::{bits, each_pool, laplacian, on_pool, rough};
 
     /// The unfused loop: one pass per dot, per update and for the norm.
     fn reference(a: CsrRef<'_>, first: &[f64], steps: usize) -> Krylov {
@@ -118,23 +119,9 @@ mod tests {
 
     /// A seeded, sign-mixed unit vector whose sums are rounding-sensitive.
     fn rough_unit(n: usize) -> Vec<f64> {
-        let mut state = 9_u64;
-        let raw: Vec<f64> = (0..n)
-            .map(|_| {
-                state = state
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                #[allow(clippy::cast_precision_loss)]
-                let unit = (state >> 11) as f64 / (1_u64 << 53) as f64;
-                (unit - 0.5) * 10f64.powi(i32::try_from(state % 7).unwrap() - 3)
-            })
-            .collect();
+        let raw = rough(n, 9, 7);
         let length = norm(&raw);
         raw.iter().map(|x| x / length).collect()
-    }
-
-    fn bits(v: &[f64]) -> Vec<u64> {
-        v.iter().map(|x| x.to_bits()).collect()
     }
 
     #[test]
@@ -143,39 +130,14 @@ mod tests {
         for n in [100, 3 * DOT_CHUNK + 17] {
             let a = laplacian(n);
             let first = rough_unit(n);
-            let want = install(Threads::ONE, || Ok(reference(a.as_ref(), &first, 7))).unwrap();
-            for count in [1, 3, 7] {
-                let got = install(Threads::new(count).unwrap(), || {
-                    arnoldi(a.as_ref(), &first, 7)
-                })
-                .unwrap();
-                assert_eq!(
-                    bits(&got.basis),
-                    bits(&want.basis),
-                    "n {n}, {count} threads"
-                );
-                assert_eq!(
-                    bits(&got.hessenberg),
-                    bits(&want.hessenberg),
-                    "n {n}, {count} threads"
-                );
-            }
+            let want = on_pool(1, || reference(a.as_ref(), &first, 7));
+            each_pool(&[1, 3, 7], |count| {
+                let got = arnoldi(a.as_ref(), &first, 7).unwrap();
+                let case = format!("n {n}, {count} threads");
+                assert_eq!(bits(&got.basis), bits(&want.basis), "{case}");
+                assert_eq!(bits(&got.hessenberg), bits(&want.hessenberg), "{case}");
+            });
         }
-    }
-
-    /// 1-D Laplacian of `n` rows.
-    fn laplacian(n: usize) -> Csr {
-        let (mut crow, mut col, mut values) = (vec![0_u32], Vec::new(), Vec::new());
-        for row in 0..n {
-            for (c, v) in [(row.wrapping_sub(1), -1.0), (row, 2.0), (row + 1, -1.0)] {
-                if c < n {
-                    col.push(u32::try_from(c).unwrap());
-                    values.push(v);
-                }
-            }
-            crow.push(u32::try_from(col.len()).unwrap());
-        }
-        Csr::new((n, n), &crow, &col, &values, Order::Any).unwrap()
     }
 
     fn unit(n: usize) -> Vec<f64> {

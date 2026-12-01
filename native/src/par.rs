@@ -235,30 +235,20 @@ pub fn norm(v: &[f64]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{each_pool, on_pool, rough};
 
     /// A seeded, sign-mixed vector whose sums are rounding-sensitive.
     fn vector(n: usize, seed: u64) -> Vec<f64> {
-        let mut state = seed;
-        (0..n)
-            .map(|_| {
-                state = state
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                #[allow(clippy::cast_precision_loss)]
-                let unit = (state >> 11) as f64 / (1_u64 << 53) as f64;
-                (unit - 0.5) * 10f64.powi(i32::try_from(state % 9).unwrap() - 4)
-            })
-            .collect()
+        rough(n, seed, 9)
     }
 
     #[test]
     fn dot_is_bitwise_equal_on_every_pool_size() {
         let (a, b) = (vector(50_000, 1), vector(50_000, 2));
-        let one = install(Threads::ONE, || Ok(dot(&a, &b))).unwrap();
-        for count in [2, 3, 7] {
-            let many = install(Threads::new(count).unwrap(), || Ok(dot(&a, &b))).unwrap();
-            assert_eq!(one.to_bits(), many.to_bits(), "{count} threads");
-        }
+        let one = on_pool(1, || dot(&a, &b));
+        each_pool(&[2, 3, 7], |count| {
+            assert_eq!(one.to_bits(), dot(&a, &b).to_bits(), "{count} threads");
+        });
     }
 
     #[test]

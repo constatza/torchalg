@@ -524,26 +524,14 @@ mod reference;
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::cast_precision_loss)]
+
     use super::*;
     use crate::csr::{Csr, Order};
     use crate::multigrid::testing::{Dense, three_level};
     use crate::multigrid::{Coarse, Gamma, Inverse};
-    use crate::par::{Threads, dot, install, norm};
-
-    /// 1-D Laplacian `tridiag(-1, 2, -1)` of size `n`.
-    fn laplacian(n: usize) -> Csr {
-        let (mut crow, mut col, mut values) = (vec![0_u32], Vec::new(), Vec::new());
-        for row in 0..n {
-            for (c, v) in [(row.wrapping_sub(1), -1.0), (row, 2.0), (row + 1, -1.0)] {
-                if c < n {
-                    col.push(u32::try_from(c).unwrap());
-                    values.push(v);
-                }
-            }
-            crow.push(u32::try_from(col.len()).unwrap());
-        }
-        Csr::new((n, n), &crow, &col, &values, Order::Any).unwrap()
-    }
+    use crate::par::{dot, norm};
+    use crate::testing::{bits, each_pool, laplacian, on_pool};
 
     const TOL: Tolerance = Tolerance {
         rtol: 1e-10,
@@ -563,13 +551,6 @@ mod tests {
     /// `m` on `laplacian(8)` with `b = 1`.
     fn solve(m: &Preconditioner<'_>, maxiter: usize) -> Run {
         solve_with(&laplacian(8), &[1.0; 8], m, maxiter).unwrap()
-    }
-
-    fn on_threads<T: Send>(
-        threads: usize,
-        op: impl FnOnce() -> Result<T, NativeError> + Send,
-    ) -> T {
-        install(Threads::new(threads).unwrap(), op).unwrap()
     }
 
     #[test]
@@ -652,11 +633,10 @@ mod tests {
     fn runs_are_bitwise_equal_on_every_pool_size() {
         let n = 50_000;
         let a = laplacian(n);
-        #[allow(clippy::cast_precision_loss)]
         let b: Vec<f64> = (0..n).map(|i| ((i * 7919) % 101) as f64 - 50.0).collect();
         let inv_diag = vec![0.5; n];
         let m = Preconditioner::Jacobi(&inv_diag);
-        let run = |threads| on_threads(threads, || solve_with(&a, &b, &m, 200));
+        let run = |threads| on_pool(threads, || solve_with(&a, &b, &m, 200).unwrap());
         let one = run(1);
         for threads in [2, 3, 7] {
             let many = run(threads);
@@ -669,7 +649,6 @@ mod tests {
     /// when `track` is set.
     fn tracked(n: usize, maxiter: usize, track: bool) -> (Run, Vec<f64>) {
         let a = laplacian(n);
-        #[allow(clippy::cast_precision_loss)]
         let x_exact: Vec<f64> = (0..n).map(|i| ((i * 31) % 17) as f64 - 8.0).collect();
         let b = a.as_ref().mul(&x_exact);
         let inv_diag = vec![0.5; n];
@@ -712,7 +691,7 @@ mod tests {
 
     #[test]
     fn error_norms_are_bitwise_equal_on_every_pool_size() {
-        let run = |threads| on_threads(threads, || Ok(tracked(TRACKED_N, 30, true).0));
+        let run = |threads| on_pool(threads, || tracked(TRACKED_N, 30, true).0);
         let one = run(1);
         for threads in [3, 7] {
             let many = run(threads);
@@ -752,10 +731,6 @@ mod tests {
                 ..
             })
         ));
-    }
-
-    fn bits(v: &[f64]) -> Vec<u64> {
-        v.iter().map(|x| x.to_bits()).collect()
     }
 
     fn assert_bitwise(got: &Run, want: &Run, case: &str) {
@@ -825,7 +800,6 @@ mod tests {
     }
 
     impl Problem {
-        #[allow(clippy::cast_precision_loss)]
         fn new(n: usize) -> Self {
             Self {
                 a: laplacian(n),
@@ -861,10 +835,10 @@ mod tests {
         ) -> Run {
             let a = self.a.as_ref();
             let want = reference::pcg(a, &self.b, x0, m, stop, maxiter);
-            for threads in [1, 3, 7] {
-                let got = on_threads(threads, || pcg(a, &self.b, x0, m, stop, maxiter, None));
+            each_pool(&[1, 3, 7], |threads| {
+                let got = pcg(a, &self.b, x0, m, stop, maxiter, None).unwrap();
                 assert_bitwise(&got, &want, &format!("{case}, {threads} threads"));
-            }
+            });
             want
         }
     }

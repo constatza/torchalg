@@ -222,6 +222,7 @@ pub fn ic0_from_parts<I: Index>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{Lcg, bits};
 
     /// The merge-intersection factor the dense marker replaced: values of `L` only, for
     /// a matrix that does not break down.
@@ -256,15 +257,8 @@ mod tests {
 
     /// Seeded symmetric, diagonally dominant matrix with a random pattern of `n` rows.
     fn random_spd(n: usize, seed: u64) -> (Vec<u32>, Vec<u32>, Vec<f64>) {
-        let mut state = seed;
-        let mut draw = || {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            #[allow(clippy::cast_precision_loss)]
-            let unit = (state >> 11) as f64 / (1_u64 << 53) as f64;
-            unit
-        };
+        let mut lcg = Lcg::new(seed);
+        let mut draw = || lcg.unit();
         let mut dense = vec![vec![0.0; n]; n];
         for i in 0..n {
             for j in 0..i {
@@ -296,7 +290,6 @@ mod tests {
             let (crow, col, values) = random_spd(n, seed);
             let got = ic0_from_parts(n, &crow, &col, &values).unwrap().values;
             let want = reference_values(&crow, &col, &values, n);
-            let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
             assert_eq!(bits(&got), bits(&want), "seed {seed}");
         }
     }

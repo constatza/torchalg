@@ -384,8 +384,7 @@ enum Sweep {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::levels::testing::{grid, seeded};
-    use crate::par::{Threads, install};
+    use crate::testing::{bits, each_pool, grid, seeded};
 
     const TOL: f64 = 1e-14;
 
@@ -534,16 +533,11 @@ mod tests {
             let mut want = start.clone();
             gs.smooth_into(&rhs, &mut want, from, 3, mask, &mut vec![0.0; 1200])
                 .unwrap();
-            for threads in [1, 3, 7] {
-                let got = install(Threads::new(threads).unwrap(), || {
-                    let mut x = start.clone();
-                    gs.smooth_levels(levels, &rhs, &mut x, from, 3, mask);
-                    Ok(x)
-                })
-                .unwrap();
-                let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            each_pool(&[1, 3, 7], |threads| {
+                let mut got = start.clone();
+                gs.smooth_levels(levels, &rhs, &mut got, from, 3, mask);
                 assert_eq!(bits(&got), bits(&want), "{from:?}, {threads} threads");
-            }
+            });
         }
     }
 

@@ -334,22 +334,15 @@ impl Hierarchy {
 /// Hierarchies for tests across the crate.
 #[cfg(test)]
 pub(crate) mod testing {
+    #![allow(clippy::cast_precision_loss)]
+
     use super::*;
     use crate::csr::Order;
 
-    /// Rows of `tridiag(-1, 2, -1)` of size `n`.
+    /// The Gauss-Seidel smoother of `tridiag(-1, 2, -1)` of size `n`.
     fn laplacian(n: usize) -> SymmetricGaussSeidel<u32> {
-        let (mut crow, mut col, mut values) = (vec![0_u32], Vec::new(), Vec::new());
-        for row in 0..n {
-            for (c, v) in [(row.wrapping_sub(1), -1.0), (row, 2.0), (row + 1, -1.0)] {
-                if c < n {
-                    col.push(u32::try_from(c).unwrap());
-                    values.push(v);
-                }
-            }
-            crow.push(u32::try_from(col.len()).unwrap());
-        }
-        SymmetricGaussSeidel::new(n, &crow, &col, &values, 1e-14).unwrap()
+        let (crow, col, values) = crate::testing::laplacian(n).into_parts();
+        SymmetricGaussSeidel::new(n, crow, col, &values, 1e-14).unwrap()
     }
 
     /// Prolongation and restriction aggregating runs of 8 rows.
@@ -379,7 +372,6 @@ pub(crate) mod testing {
     pub(crate) fn three_level(n: usize, gamma: Gamma, dense_solve: Dense) -> Hierarchy {
         let mid = n.div_ceil(8);
         let nc = mid.div_ceil(8);
-        #[allow(clippy::cast_precision_loss)]
         let dense: Vec<f64> = (0..nc * nc)
             .map(|k| match (k / nc, k % nc) {
                 (i, j) if i == j => 2.0 + (i % 5) as f64,
@@ -410,8 +402,11 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::cast_precision_loss)]
+
     use super::*;
     use crate::csr::Order;
+    use crate::testing::{bits, on_pool};
     use testing::Dense;
 
     const TOL: f64 = 1e-14;
@@ -583,28 +578,22 @@ mod tests {
             .unwrap()
     }
 
-    fn bits(v: &[f64]) -> Vec<u64> {
-        v.iter().map(|x| x.to_bits()).collect()
-    }
-
     #[test]
     fn workspace_cycles_equal_the_allocating_cycle_bitwise() {
         let n = 3 * DOT_CHUNK + 5;
-        #[allow(clippy::cast_precision_loss)]
         let rhs: Vec<f64> = (0..n).map(|i| ((i * 7919) % 101) as f64 - 50.0).collect();
         for (gamma, dense) in [(Gamma::V, Dense::Lu), (Gamma::W, Dense::Inverse)] {
             let h = testing::three_level(n, gamma, dense);
             let want = bits(&reference_cycle(&h, 0, &rhs));
             let mut work = h.workspace();
             for threads in [1, 3, 7] {
-                let got = crate::par::install(crate::par::Threads::new(threads).unwrap(), || {
+                let got = on_pool(threads, || {
                     let mut out = vec![f64::NAN; n];
                     // Twice through one workspace: a stale workspace must not leak in.
-                    h.apply_into(&mut work, &rhs, &mut out)?;
-                    h.apply_into(&mut work, &rhs, &mut out)?;
-                    Ok(out)
-                })
-                .unwrap();
+                    h.apply_into(&mut work, &rhs, &mut out).unwrap();
+                    h.apply_into(&mut work, &rhs, &mut out).unwrap();
+                    out
+                });
                 assert_eq!(bits(&got), want, "{gamma:?}, {threads} threads");
             }
             assert_eq!(bits(&h.apply(&rhs).unwrap()), want);

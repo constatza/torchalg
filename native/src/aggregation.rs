@@ -133,6 +133,7 @@ fn number_pass<'g, I: Index + 'g>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Lcg;
 
     /// Path 0 - 1 - 2 - 3 - 4 without diagonal.
     fn path() -> (Vec<u32>, Vec<u32>) {
@@ -206,13 +207,8 @@ mod tests {
 
     /// A seeded directed graph: each row keeps each other node with probability `1 / k`.
     fn random_graph(n: usize, k: u64, seed: u64) -> (Vec<u32>, Vec<u32>) {
-        let mut state = seed;
-        let mut next = || {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            state >> 33
-        };
+        let mut lcg = Lcg::new(seed);
+        let mut next = || lcg.next_state() >> 33;
         let (mut crow, mut col) = (vec![0_u32], Vec::new());
         for i in 0..n {
             for j in 0..n {

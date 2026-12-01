@@ -181,59 +181,16 @@ fn sorted(level: &[usize]) -> Result<Schedule, NativeError> {
     })
 }
 
-/// Seeded matrices for the level-scheduled sweep tests across the crate.
-#[cfg(test)]
-pub(crate) mod testing {
-    /// `n` seeded values in `[-0.5, 0.5)`.
-    pub(crate) fn seeded(n: usize, seed: u64) -> Vec<f64> {
-        let mut state = seed;
-        (0..n)
-            .map(|_| {
-                state = state
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                #[allow(clippy::cast_precision_loss)]
-                let unit = (state >> 11) as f64 / (1_u64 << 53) as f64;
-                unit - 0.5
-            })
-            .collect()
-    }
-
-    /// CSR `(crow, col, values)` of a nonsymmetric, diagonally dominant 5-point matrix on
-    /// an `nx x ny` grid, row-major, with seeded values.
-    pub(crate) fn grid(nx: usize, ny: usize, seed: u64) -> (Vec<u32>, Vec<u32>, Vec<f64>) {
-        let n = nx * ny;
-        let noise = seeded(5 * n, seed);
-        let (mut crow, mut col, mut values) = (vec![0_u32], Vec::new(), Vec::new());
-        for row in 0..n {
-            let (i, j) = (row % nx, row / nx);
-            let neighbours = [
-                (j > 0).then(|| row - nx),
-                (i > 0).then(|| row - 1),
-                Some(row),
-                (i + 1 < nx).then_some(row + 1),
-                (j + 1 < ny).then_some(row + nx),
-            ];
-            for c in neighbours.into_iter().flatten() {
-                col.push(u32::try_from(c).unwrap());
-                let v = noise[values.len()];
-                values.push(if c == row { 4.0 + v } else { v - 1.0 });
-            }
-            crow.push(u32::try_from(col.len()).unwrap());
-        }
-        (crow, col, values)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::csr::{Order, validate};
+    use crate::testing::{grid, on_pool};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn grid_levels_are_its_antidiagonals() {
-        let (crow, col, _) = testing::grid(5, 3, 1);
+        let (crow, col, _) = grid(5, 3, 1);
         let a = validate((15, 15), &crow, &col, Order::Sorted).unwrap();
         for triangle in [Triangle::Lower, Triangle::Upper] {
             let s = Schedule::of_csr(a, triangle, 0).unwrap().unwrap();
@@ -244,7 +201,7 @@ mod tests {
     #[test]
     fn chain_bound_is_a_grid_row() {
         // Each grid row of 5 links 4 times: at least 5 of the 7 levels.
-        let (crow, col, _) = testing::grid(5, 3, 1);
+        let (crow, col, _) = grid(5, 3, 1);
         let a = validate((15, 15), &crow, &col, Order::Sorted).unwrap();
         for triangle in [Triangle::Lower, Triangle::Upper] {
             assert_eq!(chain_levels(a, triangle), 5, "{triangle}");
@@ -253,7 +210,7 @@ mod tests {
 
     #[test]
     fn narrow_levels_are_not_kept() {
-        let (crow, col, _) = testing::grid(5, 3, 1);
+        let (crow, col, _) = grid(5, 3, 1);
         let a = validate((15, 15), &crow, &col, Order::Sorted).unwrap();
         // 15 rows over 7 levels: a mean width of 2.
         assert!(Schedule::of_csr(a, Triangle::Lower, 2).unwrap().is_some());
@@ -262,11 +219,11 @@ mod tests {
 
     #[test]
     fn rows_run_after_their_level() {
-        let (crow, col, _) = testing::grid(40, 30, 2);
+        let (crow, col, _) = grid(40, 30, 2);
         let a = validate((1200, 1200), &crow, &col, Order::Sorted).unwrap();
         let s = Schedule::of_csr(a, Triangle::Lower, 0).unwrap().unwrap();
         let done: Vec<AtomicBool> = (0..1200).map(|_| AtomicBool::new(false)).collect();
-        crate::par::install(crate::par::Threads::new(3).unwrap(), || {
+        on_pool(3, || {
             s.for_each_row(|row| {
                 for &c in a.row(row) {
                     let c = c as usize;
@@ -277,9 +234,7 @@ mod tests {
                 }
                 done[row].store(true, Ordering::Relaxed);
             });
-            Ok(())
-        })
-        .unwrap();
+        });
         assert!(done.iter().all(|d| d.load(Ordering::Relaxed)));
     }
 

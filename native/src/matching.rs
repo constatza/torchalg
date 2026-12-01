@@ -162,6 +162,7 @@ fn heaviest<I: Index>(a: CsrRef<'_, I>, v: usize, active: &[bool]) -> Option<usi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Lcg;
 
     /// The two-pass `heaviest` the one-pass scan replaced.
     fn heaviest_reference<I: Index>(a: CsrRef<'_, I>, v: usize, active: &[bool]) -> Option<usize> {
@@ -222,13 +223,8 @@ mod tests {
     /// Seeded symmetric random graph on `n` vertices: few distinct weights (so ties are
     /// common), a stored diagonal, some infinite and NaN weights, a few fine-only vertices.
     fn random_graph(n: usize, seed: u64) -> (Vec<u32>, Vec<u32>, Vec<f64>, Vec<bool>) {
-        let mut state = seed;
-        let mut draw = |m: u64| {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            (state >> 33) % m
-        };
+        let mut lcg = Lcg::new(seed);
+        let mut draw = |m: u64| (lcg.next_state() >> 33) % m;
         let mut weight = vec![vec![None; n]; n];
         for i in 0..n {
             for j in i..n {

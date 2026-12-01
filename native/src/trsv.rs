@@ -238,8 +238,7 @@ impl<I: Index> Triangular<I> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::levels::testing::{grid, seeded};
-    use crate::par::{Threads, install};
+    use crate::testing::{bits, each_pool, grid, seeded};
     use faer::{Mat, mat};
 
     // L = [[2, 0, 0], [1, 3, 0], [0, 4, 5]], diagonal last per row.
@@ -329,16 +328,11 @@ mod tests {
             let mut want = rhs.clone();
             t.solve_in_place(MatMut::from_column_major_slice_mut(&mut want, 1200, 1))
                 .unwrap();
-            for threads in [1, 3, 7] {
-                let got = install(Threads::new(threads).unwrap(), || {
-                    let mut x = rhs.clone();
-                    t.substitute_levels(levels, &mut x);
-                    Ok(x)
-                })
-                .unwrap();
-                let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            each_pool(&[1, 3, 7], |threads| {
+                let mut got = rhs.clone();
+                t.substitute_levels(levels, &mut got);
                 assert_eq!(bits(&got), bits(&want), "{triangle}, {threads} threads");
-            }
+            });
         }
     }
 
