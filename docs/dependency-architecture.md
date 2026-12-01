@@ -39,7 +39,9 @@ a higher one.
 
 | Layer | Modules | May depend on |
 | --- | --- | --- |
-| Pure primitives | `torchalg.utils.*`, `torchalg.analysis.spectral` | PyTorch and the standard library only |
+| Compiled extension | `torchalg._rust` (built from `native/`) | Nothing in torchalg |
+| Pure primitives | `torchalg.utils.*` except `utils.native`, `torchalg.analysis.spectral` | PyTorch and the standard library only |
+| Native boundary | `torchalg.utils.native` | `torchalg._rust`, numpy, and pure primitives; the only importer of `_rust` and numpy |
 | Immutable records | `torchalg.models.*` | Other explicitly listed model records |
 | Monitoring and policies | `torchalg.monitoring.*`, `torchalg.strategies.*` | Models and pure primitives |
 | Preconditioner abstractions | `preconditioners.base`, `preconditioners.ports` | Pure primitives when necessary |

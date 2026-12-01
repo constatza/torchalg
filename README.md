@@ -112,8 +112,8 @@ same on any count. The native setup kernels (factorizations, AMG setup) run on
 one thread.
 
 Requires Python `>=3.14,<3.15`, torch `>=2.8.0,<3.0` and numpy `>=2.0,<3`.
-torchalg declares only that plain `torch` requirement — it never pins a
-package index — so **your project chooses the torch build**:
+torchalg declares only these plain requirements (torch, numpy) and never pins
+a package index, so **your project chooses the torch build**:
 
 - **NVIDIA GPU or CPU-only:** nothing more to do. PyPI's torch on Linux is the
   CUDA build, and it also runs on machines without a GPU.

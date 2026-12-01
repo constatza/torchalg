@@ -1,4 +1,4 @@
-"""Pure PyTorch iterative solver and preconditioner stack."""
+"""Iterative solvers and preconditioners on PyTorch tensors, with a Rust extension for the CPU hot paths."""
 
 from .batched_cg import BatchedPCGSolver, BatchedTrace
 from .comparison import (
