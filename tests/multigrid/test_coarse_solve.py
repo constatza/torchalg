@@ -28,6 +28,9 @@ from torchalg.preconditioners.implementations.amg import AggregationCoarsening, 
 SEED = 7
 COARSE_SIZE = 12
 MODERATE_CONDITION = 1e11
+# At kappa = 1e11 both solves carry forward errors near kappa * eps ~ 1e-6, and which one
+# rounds better depends on the machine's BLAS (CI's Linux runner: 9.4e-7 vs pinv's 7.0e-7).
+ROUNDING_SLACK = 2.0
 
 
 @pytest.fixture
@@ -200,7 +203,7 @@ class TestFactories:
         """``kappa = 1e11`` is far enough from ``pinv``'s truncation for the bound to prove it."""
         pseudo_inverse_coarse_solver(spd_with_condition(MODERATE_CONDITION))
 
-    def test_cholesky_inverse_is_at_least_as_accurate_as_pinv(
+    def test_cholesky_inverse_is_as_accurate_as_pinv_up_to_rounding(
         self, spd_with_condition: Callable[[float], torch.Tensor], large_rhs: torch.Tensor
     ) -> None:
         """Their difference at a moderate ``kappa`` is rounding, not a different solution."""
@@ -211,7 +214,7 @@ class TestFactories:
             return float((solution - large_rhs).norm() / large_rhs.norm())
 
         cholesky_error = forward_error(pseudo_inverse_coarse_solver(matrix)(rhs))
-        assert cholesky_error <= forward_error(torch.linalg.pinv(matrix) @ rhs)
+        assert cholesky_error <= ROUNDING_SLACK * forward_error(torch.linalg.pinv(matrix) @ rhs)
 
     def test_spd_matrix_near_the_pinv_truncation_keeps_the_exact_pinv(
         self,
