@@ -1,6 +1,6 @@
 """Many right-hand sides on one CSR matrix: the traffic model, the legs and their report.
 
-Three ways to run PCG on ``k`` right-hand sides of one matrix (CPU, float64, int32 CSR
+Ways to run PCG on ``k`` right-hand sides of one matrix (CPU, float64, int32 CSR
 indices), timed by ``bench_batched_k.py``:
 
 - (a) ``NATIVE_SINGLE``: ``k`` calls of ``torchalg.pcg``, each one native single-column loop
@@ -9,10 +9,13 @@ indices), timed by ``bench_batched_k.py``:
 - (b') ``TORCH_PANELLED``: one ``BatchedPCGSolver.solve`` per contiguous column panel of
   ``PANEL_WIDTHS`` columns, the best width per cell reported (a panel that fits the cache
   can beat the whole block, which spills it at large ``k``);
-- (c) ``NATIVE_BATCHED``: a native batched loop that does not exist yet (row-major ``(n, k)``
+- (c) ``NATIVE_BATCHED``: the roofline bound of a native batched loop (row-major ``(n, k)``
   blocks, one CSR pass per product, ``k``-wide row updates, per-column dots in the fixed
-  chunk order), priced as its roofline bound: the bytes of ``iteration_bytes`` over the
-  bandwidth at its working set, minimised over column panels (``native_batched_seconds``).
+  chunk order): the bytes of ``iteration_bytes`` over the bandwidth at its working set,
+  minimised over column panels (``native_batched_seconds``);
+- (d) ``NATIVE_BLOCK``: that loop as built, ``BatchedPCGSolver.solve`` dispatched to
+  ``native.pcg_block``, timed whole and per column panel; no model of its own, (c) is its
+  bound. (b) and (b') run inside ``torch_loop`` so they keep timing the torch loop.
 
 ``iteration_bytes`` counts the compulsory bytes of one iteration pass by pass, ``V = 8``
 bytes per value and ``INDEX = 4`` per index, as ``docs/implementations/cost-model.md`` does.
@@ -37,13 +40,14 @@ from enum import StrEnum
 from functools import cache
 from math import ceil, log2
 from pathlib import Path
+from types import MappingProxyType
 
 import torch
 
 from benchmarks.algorithms.registry import REGISTRY, PreconditionerSpec, Problem, Tree
 from benchmarks.cases import MatrixCase, box3d_case, lap2d_case
 from benchmarks.harness import time_callable
-from torchalg import pcg
+from torchalg import _native_pcg, pcg
 from torchalg.batched_cg import BatchedPCGSolver
 from torchalg.models import SolverResult
 from torchalg.multigrid import AMGPreconditioner
@@ -67,7 +71,7 @@ CASES: tuple[MatrixCase, ...] = (
     box3d_case(27000),
 )
 KS = (1, 4, 16, 64)
-THREADS = (1, 6)
+THREADS = (4, 6)
 FIXED_ITERATIONS = 10
 """The consumer's window: dl-experiments traces 10 iterations per block."""
 RTOL = 1e-8
@@ -90,7 +94,9 @@ BANDWIDTH_REPEATS = 5
 # Prediction only (``--predict`` and each measurement's ``predicted_s``): parameters of
 # cost-model.md's "Bounds" table, Ryzen 5 5600X, not measured here.
 ASSUMED_LLC_BYTES = 32 * 2**20
-ASSUMED_CACHE_BANDWIDTH = {1: 85e9, 6: 200e9}
+ASSUMED_CACHE_BANDWIDTH = {1: 85e9, 4: 150e9, 6: 200e9}
+"""Per thread count; 1 also prices the sequential bytes. 4 is interpolated between the
+measured 1 and 6 (about 37 GB/s per added core), not measured."""
 ASSUMED_DRAM_BANDWIDTH = 20e9
 ASSUMED_LAUNCH_S = 6e-6
 """Per eager op inside a Python body (cost-model.md: 5.5 to 6.5 us)."""
@@ -117,6 +123,10 @@ TORCH_PANELLED = "torch_panelled"
 """Name prefix of leg (b'), one measurement ``torch_panelled_<width>`` per panel width."""
 PANEL_WIDTHS = (4, 8, 16)
 NATIVE_CYCLES = "native_cycles"
+NATIVE_BLOCK = "native_block"
+"""Leg (d): one ``BatchedPCGSolver.solve`` dispatched to the native batched loop
+(``native.pcg_block``); ``native_panelled_<width>`` runs it once per panel instead."""
+NATIVE_PANELLED = "native_panelled"
 
 
 class Method(StrEnum):
@@ -431,6 +441,21 @@ def predicted_seconds(leg: Leg, shape: SystemShape, k: int, threads: int, iterat
 
 
 @contextmanager
+def torch_loop() -> Iterator[None]:
+    """Keep ``BatchedPCGSolver`` on its torch loop inside the body: legs (b) and (b').
+
+    ``BatchedPCGSolver`` dispatches a CPU CSR call to the native batched loop; emptying
+    the device registry is the one switch it reads.
+    """
+    registry = _native_pcg.NATIVE_BATCHED_PCG_BY_DEVICE
+    _native_pcg.NATIVE_BATCHED_PCG_BY_DEVICE = MappingProxyType({})
+    try:
+        yield
+    finally:
+        _native_pcg.NATIVE_BATCHED_PCG_BY_DEVICE = registry
+
+
+@contextmanager
 def torch_threads(threads: int) -> Iterator[None]:
     """Run the body on ``threads`` torch threads; the native pool follows the same count."""
     previous = torch.get_num_threads()
@@ -595,6 +620,35 @@ def _relative_difference(reference: torch.Tensor, other: torch.Tensor) -> float:
     return float((norm(other - reference, dim=0) / norm(reference, dim=0)).max())
 
 
+def _single_columns(
+    matrix: torch.Tensor, preconditioner: Preconditioner, block: torch.Tensor, iterations: int
+) -> torch.Tensor:
+    """Leg (a)'s iterates after ``iterations``, stacked back into a block."""
+    return torch.stack(
+        [
+            native_solve(matrix, column, preconditioner, maxiter=iterations, rtol=0.0)[0]
+            for column in columns_of(block)
+        ],
+        dim=1,
+    )
+
+
+def _block_solves(
+    matrix: torch.Tensor,
+    preconditioner: Preconditioner,
+    block: torch.Tensor,
+    iterations: int,
+    widths: Sequence[int],
+) -> list[torch.Tensor]:
+    """``BatchedPCGSolver`` on the whole block, then once per panel at each of ``widths``."""
+    solver = BatchedPCGSolver(preconditioner)
+    solves = [solver.solve(matrix, block, iterations=iterations)]
+    for width in widths:
+        panels = panels_of(block, width)
+        solves.append(panelled_solve(solver, matrix, panels, [iterations] * len(panels)))
+    return solves
+
+
 def per_column_difference(
     matrix: torch.Tensor,
     preconditioner: Preconditioner,
@@ -604,21 +658,25 @@ def per_column_difference(
 ) -> float:
     """Largest relative difference from leg (a)'s columns after ``iterations``.
 
-    Over leg (b) and leg (b') at each of ``widths``.
+    Over leg (b) and leg (b') at each of ``widths``, both on the torch loop.
     """
-    solver = BatchedPCGSolver(preconditioner)
-    single = torch.stack(
-        [
-            native_solve(matrix, column, preconditioner, maxiter=iterations, rtol=0.0)[0]
-            for column in columns_of(block)
-        ],
-        dim=1,
-    )
-    candidates = [solver.solve(matrix, block, iterations=iterations)]
-    for width in widths:
-        panels = panels_of(block, width)
-        candidates.append(panelled_solve(solver, matrix, panels, [iterations] * len(panels)))
+    with torch_loop():
+        candidates = _block_solves(matrix, preconditioner, block, iterations, widths)
+    single = _single_columns(matrix, preconditioner, block, iterations)
     return max(_relative_difference(single, candidate) for candidate in candidates)
+
+
+def native_block_equals_columns(
+    matrix: torch.Tensor,
+    preconditioner: Preconditioner,
+    block: torch.Tensor,
+    iterations: int,
+    widths: Sequence[int] = (),
+) -> bool:
+    """Whether leg (d), whole and at each of ``widths``, equals leg (a)'s columns bitwise."""
+    candidates = _block_solves(matrix, preconditioner, block, iterations, widths)
+    single = _single_columns(matrix, preconditioner, block, iterations)
+    return all(torch.equal(single, candidate) for candidate in candidates)
 
 
 def amg_block_difference(preconditioner: Preconditioner, block: torch.Tensor) -> float:
@@ -674,25 +732,32 @@ def _cells(path: Path) -> dict[_Cell, dict[str, float]]:
     return cells
 
 
+def _panels(legs: dict[str, float], prefix: str) -> list[tuple[float, int]]:
+    """``(seconds, width)`` of every panel width the cell timed under ``prefix``."""
+    return sorted(
+        (seconds, int(name.removeprefix(f"{prefix}_")))
+        for name, seconds in legs.items()
+        if name.startswith(f"{prefix}_")
+    )
+
+
 def _best_panel(legs: dict[str, float]) -> tuple[float, int]:
     """Leg (b')'s fastest width and its time; ``(nan, 0)`` when the cell has no panels."""
-    timed = [
-        (seconds, int(name.removeprefix(f"{TORCH_PANELLED}_")))
-        for name, seconds in legs.items()
-        if name.startswith(f"{TORCH_PANELLED}_")
-    ]
-    return min(timed, default=(float("nan"), 0))
+    return min(_panels(legs, TORCH_PANELLED), default=(float("nan"), 0))
 
 
 def _report(path: Path) -> None:
-    """Measured tables of a session: the legs with ``S = min(a, b, b') / c``, then the AMG apply.
+    """Measured tables of a session: the legs, the native panels, then the AMG apply.
 
-    ``b2`` is leg (b') at its best panel width ``w``.
+    ``b2`` is leg (b') at its best panel width ``w``; ``S = min(a, b, b') / c`` and leg (d)
+    against both. The native-panel table gives ``d / native_panelled_<w>`` per width, so a
+    ratio above 1 is a panel width that beats the whole block.
     """
     cells = _cells(path)
     print(
         f"{'case':14} {'method':8} {'p':>2} {'k':>3} {'window':8} "
-        f"{'a ms':>9} {'b ms':>9} {'b2 ms':>9} {'w':>2} {'c ms':>9} {'S':>6}"
+        f"{'a ms':>9} {'b ms':>9} {'b2 ms':>9} {'w':>2} {'c ms':>9} {'S':>6} "
+        f"{'d ms':>9} {'d/min':>6} {'d/c':>6}"
     )
     for (case, method, threads, k, window), legs in sorted(cells.items()):
         if window == APPLY_WINDOW:
@@ -700,11 +765,20 @@ def _report(path: Path) -> None:
         a, b, c = (legs.get(leg.name.lower(), float("nan")) for leg in Leg)
         panelled, width = _best_panel(legs)
         best = min(a, b, panelled) if width else min(a, b)
+        d = legs.get(NATIVE_BLOCK, float("nan"))
         print(
             f"{case:14} {method:8} {threads:2d} {k:3d} {window:8} "
             f"{a * 1e3:9.3f} {b * 1e3:9.3f} {panelled * 1e3:9.3f} {width:2d} "
-            f"{c * 1e3:9.3f} {best / c:6.2f}"
+            f"{c * 1e3:9.3f} {best / c:6.2f} {d * 1e3:9.3f} {d / best:6.2f} {d / c:6.2f}"
         )
+    print(f"\n{'case':14} {'method':8} {'p':>2} {'k':>3} {'d ms':>9}  d / native panel of width w")
+    for (case, method, threads, k, window), legs in sorted(cells.items()):
+        native_panels = _panels(legs, NATIVE_PANELLED)
+        if window == APPLY_WINDOW or not native_panels:
+            continue
+        d = legs[NATIVE_BLOCK]
+        ratios = "  ".join(f"w{width}: {d / seconds:5.2f}" for seconds, width in native_panels)
+        print(f"{case:14} {method:8} {threads:2d} {k:3d} {d * 1e3:9.3f}  {ratios}")
     print(f"\n{'case':14} {'p':>2} {'k':>3} {'torch ms':>9} {'k x native ms':>13} {'ratio':>6}")
     for (case, _method, threads, k, window), legs in sorted(cells.items()):
         if window != APPLY_WINDOW:

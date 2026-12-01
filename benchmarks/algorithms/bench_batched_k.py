@@ -7,23 +7,28 @@ run the slowest column's count):
 
 - ``native_single`` (a): ``k`` ``torchalg.pcg`` calls on contiguous columns, each the
   native single-column loop;
-- ``torch_batched`` (b): one ``BatchedPCGSolver.solve`` on the row-major ``(n, k)`` block;
+- ``torch_batched`` (b): one ``BatchedPCGSolver.solve`` on the row-major ``(n, k)`` block,
+  pinned to the torch loop (``batched_k.torch_loop``);
 - ``torch_panelled_<w>`` (b'): one ``BatchedPCGSolver.solve`` per contiguous ``(n, w)``
-  panel, for each ``w`` of ``batched_k.panel_widths(k)``; in the ``converge`` window each
-  panel runs its own slowest column's count;
+  panel, for each ``w`` of ``batched_k.panel_widths(k)``, also on the torch loop; in the
+  ``converge`` window each panel runs its own slowest column's count;
+- ``native_block`` (d): one ``BatchedPCGSolver.solve`` on the block, dispatched to the
+  native batched loop (``native.pcg_block``); ``native_panelled_<w>`` runs it per panel as
+  (b') does;
 - ``native_batched`` (c): the roofline bound of a native batched loop
   (``batched_k.native_batched_seconds`` at ``batched_k.measured_bandwidth``), not a timing:
   ``runs`` is 0.
 
 Each measurement carries the model's ``predicted_s`` (``batched_k.predicted_seconds``). A
 fixed-window cell first asserts that (a), (b) and (b') return the same iterates to
-``AGREEMENT``, so all of them time the same work. ``amg_gs`` also records the block apply
+``AGREEMENT``, and that (d), whole and per panel, equals (a) bitwise, so all of them time
+the same work. ``amg_gs`` also records the block apply
 alone in the ``apply`` window: ``batched_k.torch_cycle`` (the torch cycle on the block)
 against ``batched_k.native_cycles`` (``k`` native cycle calls), asserted equal to
 ``AGREEMENT``.
 
 Run the quick subset (lap2d n = 10 000 and box3d n = 27 000, every method, k in {4, 16},
-1 and 6 threads, the fixed window and the AMG apply, 3 rounds; under a minute)::
+4 and 6 threads, the fixed window and the AMG apply, 3 rounds; under two minutes)::
 
     TORCHALG_BATCHED_K_ROUNDS=3 TORCHALG_BENCH_OUT=batched_k.json \
         uv run pytest benchmarks/algorithms/bench_batched_k.py -m benchmark \
@@ -52,7 +57,9 @@ from benchmarks.algorithms.batched_k import (
     FIXED_ITERATIONS,
     KS,
     NAME,
+    NATIVE_BLOCK,
     NATIVE_CYCLES,
+    NATIVE_PANELLED,
     RTOL,
     THREADS,
     TORCH_CYCLE,
@@ -66,6 +73,7 @@ from benchmarks.algorithms.batched_k import (
     iteration_cap,
     measured_bandwidth,
     native_batched_seconds,
+    native_block_equals_columns,
     native_solve,
     panel_widths,
     panelled_solve,
@@ -76,6 +84,7 @@ from benchmarks.algorithms.batched_k import (
     rhs_block,
     system_matrix,
     system_shape,
+    torch_loop,
     torch_threads,
 )
 from benchmarks.cases import MatrixCase
@@ -165,10 +174,10 @@ def _record_legs(
     record: Record,
     result_sink: ResultSink,
 ) -> None:
-    """Time (a), (b) and (b'), and add (c)'s bound, for one window of one cell.
+    """Time (a), (b), (b') and (d), and add (c)'s bound, for one window of one cell.
 
-    (b) and (c) run the slowest column's count of ``column_iterations``, each (b') panel
-    its own slowest column's.
+    (b), (c) and (d) run the slowest column's count of ``column_iterations``, each (b')
+    panel its own slowest column's.
     """
     threads, k = int(params["threads"]), block.shape[1]
     iterations = max(column_iterations)
@@ -190,27 +199,50 @@ def _record_legs(
         repeats=ROUNDS,
         extra=predicted(Leg.NATIVE_SINGLE),
     )
+
+    def whole() -> torch.Tensor:
+        return solver.solve(matrix, block, iterations=iterations)
+
+    with torch_loop():
+        record(
+            Level.ALGORITHM,
+            f"{NAME}.torch_batched",
+            params,
+            whole,
+            repeats=ROUNDS,
+            extra={**predicted(Leg.TORCH_BATCHED), "iterations": iterations},
+        )
     record(
         Level.ALGORITHM,
-        f"{NAME}.torch_batched",
+        f"{NAME}.{NATIVE_BLOCK}",
         params,
-        lambda: solver.solve(matrix, block, iterations=iterations),
+        whole,
         repeats=ROUNDS,
-        extra={**predicted(Leg.TORCH_BATCHED), "iterations": iterations},
+        extra={"iterations": iterations},
     )
     for width in panel_widths(k):
         panels = panels_of(block, width)
         panel_iterations = [
             max(column_iterations[start : start + width]) for start in range(0, k, width)
         ]
+        panelled = partial(panelled_solve, solver, matrix, panels, panel_iterations)
         predicted_s = predicted_panelled_seconds(shape, width, threads, panel_iterations)
+        with torch_loop():
+            record(
+                Level.ALGORITHM,
+                f"{NAME}.{TORCH_PANELLED}_{width}",
+                params,
+                panelled,
+                repeats=ROUNDS,
+                extra={"predicted_s": predicted_s, "iterations": iterations},
+            )
         record(
             Level.ALGORITHM,
-            f"{NAME}.{TORCH_PANELLED}_{width}",
+            f"{NAME}.{NATIVE_PANELLED}_{width}",
             params,
-            partial(panelled_solve, solver, matrix, panels, panel_iterations),
+            panelled,
             repeats=ROUNDS,
-            extra={"predicted_s": predicted_s, "iterations": iterations},
+            extra={"iterations": iterations},
         )
     bound = iterations * native_batched_seconds(shape, k, threads, measured_bandwidth)
     result_sink.add(
@@ -240,9 +272,10 @@ def test_fixed_window(
     record: Record,
     result_sink: ResultSink,
 ) -> None:
-    """``FIXED_ITERATIONS`` on every column, after checking (a), (b) and (b') agree."""
+    """``FIXED_ITERATIONS`` on every column, after checking (a), (b), (b') and (d) agree."""
     widths = panel_widths(block.shape[1])
     assert per_column_difference(matrix, prepared, block, FIXED_ITERATIONS, widths) <= AGREEMENT
+    assert native_block_equals_columns(matrix, prepared, block, FIXED_ITERATIONS, widths)
     _record_legs(
         params=_params(batched_case, method, threads, block.shape[1], "fixed"),
         matrix=matrix,

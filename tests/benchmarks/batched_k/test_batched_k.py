@@ -11,12 +11,14 @@ from benchmarks.algorithms.batched_k import (
     amg_block_difference,
     iteration_bytes,
     native_batched_seconds,
+    native_block_equals_columns,
     panel_widths,
     panels_of,
     per_column_difference,
+    torch_loop,
 )
 
-from torchalg._native_pcg import preconditioner_export
+from torchalg._native_pcg import batched_pcg_plan, preconditioner_export
 from torchalg.preconditioners.base import Preconditioner
 
 AGREEMENT = 1e-12
@@ -72,6 +74,23 @@ def test_batched_and_per_column_solves_agree(
 ) -> None:
     difference = per_column_difference(matrix, preconditioner, block, FIXED_ITERATIONS)
     assert difference <= AGREEMENT
+
+
+def test_torch_loop_pins_the_batched_solver_to_torch(
+    matrix: torch.Tensor, preconditioner: Preconditioner, block: torch.Tensor
+) -> None:
+    assert batched_pcg_plan(matrix=matrix, b=block, preconditioner=preconditioner) is not None
+    with torch_loop():
+        assert batched_pcg_plan(matrix=matrix, b=block, preconditioner=preconditioner) is None
+    assert batched_pcg_plan(matrix=matrix, b=block, preconditioner=preconditioner) is not None
+
+
+def test_native_block_and_its_panels_equal_native_columns_bitwise(
+    matrix: torch.Tensor, preconditioner: Preconditioner, block: torch.Tensor
+) -> None:
+    assert native_block_equals_columns(
+        matrix, preconditioner, block, FIXED_ITERATIONS, widths=(PANEL,)
+    )
 
 
 @pytest.mark.parametrize(("k", "widths"), [(1, ()), (4, ()), (16, (4, 8)), (64, (4, 8, 16))])
