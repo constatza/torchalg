@@ -74,14 +74,21 @@ pub fn install<T: Send>(
     pool(threads)?.install(op)
 }
 
-/// `a . b` over four interleaved partial sums, so the loop vectorizes.
+/// Interleaved partial sums per dot: [`dense_dot`] and the Gauss-Seidel row dot
+/// (`crate::gauss_seidel`) both split on it, each combining the lanes pairwise as
+/// `(0 + 1) + (2 + 3)`, so the combine is written for four.
+pub const LANES: usize = 4;
+
+/// `a . b` over [`LANES`] interleaved partial sums, so the loop vectorizes; `a` and `b`
+/// have the same length.
 #[must_use]
 pub fn dense_dot(a: &[f64], b: &[f64]) -> f64 {
-    let mut lanes = [0.0; 4];
-    let (ac, at) = a.split_at(a.len() / 4 * 4);
+    debug_assert_eq!(a.len(), b.len());
+    let mut lanes = [0.0; LANES];
+    let (ac, at) = a.split_at(a.len() / LANES * LANES);
     let (bc, bt) = b.split_at(ac.len());
-    for (x, y) in ac.chunks_exact(4).zip(bc.chunks_exact(4)) {
-        for l in 0..4 {
+    for (x, y) in ac.chunks_exact(LANES).zip(bc.chunks_exact(LANES)) {
+        for l in 0..LANES {
             lanes[l] += x[l] * y[l];
         }
     }
@@ -109,20 +116,100 @@ pub fn chunks(n: usize) -> usize {
 /// reuses one buffer.
 pub fn dot_with(a: &[f64], b: &[f64], partials: &mut [f64]) -> f64 {
     debug_assert_eq!(partials.len(), chunks(a.len()));
+    pass((a, b), partials, |_, (x, y)| dense_dot(x, y))
+}
+
+/// Operands a [`pass`] splits on [`DOT_CHUNK`] boundaries: a slice by chunk, [`Slots`]
+/// by entry, a pair chunk by chunk.
+pub trait Chunks: Send + Sized {
+    /// One chunk.
+    type Chunk: Send;
+
+    /// The chunks in order, for a plain loop.
+    fn sequential(self) -> impl Iterator<Item = Self::Chunk>;
+
+    /// The chunks as a parallel iterator.
+    fn parallel(self) -> impl IndexedParallelIterator<Item = Self::Chunk>;
+}
+
+impl<'a> Chunks for &'a [f64] {
+    type Chunk = &'a [f64];
+
+    fn sequential(self) -> impl Iterator<Item = Self::Chunk> {
+        self.chunks(DOT_CHUNK)
+    }
+
+    fn parallel(self) -> impl IndexedParallelIterator<Item = Self::Chunk> {
+        self.par_chunks(DOT_CHUNK)
+    }
+}
+
+impl<'a> Chunks for &'a mut [f64] {
+    type Chunk = &'a mut [f64];
+
+    fn sequential(self) -> impl Iterator<Item = Self::Chunk> {
+        self.chunks_mut(DOT_CHUNK)
+    }
+
+    fn parallel(self) -> impl IndexedParallelIterator<Item = Self::Chunk> {
+        self.par_chunks_mut(DOT_CHUNK)
+    }
+}
+
+/// One entry per chunk, such as a second partial a [`pass`] writes beside its own.
+pub struct Slots<'a>(pub &'a mut [f64]);
+
+impl<'a> Chunks for Slots<'a> {
+    type Chunk = &'a mut f64;
+
+    fn sequential(self) -> impl Iterator<Item = Self::Chunk> {
+        self.0.iter_mut()
+    }
+
+    fn parallel(self) -> impl IndexedParallelIterator<Item = Self::Chunk> {
+        self.0.par_iter_mut()
+    }
+}
+
+impl<A: Chunks, B: Chunks> Chunks for (A, B) {
+    type Chunk = (A::Chunk, B::Chunk);
+
+    fn sequential(self) -> impl Iterator<Item = Self::Chunk> {
+        self.0.sequential().zip(self.1.sequential())
+    }
+
+    fn parallel(self) -> impl IndexedParallelIterator<Item = Self::Chunk> {
+        self.0.parallel().zip(self.1.parallel())
+    }
+}
+
+/// Runs `body(k, chunk k)` over the chunks of `operands`, writing the dot partial each
+/// returns to `partials[k]`, and adds the partials in chunk order: one fused pass of a
+/// reduction, bitwise the same on any pool size. A plain loop when [`serial`].
+pub fn pass<C: Chunks>(
+    operands: C,
+    partials: &mut [f64],
+    body: impl Fn(usize, C::Chunk) -> f64 + Sync,
+) -> f64 {
     if serial(partials.len()) {
-        for (p, (x, y)) in partials
-            .iter_mut()
-            .zip(a.chunks(DOT_CHUNK).zip(b.chunks(DOT_CHUNK)))
-        {
-            *p = dense_dot(x, y);
+        for (k, (chunk, partial)) in operands.sequential().zip(partials.iter_mut()).enumerate() {
+            *partial = body(k, chunk);
         }
     } else {
-        partials
-            .par_iter_mut()
-            .zip(a.par_chunks(DOT_CHUNK).zip(b.par_chunks(DOT_CHUNK)))
-            .for_each(|(p, (x, y))| *p = dense_dot(x, y));
+        operands
+            .parallel()
+            .zip(partials.par_iter_mut())
+            .enumerate()
+            .for_each(|(k, (chunk, partial))| *partial = body(k, chunk));
     }
     sum(partials)
+}
+
+/// Chunk `k` of `v`.
+#[must_use]
+pub fn chunk(v: &[f64], k: usize) -> &[f64] {
+    let start = k * DOT_CHUNK;
+    &v[start..v.len().min(start + DOT_CHUNK)]
 }
 
 /// Whether a loop over `chunks` reduction chunks runs as a plain loop: with one chunk or a

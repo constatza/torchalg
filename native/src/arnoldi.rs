@@ -11,7 +11,7 @@
 
 use crate::csr::{CsrRef, check};
 use crate::error::{NativeError, zeros};
-use crate::par::{DOT_CHUNK, ROW_MIN, chunks, dense_dot, serial, sum};
+use crate::par::{DOT_CHUNK, ROW_MIN, chunk, chunks, dense_dot, pass};
 use rayon::prelude::*;
 
 /// The Arnoldi basis and Hessenberg matrix, both row-major.
@@ -51,7 +51,7 @@ pub fn arnoldi(a: CsrRef<'_>, first: &[f64], steps: usize) -> Result<Krylov, Nat
         // Sliced by index, not `chunks_exact(n)`, which panics on an empty matrix.
         let vector = |i: usize| &done[i * n..(i + 1) * n];
         let current = vector(j);
-        let mut coefficient = pass(&mut w, &mut partials, |k, w| {
+        let mut coefficient = pass(w.as_mut_slice(), &mut partials, |k, w| {
             a.mul_rows_into(k * DOT_CHUNK, current, w);
             dense_dot(chunk(vector(0), k), w)
         });
@@ -59,7 +59,7 @@ pub fn arnoldi(a: CsrRef<'_>, first: &[f64], steps: usize) -> Result<Krylov, Nat
             hessenberg[i * steps + j] = coefficient;
             let projected = vector(i);
             let next = (i < j).then(|| vector(i + 1));
-            coefficient = pass(&mut w, &mut partials, |k, w| {
+            coefficient = pass(w.as_mut_slice(), &mut partials, |k, w| {
                 w.par_iter_mut()
                     .zip(chunk(projected, k))
                     .with_min_len(ROW_MIN)
@@ -77,32 +77,6 @@ pub fn arnoldi(a: CsrRef<'_>, first: &[f64], steps: usize) -> Result<Krylov, Nat
             .for_each(|(out, x)| *out = x / scale);
     }
     Ok(Krylov { basis, hessenberg })
-}
-
-/// Chunk `k` of `v`.
-fn chunk(v: &[f64], k: usize) -> &[f64] {
-    let start = k * DOT_CHUNK;
-    &v[start..v.len().min(start + DOT_CHUNK)]
-}
-
-/// Runs `body(k, chunk k of w)` over the [`DOT_CHUNK`] chunks of `w`, each returning its
-/// dot partial, and adds the partials in chunk order.
-fn pass(
-    w: &mut [f64],
-    partials: &mut [f64],
-    body: impl Fn(usize, &mut [f64]) -> f64 + Sync,
-) -> f64 {
-    if serial(partials.len()) {
-        for (k, (w, partial)) in w.chunks_mut(DOT_CHUNK).zip(partials.iter_mut()).enumerate() {
-            *partial = body(k, w);
-        }
-    } else {
-        w.par_chunks_mut(DOT_CHUNK)
-            .zip(partials.par_iter_mut())
-            .enumerate()
-            .for_each(|(k, (w, partial))| *partial = body(k, w));
-    }
-    sum(partials)
 }
 
 #[cfg(test)]

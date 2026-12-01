@@ -26,7 +26,7 @@
 use crate::csr::{Csr, CsrRef, Order, check};
 use crate::error::NativeError;
 use crate::levels::{self, Schedule};
-use crate::par::ROW_MIN;
+use crate::par::{LANES, ROW_MIN};
 use crate::trsv::Triangle;
 use faer::Index;
 use rayon::prelude::*;
@@ -70,12 +70,15 @@ struct Levels {
     backward: Schedule,
 }
 
+/// `sum_j values_j x(col_j)` over [`LANES`] interleaved partial sums: the lane split and
+/// combine of [`crate::par::dense_dot`], kept a separate kernel because it gathers `x`
+/// through `col`.
 fn dot<I: Index>(col: &[I], values: &[f64], x: impl Fn(usize) -> f64) -> f64 {
-    let mut lanes = [0.0; 4];
-    let (cc, ct) = col.split_at(col.len() / 4 * 4);
+    let mut lanes = [0.0; LANES];
+    let (cc, ct) = col.split_at(col.len() / LANES * LANES);
     let (vc, vt) = values.split_at(cc.len());
-    for (c, v) in cc.chunks_exact(4).zip(vc.chunks_exact(4)) {
-        for l in 0..4 {
+    for (c, v) in cc.chunks_exact(LANES).zip(vc.chunks_exact(LANES)) {
+        for l in 0..LANES {
             lanes[l] += v[l] * x(c[l].zx());
         }
     }
