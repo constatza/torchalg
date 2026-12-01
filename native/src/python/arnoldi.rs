@@ -1,7 +1,6 @@
 //! Bindings for the Arnoldi Krylov loop.
 
-use super::multigrid::CsrArg;
-use super::slice;
+use super::{CsrArg, slice};
 use crate::arnoldi::arnoldi as run;
 use crate::par::install;
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
@@ -16,7 +15,6 @@ type KrylovArrays<'py> = (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>);
 ///
 /// Raises `ValueError` on a CSR violation, a non-square matrix, a start of the wrong
 /// length or zero threads.
-#[allow(clippy::needless_pass_by_value)] // pyo3 extracts arguments by value
 #[pyfunction]
 fn arnoldi<'py>(
     py: Python<'py>,

@@ -210,7 +210,7 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
             return None
         rhs_norm = self.convergence_criterion.norm(b)
         run = run_pcg_plan(plan, float(rhs_norm), maxiter)
-        if run.status is native.PcgStatus.NON_FINITE or not bool(run.error_norms.isfinite().all()):
+        if run.needs_torch_rerun:
             return None
         norms = run.residual_norms.tolist()
         energies: list[float | None] = [None, *run.energy_decrements.tolist()]

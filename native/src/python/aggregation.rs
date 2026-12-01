@@ -6,7 +6,6 @@ use numpy::{IntoPyArray, PyArray1};
 use pyo3::prelude::*;
 
 /// Aggregate index per node as an int64 array (`-1` for isolated nodes).
-#[allow(clippy::needless_pass_by_value)] // pyo3 extracts arguments by value
 #[pyfunction]
 fn standard_aggregation<'py>(
     py: Python<'py>,

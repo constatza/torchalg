@@ -1,6 +1,6 @@
 //! Bindings for the prepared triangular solve.
 
-use super::{Handle, Indices, prepare, slice, with_handle};
+use super::{Handle, Indices, frozen_self_copy, prepare, slice, with_handle};
 use crate::pcg::Substitution;
 use crate::trsv::{Triangle, Triangular};
 use faer::{Mat, MatMut};
@@ -20,7 +20,7 @@ pub(super) fn triangle(name: &str) -> PyResult<Triangle> {
 }
 
 /// A validated, immutable CSR triangle that solves `T x = b` for `(n, k)` right-hand sides.
-#[pyclass(frozen, name = "TriangularSolver")]
+#[pyclass(frozen, name = "TriangularSolver", module = "torchalg._rust")]
 pub struct TriangularSolver {
     handle: Handle<Triangular<u32>, Triangular<u64>>,
 }
@@ -32,10 +32,9 @@ impl TriangularSolver {
     }
 }
 
-#[pymethods]
+frozen_self_copy! {
 impl TriangularSolver {
     /// Solves for every column of `rhs` (float64, shape `(n, k)`); returns a new array.
-    #[allow(clippy::needless_pass_by_value)] // pyo3 extracts arguments by value
     fn solve<'py>(
         &self,
         py: Python<'py>,
@@ -58,29 +57,21 @@ impl TriangularSolver {
         py.detach(|| with_handle!(&self.handle, |t| t.solve_in_place(x.as_mut())))?;
         Ok(Array2::from_shape_fn((n, k), |(i, j)| x[(i, j)]).into_pyarray(py))
     }
-
-    fn __deepcopy__(slf: PyRef<'_, Self>, _memo: &Bound<'_, PyAny>) -> Py<Self> {
-        slf.into()
-    }
-
-    fn __copy__(slf: PyRef<'_, Self>) -> Py<Self> {
-        slf.into()
-    }
+}
 }
 
 /// Builds the solver for one triangle of a CSR matrix (`"forward"` lower, `"backward"` upper).
 ///
 /// Raises `ValueError` on a CSR violation or when a row does not store its diagonal.
-#[allow(clippy::needless_pass_by_value)] // pyo3 extracts arguments by value
 #[pyfunction]
 fn triangular_solver(
     crow: Indices<'_>,
     col: Indices<'_>,
     values: PyReadonlyArray1<'_, f64>,
     n: usize,
-    direction_name: &str,
+    direction: &str,
 ) -> PyResult<TriangularSolver> {
-    let dir = triangle(direction_name)?;
+    let dir = triangle(direction)?;
     let v = slice("values", &values)?;
     let handle = prepare!(&crow, &col, n, |r, c| Triangular::new(dir, n, r, c, v)?);
     Ok(TriangularSolver { handle })

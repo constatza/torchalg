@@ -89,7 +89,13 @@ def _pcg(
     crow, col, values = matrix
     n = crow.size - 1
     _rust.pcg(
-        (crow, col, values, n, n), np.ones(n), None, pair, float(np.sqrt(n)), 1e-8, 0.0, 10, None, 1
+        (crow, col, values, n, n),
+        np.ones(n),
+        None,
+        pair,
+        (float(np.sqrt(n)), 1e-8, 0.0, 10),
+        None,
+        1,
     )
 
 
@@ -179,12 +185,12 @@ def test_pcg_accepts_either_index_width(
     laplacian_csr: tuple[np.ndarray, np.ndarray, np.ndarray], dtype: type[np.integer]
 ) -> None:
     crow, col, values = _as_index(laplacian_csr, dtype)
-    x, *_, iterations, status = _rust.pcg(
-        (crow, col, values, 4, 4), np.ones(4), None, None, 2.0, 1e-12, 0.0, 10, None, 1
+    run = _rust.pcg(
+        (crow, col, values, 4, 4), np.ones(4), None, None, (2.0, 1e-12, 0.0, 10), None, 1
     )
-    assert status == "converged"
-    assert iterations <= 4
-    np.testing.assert_allclose(x, [2.0, 3.0, 3.0, 2.0], rtol=1e-12)
+    assert run.status == "converged"
+    assert run.iterations <= 4
+    np.testing.assert_allclose(run.x, [2.0, 3.0, 3.0, 2.0], rtol=1e-12)
 
 
 def test_pcg_matches_bitwise_across_index_widths(
@@ -196,17 +202,14 @@ def test_pcg_matches_bitwise_across_index_widths(
             np.ones(4),
             None,
             None,
-            2.0,
-            1e-12,
-            0.0,
-            10,
+            (2.0, 1e-12, 0.0, 10),
             None,
             1,
         )
         for dtype in (np.int32, np.int64)
     ]
-    assert np.array_equal(runs[0][0], runs[1][0])
-    assert np.array_equal(runs[0][5], runs[1][5])
+    assert np.array_equal(runs[0].x, runs[1].x)
+    assert np.array_equal(runs[0].residual_norms, runs[1].residual_norms)
 
 
 def test_arnoldi_matches_bitwise_across_index_widths(
@@ -259,10 +262,7 @@ def test_pcg_rejects_mixed_index_widths(
             np.ones(4),
             None,
             None,
-            2.0,
-            1e-12,
-            0.0,
-            10,
+            (2.0, 1e-12, 0.0, 10),
             None,
             1,
         )
@@ -275,3 +275,25 @@ def test_arnoldi_of_an_empty_matrix_returns_a_zero_hessenberg() -> None:
     )
     assert basis.size == 0
     assert np.array_equal(hessenberg, np.zeros(6))
+
+
+@pytest.fixture
+def tridiagonal_system() -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray, int, int], np.ndarray]:
+    """``(crow, col, values, 3, 3)`` of ``tridiag(-1, 2, -1)`` and a right-hand side."""
+    crow = np.array([0, 2, 5, 7], dtype=np.int32)
+    col = np.array([0, 1, 0, 1, 2, 1, 2], dtype=np.int32)
+    values = np.array([2.0, -1.0, -1.0, 2.0, -1.0, -1.0, 2.0])
+    return (crow, col, values, 3, 3), np.array([1.0, 0.0, 1.0])
+
+
+def test_pcg_returns_a_named_run(
+    tridiagonal_system: tuple[tuple[np.ndarray, np.ndarray, np.ndarray, int, int], np.ndarray],
+) -> None:
+    matrix, b = tridiagonal_system
+    stop = (float(np.linalg.norm(b)), 1e-12, 0.0, 10)
+    run = _rust.pcg(matrix, b, None, None, stop, None, 1)
+    assert isinstance(run, _rust.PcgRun)
+    assert run.status == "converged"
+    assert run.iterations == len(run.residual_norms) - 1
+    np.testing.assert_allclose(run.x, [1.0, 1.0, 1.0])
+    assert run.error_norms.size == 0

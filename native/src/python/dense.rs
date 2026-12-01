@@ -28,7 +28,6 @@ fn run<'py>(
 /// Dense lower IC(0) factor of a square float64 matrix.
 ///
 /// Raises `IC0Breakdown(row, pivot)` on a non-positive pivot.
-#[allow(clippy::needless_pass_by_value)] // pyo3 extracts arguments by value
 #[pyfunction]
 fn dense_ic0_factor<'py>(
     py: Python<'py>,
@@ -38,7 +37,6 @@ fn dense_ic0_factor<'py>(
 }
 
 /// Dense packed ILU(0) factor of a square float64 matrix.
-#[allow(clippy::needless_pass_by_value)] // pyo3 extracts arguments by value
 #[pyfunction]
 fn dense_ilu0_factor<'py>(
     py: Python<'py>,

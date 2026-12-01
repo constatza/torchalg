@@ -1,14 +1,10 @@
 //! Bindings for the depth neighbourhood.
 
-use super::{IndexPair, Indices, int64, with_pair};
+use super::{IndexPair, Indices, Int64Pair, int64, with_pair};
 use crate::neighborhood;
-use numpy::PyArray1;
 use pyo3::prelude::*;
 
-type Int64Pair<'py> = (Bound<'py, PyArray1<i64>>, Bound<'py, PyArray1<i64>>);
-
 /// `(crow, col)` as int64 arrays of the off-diagonal depth-`depth` reach.
-#[allow(clippy::needless_pass_by_value)] // pyo3 extracts arguments by value
 #[pyfunction]
 fn depth_neighborhood<'py>(
     py: Python<'py>,

@@ -1,6 +1,6 @@
 //! Bindings for IC(0).
 
-use super::{IndexPair, Indices, int64, slice, with_pair};
+use super::{Indices, int64, with_csr};
 use crate::ic0;
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
 use pyo3::prelude::*;
@@ -17,7 +17,6 @@ type Factor<'py> = (
 /// `(crow, col, values, upper_crow, upper_col, transpose_perm)` of the IC(0) factor `L`.
 ///
 /// Index arrays are int64. Raises `IC0Breakdown(row, pivot)` on a non-positive pivot.
-#[allow(clippy::needless_pass_by_value)] // pyo3 extracts arguments by value
 #[pyfunction]
 fn ic0_factor<'py>(
     py: Python<'py>,
@@ -26,10 +25,9 @@ fn ic0_factor<'py>(
     values: PyReadonlyArray1<'py, f64>,
     n: usize,
 ) -> PyResult<Factor<'py>> {
-    let pair = IndexPair::csr(&crow, &col)?;
-    let v = slice("values", &values)?;
-    let f = with_pair!(pair, |r, c| py
-        .detach(|| ic0::ic0_from_parts(n, r, c, v))?);
+    let f = with_csr!(py, crow, col, values, |r, c, v| ic0::ic0_from_parts(
+        n, r, c, v
+    ));
     Ok((
         int64(py, f.crow)?,
         int64(py, f.col)?,

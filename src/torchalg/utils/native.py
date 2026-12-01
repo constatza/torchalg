@@ -610,6 +610,16 @@ class PcgRun:
     iterations: int
     status: PcgStatus
 
+    @property
+    def needs_torch_rerun(self) -> bool:
+        """Whether the solve must rerun in torch, which rescales a non-finite dot.
+
+        Returns:
+            bool: ``True`` when the loop met a non-finite ``(r, w)`` or ``(d, q)``, or an
+                error norm is not finite.
+        """
+        return self.status is PcgStatus.NON_FINITE or not bool(self.error_norms.isfinite().all())
+
 
 def _pcg_preconditioner_arg(
     preconditioner: PcgPreconditioner,
@@ -661,21 +671,25 @@ def pcg(
         ValueError: If the CSR is invalid, an operand has the wrong length, or ``rtol`` or
             ``atol`` is negative or not finite.
     """
-    x, r, w, d, q, norms, energies, errors, rw, iterations, status = _rust.pcg(
+    run = _rust.pcg(
         _csr(matrix),
         _view(b),
         None if x0 is None else _view(x0),
         _pcg_preconditioner_arg(preconditioner),
-        rhs_norm,
-        rtol,
-        atol,
-        maxiter,
+        (rhs_norm, rtol, atol, maxiter),
         None if x_exact is None else _view(x_exact),
         torch.get_num_threads(),
     )
     return PcgRun(
-        *(torch.from_numpy(v) for v in (x, r, w, d, q, norms, energies, errors)),
-        rw=rw,
-        iterations=iterations,
-        status=PcgStatus(status),
+        x=torch.from_numpy(run.x),
+        r=torch.from_numpy(run.r),
+        w=torch.from_numpy(run.w),
+        d=torch.from_numpy(run.d),
+        q=torch.from_numpy(run.q),
+        residual_norms=torch.from_numpy(run.residual_norms),
+        energy_decrements=torch.from_numpy(run.energy_decrements),
+        error_norms=torch.from_numpy(run.error_norms),
+        rw=run.rw,
+        iterations=run.iterations,
+        status=PcgStatus(run.status),
     )

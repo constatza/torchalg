@@ -12,7 +12,7 @@ crate-type = ["cdylib", "rlib"]   # rlib: `cargo test --no-default-features` lin
 
 [features]
 default = ["python"]
-python = ["dep:pyo3", "dep:numpy", "dep:ndarray", "dep:faer-ext"]
+python = ["dep:pyo3", "dep:numpy", "dep:ndarray"]
 
 [dependencies]
 # faer kernels pass Par::Seq (faer 0.24 ignores Par for sparse x dense and triangular
@@ -23,7 +23,6 @@ bytemuck = "1"
 pyo3 = { version = "0.30", features = ["abi3-py314"], optional = true }
 numpy = { version = "0.30", optional = true }
 ndarray = { version = "0.17", optional = true }          # must match numpy 0.30's <=0.17
-faer-ext = { version = "0.8", default-features = false, features = ["ndarray"], optional = true }
 thiserror = "2"
 
 [lints.rust]

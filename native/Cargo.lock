@@ -174,17 +174,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "faer-ext"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "824701551f9239637fdeb0fe39bcd49aaefef62ccf31ef843a95bb3c53cfab66"
-dependencies = [
- "faer",
- "ndarray",
- "num-complex",
-]
-
-[[package]]
 name = "faer-traits"
 version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -832,7 +821,6 @@ version = "0.0.0"
 dependencies = [
  "bytemuck",
  "faer",
- "faer-ext",
  "ndarray",
  "numpy",
  "pyo3",

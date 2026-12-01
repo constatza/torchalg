@@ -1,6 +1,6 @@
 //! Bindings for the prepared symmetric Gauss-Seidel.
 
-use super::{Handle, Indices, prepare, slice, with_handle};
+use super::{Handle, Indices, frozen_self_copy, prepare, slice, with_handle};
 use crate::error::NativeError;
 use crate::gauss_seidel::SymmetricGaussSeidel;
 use ndarray::{Array2, ArrayView1};
@@ -9,18 +9,17 @@ use pyo3::{exceptions::PyValueError, prelude::*};
 use std::borrow::Cow;
 
 /// A validated, immutable CSR matrix that applies symmetric Gauss-Seidel sweeps.
-#[pyclass(frozen, name = "GaussSeidel")]
+#[pyclass(frozen, name = "GaussSeidel", module = "torchalg._rust")]
 pub struct GaussSeidel {
     handle: Handle<SymmetricGaussSeidel<u32>, SymmetricGaussSeidel<u64>>,
 }
 
-#[pymethods]
+frozen_self_copy! {
 impl GaussSeidel {
     /// Applies `steps` symmetric iterations from `x` (float64, `(n, k)`; `None` for zero),
     /// one column at a time.
     ///
     /// `active`, a boolean `(n,)` mask, freezes every row outside it at its starting value.
-    #[allow(clippy::needless_pass_by_value)] // pyo3 extracts arguments by value
     #[pyo3(signature = (rhs, x, steps, active=None))]
     fn smooth<'py>(
         &self,
@@ -37,16 +36,12 @@ impl GaussSeidel {
         }
         let mask = active.as_ref().map(|a| slice("active", a)).transpose()?;
         let (n, k) = b.dim();
+        let sweep = |b_col: &[f64], x_col: Option<&[f64]>| {
+            with_handle!(&self.handle, |g| g.smooth(b_col, x_col, steps, mask))
+        };
         if k == 1 {
             let x_col = start.as_ref().map(|s| contiguous(&s.column(0)));
-            let swept = py.detach(|| {
-                with_handle!(&self.handle, |g| g.smooth(
-                    &contiguous(&b.column(0)),
-                    x_col.as_deref(),
-                    steps,
-                    mask
-                ))
-            })?;
+            let swept = py.detach(|| sweep(&contiguous(&b.column(0)), x_col.as_deref()))?;
             let out = Array2::from_shape_vec((n, 1), swept).expect("n x 1 holds n entries");
             return Ok(out.into_pyarray(py));
         }
@@ -55,33 +50,20 @@ impl GaussSeidel {
             for (column, mut out_col) in out.columns_mut().into_iter().enumerate() {
                 let b_col = contiguous(&b.column(column));
                 let x_col = start.as_ref().map(|s| contiguous(&s.column(column)));
-                let swept = with_handle!(&self.handle, |g| g.smooth(
-                    &b_col,
-                    x_col.as_deref(),
-                    steps,
-                    mask
-                )?);
+                let swept = sweep(&b_col, x_col.as_deref())?;
                 out_col.assign(&ArrayView1::from(&swept));
             }
             Ok(())
         })?;
         Ok(out.into_pyarray(py))
     }
-
-    fn __deepcopy__(slf: PyRef<'_, Self>, _memo: &Bound<'_, PyAny>) -> Py<Self> {
-        slf.into()
-    }
-
-    fn __copy__(slf: PyRef<'_, Self>) -> Py<Self> {
-        slf.into()
-    }
+}
 }
 
 /// Builds symmetric Gauss-Seidel on a square CSR matrix.
 ///
 /// Rows whose diagonal is missing or at most `zero_pivot_tol` in magnitude freeze to their
 /// target. Raises `ValueError` on a CSR violation.
-#[allow(clippy::needless_pass_by_value)] // pyo3 extracts arguments by value
 #[pyfunction]
 fn gauss_seidel(
     crow: Indices<'_>,

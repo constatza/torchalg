@@ -147,7 +147,7 @@ def triangular_solver(
     col: IndexArray,
     values: NDArray[np.float64],
     n: int,
-    direction_name: Literal["forward", "backward"],
+    direction: Literal["forward", "backward"],
 ) -> TriangularSolver:
     """Return the solver of a CSR lower (``"forward"``) or upper (``"backward"``) triangle."""
 
@@ -177,12 +177,12 @@ def gauss_seidel(
 ) -> GaussSeidel:
     """Return symmetric Gauss-Seidel on a square CSR matrix; small pivots freeze their row."""
 
-type CsrArrays = tuple[IndexArray, IndexArray, NDArray[np.float64], int, int]
+type CsrArg = tuple[IndexArray, IndexArray, NDArray[np.float64], int, int]
 """``(crow, col, values, n_rows, n_cols)`` of a CSR matrix; ``crow`` and ``col`` share one
-dtype. int64 indices are narrowed to 32 bits and raise ``ValueError`` when ``n_cols`` or
+dtype. int64 indices are narrowed to 32 bits and raise ``ValueError`` when a dimension or
 the stored count does not fit."""
 
-type MultigridLevel = tuple[CsrArrays, float, CsrArrays, CsrArrays]
+type MultigridLevel = tuple[CsrArg, float, CsrArg, CsrArg]
 """``(A, zero_pivot_tol, P, R)`` of one symmetric Gauss-Seidel smoothed level."""
 
 type CoarseArrays = tuple[NDArray[np.float64], NDArray[np.int32]] | NDArray[np.float64]
@@ -199,7 +199,7 @@ class Multigrid:
 def multigrid(
     levels: list[MultigridLevel],
     coarse: CoarseArrays,
-    gamma: int,
+    gamma: Literal[1, 2],
     n_pre: int,
     n_post: int,
 ) -> Multigrid:
@@ -214,7 +214,7 @@ multigrid cycle, or the identity."""
 type F64 = NDArray[np.float64]
 
 def arnoldi(
-    matrix: CsrArrays,
+    matrix: CsrArg,
     first: F64,
     steps: int,
     threads: int,
@@ -224,32 +224,36 @@ def arnoldi(
     Returns the flat row-major basis and Hessenberg arrays.
     """
 
+type Stop = tuple[float, float, float, int]
+"""``(rhs_norm, rtol, atol, maxiter)``: stop once ``||r|| <= max(rtol * rhs_norm, atol)``
+or after ``maxiter`` iterations."""
+
+class PcgRun:
+    """The native PCG loop's final vectors, histories and outcome; immutable."""
+
+    x: F64
+    r: F64
+    w: F64
+    d: F64
+    q: F64
+    residual_norms: F64
+    """Iteration 0 and every iteration after it."""
+    energy_decrements: F64
+    """One ``alpha * (r, w)`` per iteration."""
+    error_norms: F64
+    """One ``||x_exact - x||_A`` per residual norm; empty without ``x_exact``."""
+    rw: float
+    """The last ``(r, w)``; 0 before any iteration."""
+    iterations: int
+    status: Literal["converged", "max_iterations", "non_finite"]
+
 def pcg(
-    matrix: CsrArrays,
+    matrix: CsrArg,
     b: F64,
     x0: F64 | None,
     preconditioner: PcgPreconditionerArg,
-    rhs_norm: float,
-    rtol: float,
-    atol: float,
-    maxiter: int,
+    stop: Stop,
     x_exact: F64 | None,
     threads: int,
-) -> tuple[
-    F64,
-    F64,
-    F64,
-    F64,
-    F64,
-    F64,
-    F64,
-    F64,
-    float,
-    int,
-    Literal["converged", "max_iterations", "non_finite"],
-]:
-    """Return the final vectors, the histories, ``rw``, the iteration count and the status.
-
-    The tuple is ``(x, r, w, d, q, residual_norms, energy_decrements, error_norms, rw,
-    iterations, status)``; ``error_norms`` is empty without ``x_exact``.
-    """
+) -> PcgRun:
+    """Run PCG from ``x0`` (zero for ``None``) on ``threads`` threads."""

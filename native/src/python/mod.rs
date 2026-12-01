@@ -12,6 +12,8 @@
 //! make the contract unnecessary but add O(n) or O(nnz) to every hot-path call, so the
 //! contract stands instead. Prepared operators (`TriangularSolver`, `GaussSeidel`,
 //! `Multigrid`) own validated copies, so later mutation of their source tensors is safe.
+// pyo3 extracts every argument by value.
+#![allow(clippy::needless_pass_by_value)]
 
 mod aggregation;
 mod arnoldi;
@@ -30,6 +32,7 @@ mod pcg;
 mod strength;
 mod trsv;
 
+use crate::csr::{Csr, CsrRef, Order};
 use crate::error::NativeError;
 use faer::Index;
 use index::unsigned;
@@ -145,10 +148,10 @@ pub(crate) enum CsrIndices<'a> {
 /// type, so `u32` holds `n` only up to `i32::MAX`; `nnz` keeps the same bound.
 const NARROW_MAX: usize = i32::MAX as usize;
 
-/// Whether int64 indices of `n` rows (bounding every column) and `nnz` stored entries
-/// (bounding every row pointer entry) narrow to `u32`.
-fn narrowable(n: usize, nnz: usize) -> bool {
-    n <= NARROW_MAX && nnz <= NARROW_MAX
+/// Whether int64 indices narrow to `u32`: `max_dim`, the larger dimension, bounds every
+/// column and `nnz` every row pointer entry.
+fn narrowable(max_dim: usize, nnz: usize) -> bool {
+    max_dim <= NARROW_MAX && nnz <= NARROW_MAX
 }
 
 /// A prepared operator over its owned index width ([`CsrIndices`]).
@@ -173,6 +176,100 @@ macro_rules! prepare {
 }
 pub(crate) use prepare;
 
+/// Evaluates `$body` under `py.detach` with `$crow`, `$col` and `$values` bound to the
+/// validated views of a CSR call's index and value arrays, once per index width, then
+/// raises the kernel's error.
+macro_rules! with_csr {
+    ($py:expr, $crow_in:expr, $col_in:expr, $values_in:expr, |$crow:ident, $col:ident, $values:ident| $body:expr) => {{
+        let $values = $crate::python::slice("values", &$values_in)?;
+        $crate::python::with_pair!(
+            $crate::python::IndexPair::csr(&$crow_in, &$col_in)?,
+            |$crow, $col| $py.detach(|| $body)?
+        )
+    }};
+}
+pub(crate) use with_csr;
+
+/// Wraps a `#[pymethods]` block of a frozen class and adds `__copy__` and `__deepcopy__`,
+/// which return the object itself: it is immutable, so a copy could only be equal.
+macro_rules! frozen_self_copy {
+    (impl $class:ident { $($methods:tt)* }) => {
+        #[pyo3::pymethods]
+        impl $class {
+            $($methods)*
+
+            fn __copy__(slf: pyo3::PyRef<'_, Self>) -> pyo3::Py<Self> {
+                slf.into()
+            }
+
+            fn __deepcopy__(
+                slf: pyo3::PyRef<'_, Self>,
+                memo: &pyo3::Bound<'_, pyo3::PyAny>,
+            ) -> pyo3::Py<Self> {
+                let _ = memo;
+                slf.into()
+            }
+        }
+    };
+}
+pub(crate) use frozen_self_copy;
+
+/// Two int64 arrays, such as a pattern's `(crow, col)`.
+pub(crate) type Int64Pair<'py> = (Bound<'py, PyArray1<i64>>, Bound<'py, PyArray1<i64>>);
+
+/// `(crow, col, values, n_rows, n_cols)` of a CSR matrix with int32 or int64 indices.
+#[derive(FromPyObject)]
+pub(crate) struct CsrArg<'py>(
+    Indices<'py>,
+    Indices<'py>,
+    PyReadonlyArray1<'py, f64>,
+    usize,
+    usize,
+);
+
+/// The parts of a [`CsrArg`] the native loops take: `u32` indices (int32 borrowed, int64
+/// narrowed), the values and the shape.
+pub(crate) struct NarrowParts<'a> {
+    pub(crate) crow: Cow<'a, [u32]>,
+    pub(crate) col: Cow<'a, [u32]>,
+    pub(crate) values: &'a [f64],
+    pub(crate) shape: (usize, usize),
+}
+
+impl CsrArg<'_> {
+    /// The `u32` parts; an int64 matrix whose dimensions or `nnz` do not fit raises
+    /// `ValueError`.
+    pub(crate) fn narrow_parts(&self) -> PyResult<NarrowParts<'_>> {
+        let CsrArg(crow, col, values, n_rows, n_cols) = self;
+        let (crow, col) = match csr_indices(crow, col, (*n_rows).max(*n_cols))? {
+            CsrIndices::Narrow(crow, col) => (crow, col),
+            CsrIndices::Wide(..) => return Err(NativeError::IndexOverflow.into()),
+        };
+        Ok(NarrowParts {
+            crow,
+            col,
+            values: slice("values", values)?,
+            shape: (*n_rows, *n_cols),
+        })
+    }
+
+    /// Runs `f` on the validated borrowed view; columns may come in any order.
+    pub(crate) fn with_view<R>(&self, f: impl FnOnce(CsrRef<'_>) -> PyResult<R>) -> PyResult<R> {
+        let NarrowParts {
+            crow,
+            col,
+            values,
+            shape,
+        } = self.narrow_parts()?;
+        f(CsrRef::new(shape, &crow, &col, values, Order::Any)?)
+    }
+
+    /// A validated owned copy; columns may come in any order.
+    pub(crate) fn owned(&self) -> PyResult<Csr> {
+        self.with_view(|a| Ok(a.to_owned()))
+    }
+}
+
 /// Evaluates `$body` with `$op` bound to the operator of a [`Handle`], once per width.
 macro_rules! with_handle {
     ($handle:expr, |$op:ident| $body:expr) => {
@@ -191,15 +288,16 @@ fn narrowed<I: Index>(s: &[I]) -> Result<Vec<u32>, NativeError> {
 }
 
 /// Checks `crow` and `col` as [`IndexPair::csr`] does, narrowing int64 to `u32` when
-/// [`narrowable`]; the narrowed arrays are owned, so a prepared operator moves them in.
+/// [`narrowable`] for the larger dimension `max_dim`; the narrowed arrays are owned, so a
+/// prepared operator moves them in.
 pub(crate) fn csr_indices<'a>(
     crow: &'a Indices<'_>,
     col: &'a Indices<'_>,
-    n: usize,
+    max_dim: usize,
 ) -> PyResult<CsrIndices<'a>> {
     Ok(match IndexPair::csr(crow, col)? {
         IndexPair::U32(r, c) => CsrIndices::Narrow(Cow::Borrowed(r), Cow::Borrowed(c)),
-        IndexPair::U64(r, c) if narrowable(n, c.len()) => {
+        IndexPair::U64(r, c) if narrowable(max_dim, c.len()) => {
             CsrIndices::Narrow(Cow::Owned(narrowed(r)?), Cow::Owned(narrowed(c)?))
         }
         IndexPair::U64(r, c) => CsrIndices::Wide(Cow::Borrowed(r), Cow::Borrowed(c)),

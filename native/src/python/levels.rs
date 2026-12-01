@@ -1,15 +1,11 @@
 //! Bindings for the level schedule.
 
 use super::trsv::triangle;
-use super::{IndexPair, Indices, int64, with_pair};
+use super::{IndexPair, Indices, Int64Pair, int64, with_pair};
 use crate::levels;
-use numpy::PyArray1;
 use pyo3::prelude::*;
 
-type Int64Pair<'py> = (Bound<'py, PyArray1<i64>>, Bound<'py, PyArray1<i64>>);
-
 /// `(row_order, level_sizes)` as int64 arrays for the strict dependency edges.
-#[allow(clippy::needless_pass_by_value)] // pyo3 extracts arguments by value
 #[pyfunction]
 fn level_schedule<'py>(
     py: Python<'py>,

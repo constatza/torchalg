@@ -8,7 +8,6 @@ use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
 use pyo3::prelude::*;
 
 /// Boolean mask of the greedy independent set visited in `order` (int64 node ids).
-#[allow(clippy::needless_pass_by_value)] // pyo3 extracts arguments by value
 #[pyfunction]
 fn independent_set<'py>(
     py: Python<'py>,
