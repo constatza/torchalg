@@ -339,6 +339,19 @@ impl<I: Index> Csr<I> {
         })
     }
 
+    /// Wraps arrays a kernel built in CSR order: `crow` of `n_rows + 1` monotone entries
+    /// from 0 ending at the stored count, columns below `n_cols`. Nothing is checked
+    /// again, so only producers that guarantee this may call it.
+    pub(crate) fn trusted(n_cols: usize, crow: Vec<I>, col: Vec<I>, values: Vec<f64>) -> Self {
+        debug_assert!(validate((crow.len() - 1, n_cols), &crow, &col, Order::Any).is_ok());
+        Self {
+            n_cols,
+            crow,
+            col,
+            values,
+        }
+    }
+
     /// The row pointer, columns and values, moved out.
     #[must_use]
     pub fn into_parts(self) -> (Vec<I>, Vec<I>, Vec<f64>) {

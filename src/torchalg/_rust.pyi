@@ -224,6 +224,17 @@ def arnoldi(
     Returns the flat row-major basis and Hessenberg arrays.
     """
 
+type CsrArrays = tuple[NDArray[np.int64], NDArray[np.int64], F64]
+"""``(crow, col, values)`` of a CSR result: int64 indices, columns ascending per row."""
+
+def galerkin(prolongation: CsrArg, matrix: CsrArg) -> CsrArrays:
+    """Return the Galerkin operator ``P^T A P``, entries that cancel to zero kept."""
+
+def smoothed_prolongation(
+    matrix: CsrArg, tentative: CsrArg, omega: float, near_zero: float
+) -> CsrArrays:
+    """Return ``P0 - omega D^-1 A P0``, a diagonal at most ``near_zero`` in magnitude read as 1."""
+
 type Stop = tuple[float, float, float, int]
 """``(rhs_norm, rtol, atol, maxiter)``: stop once ``||r|| <= max(rtol * rhs_norm, atol)``
 or after ``maxiter`` iterations."""

@@ -604,6 +604,54 @@ def arnoldi(
     )
 
 
+def _csr_tensor(
+    arrays: tuple[NDArray[Any], NDArray[Any], NDArray[Any]], shape: tuple[int, int]
+) -> torch.Tensor:
+    crow, col, values = (torch.from_numpy(a) for a in arrays)
+    return torch.sparse_csr_tensor(crow, col, values, shape, check_invariants=False)
+
+
+def galerkin(prolongation: torch.Tensor, matrix: torch.Tensor) -> torch.Tensor:
+    """The Galerkin operator ``P^T A P``, summed in the torch product's order.
+
+    Args:
+        prolongation: float64 CSR ``P``, shape ``(n, c)``, int32 or int64 indices.
+        matrix: Square float64 CSR ``A``, shape ``(n, n)``, int32 or int64 indices.
+
+    Returns:
+        torch.Tensor: float64 CSR ``(c, c)`` with int64 indices, columns ascending per row
+            and entries that cancel to zero kept.
+
+    Raises:
+        ValueError: If a CSR is invalid or the shapes do not match.
+    """
+    coarse = prolongation.shape[1]
+    return _csr_tensor(_rust.galerkin(_csr(prolongation), _csr(matrix)), (coarse, coarse))
+
+
+def smoothed_prolongation(
+    matrix: torch.Tensor, tentative: torch.Tensor, omega: float, near_zero: float
+) -> torch.Tensor:
+    """``P0 - omega D^-1 A P0`` in the torch path's operation order.
+
+    Args:
+        matrix: Square float64 CSR ``A``, shape ``(n, n)``, int32 or int64 indices.
+        tentative: float64 CSR ``P0``, shape ``(n, c)``, columns strictly ascending per row.
+        omega: Jacobi damping factor.
+        near_zero: A diagonal entry at most this in magnitude is read as 1.
+
+    Returns:
+        torch.Tensor: float64 CSR ``(n, c)`` with int64 indices on the union of the patterns
+            of ``P0`` and ``A P0``, columns ascending per row.
+
+    Raises:
+        ValueError: If a CSR is invalid, a row of ``tentative`` is unsorted or the shapes do
+            not match.
+    """
+    arrays = _rust.smoothed_prolongation(_csr(matrix), _csr(tentative), omega, near_zero)
+    return _csr_tensor(arrays, (matrix.shape[0], tentative.shape[1]))
+
+
 def _coarse_arg(
     coarse: CoarseLu | CoarseInverse,
 ) -> tuple[NDArray[Any], NDArray[Any]] | NDArray[Any]:

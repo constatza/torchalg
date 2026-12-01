@@ -19,6 +19,7 @@ mod aggregation;
 mod arnoldi;
 mod csr_diagonal;
 mod dense;
+mod galerkin;
 mod gauss_seidel;
 mod ic0;
 mod ilu0;
@@ -349,6 +350,7 @@ fn rust_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     aggregation::register(m)?;
     arnoldi::register(m)?;
     dense::register(m)?;
+    galerkin::register(m)?;
     gauss_seidel::register(m)?;
     csr_diagonal::register(m)?;
     independent_set::register(m)?;

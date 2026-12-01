@@ -104,7 +104,7 @@ path = "torchalg.sparse.kernels.rowscale"
 depends_on = []
 [[modules]]
 path = "torchalg.sparse.kernels.galerkin"
-depends_on = []
+depends_on = ["torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.kernels.triangular"
 depends_on = ["torchalg.sparse.kernels.diagonal", "torchalg.utils.native"]

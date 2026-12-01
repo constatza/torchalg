@@ -19,9 +19,14 @@ pub fn diagonal<I: Index>(
     col: &[I],
     values: &[f64],
 ) -> Result<Vec<f64>, NativeError> {
-    let a = CsrRef::new(shape, crow, col, values, Order::Any)?;
+    Ok(of(CsrRef::new(shape, crow, col, values, Order::Any)?))
+}
+
+/// [`diagonal`] of a validated matrix.
+#[must_use]
+pub fn of<I: Index>(a: CsrRef<'_, I>) -> Vec<f64> {
     let structure = a.structure();
-    let mut out = vec![0.0; shape.0];
+    let mut out = vec![0.0; a.n_rows()];
     for (row, slot) in out.iter_mut().enumerate() {
         let range = structure.range(row);
         for (c, v) in structure.row(row).iter().zip(&a.values()[range]) {
@@ -30,7 +35,7 @@ pub fn diagonal<I: Index>(
             }
         }
     }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]

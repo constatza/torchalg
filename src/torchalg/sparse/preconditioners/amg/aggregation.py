@@ -131,27 +131,9 @@ def sparse_strong_aggregation(matrix: torch.Tensor, theta: float) -> torch.Tenso
     )
 
 
-def sparse_smoothed_prolongation(
+def _torch_smoothed_prolongation(
     matrix: torch.Tensor, tentative: torch.Tensor, omega: float | torch.Tensor
 ) -> torch.Tensor:
-    """Apply one Jacobi smoothing step to the tentative prolongation P0, sparse input.
-
-    Computes ``P = (I - omega * D^{-1} A) P0`` (Vanek et al. 1996, Eq. 3.2) -
-    identical formula to the dense ``_aggregation.smoothed_prolongation``,
-    via sparse-sparse matmul (``A @ P0``) and per-row scaling
-    (``sparse_row_scale``) instead of dense broadcasting.
-
-    Args:
-        matrix (torch.Tensor): Sparse CSR fine-grid matrix ``A``, shape
-            ``(n, n)``.
-        tentative (torch.Tensor): Sparse CSR piecewise-constant tentative
-            prolongation P0, shape ``(n, n_coarse)``.
-        omega (float | torch.Tensor): Jacobi damping factor omega.
-
-    Returns:
-        torch.Tensor: Sparse CSR smoothed prolongation matrix ``P``, shape
-            ``(n, n_coarse)``.
-    """
     diag = sparse_diagonal(matrix)
     diag_safe = torch.where(
         diag.abs() > _NEAR_ZERO_DIAGONAL_TOL,
@@ -164,3 +146,58 @@ def sparse_smoothed_prolongation(
     # layout: SparseCsr"); COO subtraction does, and round-trips losslessly.
     difference = tentative.to_sparse_coo() - scaled_update.to_sparse_coo()
     return difference.to_sparse_csr()
+
+
+@native.unless_eligible(_torch_smoothed_prolongation)
+def _native_smoothed_prolongation(
+    matrix: torch.Tensor, tentative: torch.Tensor, omega: float | torch.Tensor
+) -> torch.Tensor:
+    a, p0 = native.csr_operand(matrix), native.csr_operand(tentative)
+    tensor_omega = isinstance(omega, torch.Tensor)
+    if a is None or p0 is None or (tensor_omega and not native.host_operand(omega)):
+        return _torch_smoothed_prolongation(matrix, tentative, omega)
+    return native.smoothed_prolongation(a, p0, float(omega), _NEAR_ZERO_DIAGONAL_TOL)
+
+
+type SmoothedProlongation = Callable[
+    [torch.Tensor, torch.Tensor, float | torch.Tensor], torch.Tensor
+]
+"""``(A, P0, omega) -> P0 - omega D^-1 A P0`` of sparse CSR operands, as sparse CSR."""
+
+SMOOTHED_PROLONGATION_BY_DEVICE: Mapping[str, SmoothedProlongation] = MappingProxyType(
+    {"cpu": _native_smoothed_prolongation}
+)
+"""Device type to prolongation smoothing; unlisted devices run the torch path.
+
+CPU runs one Rust call for float64 CSR operands outside autograd whose sizes fit 32-bit
+indices (the product ``A P0`` on faer, summed in torch's order, then the row scaling and
+the subtraction over the union pattern) and the torch path otherwise."""
+
+
+def sparse_smoothed_prolongation(
+    matrix: torch.Tensor, tentative: torch.Tensor, omega: float | torch.Tensor
+) -> torch.Tensor:
+    """Apply one Jacobi smoothing step to the tentative prolongation P0, sparse input.
+
+    Computes ``P = (I - omega * D^{-1} A) P0`` (Vanek et al. 1996, Eq. 3.2) -
+    identical formula to the dense ``_aggregation.smoothed_prolongation``,
+    via sparse-sparse matmul (``A @ P0``) and per-row scaling
+    (``sparse_row_scale``) instead of dense broadcasting. Dispatched through
+    ``SMOOTHED_PROLONGATION_BY_DEVICE``: on the CPU one native call computes
+    the same values and stores each row's columns once, ascending; the torch
+    path keeps MKL's column order of ``A @ P0`` and can store a column twice.
+
+    Args:
+        matrix (torch.Tensor): Sparse CSR fine-grid matrix ``A``, shape
+            ``(n, n)``.
+        tentative (torch.Tensor): Sparse CSR piecewise-constant tentative
+            prolongation P0, shape ``(n, n_coarse)``.
+        omega (float | torch.Tensor): Jacobi damping factor omega.
+
+    Returns:
+        torch.Tensor: Sparse CSR smoothed prolongation matrix ``P``, shape
+            ``(n, n_coarse)``.
+    """
+    return SMOOTHED_PROLONGATION_BY_DEVICE.get(matrix.device.type, _torch_smoothed_prolongation)(
+        matrix, tentative, omega
+    )

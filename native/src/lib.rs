@@ -11,6 +11,7 @@ pub mod csr_diagonal;
 pub mod dense_ic0;
 pub mod dense_ilu0;
 pub mod error;
+pub mod galerkin;
 pub mod gauss_seidel;
 pub mod ic0;
 pub mod ilu0;
@@ -21,6 +22,7 @@ pub mod multigrid;
 pub mod neighborhood;
 pub mod par;
 pub mod pcg;
+pub mod sa;
 pub mod strength;
 pub mod trsv;
 
