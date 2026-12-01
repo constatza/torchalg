@@ -47,12 +47,7 @@ def tracked_csr(spd_csr: torch.Tensor) -> torch.Tensor:
 
 
 def _entries(csr: torch.Tensor) -> torch.Tensor:
-    """``csr`` as sorted COO, repeated entries summed.
-
-    The torch prolongation keeps the column order of MKL's ``A @ P0``, which is not
-    ascending, and its COO subtraction merges the rows as if they were: a column of ``P0``
-    met out of order is stored twice. The native result stores each column once, ascending.
-    """
+    """``csr`` as sorted COO, repeated entries summed: one form for any storage order."""
     coo = csr.to_sparse_coo()
     # A fresh COO is not marked coalesced, so coalesce sorts it (the conversion's is).
     fresh = torch.sparse_coo_tensor(coo.indices(), coo.values(), coo.shape, check_invariants=False)
@@ -86,6 +81,21 @@ def test_smoothed_prolongation_matches_torch(
 
     _assert_csr_matches(got, prolongation)
     _assert_rows_ascend(got)
+
+
+def test_torch_prolongation_stores_each_column_once(
+    spd_csr: torch.Tensor, tentative: torch.Tensor, prolongation: torch.Tensor
+) -> None:
+    """MKL's ``A @ P0`` leaves box3d rows unsorted; ``P`` must still hold each column once."""
+    narrowed = native.csr_operand(spd_csr)
+    assert narrowed is not None
+    expected = native.smoothed_prolongation(
+        narrowed, tentative, _OMEGA, aggregation._NEAR_ZERO_DIAGONAL_TOL
+    )
+
+    _assert_rows_ascend(prolongation)
+    assert prolongation._nnz() == expected._nnz()
+    _assert_csr_matches(prolongation, expected)
 
 
 def test_galerkin_matches_torch(spd_csr: torch.Tensor, prolongation: torch.Tensor) -> None:

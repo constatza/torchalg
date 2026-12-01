@@ -141,10 +141,19 @@ def _torch_smoothed_prolongation(
         torch.ones_like(diag),
     )
     update = matrix @ tentative
-    scaled_update = sparse_row_scale(update, omega / diag_safe)
+    scaled_update = sparse_row_scale(update, omega / diag_safe).to_sparse_coo()
+    # MKL's A @ P0 leaves each row's columns unsorted, yet the COO conversion marks
+    # it coalesced, so the subtraction's sorted merge would store a column twice. A
+    # fresh COO is not marked coalesced, so coalesce sorts it first.
+    sorted_update = torch.sparse_coo_tensor(
+        scaled_update.indices(),
+        scaled_update.values(),
+        scaled_update.shape,
+        check_invariants=False,
+    ).coalesce()
     # CSR - CSR has no kernel in this torch build ("unsupported tensor
     # layout: SparseCsr"); COO subtraction does, and round-trips losslessly.
-    difference = tentative.to_sparse_coo() - scaled_update.to_sparse_coo()
+    difference = tentative.to_sparse_coo() - sorted_update
     return difference.to_sparse_csr()
 
 
@@ -184,8 +193,7 @@ def sparse_smoothed_prolongation(
     via sparse-sparse matmul (``A @ P0``) and per-row scaling
     (``sparse_row_scale``) instead of dense broadcasting. Dispatched through
     ``SMOOTHED_PROLONGATION_BY_DEVICE``: on the CPU one native call computes
-    the same values and stores each row's columns once, ascending; the torch
-    path keeps MKL's column order of ``A @ P0`` and can store a column twice.
+    the same values. Both paths store each row's columns once, ascending.
 
     Args:
         matrix (torch.Tensor): Sparse CSR fine-grid matrix ``A``, shape

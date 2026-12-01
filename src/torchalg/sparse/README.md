@@ -360,10 +360,11 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   (`sparse_smoothed_prolongation`). Both multiply on faer's CSR products, which sum each
   entry in the order torch's products do and sort each row, so the values are those of the
   torch path to rounding (bitwise on the benchmark grids, except adaptive smoothed
-  aggregation's prolongation at lap2d n = 10 000, 1e-9 relative). The torch prolongation
-  keeps MKL's unsorted column order of `A @ P0`, and its COO subtraction merges those rows
-  as if sorted, so it can store a column twice (2.3 % of the entries on a 7-point
-  Laplacian at n = 10 648); the native one stores each column once, ascending. Both are
+  aggregation's prolongation at lap2d n = 10 000, 1e-9 relative). MKL's `A @ P0` leaves
+  each row's columns unsorted while its COO conversion marks it coalesced, so the torch
+  prolongation rebuilds it as a fresh COO and coalesces (sorts) it before the COO
+  subtraction, whose sorted merge would otherwise store a column twice. Both paths store
+  each column once, ascending. Both are
   float-greedy (coarse values feed the next level's strength test), so
   `tests/native/test_hierarchy_parity.py` requires identical hierarchy sizes and PCG
   iteration counts on the benchmark grids. Elsewhere `form_sparse_sparse` stays on COO: a
