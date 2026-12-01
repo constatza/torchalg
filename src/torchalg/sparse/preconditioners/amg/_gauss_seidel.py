@@ -478,6 +478,15 @@ class NativeSymmetricGaussSeidel:
         """
         return _reprepared(self.matrix, self.products, device, dtype)
 
+    def __reduce__(self) -> tuple[GaussSeidelFactory, tuple[torch.Tensor, SweepProducts]]:
+        """Pickle as the matrix and products: the extension's copy does not pickle.
+
+        Returns:
+            tuple[GaussSeidelFactory, tuple[torch.Tensor, SweepProducts]]: A load
+                prepares the matrix again through the registry, as a move does.
+        """
+        return (prepare_csr_gauss_seidel, (self.matrix, self.products))
+
 
 SymmetricGaussSeidel = PreparedSymmetricGaussSeidel | NativeSymmetricGaussSeidel
 """Any prepared symmetric Gauss-Seidel: both expose ``residual``, ``smooth`` and

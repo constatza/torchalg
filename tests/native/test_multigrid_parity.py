@@ -11,6 +11,7 @@ hierarchies) keep the torch cycle.
 
 from __future__ import annotations
 
+import pickle
 from collections.abc import Callable
 from functools import partial
 
@@ -300,3 +301,22 @@ def test_jacobi_prebuilt_does_not_export(
     preconditioner = prebuilt().setup(matrix)
     assert all(h.compiled is None for h in _prebuilt_hierarchies(preconditioner))
     preconditioner.apply(rhs)
+
+
+def _round_trip[T: MatrixSetupPreconditioner](preconditioner: T) -> T:
+    return pickle.loads(pickle.dumps(preconditioner))
+
+
+def test_pickle_drops_the_compiled_cycle(
+    native_amg: AMGPreconditioner,
+    torch_amg: AMGPreconditioner,
+    matrix: torch.Tensor,
+    rhs: torch.Tensor,
+) -> None:
+    """A load applies the torch cycle until the next setup, as after ``.to()``."""
+    loaded = _round_trip(native_amg)
+
+    assert _hierarchy(loaded).compiled is None
+    assert torch.equal(loaded.apply(rhs), torch_amg.apply(rhs))
+    assert _relative(loaded.apply(rhs), native_amg.apply(rhs)) <= _REL_TOL
+    assert isinstance(_hierarchy(loaded.setup(matrix)).compiled, NativeCycle)

@@ -113,6 +113,17 @@ class NativeCycle:
         """
         del device, dtype
 
+    def __reduce__(self) -> tuple[type[None], tuple[()]]:
+        """Pickle as ``None``: the extension's copy does not pickle and cannot be rebuilt here.
+
+        A loaded hierarchy applies the torch cycle until the next ``setup`` compiles it
+        again, as after a move.
+
+        Returns:
+            tuple[type[None], tuple[()]]: A load calls ``NoneType()``, which is ``None``.
+        """
+        return (type(None), ())
+
 
 def _exportable_csr(matrix: torch.Tensor) -> torch.Tensor | None:
     # The copy outlives this call, so a grad-tracked matrix stays torch even under no_grad.

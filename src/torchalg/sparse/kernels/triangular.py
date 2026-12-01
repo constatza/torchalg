@@ -591,7 +591,8 @@ class NativeTriangularSolve(LibraryTriangularSolve):
     triangle outside autograd; otherwise, for a target that is not float64 or requires
     grad, and for a grad-tracked triangle while grad is enabled (a same-dtype ``.to()``
     under ``no_grad`` keeps one), ``solve`` takes the inherited path. ``.to()`` rebuilds the copy for
-    the moved triangle, or drops it when the triangle no longer qualifies.
+    the moved triangle, or drops it when the triangle no longer qualifies. The copy does not
+    pickle: pickling drops it and a load rebuilds it, as ``.to()`` does.
 
     Cost:
         One ``solve``, ``k`` columns, ``T`` the stored triangle with ``nnz(T)``
@@ -626,6 +627,15 @@ class NativeTriangularSolve(LibraryTriangularSolve):
         super()._apply(fn, recurse)
         self._handle = self._native_copy()
         return self
+
+    def __getstate__(self) -> dict[str, object]:
+        """Pickle state without the extension's copy, which does not pickle."""
+        return {**self.__dict__, "_handle": None}
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        """Restore the pickled state and rebuild the extension's copy, as ``.to()`` does."""
+        super().__setstate__(state)
+        self._handle = self._native_copy()
 
     @property
     def native_copy(self) -> native.TriangularSolver | None:

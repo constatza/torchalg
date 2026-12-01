@@ -62,6 +62,7 @@ it. Both implementations expose `solve(target)` with results equal to rounding:
   float64 or requires grad takes the inherited path, so the autograd fallback and
   `with_identity_rows` (which rebuilds the copy) are inherited. `.to()` rebuilds the
   copy for the moved triangle or drops it; `copy`/`deepcopy` of the handle share it.
+  The copy does not pickle: pickling drops it and a load rebuilds it, as `.to()` does.
   `native_copy` exposes that handle: `PreparedTriangularPair.native_pcg_preconditioner()`
   hands both halves' copies to the native PCG loop (`torchalg._native_pcg`) when both
   halves hold one, and IC(0), ILU(0) and incomplete Cholesky export through it; sparse
@@ -209,7 +210,8 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   (`_gauss_seidel.prepare_csr_gauss_seidel`, resolved per device by
   `GAUSS_SEIDEL_BY_DEVICE`) at every size; there is no dense-backed format. On the CPU a
   float64 matrix outside autograd gets `NativeSymmetricGaussSeidel`: the extension holds a
-  validated copy of `A` and runs every sweep of a single-column `smooth` call in one
+  validated copy of `A` (a pickle stores `A` and its products; a load prepares again
+  through the registry) and runs every sweep of a single-column `smooth` call in one
   call, row by row over `A` itself. A block of `k > 1` columns takes the torch sweeps,
   whose multi-column library solves load each entry once for all columns (at k = 4 the
   row sweep took 495 against about 350 us at lap2d n = 10 000). Each row reads one half-row product off the previous sweep (the
@@ -300,7 +302,8 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   `native_pcg_preconditioner()` (`utils.native.PcgMultigrid`), so a whole PCG solve is
   one extension call. BootCMatch's composite does not. POD two-grid keeps the torch cycle too (dense
   basis transfer, Jacobi levels). A move (`.to`) drops the
-  compiled cycle (`NativeCycle.moved_to`), and a cycle applies a compiled cycle only of
+  compiled cycle (`NativeCycle.moved_to`), and so does pickling (it pickles as `None`): a
+  loaded preconditioner applies the torch cycle until its next `setup`; and a cycle applies a compiled cycle only of
   its own gamma and smoothing steps (`CycleShape`).
 - `_jacobi_omega.jacobi_spectral_radius` is a pure function of the matrix,
   memoized per matrix object (`utils.weak_cache.tensor_memo`: entries die with
