@@ -321,6 +321,37 @@ impl Tolerance {
         }
         Ok(Self { rtol, atol })
     }
+
+    /// The stopping test of a solve whose right-hand side has norm `rhs_norm`, as the
+    /// caller's stopping test measured it.
+    #[must_use]
+    pub fn stop(self, rhs_norm: f64) -> Stop {
+        if rhs_norm.is_finite() {
+            Stop::Below((self.rtol * rhs_norm).max(self.atol))
+        } else {
+            Stop::Never
+        }
+    }
+}
+
+/// The stopping test on the residual norm.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Stop {
+    /// Met by a finite norm at most this threshold, `max(rtol ||b||, atol)`.
+    Below(f64),
+    /// `||b||` is not finite, so no norm meets the test.
+    Never,
+}
+
+impl Stop {
+    /// Whether the residual norm `norm` meets the test.
+    #[must_use]
+    pub fn met(self, norm: f64) -> bool {
+        match self {
+            Stop::Below(threshold) => norm.is_finite() && norm <= threshold,
+            Stop::Never => false,
+        }
+    }
 }
 
 /// Why the loop stopped.
@@ -361,24 +392,25 @@ pub struct Run {
     pub status: Status,
 }
 
-/// Runs PCG on `A x = b` from `x0` (zero when `None`) for at most `maxiter` iterations.
+/// Runs PCG on `A x = b` from `x0` (zero when `None`) until `stop` is met, for at most
+/// `maxiter` iterations.
 ///
-/// `rhs_norm` is `||b||` as the caller's stopping test measured it. Given `x_exact`, the
-/// run also records [`energy_error`] after every residual norm. Products, dots and
-/// vector updates run on the current rayon pool ([`crate::par::install`]); the result is
-/// bitwise the same on any pool size.
+/// Given `x_exact`, the run also records [`energy_error`] after every residual norm.
+/// Products, dots and vector updates run on the current rayon pool
+/// ([`crate::par::install`]); the result is bitwise the same on any pool size.
 ///
 /// # Errors
-/// [`NativeError::Length`] when `A` is not square or an operand does not have one entry
-/// per row; a substitution's own errors.
-#[allow(clippy::many_single_char_names, clippy::too_many_arguments)] // the algorithm's own names
+/// [`NativeError::Length`] when `A` is not square or an operand (`b`, `x0`, `x_exact`,
+/// the Jacobi diagonal, a substitution or the multigrid hierarchy) does not have one entry
+/// or row per row of `A`; [`NativeError::WrongTriangle`] when the triangular pair is not
+/// a lower then an upper substitution; a substitution's or multigrid cycle's own errors.
+#[allow(clippy::many_single_char_names)] // the algorithm's own names
 pub fn pcg(
     a: CsrRef<'_>,
     b: &[f64],
     x0: Option<&[f64]>,
     m: &Preconditioner<'_>,
-    rhs_norm: f64,
-    tolerance: Tolerance,
+    stop: Stop,
     maxiter: usize,
     x_exact: Option<&[f64]>,
 ) -> Result<Run, NativeError> {
@@ -396,8 +428,6 @@ pub fn pcg(
             (x0.to_vec(), a.residual(b, x0))
         }
     };
-    let threshold = (tolerance.rtol * rhs_norm).max(tolerance.atol);
-    let converged = |norm: f64| norm.is_finite() && rhs_norm.is_finite() && norm <= threshold;
     // One partial per chunk, reused by every reduction but the ahead stage's `(r, w)`.
     let mut partials = vec![0.0; chunks(n)];
     let mut residual_norm = dot_with(&r, &r, &mut partials).sqrt();
@@ -422,7 +452,7 @@ pub fn pcg(
     let mut rw_prev: Option<f64> = None;
     let mut iterations = 0;
     let status = loop {
-        if converged(residual_norm) {
+        if stop.met(residual_norm) {
             break Status::Converged;
         }
         if iterations >= maxiter {
@@ -489,10 +519,15 @@ fn energy_error(
 }
 
 #[cfg(test)]
+#[path = "pcg_reference.rs"]
+mod reference;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::csr::{Csr, Order};
-    use crate::par::{dot, norm};
+    use crate::multigrid::{Coarse, Gamma, Inverse, testing::three_level};
+    use crate::par::{Threads, dot, install, norm};
 
     /// 1-D Laplacian `tridiag(-1, 2, -1)` of size `n`.
     fn laplacian(n: usize) -> Csr {
@@ -513,6 +548,28 @@ mod tests {
         rtol: 1e-10,
         atol: 0.0,
     };
+
+    /// [`pcg`] from zero to [`TOL`] relative to `||b||`, without `x_exact`.
+    fn solve_with(
+        a: &Csr,
+        b: &[f64],
+        m: &Preconditioner<'_>,
+        maxiter: usize,
+    ) -> Result<Run, NativeError> {
+        pcg(a.as_ref(), b, None, m, TOL.stop(norm(b)), maxiter, None)
+    }
+
+    /// `m` on `laplacian(8)` with `b = 1`.
+    fn solve(m: &Preconditioner<'_>, maxiter: usize) -> Run {
+        solve_with(&laplacian(8), &[1.0; 8], m, maxiter).unwrap()
+    }
+
+    fn on_threads<T: Send>(
+        threads: usize,
+        op: impl FnOnce() -> Result<T, NativeError> + Send,
+    ) -> T {
+        install(Threads::new(threads).unwrap(), op).unwrap()
+    }
 
     #[test]
     fn tolerance_rejects_a_negative_rtol() {
@@ -540,16 +597,32 @@ mod tests {
     }
 
     #[test]
+    fn stop_is_the_combined_tolerance_on_a_finite_norm() {
+        let stop = Tolerance::new(1e-2, 0.5).unwrap().stop(100.0);
+        assert_eq!(stop, Stop::Below(1.0));
+        assert!(stop.met(1.0));
+        assert!(!stop.met(1.0 + f64::EPSILON));
+        assert!(!stop.met(f64::NAN));
+        assert_eq!(
+            Tolerance::new(1e-2, 0.5).unwrap().stop(1.0),
+            Stop::Below(0.5)
+        );
+    }
+
+    #[test]
+    fn stop_is_never_met_for_a_non_finite_rhs_norm() {
+        for rhs_norm in [f64::INFINITY, f64::NAN] {
+            let stop = TOL.stop(rhs_norm);
+            assert_eq!(stop, Stop::Never);
+            assert!(!stop.met(0.0));
+        }
+    }
+
+    #[test]
     fn rw_is_none_before_any_iteration() {
         let run = solve(&Preconditioner::Identity, 0);
         assert_eq!((run.iterations, run.rw), (0, None));
         assert!(solve(&Preconditioner::Identity, 2).rw.is_some());
-    }
-
-    fn solve(m: &Preconditioner<'_>, maxiter: usize) -> Run {
-        let a = laplacian(8);
-        let b = vec![1.0; 8];
-        pcg(a.as_ref(), &b, None, m, norm(&b), TOL, maxiter, None).unwrap()
     }
 
     #[test]
@@ -581,22 +654,8 @@ mod tests {
         #[allow(clippy::cast_precision_loss)]
         let b: Vec<f64> = (0..n).map(|i| ((i * 7919) % 101) as f64 - 50.0).collect();
         let inv_diag = vec![0.5; n];
-        let run = |threads: usize| {
-            crate::par::install(crate::par::Threads::new(threads).unwrap(), || {
-                pcg(
-                    a.as_ref(),
-                    &b,
-                    None,
-                    &Preconditioner::Jacobi(&inv_diag),
-                    norm(&b),
-                    TOL,
-                    200,
-                    None,
-                )
-            })
-            .unwrap()
-        };
-        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let m = Preconditioner::Jacobi(&inv_diag);
+        let run = |threads| on_threads(threads, || solve_with(&a, &b, &m, 200));
         let one = run(1);
         for threads in [2, 3, 7] {
             let many = run(threads);
@@ -615,17 +674,19 @@ mod tests {
         let inv_diag = vec![0.5; n];
         let m = Preconditioner::Jacobi(&inv_diag);
         let probe = track.then_some(x_exact.as_slice());
-        let run = pcg(a.as_ref(), &b, None, &m, norm(&b), TOL, maxiter, probe).unwrap();
+        let run = pcg(a.as_ref(), &b, None, &m, TOL.stop(norm(&b)), maxiter, probe).unwrap();
         (run, x_exact)
     }
 
-    /// `sqrt(max((x_exact - x, r), 0))` through [`dot`], as the torch history forms it.
+    /// `sqrt(max((x_exact - x, r), 0))` through [`dot`], as the torch history forms it,
+    /// with the clamp of [`energy_error`], so a NaN quadratic stays NaN.
     fn error_of(x_exact: &[f64], run: &Run) -> f64 {
         let difference: Vec<f64> = x_exact.iter().zip(&run.x).map(|(e, x)| e - x).collect();
-        dot(&difference, &run.r).max(0.0).sqrt()
+        let quadratic = dot(&difference, &run.r);
+        (if quadratic < 0.0 { 0.0 } else { quadratic }).sqrt()
     }
 
-    const TRACKED_N: usize = 3 * crate::par::DOT_CHUNK + 5;
+    const TRACKED_N: usize = 3 * DOT_CHUNK + 5;
 
     #[test]
     fn error_norms_follow_every_residual_norm() {
@@ -650,12 +711,7 @@ mod tests {
 
     #[test]
     fn error_norms_are_bitwise_equal_on_every_pool_size() {
-        let run = |threads: usize| {
-            crate::par::install(crate::par::Threads::new(threads).unwrap(), || {
-                Ok(tracked(TRACKED_N, 30, true).0)
-            })
-            .unwrap()
-        };
+        let run = |threads| on_threads(threads, || Ok(tracked(TRACKED_N, 30, true).0));
         let one = run(1);
         for threads in [3, 7] {
             let many = run(threads);
@@ -677,14 +733,14 @@ mod tests {
 
     #[test]
     fn short_x_exact_is_rejected() {
-        let a = laplacian(4);
+        let b = [1.0; 4];
+        let m = Preconditioner::Identity;
         let short = pcg(
-            a.as_ref(),
-            &[1.0; 4],
+            laplacian(4).as_ref(),
+            &b,
             None,
-            &Preconditioner::Identity,
-            2.0,
-            TOL,
+            &m,
+            TOL.stop(norm(&b)),
             10,
             Some(&[1.0; 3]),
         );
@@ -695,108 +751,6 @@ mod tests {
                 ..
             })
         ));
-    }
-
-    /// The preconditioner apply of the unfused loop.
-    fn reference_apply(m: &Preconditioner<'_>, r: &[f64], w: &mut [f64]) {
-        match m {
-            Preconditioner::Identity => w.copy_from_slice(r),
-            Preconditioner::Jacobi(inv_diag) => {
-                w.par_iter_mut()
-                    .zip(*inv_diag)
-                    .zip(r)
-                    .with_min_len(ROW_MIN)
-                    .for_each(|((out, d), x)| *out = d * x);
-            }
-            Preconditioner::Triangular { forward, backward } => {
-                w.copy_from_slice(r);
-                forward.substitute(w).unwrap();
-                backward.substitute(w).unwrap();
-            }
-            Preconditioner::Multigrid(hierarchy) => w.copy_from_slice(&hierarchy.apply(r).unwrap()),
-        }
-    }
-
-    /// The loop as it was before fusion: six passes per iteration, each reduction through
-    /// [`crate::par::dot`]. The oracle [`pcg`] must reproduce bitwise.
-    #[allow(clippy::many_single_char_names)]
-    fn reference_pcg(
-        a: CsrRef<'_>,
-        b: &[f64],
-        x0: Option<&[f64]>,
-        m: &Preconditioner<'_>,
-        rhs_norm: f64,
-        tolerance: Tolerance,
-        maxiter: usize,
-    ) -> Run {
-        let n = a.n_rows();
-        let (mut x, mut r) = match x0 {
-            None => (vec![0.0; n], b.to_vec()),
-            Some(x0) => (x0.to_vec(), a.residual(b, x0)),
-        };
-        let threshold = (tolerance.rtol * rhs_norm).max(tolerance.atol);
-        let converged = |norm: f64| norm.is_finite() && rhs_norm.is_finite() && norm <= threshold;
-        let mut residual_norm = norm(&r);
-        let mut residual_norms = vec![residual_norm];
-        let mut energy_decrements = Vec::new();
-        let mut w = vec![0.0; n];
-        reference_apply(m, &r, &mut w);
-        let mut d = w.clone();
-        let mut q = vec![0.0; n];
-        a.mul_into(&d, &mut q);
-        let mut rw_prev: Option<f64> = None;
-        let mut iterations = 0;
-        let status = loop {
-            if converged(residual_norm) {
-                break Status::Converged;
-            }
-            if iterations >= maxiter {
-                break Status::MaxIterations;
-            }
-            if iterations > 0 {
-                reference_apply(m, &r, &mut w);
-            }
-            let rw = dot(&r, &w);
-            if let Some(previous) = rw_prev {
-                let beta = rw / previous;
-                d.par_iter_mut()
-                    .zip(&w)
-                    .with_min_len(ROW_MIN)
-                    .for_each(|(di, wi)| *di = wi + beta * *di);
-                a.mul_into(&d, &mut q);
-            }
-            let curvature = dot(&d, &q);
-            if !(rw + curvature).is_finite() {
-                break Status::NonFinite;
-            }
-            let alpha = rw / curvature;
-            x.par_iter_mut()
-                .zip(r.par_iter_mut())
-                .zip(d.par_iter().zip(&q))
-                .with_min_len(ROW_MIN)
-                .for_each(|((xi, ri), (di, qi))| {
-                    *xi += alpha * di;
-                    *ri -= alpha * qi;
-                });
-            energy_decrements.push(alpha * rw);
-            residual_norm = norm(&r);
-            residual_norms.push(residual_norm);
-            rw_prev = Some(rw);
-            iterations += 1;
-        };
-        Run {
-            x,
-            r,
-            w,
-            d,
-            q,
-            residual_norms,
-            energy_decrements,
-            error_norms: Vec::new(),
-            rw: rw_prev,
-            iterations,
-            status,
-        }
     }
 
     fn bits(v: &[f64]) -> Vec<u64> {
@@ -859,108 +813,102 @@ mod tests {
         )
     }
 
-    #[test]
-    fn fused_loop_equals_the_unfused_loop_bitwise() {
-        use crate::multigrid::{Gamma, testing::three_level};
-        use crate::par::DOT_CHUNK;
-        for n in [1000, 3 * DOT_CHUNK + 5] {
-            let a = laplacian(n);
-            #[allow(clippy::cast_precision_loss)]
-            let b: Vec<f64> = (0..n).map(|i| ((i * 7919) % 101) as f64 - 50.0).collect();
-            #[allow(clippy::cast_precision_loss)]
-            let inv_diag: Vec<f64> = (0..n).map(|i| 0.4 + 0.1 * (i % 3) as f64).collect();
-            #[allow(clippy::cast_precision_loss)]
-            let x0: Vec<f64> = (0..n).map(|i| ((i % 7) as f64) * 0.25).collect();
-            let (forward, backward) = laplacian_triangles(n);
-            let hierarchy = three_level(n, Gamma::V, true);
-            let preconditioners = [
+    /// One problem of `n` rows and an operand for every preconditioner.
+    struct Problem {
+        a: Csr,
+        b: Vec<f64>,
+        x0: Vec<f64>,
+        inv_diag: Vec<f64>,
+        triangles: (Triangular<u32>, Triangular<u32>),
+        hierarchy: Hierarchy,
+    }
+
+    impl Problem {
+        #[allow(clippy::cast_precision_loss)]
+        fn new(n: usize) -> Self {
+            Self {
+                a: laplacian(n),
+                b: (0..n).map(|i| ((i * 7919) % 101) as f64 - 50.0).collect(),
+                x0: (0..n).map(|i| ((i % 7) as f64) * 0.25).collect(),
+                inv_diag: (0..n).map(|i| 0.4 + 0.1 * (i % 3) as f64).collect(),
+                triangles: laplacian_triangles(n),
+                hierarchy: three_level(n, Gamma::V, true),
+            }
+        }
+
+        fn preconditioners(&self) -> [(&'static str, Preconditioner<'_>); 4] {
+            let (forward, backward) = &self.triangles;
+            [
                 ("identity", Preconditioner::Identity),
-                ("jacobi", Preconditioner::Jacobi(&inv_diag)),
+                ("jacobi", Preconditioner::Jacobi(&self.inv_diag)),
                 (
                     "triangular",
-                    Preconditioner::Triangular {
-                        forward: &forward,
-                        backward: &backward,
-                    },
+                    Preconditioner::Triangular { forward, backward },
                 ),
-                ("multigrid", Preconditioner::Multigrid(&hierarchy)),
-            ];
-            let rhs_norm = norm(&b);
-            for (name, m) in &preconditioners {
-                for (start, x0) in [("zero", None), ("x0", Some(x0.as_slice()))] {
-                    // 40 stops on maxiter; 0 returns the pre-loop vectors.
-                    for maxiter in [0, 40] {
-                        let want = reference_pcg(a.as_ref(), &b, x0, m, rhs_norm, TOL, maxiter);
-                        for threads in [1, 3, 7] {
-                            let got = crate::par::install(
-                                crate::par::Threads::new(threads).unwrap(),
-                                || pcg(a.as_ref(), &b, x0, m, rhs_norm, TOL, maxiter, None),
-                            )
-                            .unwrap();
-                            let case = format!("{name}, n {n}, {start}, {maxiter}, {threads}");
-                            assert_bitwise(&got, &want, &case);
-                        }
-                    }
-                }
+                ("multigrid", Preconditioner::Multigrid(&self.hierarchy)),
+            ]
+        }
+
+        /// The fused loop against [`reference::pcg`] at 1, 3 and 7 threads.
+        fn assert_fused(
+            &self,
+            m: &Preconditioner<'_>,
+            x0: Option<&[f64]>,
+            stop: Stop,
+            maxiter: usize,
+            case: &str,
+        ) -> Run {
+            let a = self.a.as_ref();
+            let want = reference::pcg(a, &self.b, x0, m, stop, maxiter);
+            for threads in [1, 3, 7] {
+                let got = on_threads(threads, || pcg(a, &self.b, x0, m, stop, maxiter, None));
+                assert_bitwise(&got, &want, &format!("{case}, {threads} threads"));
             }
-            // A converged run: loose enough that every preconditioner stops in the loop.
-            let loose = Tolerance::new(0.5, 0.0).unwrap();
-            for (name, m) in &preconditioners {
-                let want = reference_pcg(a.as_ref(), &b, None, m, rhs_norm, loose, 5000);
-                assert_eq!(want.status, Status::Converged, "{name}");
-                let got = crate::par::install(crate::par::Threads::new(3).unwrap(), || {
-                    pcg(a.as_ref(), &b, None, m, rhs_norm, loose, 5000, None)
-                })
-                .unwrap();
-                assert_bitwise(&got, &want, name);
+            want
+        }
+    }
+
+    #[test]
+    fn fused_loop_equals_the_unfused_loop_bitwise() {
+        for n in [1000, 3 * DOT_CHUNK + 5] {
+            let problem = Problem::new(n);
+            let stop = TOL.stop(norm(&problem.b));
+            let x0 = Some(problem.x0.as_slice());
+            // 40 stops on maxiter; 0 returns the pre-loop vectors.
+            let starts = [
+                ("zero", None, 0),
+                ("zero", None, 40),
+                ("x0", x0, 0),
+                ("x0", x0, 40),
+            ];
+            for (name, m) in &problem.preconditioners() {
+                for (start, x0, maxiter) in starts {
+                    let case = format!("{name}, n {n}, {start}, {maxiter}");
+                    problem.assert_fused(m, x0, stop, maxiter, &case);
+                }
+                // Loose enough that every preconditioner stops in the loop.
+                let loose = Tolerance::new(0.5, 0.0).unwrap().stop(norm(&problem.b));
+                let converged = problem.assert_fused(m, None, loose, 5000, name);
+                assert_eq!(converged.status, Status::Converged, "{name}");
             }
         }
         let zero = Csr::new((2, 2), &[0, 0, 0], &[], &[], Order::Any).unwrap();
         let identity = Preconditioner::Identity;
-        let want = reference_pcg(zero.as_ref(), &[1.0; 2], None, &identity, 2.0, TOL, 10);
-        let got = pcg(
-            zero.as_ref(),
-            &[1.0; 2],
-            None,
-            &identity,
-            2.0,
-            TOL,
-            10,
-            None,
-        )
-        .unwrap();
+        let stop = TOL.stop(2.0);
+        let want = reference::pcg(zero.as_ref(), &[1.0; 2], None, &identity, stop, 10);
+        let got = pcg(zero.as_ref(), &[1.0; 2], None, &identity, stop, 10, None).unwrap();
         assert_bitwise(&got, &want, "non-finite");
     }
 
     #[test]
     fn exact_multigrid_converges_in_one_iteration() {
-        use crate::multigrid::{Coarse, Gamma, Inverse};
         let third = 1.0 / 3.0;
         let inverse = Inverse::new(2, &[2.0 * third, third, third, 2.0 * third]).unwrap();
         let exact = Hierarchy::new(vec![], Coarse::Inverse(inverse), Gamma::V, 1, 1).unwrap();
-        let b = [1.0, -2.0];
-        let run = pcg(
-            laplacian(2).as_ref(),
-            &b,
-            None,
-            &Preconditioner::Multigrid(&exact),
-            norm(&b),
-            TOL,
-            10,
-            None,
-        )
-        .unwrap();
+        let m = Preconditioner::Multigrid(&exact);
+        let run = solve_with(&laplacian(2), &[1.0, -2.0], &m, 10).unwrap();
         assert_eq!((run.status, run.iterations), (Status::Converged, 1));
-        let short = pcg(
-            laplacian(3).as_ref(),
-            &[1.0; 3],
-            None,
-            &Preconditioner::Multigrid(&exact),
-            1.0,
-            TOL,
-            10,
-            None,
-        );
+        let short = solve_with(&laplacian(3), &[1.0; 3], &m, 10);
         assert!(matches!(
             short,
             Err(NativeError::Length {
@@ -978,18 +926,10 @@ mod tests {
 
     #[test]
     fn zero_rhs_converges_at_iteration_zero() {
+        let stop = Tolerance::new(1e-8, 1e-12).unwrap().stop(0.0);
         let a = laplacian(4);
-        let run = pcg(
-            a.as_ref(),
-            &[0.0; 4],
-            None,
-            &Preconditioner::Identity,
-            0.0,
-            Tolerance::new(1e-8, 1e-12).unwrap(),
-            10,
-            None,
-        )
-        .unwrap();
+        let m = Preconditioner::Identity;
+        let run = pcg(a.as_ref(), &[0.0; 4], None, &m, stop, 10, None).unwrap();
         assert_eq!((run.status, run.iterations), (Status::Converged, 0));
     }
 
@@ -998,17 +938,7 @@ mod tests {
     #[test]
     fn singular_curvature_is_non_finite() {
         let zero = Csr::new((2, 2), &[0, 0, 0], &[], &[], Order::Any).unwrap();
-        let run = pcg(
-            zero.as_ref(),
-            &[1.0, 1.0],
-            None,
-            &Preconditioner::Identity,
-            2.0_f64.sqrt(),
-            TOL,
-            10,
-            None,
-        )
-        .unwrap();
+        let run = solve_with(&zero, &[1.0, 1.0], &Preconditioner::Identity, 10).unwrap();
         assert_eq!((run.status, run.iterations), (Status::NonFinite, 1));
     }
 
@@ -1023,16 +953,7 @@ mod tests {
         backward: &Triangular<u32>,
     ) -> Result<Run, NativeError> {
         let m = Preconditioner::Triangular { forward, backward };
-        pcg(
-            laplacian(4).as_ref(),
-            &[1.0; 4],
-            None,
-            &m,
-            2.0,
-            TOL,
-            10,
-            None,
-        )
+        solve_with(&laplacian(4), &[1.0; 4], &m, 10)
     }
 
     #[test]
@@ -1070,28 +991,10 @@ mod tests {
     #[test]
     fn short_operands_are_rejected() {
         let a = laplacian(4);
-        let short = pcg(
-            a.as_ref(),
-            &[1.0; 3],
-            None,
-            &Preconditioner::Identity,
-            1.0,
-            TOL,
-            10,
-            None,
-        );
+        let short = solve_with(&a, &[1.0; 3], &Preconditioner::Identity, 10);
         assert!(matches!(short, Err(NativeError::Length { what: "b", .. })));
         let inv_diag = [1.0; 2];
-        let jacobi = pcg(
-            a.as_ref(),
-            &[1.0; 4],
-            None,
-            &Preconditioner::Jacobi(&inv_diag),
-            2.0,
-            TOL,
-            10,
-            None,
-        );
+        let jacobi = solve_with(&a, &[1.0; 4], &Preconditioner::Jacobi(&inv_diag), 10);
         assert!(matches!(
             jacobi,
             Err(NativeError::Length {

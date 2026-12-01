@@ -99,13 +99,9 @@ fn pcg<'py>(
             Preconditioner::Multigrid(handle.get().hierarchy())
         }
     };
-    let tolerance = Tolerance::new(rtol, atol)?;
+    let stop = Tolerance::new(rtol, atol)?.stop(rhs_norm);
     let run = matrix.with_view(|a| {
-        Ok(py.detach(|| {
-            install(threads, || {
-                run_pcg(a, b, x0, &m, rhs_norm, tolerance, maxiter, x_exact)
-            })
-        })?)
+        Ok(py.detach(|| install(threads, || run_pcg(a, b, x0, &m, stop, maxiter, x_exact)))?)
     })?;
     Ok(into_tuple(py, run))
 }
