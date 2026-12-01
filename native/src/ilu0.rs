@@ -83,32 +83,30 @@ fn ilu0<I: Index>(matrix: SparseRowMatRef<'_, I, f64>) -> Result<Ilu0, NativeErr
 /// Splits the combined factor into the unit-lower and upper triangles.
 fn split(values: Vec<f64>, col: &[usize], crow: &[usize], diag: &[usize]) -> Ilu0 {
     let n = diag.len();
-    let mut out = Ilu0 {
-        lower_crow: Vec::with_capacity(n + 1),
-        lower_col: Vec::new(),
-        lower_values: Vec::new(),
-        upper_crow: Vec::with_capacity(n + 1),
-        upper_col: Vec::new(),
-        upper_values: Vec::new(),
-        values: Vec::new(),
-    };
-    out.lower_crow.push(0);
-    out.upper_crow.push(0);
+    let (mut lower_crow, mut lower_col, mut lower_values) = (vec![0], Vec::new(), Vec::new());
+    let (mut upper_crow, mut upper_col, mut upper_values) = (vec![0], Vec::new(), Vec::new());
+    lower_crow.reserve(n);
+    upper_crow.reserve(n);
     for row in 0..n {
-        out.lower_col.extend_from_slice(&col[crow[row]..diag[row]]);
-        out.lower_values
-            .extend_from_slice(&values[crow[row]..diag[row]]);
-        out.lower_col.push(row);
-        out.lower_values.push(1.0);
-        out.lower_crow.push(out.lower_col.len());
-        out.upper_col
-            .extend_from_slice(&col[diag[row]..crow[row + 1]]);
-        out.upper_values
-            .extend_from_slice(&values[diag[row]..crow[row + 1]]);
-        out.upper_crow.push(out.upper_col.len());
+        let (below, rest) = (crow[row]..diag[row], diag[row]..crow[row + 1]);
+        lower_col.extend_from_slice(&col[below.clone()]);
+        lower_values.extend_from_slice(&values[below]);
+        lower_col.push(row);
+        lower_values.push(1.0);
+        lower_crow.push(lower_col.len());
+        upper_col.extend_from_slice(&col[rest.clone()]);
+        upper_values.extend_from_slice(&values[rest]);
+        upper_crow.push(upper_col.len());
     }
-    out.values = values;
-    out
+    Ilu0 {
+        values,
+        lower_crow,
+        lower_col,
+        lower_values,
+        upper_crow,
+        upper_col,
+        upper_values,
+    }
 }
 
 /// Validated entry point for raw CSR arrays of an `n x n` matrix.

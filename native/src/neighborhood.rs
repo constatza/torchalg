@@ -1,7 +1,7 @@
 //! Depth-`d` graph reach: the off-diagonal pattern of the boolean matrix power.
 #![forbid(unsafe_code)]
 
-use crate::csr::{self, Order, Pattern};
+use crate::csr::{self, Order, Pattern, Structure};
 use crate::error::NativeError;
 use faer::Index;
 
@@ -35,16 +35,7 @@ pub fn depth_neighborhood<I: Index>(
         frontier.push(row);
         for _ in 0..depth.max(1) {
             generation += 1;
-            next.clear();
-            for &node in &frontier {
-                for &c in graph.row(node) {
-                    let c = c.zx();
-                    if c != node && mark[c] != generation {
-                        mark[c] = generation;
-                        next.push(c);
-                    }
-                }
-            }
+            expand(graph, &frontier, &mut next, &mut mark, generation);
             std::mem::swap(&mut frontier, &mut next);
         }
         let start = out.col.len();
@@ -54,6 +45,28 @@ pub fn depth_neighborhood<I: Index>(
         out.crow.push(out.col.len());
     }
     Ok(out)
+}
+
+/// One walk step: `next` becomes every off-diagonal neighbour of the `frontier` nodes,
+/// each once, in first-reached order; `mark` records `generation` on each.
+fn expand<I: Index>(
+    graph: Structure<'_, I>,
+    frontier: &[usize],
+    next: &mut Vec<usize>,
+    mark: &mut [usize],
+    generation: usize,
+) {
+    next.clear();
+    for &node in frontier {
+        for &c in graph.row(node) {
+            let c = c.zx();
+            if c == node || mark[c] == generation {
+                continue;
+            }
+            mark[c] = generation;
+            next.push(c);
+        }
+    }
 }
 
 #[cfg(test)]

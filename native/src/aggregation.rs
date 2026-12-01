@@ -47,9 +47,17 @@ pub(crate) fn aggregate<'g, I: Index + 'g>(
     neighbors: impl Fn(usize) -> &'g [I],
 ) -> Vec<i64> {
     let mut mark = vec![Mark::Unmarked; n];
-    let mut next_aggregate = 1i64;
+    let seeded = seed_pass(&mut mark, &neighbors);
+    attach_pass(&mut mark, &neighbors);
+    number_pass(mark, &neighbors, seeded)
+}
 
-    for i in 0..n {
+/// Pass 1: seeds an aggregate at every unmarked node none of whose neighbours is marked,
+/// claiming those neighbours, and marks nodes without neighbours isolated. Returns the
+/// number of aggregates seeded.
+fn seed_pass<'g, I: Index + 'g>(mark: &mut [Mark], neighbors: impl Fn(usize) -> &'g [I]) -> i64 {
+    let mut next_aggregate = 1i64;
+    for i in 0..mark.len() {
         if mark[i] != Mark::Unmarked {
             continue;
         }
@@ -64,8 +72,13 @@ pub(crate) fn aggregate<'g, I: Index + 'g>(
             next_aggregate += 1;
         }
     }
+    next_aggregate - 1
+}
 
-    for i in 0..n {
+/// Pass 2: attaches each still unmarked node to the aggregate of its first member
+/// neighbour.
+fn attach_pass<'g, I: Index + 'g>(mark: &mut [Mark], neighbors: impl Fn(usize) -> &'g [I]) {
+    for i in 0..mark.len() {
         if mark[i] != Mark::Unmarked {
             continue;
         }
@@ -80,20 +93,26 @@ pub(crate) fn aggregate<'g, I: Index + 'g>(
             mark[i] = Mark::Attached(k);
         }
     }
+}
 
-    next_aggregate -= 1;
-
-    let mut aggregate = vec![0i64; n];
-    for i in 0..n {
-        aggregate[i] = match mark[i] {
+/// Pass 3: numbers every node 0-based, each leftover node seeding aggregate
+/// `next_seed`, `next_seed + 1`, ... in node order and claiming its neighbours.
+fn number_pass<'g, I: Index + 'g>(
+    mut mark: Vec<Mark>,
+    neighbors: impl Fn(usize) -> &'g [I],
+    mut next_seed: i64,
+) -> Vec<i64> {
+    let mut number = vec![0i64; mark.len()];
+    for i in 0..mark.len() {
+        number[i] = match mark[i] {
             Mark::Member(k) | Mark::Attached(k) => k - 1,
             Mark::Isolated => -1,
             Mark::Unmarked => {
-                let seed = next_aggregate;
+                let seed = next_seed;
                 for &j in neighbors(i) {
                     let j = j.zx();
                     match j.cmp(&i) {
-                        Ordering::Less if aggregate[j] == 0 => aggregate[j] = seed,
+                        Ordering::Less if number[j] == 0 => number[j] = seed,
                         // The reference stores the 0-based `seed` where pass 3 expects a
                         // 1-based number; a `seed` of 0 reads as still unmarked.
                         Ordering::Greater if mark[j] == Mark::Unmarked && seed > 0 => {
@@ -103,12 +122,12 @@ pub(crate) fn aggregate<'g, I: Index + 'g>(
                         Ordering::Less | Ordering::Equal | Ordering::Greater => {}
                     }
                 }
-                next_aggregate += 1;
+                next_seed += 1;
                 seed
             }
         };
     }
-    aggregate
+    number
 }
 
 #[cfg(test)]

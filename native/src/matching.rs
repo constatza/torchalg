@@ -37,55 +37,97 @@ pub fn matching<I: Index>(
 ) -> Result<Vec<Option<usize>>, NativeError> {
     let n = fine_only.len();
     let a = CsrRef::new((n, n), crow, col, values, Order::Any)?;
-    let mut active: Vec<bool> = fine_only.iter().map(|&f| !f).collect();
-    let mut remaining = active.iter().filter(|&&a| a).count();
-    let mut match_of: Vec<Option<usize>> = vec![None; n];
-    let mut candidate: Vec<Option<usize>> = vec![None; n];
-    // `pointed[t]` heads the list of vertices whose candidate is `t`; `next` links it.
-    let mut pointed: Vec<Option<usize>> = vec![None; n];
-    let mut next: Vec<Option<usize>> = vec![None; n];
-    let mut dirty: Vec<usize> = (0..n).filter(|&v| active[v]).collect();
+    let mut rounds = Rounds::new(fine_only);
+    let mut dirty: Vec<usize> = (0..n).filter(|&v| rounds.active[v]).collect();
     let mut removed: Vec<usize> = Vec::new();
-    while remaining > 0 {
+    while rounds.remaining > 0 {
         if dirty.is_empty() {
-            return Err(NativeError::MatchingStalled { active: remaining });
+            return Err(NativeError::MatchingStalled {
+                active: rounds.remaining,
+            });
         }
-        for &v in &dirty {
-            candidate[v] = heaviest(a, v, &active);
-            if let Some(t) = candidate[v] {
-                next[v] = pointed[t].replace(v);
+        rounds.point(a, &dirty);
+        rounds.pair(&dirty, &mut removed);
+        rounds.requeue(&removed, &mut dirty);
+    }
+    Ok(rounds.match_of)
+}
+
+/// The state the rounds carry: which vertices are active, each one's candidate and
+/// partner, and the intrusive lists of the vertices pointing at each target.
+struct Rounds {
+    active: Vec<bool>,
+    remaining: usize,
+    match_of: Vec<Option<usize>>,
+    candidate: Vec<Option<usize>>,
+    /// `pointed[t]` heads the list of vertices whose candidate is `t`; `next` links it.
+    pointed: Vec<Option<usize>>,
+    next: Vec<Option<usize>>,
+}
+
+impl Rounds {
+    /// Every vertex not `fine_only` active, none matched or pointing.
+    fn new(fine_only: &[bool]) -> Self {
+        let n = fine_only.len();
+        let active: Vec<bool> = fine_only.iter().map(|&f| !f).collect();
+        Self {
+            remaining: active.iter().filter(|&&a| a).count(),
+            active,
+            match_of: vec![None; n],
+            candidate: vec![None; n],
+            pointed: vec![None; n],
+            next: vec![None; n],
+        }
+    }
+
+    /// Points each `dirty` vertex at its [`heaviest`] active neighbour, linked into that
+    /// target's list.
+    fn point<I: Index>(&mut self, a: CsrRef<'_, I>, dirty: &[usize]) {
+        for &v in dirty {
+            self.candidate[v] = heaviest(a, v, &self.active);
+            if let Some(t) = self.candidate[v] {
+                self.next[v] = self.pointed[t].replace(v);
             }
         }
+    }
+
+    /// Matches each mutual pair a `dirty` vertex is in; `removed` becomes the matched
+    /// vertices and the `dirty` ones without a candidate.
+    fn pair(&mut self, dirty: &[usize], removed: &mut Vec<usize>) {
         removed.clear();
-        for &v in &dirty {
-            match candidate[v] {
+        for &v in dirty {
+            match self.candidate[v] {
                 None => removed.push(v),
                 // With both ends recomputed the pair is met twice; record it once.
-                Some(c) if candidate[c] == Some(v) && match_of[v].is_none() => {
-                    match_of[v] = Some(c);
-                    match_of[c] = Some(v);
+                Some(c) if self.candidate[c] == Some(v) && self.match_of[v].is_none() => {
+                    self.match_of[v] = Some(c);
+                    self.match_of[c] = Some(v);
                     removed.extend([v, c]);
                 }
                 Some(_) => {}
             }
         }
-        // Every pointer of the round is fixed above, so deactivation order is irrelevant.
-        for &v in &removed {
-            active[v] = false;
+    }
+
+    /// Deactivates `removed`; `dirty` becomes the still active vertices that pointed at
+    /// one of them, the only ones whose candidate can change.
+    fn requeue(&mut self, removed: &[usize], dirty: &mut Vec<usize>) {
+        // Every pointer of the round is fixed, so deactivation order is irrelevant.
+        for &v in removed {
+            self.active[v] = false;
         }
-        remaining -= removed.len();
+        self.remaining -= removed.len();
         dirty.clear();
-        for &t in &removed {
-            let mut link = pointed[t].take();
+        for &t in removed {
+            let mut link = self.pointed[t].take();
             while let Some(v) = link {
-                link = next[v];
-                if active[v] {
+                link = self.next[v];
+                if self.active[v] {
                     dirty.push(v);
                 }
             }
         }
     }
-    Ok(match_of)
 }
 
 /// Lowest column among the heaviest edges of `v` to active vertices, or `None` when
