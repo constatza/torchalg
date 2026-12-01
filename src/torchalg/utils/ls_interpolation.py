@@ -54,6 +54,7 @@ throughout (no complex numbers anywhere in this codebase).
 
 from __future__ import annotations
 
+import numpy as np
 import torch
 
 _DEPENDENCE_ULPS = 1.0
@@ -244,8 +245,10 @@ def _width_chunks(sorted_lengths: list[int], overhead: int) -> list[tuple[int, i
 
     A chunk of rows ``lo:hi`` runs at width ``max(sorted_lengths[hi - 1], 1)``, so it costs
     ``(hi - lo) * width`` slots plus ``overhead`` for its own launches. Splits fall only
-    between distinct lengths and the optimum is found by dynamic programming over those runs
-    (a few dozen at most, so the quadratic search is negligible).
+    between distinct lengths and the optimum is found by dynamic programming over those runs:
+    one int64 numpy ``argmin`` over the earlier run ends per run end (up to several hundred
+    runs on the coarser BAMG levels, so the quadratic inner search is vectorized; host-side
+    numpy, since torch's per-op dispatch on these tiny arrays costs several times more).
 
     Args:
         sorted_lengths (list[int]): Real candidate count per row, ascending.
@@ -255,18 +258,20 @@ def _width_chunks(sorted_lengths: list[int], overhead: int) -> list[tuple[int, i
         list[tuple[int, int]]: ``(lo, hi)`` row ranges covering ``sorted_lengths`` in order.
     """
     count = len(sorted_lengths)
-    run_ends = [0] + [
-        i + 1 for i in range(count) if i + 1 == count or sorted_lengths[i + 1] != sorted_lengths[i]
-    ]
-    cost = {0: 0}
-    start_of: dict[int, int] = {}
-    for end in run_ends[1:]:
-        width = max(sorted_lengths[end - 1], 1)
-        start_of[end] = min(
-            (start for start in run_ends if start < end),
-            key=lambda start: cost[start] + (end - start) * width,
-        )
-        cost[end] = cost[start_of[end]] + (end - start_of[end]) * width + overhead
+    if count == 0:
+        return []
+    lengths = np.asarray(sorted_lengths, dtype=np.int64)
+    run_ends = np.concatenate(([0], np.flatnonzero(lengths[1:] != lengths[:-1]) + 1, [count]))
+    widths = np.maximum(lengths[run_ends[1:] - 1], 1)
+    cost = np.zeros(run_ends.size, dtype=np.int64)
+    best_start = np.zeros(run_ends.size, dtype=np.int64)
+    for run in range(1, run_ends.size):
+        # Integer costs are exact and argmin returns the first minimum, the start `min` picks.
+        totals = cost[:run] + (run_ends[run] - run_ends[:run]) * widths[run - 1]
+        best = int(totals.argmin())
+        best_start[run] = run_ends[best]
+        cost[run] = totals[best] + overhead
+    start_of = dict(zip(run_ends[1:].tolist(), best_start[1:].tolist(), strict=True))
     chunks: list[tuple[int, int]] = []
     end = count
     while end > 0:

@@ -336,6 +336,55 @@ def test_width_chunks_of_no_rows_is_empty() -> None:
     assert ls_interpolation._width_chunks([], overhead=64) == []
 
 
+def _reference_width_chunks(sorted_lengths: list[int], overhead: int) -> list[tuple[int, int]]:
+    """The original pure-Python ``_width_chunks``: the oracle its vectorized DP must match."""
+    count = len(sorted_lengths)
+    run_ends = [0] + [
+        i + 1 for i in range(count) if i + 1 == count or sorted_lengths[i + 1] != sorted_lengths[i]
+    ]
+    cost = {0: 0}
+    start_of: dict[int, int] = {}
+    for end in run_ends[1:]:
+        width = max(sorted_lengths[end - 1], 1)
+        start_of[end] = min(
+            (start for start in run_ends if start < end),
+            key=lambda start: cost[start] + (end - start) * width,
+        )
+        cost[end] = cost[start_of[end]] + (end - start_of[end]) * width + overhead
+    chunks: list[tuple[int, int]] = []
+    end = count
+    while end > 0:
+        chunks.append((start_of[end], end))
+        end = start_of[end]
+    return chunks[::-1]
+
+
+_RANDOM_LENGTH_DRAWS = 200
+"""Random ascending length lists the vectorized DP is checked on."""
+
+
+@pytest.fixture
+def random_sorted_lengths(test_seed: int) -> list[list[int]]:
+    """Ascending candidate counts of random size, spread and tie structure, zeros included."""
+    generator = torch.Generator().manual_seed(test_seed)
+    draws: list[list[int]] = []
+    for _ in range(_RANDOM_LENGTH_DRAWS):
+        count = int(torch.randint(1, 400, (1,), generator=generator))
+        spread = int(torch.randint(1, 300, (1,), generator=generator))
+        draws.append(sorted(torch.randint(0, spread, (count,), generator=generator).tolist()))
+    return draws
+
+
+@pytest.mark.parametrize("overhead", [0, 1, 7, 64, 2048, 10**9])
+def test_width_chunks_match_the_reference_dp(
+    random_sorted_lengths: list[list[int]], overhead: int
+) -> None:
+    for lengths in random_sorted_lengths:
+        assert ls_interpolation._width_chunks(lengths, overhead) == _reference_width_chunks(
+            lengths, overhead
+        )
+
+
 @pytest.mark.parametrize(
     "overhead", [0, 16, 10**9], ids=["every-length", "grouped", "single-chunk"]
 )
