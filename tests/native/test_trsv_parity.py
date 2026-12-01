@@ -177,6 +177,60 @@ def test_grad_requiring_values_stay_library(ilu_csr: torch.Tensor, direction: Di
     assert type(prepare_triangular_solve(matrix, direction)) is LibraryTriangularSolve
 
 
+def _tracked(matrix: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
+    return torch.sparse_csr_tensor(
+        matrix.crow_indices(), matrix.col_indices(), values, matrix.shape, check_invariants=False
+    )
+
+
+@pytest.fixture
+def tracked_values(ilu_csr: torch.Tensor) -> torch.Tensor:
+    """Leaf copy of ``ilu_csr``'s values that requires grad."""
+    return ilu_csr.values().clone().requires_grad_()
+
+
+@pytest.fixture
+def oracle_values(ilu_csr: torch.Tensor) -> torch.Tensor:
+    """A second, independent leaf copy of the same values for the library oracle."""
+    return ilu_csr.values().clone().requires_grad_()
+
+
+@pytest.fixture
+def moved_under_no_grad(
+    ilu_csr: torch.Tensor, tracked_values: torch.Tensor, direction: Direction
+) -> NativeTriangularSolve:
+    """A native solver whose grad-tracked triangle got a copy through ``.to()`` under no_grad.
+
+    A same-dtype ``.to()`` keeps the triangle tensor (still requiring grad), and outside
+    autograd the copy qualifies, so the solver holds a handle for a tracked triangle.
+    """
+    solver = NativeTriangularSolve(_tracked(ilu_csr, tracked_values), direction)
+    with torch.no_grad():
+        solver.to(torch.float64)
+    return solver
+
+
+def test_tracked_triangle_backprops_after_a_move_under_no_grad(
+    ilu_csr: torch.Tensor,
+    direction: Direction,
+    moved_under_no_grad: NativeTriangularSolve,
+    tracked_values: torch.Tensor,
+    oracle_values: torch.Tensor,
+    rhs: torch.Tensor,
+    native_solves: list[torch.Tensor],
+) -> None:
+    oracle = LibraryTriangularSolve(_tracked(ilu_csr, oracle_values), direction)
+
+    moved_under_no_grad.solve(rhs).sum().backward()
+    oracle.solve(rhs).sum().backward()
+
+    assert moved_under_no_grad.native_copy is not None
+    assert native_solves == []
+    assert tracked_values.grad is not None
+    assert oracle_values.grad is not None
+    assert torch.equal(tracked_values.grad, oracle_values.grad)
+
+
 def test_float32_stays_library(ilu_csr: torch.Tensor, direction: Direction) -> None:
     single = torch.sparse_csr_tensor(
         ilu_csr.crow_indices(),

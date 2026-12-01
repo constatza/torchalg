@@ -588,8 +588,9 @@ class NativeTriangularSolve(LibraryTriangularSolve):
     substitution, equal to the MKL solve to rounding. Everything else is inherited: the
     autograd fallback, ``with_identity_rows`` (which rebuilds the copy for its new values)
     and the contract that every pivot is nonzero. The copy exists only for a float64
-    triangle outside autograd; otherwise, and for a target that is not float64 or
-    requires grad, ``solve`` takes the inherited path. ``.to()`` rebuilds the copy for
+    triangle outside autograd; otherwise, for a target that is not float64 or requires
+    grad, and for a grad-tracked triangle while grad is enabled (a same-dtype ``.to()``
+    under ``no_grad`` keeps one), ``solve`` takes the inherited path. ``.to()`` rebuilds the copy for
     the moved triangle, or drops it when the triangle no longer qualifies.
 
     Cost:
@@ -631,6 +632,19 @@ class NativeTriangularSolve(LibraryTriangularSolve):
         """The extension's copy of ``triangle``, or ``None`` when it does not qualify."""
         return self._handle
 
+    def _native_takes(self, target: torch.Tensor) -> bool:
+        """Whether the native copy may solve ``target`` with no gradient lost.
+
+        The triangle is checked again here, not only when the copy is built: a same-dtype
+        ``.to()`` under ``no_grad`` keeps a grad-tracked triangle and builds a copy, and a
+        later solve with grad enabled must still reach the inherited autograd fallback.
+        """
+        if torch.is_grad_enabled() and self.triangle.requires_grad:
+            return False
+        if target.device.type != "cpu" or target.shape[0] != self.triangle.shape[0]:
+            return False
+        return native.eligible(target)
+
     def solve(self, target: torch.Tensor) -> torch.Tensor:
         """Solve the triangular system for ``target`` (``(n,)`` or ``(n, k)``).
 
@@ -640,15 +654,11 @@ class NativeTriangularSolve(LibraryTriangularSolve):
         Returns:
             torch.Tensor: Solution, same shape as ``target``.
         """
-        if (
-            self._handle is None
-            or target.device.type != "cpu"
-            or not native.eligible(target)
-            or target.shape[0] != self.triangle.shape[0]
-        ):
+        handle = self._handle
+        if handle is None or not self._native_takes(target):
             return super().solve(target)
         column = target if target.ndim == 2 else target.unsqueeze(-1)
-        solution = native.triangular_solve(self._handle, column)
+        solution = native.triangular_solve(handle, column)
         return solution if target.ndim == 2 else solution.squeeze(-1)
 
 
