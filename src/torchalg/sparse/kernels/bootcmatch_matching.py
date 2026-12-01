@@ -57,6 +57,7 @@ from types import MappingProxyType
 import torch
 
 from torchalg.utils import native
+from torchalg.utils.matching_rounds import check_progress
 
 from .triangular import _expand_row_index, _require_csr
 
@@ -90,6 +91,9 @@ def bootcmatch_parallel_matching(
         because ``fine_only_mask[v]`` was ``True``, or no valid partner
         remained). Guaranteed symmetric:
         ``match_of[match_of[v]] == v`` whenever ``match_of[v] != -1``.
+
+    Raises:
+        ValueError: A round loop made no progress (non-symmetric weights).
     """
     _require_csr(weights, "bootcmatch_parallel_matching")
     return MATCHING_BY_DEVICE.get(weights.device.type, _torch_matching)(weights, fine_only_mask)
@@ -131,8 +135,15 @@ def _torch_matching(weights: torch.Tensor, fine_only_mask: torch.Tensor) -> torc
     # are all-False, so `valid` is all-False and nothing updates) - so the
     # worst case is up to `_SYNC_CHECK_STRIDE - 1` extra no-op rounds, never
     # a different result.
+    # The same check raises on a stalled count (a pointer cycle of
+    # non-symmetric weights), so the stall costs no extra sync either.
     round_index = 0
-    while round_index % _SYNC_CHECK_STRIDE != 0 or bool(active.any()):
+    checked_count = -1
+    while True:
+        if round_index % _SYNC_CHECK_STRIDE == 0:
+            checked_count = check_progress(active, checked_count)
+            if checked_count == 0:
+                break
         valid = not_self_loop & active[row] & active[col]
         val_masked = torch.where(valid, val, torch.full_like(val, neg_inf))
 

@@ -132,3 +132,25 @@ def test_no_valid_candidate_leaves_vertex_unmatched(
     assert match_of[3].item() == -1
     assert match_of[0].item() == 1
     assert match_of[1].item() == 0
+
+
+@pytest.fixture
+def pointer_cycle_graph(torch_dtype: torch.dtype) -> torch.Tensor:
+    """Non-symmetric 3-cycle: each vertex's heaviest edge points at the next, never back."""
+    dense = torch.full((3, 3), _NEG_INF, dtype=torch_dtype)
+    for i in range(3):
+        dense[i, (i + 1) % 3] = 3.0
+        dense[i, (i + 2) % 3] = 1.0
+    return dense
+
+
+@pytest.fixture
+def no_fine_only_cycle() -> torch.Tensor:
+    return torch.zeros(3, dtype=torch.bool)
+
+
+def test_pointer_cycle_raises(
+    pointer_cycle_graph: torch.Tensor, no_fine_only_cycle: torch.Tensor
+) -> None:
+    with pytest.raises(ValueError, match="no progress"):
+        bootcmatch_parallel_matching(pointer_cycle_graph, no_fine_only_cycle)

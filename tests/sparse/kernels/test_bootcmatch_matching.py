@@ -18,6 +18,9 @@ from torchalg.preconditioners.implementations.amg._bootcmatch_matching import (
     bootcmatch_parallel_matching as dense_bootcmatch_parallel_matching,
 )
 from torchalg.sparse.kernels.bootcmatch_matching import (
+    _torch_matching,
+)
+from torchalg.sparse.kernels.bootcmatch_matching import (
     bootcmatch_parallel_matching as sparse_bootcmatch_parallel_matching,
 )
 
@@ -192,3 +195,32 @@ def test_dense_sparse_parity_multi_round(
     assert torch.equal(dense_result, sparse_result)
     matched = sparse_result != -1
     assert torch.equal(sparse_result[sparse_result[matched]], torch.arange(100)[matched])
+
+
+@pytest.fixture
+def pointer_cycle_csr(torch_dtype: torch.dtype) -> torch.Tensor:
+    """Non-symmetric 3-cycle: each vertex's heaviest edge points at the next, never back."""
+    dense = torch.full((3, 3), _NEG_INF, dtype=torch_dtype)
+    for i in range(3):
+        dense[i, (i + 1) % 3] = 3.0
+        dense[i, (i + 2) % 3] = 1.0
+    return _dense_to_sparse_edges(dense)
+
+
+@pytest.fixture
+def no_fine_only_cycle() -> torch.Tensor:
+    return torch.zeros(3, dtype=torch.bool)
+
+
+def test_torch_loop_raises_on_pointer_cycle(
+    pointer_cycle_csr: torch.Tensor, no_fine_only_cycle: torch.Tensor
+) -> None:
+    with pytest.raises(ValueError, match="no progress"):
+        _torch_matching(pointer_cycle_csr, no_fine_only_cycle)
+
+
+def test_pointer_cycle_raises(
+    pointer_cycle_csr: torch.Tensor, no_fine_only_cycle: torch.Tensor
+) -> None:
+    with pytest.raises(ValueError, match="no progress"):
+        sparse_bootcmatch_parallel_matching(pointer_cycle_csr, no_fine_only_cycle)

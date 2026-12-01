@@ -58,6 +58,9 @@ depends_on = []
 path = "torchalg.utils.bootcmatch_aggregation"
 depends_on = []
 [[modules]]
+path = "torchalg.utils.matching_rounds"
+depends_on = []
+[[modules]]
 path = "torchalg.multigrid"
 depends_on = ["torchalg.preconditioners.base", "torchalg.utils.device", "torchalg.utils.energy"]
 [[modules]]
@@ -110,7 +113,7 @@ path = "torchalg.sparse.kernels.row_max"
 depends_on = ["torchalg.sparse.kernels.triangular"]
 [[modules]]
 path = "torchalg.sparse.kernels.bootcmatch_matching"
-depends_on = ["torchalg.sparse.kernels.triangular", "torchalg.utils.native"]
+depends_on = ["torchalg.sparse.kernels.triangular", "torchalg.utils.matching_rounds", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.kernels.strength"
 depends_on = ["torchalg.sparse.kernels.diagonal", "torchalg.sparse.kernels.row_max", "torchalg.sparse.kernels.triangular", "torchalg.utils.native"]
@@ -254,7 +257,7 @@ path = "torchalg.preconditioners.implementations.amg._bootcmatch_weights"
 depends_on = []
 [[modules]]
 path = "torchalg.preconditioners.implementations.amg._bootcmatch_matching"
-depends_on = []
+depends_on = ["torchalg.utils.matching_rounds"]
 [[modules]]
 path = "torchalg.preconditioners.implementations.amg.bootcmatch_coarsening"
 depends_on = ["torchalg.preconditioners.implementations.amg._bootcmatch_matching", "torchalg.preconditioners.implementations.amg._bootcmatch_weights", "torchalg.utils.bootcmatch_aggregation", "torchalg.utils.dense_transfer"]
