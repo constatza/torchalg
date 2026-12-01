@@ -31,7 +31,7 @@ use crate::error::NativeError;
 use crate::multigrid::{Hierarchy, Workspace};
 use crate::par::{DOT_CHUNK, ROW_MIN, chunks, dense_dot, dot_with, serial, sum};
 use crate::trsv::{Triangle, Triangular};
-use faer::{Index, MatMut};
+use faer::Index;
 use rayon::prelude::*;
 
 /// A prepared triangular substitution applied in place to one column.
@@ -62,8 +62,7 @@ where
     }
 
     fn substitute(&self, x: &mut [f64]) -> Result<(), NativeError> {
-        let n = x.len();
-        self.solve_in_place(MatMut::from_column_major_slice_mut(x, n, 1))
+        self.solve_column(x)
     }
 }
 

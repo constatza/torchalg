@@ -9,15 +9,34 @@
 //! faer only `debug_assert`s the diagonal position, so [`Triangular::new`] checks
 //! it. faer's rustdoc says the upper variant expects the diagonal first; its
 //! implementation reads the last entry (`next_back`), which is what is used here.
+//!
+//! faer resolves one column row by row: `x_i = (b_i - acc) * (1 / d_i)`, `acc` summed
+//! from zero over the row's off-diagonal entries, ascending for a lower triangle and
+//! descending for an upper one. When the dependency levels are wide (mean width at least
+//! [`LEVEL_WIDTH_MIN`]) and a pool of more than one thread runs a one-column solve, the
+//! rows of each level resolve in parallel with that same expression, so the result is
+//! bitwise faer's. `x` then lives in relaxed `AtomicU64` bits, since `unsafe` is denied
+//! and one level's rows are not contiguous.
 #![forbid(unsafe_code)]
 
-use crate::csr::{CsrRef, Order};
+use crate::csr::{CsrRef, Order, validate};
 use crate::error::NativeError;
+use crate::levels::{self, Schedule};
+use crate::par::ROW_MIN;
 use faer::sparse::linalg::triangular_solve::{
     solve_lower_triangular_transpose_in_place, solve_upper_triangular_transpose_in_place,
 };
 use faer::sparse::{SparseRowMat, SymbolicSparseRowMat};
 use faer::{Conj, Index, MatMut, Par};
+use rayon::prelude::*;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Fewest mean rows per level for a level-scheduled substitution. Measured on 2^18 rows
+/// in levels of exactly `w` rows at 6 threads: 0.83-1.38x faer at `w = 2048`, 1.19-1.64x
+/// at 4096. A substitution has half the work per row of a Gauss-Seidel iteration, so it
+/// needs wider levels to pay for each fork-join.
+pub const LEVEL_WIDTH_MIN: usize = 4096;
 
 /// Which triangle of a square matrix, and so which way its rows are resolved.
 ///
@@ -43,6 +62,10 @@ impl std::fmt::Display for Triangle {
 pub struct Triangular<I: Index> {
     triangle: Triangle,
     matrix: SparseRowMat<I, f64>,
+    /// The dependency levels, built by the first solve that could split them and kept only
+    /// when they reach a mean width of `level_width_min` rows.
+    levels: OnceLock<Option<Schedule>>,
+    level_width_min: usize,
 }
 
 impl<I: Index> Triangular<I> {
@@ -82,6 +105,8 @@ impl<I: Index> Triangular<I> {
         Ok(Self {
             triangle,
             matrix: SparseRowMat::new(symbolic, a.values().to_vec()),
+            levels: OnceLock::new(),
+            level_width_min: LEVEL_WIDTH_MIN,
         })
     }
 
@@ -121,11 +146,82 @@ impl<I: Index> Triangular<I> {
         }
         Ok(())
     }
+
+    /// Solves in place for the one column `x`, level by level when that pays.
+    ///
+    /// # Errors
+    /// [`NativeError::Length`] when `x` does not have one entry per row.
+    pub fn solve_column(&self, x: &mut [f64]) -> Result<(), NativeError> {
+        match levels::parallel().then(|| self.levels()).flatten() {
+            Some(levels) if x.len() == self.n() => {
+                self.substitute_levels(levels, x);
+                Ok(())
+            }
+            _ => {
+                let n = x.len();
+                self.solve_in_place(MatMut::from_column_major_slice_mut(x, n, 1))
+            }
+        }
+    }
+
+    /// The level schedule when wide, built once on first use, so setup and single-thread
+    /// solves never pay its `O(nnz)` recurrence (measured +70 % on construction at lap2d
+    /// n = 40 000). An allocation failure keeps faer.
+    fn levels(&self) -> Option<&Schedule> {
+        self.levels
+            .get_or_init(|| {
+                let a = self.matrix.as_ref();
+                let n = self.n();
+                // Validated in `new`, so this cannot fail.
+                let structure = validate((n, n), a.row_ptr(), a.col_idx(), Order::Sorted).ok()?;
+                Schedule::of_csr(structure, self.triangle, self.level_width_min)
+                    .ok()
+                    .flatten()
+            })
+            .as_ref()
+    }
+
+    /// faer's one-column substitution level by level on an atomic copy of `x`, whose
+    /// length is checked by the caller.
+    fn substitute_levels(&self, levels: &Schedule, x: &mut [f64]) {
+        let load = |v: &AtomicU64| f64::from_bits(v.load(Ordering::Relaxed));
+        let xs: Vec<AtomicU64> = x
+            .par_iter()
+            .with_min_len(ROW_MIN)
+            .map(|v| AtomicU64::new(v.to_bits()))
+            .collect();
+        let a = self.matrix.as_ref();
+        let (crow, col, values) = (a.row_ptr(), a.col_idx(), a.val());
+        levels.for_each_row(|row| {
+            let range = crow[row].zx()..crow[row + 1].zx();
+            let (cols, vals) = (&col[range.clone()], &values[range]);
+            let term = |acc: f64, (c, v): (&I, &f64)| acc + v * load(&xs[c.zx()]);
+            // `new` checked the diagonal is stored, so neither split can fail.
+            let (diagonal, acc) = match self.triangle {
+                Triangle::Lower => {
+                    let (d, rest) = vals.split_last().expect("diagonal stored");
+                    (d, cols.iter().zip(rest).fold(0.0, term))
+                }
+                Triangle::Upper => {
+                    let (d, rest) = vals.split_first().expect("diagonal stored");
+                    (d, cols[1..].iter().zip(rest).rev().fold(0.0, term))
+                }
+            };
+            let value = (load(&xs[row]) - acc) * diagonal.recip();
+            xs[row].store(value.to_bits(), Ordering::Relaxed);
+        });
+        x.par_iter_mut()
+            .zip(&xs)
+            .with_min_len(ROW_MIN)
+            .for_each(|(v, s)| *v = load(s));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::levels::testing::{grid, seeded};
+    use crate::par::{Threads, install};
     use faer::{Mat, mat};
 
     // L = [[2, 0, 0], [1, 3, 0], [0, 4, 5]], diagonal last per row.
@@ -185,6 +281,54 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(err, NativeError::MissingDiagonal { row: 1 });
+    }
+
+    /// One triangle of the seeded 40 x 30 grid, every level schedule kept.
+    fn gated_grid_triangle(triangle: Triangle) -> Triangular<u32> {
+        let (crow, col, values) = grid(40, 30, 6);
+        let (mut t_crow, mut t_col, mut t_values) = (vec![0_u32], Vec::new(), Vec::new());
+        for row in 0..1200 {
+            for p in crow[row] as usize..crow[row + 1] as usize {
+                let c = col[p] as usize;
+                if (triangle == Triangle::Lower && c <= row)
+                    || (triangle == Triangle::Upper && c >= row)
+                {
+                    t_col.push(col[p]);
+                    t_values.push(values[p]);
+                }
+            }
+            t_crow.push(u32::try_from(t_col.len()).unwrap());
+        }
+        let mut t = Triangular::new(triangle, 1200, &t_crow, &t_col, &t_values).unwrap();
+        t.level_width_min = 0;
+        t
+    }
+
+    #[test]
+    fn level_substitution_equals_faer_bitwise() {
+        let rhs = seeded(1200, 7);
+        for triangle in [Triangle::Lower, Triangle::Upper] {
+            let t = gated_grid_triangle(triangle);
+            let levels = t.levels().expect("gate forced on");
+            let mut want = rhs.clone();
+            t.solve_in_place(MatMut::from_column_major_slice_mut(&mut want, 1200, 1))
+                .unwrap();
+            for threads in [1, 3, 7] {
+                let got = install(Threads::new(threads).unwrap(), || {
+                    let mut x = rhs.clone();
+                    t.substitute_levels(levels, &mut x);
+                    Ok(x)
+                })
+                .unwrap();
+                let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&got), bits(&want), "{triangle}, {threads} threads");
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_levels_keep_faer() {
+        assert!(lower().levels().is_none() && upper().levels().is_none());
     }
 
     #[test]
