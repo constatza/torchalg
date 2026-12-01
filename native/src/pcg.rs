@@ -514,6 +514,9 @@ pub fn pcg(
 /// `sqrt(max((x_exact - x, r), 0))`, exact for SPD `A` with `r = b - A x`. The difference
 /// is written to `difference` first, as torch forms it, and the dot goes through
 /// `partials`. A NaN quadratic stays NaN, as under torch's `clamp_min`.
+// Inlined into `pcg`, it slowed the loop without `x_exact` by up to 12 % (box3d
+// n = 27 000, Jacobi, two-build A/B), though it never runs there.
+#[inline(never)]
 fn energy_error(
     x_exact: &[f64],
     x: &[f64],
