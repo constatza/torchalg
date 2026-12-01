@@ -340,16 +340,31 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   candidate and swaps in only the level each nested sub-hierarchy solve refits, so the
   densified coarsest `pinv` is computed once per candidate instead of once per trial
   solve.
-- `BootstrapAMGPreconditioner.setup()` also builds one `weak_memo` of
-  `kernels.depth_neighborhood.sparse_depth_neighborhood` per setup run and hands
-  it to every `BAMGCoarsening` as `neighborhood_of`. The finest matrix's
-  LS-ring neighborhood depends on `A` alone, so it is built once across the
-  initial and every improvement hierarchy; coarse matrices are new per
-  hierarchy and are dropped with their matrix. The memo registers weakly with
-  `fresh_memos()`, so it leaves the registry once its setup ends.
-  `sparse_depth_neighborhood`
-  itself is a native host kernel on every device: per row it expands a
-  deduplicated frontier `depth` times, sorts the row and drops the diagonal.
+- `BAMGCoarsening` takes each fine row's LS candidates (the coarse columns of its
+  depth `d + 2` neighborhood, pairs sorted by row then column) from
+  `kernels.depth_neighborhood.sparse_ls_candidates`, dispatched through
+  `LS_CANDIDATES_BY_DEVICE`. On the CPU one native pass expands only the fine rows
+  and keeps only coarse columns, never storing the full neighborhood (box3d n = 27 000,
+  6 threads: 22 ms per build against 44 ms for the neighborhood plus 60 ms per filter).
+  Elsewhere the torch spec `_torch_ls_candidates` filters the neighborhood:
+  `BootstrapAMGPreconditioner.setup()` builds one `weak_memo` of
+  `sparse_depth_neighborhood` per setup run and hands it to every `BAMGCoarsening` as
+  `neighborhood_of`, so the finest matrix's neighborhood, which depends on `A` alone,
+  is built once across the initial and every improvement hierarchy; coarse matrices
+  are new per hierarchy and are dropped with their matrix. The memo registers weakly
+  with `fresh_memos()`, so it leaves the registry once its setup ends.
+  `sparse_depth_neighborhood` itself is a native host kernel on every device: rows
+  expand in parallel blocks on the extension's pool (per row a deduplicated frontier
+  `depth` times, then a sort and the diagonal dropped), concatenated in row order, so
+  the output is the same on any thread count.
+- `BAMGCoarsening`'s level product `A V` is computed once per level and shared by the
+  test-vector weights, the algebraic distance's LSR correction and the LS fit's LSR
+  residual (`product=` on each).
+- The LS interpolatory-set greedy (`utils.ls_interpolation.batched_select_interpolatory_set`)
+  stays torch on every device: it groups rows into width chunks (`_width_chunks`, a
+  dynamic program with one numpy int64 `argmin` per run end). A Rust port that walked
+  each row's own candidates changed the chosen sets on box3d n = 1 000 (one-apply
+  relative difference 0.14), so it is not used.
 - `BAMGCoarsening` resolves every empty-interpolatory-set row at once
   (`_strongest_candidates_sparse`, a searchsorted over the distance matrix's row-major
   keys), so the fallback costs one `nonzero` read and one extra row fit, never a host
