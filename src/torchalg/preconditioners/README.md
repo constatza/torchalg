@@ -125,11 +125,12 @@ the caller is responsible for calling `.setup()` first.
 
 Readiness is derived from state, never stored: the abstract read-only property
 `Preconditioner.is_ready` is what the guard reads, and each concrete class defines it
-from the state its `setup()` builds. The `_operator` buffer family (dense IC0, ILU, ICholesky
-and sparse ICholesky derive from `LinearPreconditioner`, whose `setup` calls the
-`_compute_operator` hook; sparse IC0 and ILU extend `MatrixSetupPreconditioner` and define
-`is_ready` themselves, because their `setup` also stores a pattern and a solve pair) is
-ready once `_operator` is not `None` (`register_buffer("_operator", None)` until `setup`),
+from the state its `setup()` builds. The dense `_operator` buffer family (IC0, ILU, ICholesky
+derive from `LinearPreconditioner`, whose `setup` calls the `_compute_operator` hook) is
+ready once `_operator` is not `None` (`register_buffer("_operator", None)` until `setup`);
+sparse IC0, ILU and ICholesky share `PreparedTriangularMixin` (`sparse/preconditioners/_triangular.py`)
+and are ready once `_prepared` holds a `Prepared` (the factor buffer, state-dict key
+`_prepared.operator`, beside its substitution pair),
 Jacobi once `inv_diag` is,
 `AMGPreconditioner` once it holds a `PreparedHierarchy`, BootCMatch once its matrix buffer
 is bound, and `ScheduledPreconditioner` once both wrapped preconditioners are ready.

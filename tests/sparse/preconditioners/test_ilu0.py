@@ -248,7 +248,7 @@ class TestILUPreconditionerPatternReuse:
 
         fresh = ILUPreconditioner().setup(tridiagonal_csr)
         assert len(analysis_calls) == 3
-        _assert_same_factor(precond._operator, fresh._operator)
+        _assert_same_factor(precond._state().operator, fresh._state().operator)
 
     def test_int32_matrix_setup_reuses_the_pattern(
         self,
@@ -261,7 +261,8 @@ class TestILUPreconditionerPatternReuse:
 
         assert len(analysis_calls) == 1
         _assert_same_factor(
-            precond._operator, ILUPreconditioner().setup(poisson_2d_rescaled_int32_csr)._operator
+            precond._state().operator,
+            ILUPreconditioner().setup(poisson_2d_rescaled_int32_csr)._state().operator,
         )
 
     def test_alternating_index_dtypes_re_analyze_each_time_and_stay_correct(
@@ -276,8 +277,8 @@ class TestILUPreconditionerPatternReuse:
 
         assert len(analysis_calls) == 3
         torch.testing.assert_close(
-            precond._operator.to_dense(),
-            ILUPreconditioner().setup(poisson_2d_csr)._operator.to_dense(),
+            precond._state().operator.to_dense(),
+            ILUPreconditioner().setup(poisson_2d_csr)._state().operator.to_dense(),
         )
 
     def test_single_entry_matrix_setup(self, single_entry_csr: torch.Tensor) -> None:
@@ -304,16 +305,14 @@ class TestILUPreconditionerPatternReuse:
         residual = torch.ones(poisson_2d_csr.shape[0], dtype=poisson_2d_csr.dtype)
         precond = ILUPreconditioner().setup(poisson_2d_csr)
         expected = precond.apply(residual)
-        previous = (precond._operator, precond._solve_cache, precond._pattern)
+        previous = (precond._prepared, precond._pattern)
 
         with pytest.raises(ValueError, match="sparse CSR"):
             precond.setup(poisson_2d_dense)
 
         assert all(
             now is before
-            for now, before in zip(
-                (precond._operator, precond._solve_cache, precond._pattern), previous, strict=True
-            )
+            for now, before in zip((precond._prepared, precond._pattern), previous, strict=True)
         )
         assert torch.equal(precond.apply(residual), expected)
 
@@ -326,7 +325,7 @@ class TestILUPreconditionerPatternReuse:
         """State is assigned only after the solve pair is built, so a late failure leaves none."""
         monkeypatch.setattr(ilu_module, "ILU0_FACTORS_BY_DEVICE", {})
         precond = ILUPreconditioner().setup(poisson_2d_csr)
-        previous = (precond._operator, precond._solve_cache, precond._pattern)
+        previous = (precond._prepared, precond._pattern)
 
         def failing_pair(*args: object, **kwargs: object) -> None:
             raise RuntimeError("late failure")
@@ -337,7 +336,5 @@ class TestILUPreconditionerPatternReuse:
 
         assert all(
             now is before
-            for now, before in zip(
-                (precond._operator, precond._solve_cache, precond._pattern), previous, strict=True
-            )
+            for now, before in zip((precond._prepared, precond._pattern), previous, strict=True)
         )

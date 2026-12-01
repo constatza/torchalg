@@ -61,9 +61,9 @@ def test_preconditioner_pair_matches_torch_path(
     request.getfixturevalue("force_torch_ilu0")
     oracle = ILUPreconditioner().setup(ilu_csr)
 
-    _assert_same_csr(native_pre._operator, oracle._operator)
-    _assert_same_csr(native_pre._solve_cache.lower, oracle._solve_cache.lower)
-    _assert_same_csr(native_pre._solve_cache.upper, oracle._solve_cache.upper)
+    _assert_same_csr(native_pre._state().operator, oracle._state().operator)
+    _assert_same_csr(native_pre._state().solves.lower, oracle._state().solves.lower)
+    _assert_same_csr(native_pre._state().solves.upper, oracle._state().solves.upper)
 
 
 def test_missing_diagonal_raises_value_error(isolated_csr: torch.Tensor) -> None:

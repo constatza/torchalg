@@ -320,5 +320,5 @@ def test_preconditioner_state_uses_the_pattern_factors(poisson_2d_csr: torch.Ten
     """``ILUPreconditioner`` stores the factor and the solve pair the pattern split."""
     precond = ILUPreconditioner().setup(poisson_2d_csr)
     pattern = analyze_ilu0(poisson_2d_csr)
-    _assert_same_csr(precond._operator, sparse_ilu0(poisson_2d_csr, pattern))
-    assert precond._solve_cache.lower.col_indices().dtype == torch.int32
+    _assert_same_csr(precond._state().operator, sparse_ilu0(poisson_2d_csr, pattern))
+    assert precond._state().solves.lower.col_indices().dtype == torch.int32

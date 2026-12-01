@@ -84,6 +84,12 @@ re-resolves both halves through the registry when `.to()` moves it to another
 device type, so a preconditioner set up on the CPU and moved to a GPU uses the
 GPU's implementation.
 
+The sparse IC(0), ILU(0) and ICholesky preconditioners hold one `Prepared | None` field,
+`_prepared`: the factor (`operator`, the only persistent buffer, state-dict key
+`_prepared.operator`) and the `PreparedTriangularPair` applying it, assigned together after
+a successful `setup`. `PreparedTriangularMixin` gives all three `is_ready`, the narrowed
+`_state()` that `apply` reads and `native_pcg_preconditioner()`.
+
 Level scheduling is structural preprocessing, dispatched the same way through
 `LEVEL_SCHEDULER_BY_DEVICE`: CPU uses a linear native-integer recurrence; every
 other device the default wavefront traversal with reverse adjacency, so each

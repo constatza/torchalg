@@ -206,7 +206,7 @@ path = "torchalg.sparse.preconditioners._ilu0_pattern"
 depends_on = ["torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners._pattern_index"]
 [[modules]]
 path = "torchalg.sparse.preconditioners._triangular"
-depends_on = ["torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners._ic0_pattern", "torchalg.sparse.preconditioners._ilu0_pattern", "torchalg.utils.native"]
+depends_on = ["torchalg.preconditioners.base", "torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners._ic0_pattern", "torchalg.sparse.preconditioners._ilu0_pattern", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.ic0"
 depends_on = ["torchalg.preconditioners.base", "torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners._ic0_pattern", "torchalg.sparse.preconditioners._pattern_index", "torchalg.sparse.preconditioners._triangular", "torchalg.utils.grad_mode", "torchalg.utils.native"]

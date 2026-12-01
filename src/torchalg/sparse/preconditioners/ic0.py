@@ -48,6 +48,8 @@ from torchalg.sparse.kernels.triangular import _require_csr
 from torchalg.sparse.preconditioners._ic0_pattern import IC0Pattern, analyze_ic0
 from torchalg.sparse.preconditioners._pattern_index import structural_index
 from torchalg.sparse.preconditioners._triangular import (
+    Prepared,
+    PreparedTriangularMixin,
     PreparedTriangularPair,
     transpose_cholesky_factor,
     write_positions,
@@ -273,7 +275,7 @@ def sparse_ic0(matrix: torch.Tensor, pattern: IC0Pattern | None = None) -> torch
     return _factors(matrix, pattern).lower
 
 
-class IC0Preconditioner(MatrixSetupPreconditioner, nn.Module):
+class IC0Preconditioner(PreparedTriangularMixin, MatrixSetupPreconditioner, nn.Module):
     """Zero-level incomplete Cholesky preconditioner for sparse CSR SPD systems.
 
     Sparse-CSR sibling of the dense
@@ -285,7 +287,7 @@ class IC0Preconditioner(MatrixSetupPreconditioner, nn.Module):
 
     Follows the ``Preconditioner`` + ``nn.Module`` pattern established by
     the dense preconditioners: ``nn.Module.__init__()`` is called explicitly
-    and the factor ``L`` is stored via ``register_buffer`` (never
+    and the factor ``L`` is stored via ``register_buffer`` in ``Prepared`` (never
     ``register_parameter`` - it is never learned or autograd-tracked) so it
     participates in ``.to(device=..., dtype=...)`` propagation.
 
@@ -359,7 +361,8 @@ class IC0Preconditioner(MatrixSetupPreconditioner, nn.Module):
         for a later torch (autograd) setup to check and reuse.
 
     Attributes:
-        _operator (torch.Tensor): Sparse CSR lower triangular factor ``L``.
+        _prepared (Prepared | None): The sparse CSR lower triangular factor ``L``
+            (``_prepared.operator``) and its substitution pair; ``None`` until ``setup``.
         _pattern (IC0Pattern | None): Plan held for the torch path; ``None`` until a
             torch-path ``setup`` has analyzed one.
 
@@ -377,9 +380,7 @@ class IC0Preconditioner(MatrixSetupPreconditioner, nn.Module):
         """Configure IC(0) preconditioner; the factorization is built by ``setup()``."""
         nn.Module.__init__(self)
         self._pattern: IC0Pattern | None = None
-        self._operator: torch.Tensor
-        self._solve_cache: PreparedTriangularPair
-        self.register_buffer("_operator", None)
+        self._prepared: Prepared | None = None
 
     def setup(
         self,
@@ -398,20 +399,10 @@ class IC0Preconditioner(MatrixSetupPreconditioner, nn.Module):
         """
         _require_csr(matrix, "IC0Preconditioner.setup")
         factors = _factors(matrix, self._pattern)
-        solve_cache = PreparedTriangularPair(factors.lower, factors.upper)
+        prepared = Prepared(factors.lower, PreparedTriangularPair(factors.lower, factors.upper))
         self._pattern = factors.pattern
-        self._operator = factors.lower
-        self._solve_cache = solve_cache
+        self._prepared = prepared
         return self
-
-    @property
-    def is_ready(self) -> bool:
-        """Whether ``setup`` has stored a factor.
-
-        Returns:
-            bool: ``True`` once ``setup()`` has replaced the ``None`` placeholder.
-        """
-        return self._operator is not None
 
     def __str__(self) -> str:
         """Human-readable structural summary.
@@ -420,17 +411,6 @@ class IC0Preconditioner(MatrixSetupPreconditioner, nn.Module):
             str: ``"IC0()"``.
         """
         return "IC0()"
-
-    def native_pcg_preconditioner(self) -> native.PcgTriangularPair | None:
-        """The native PCG loop's copy of the substitution pair ``apply`` runs.
-
-        Returns:
-            native.PcgTriangularPair | None: ``None`` before ``setup`` or when either
-                substitution runs another implementation.
-        """
-        if self._operator is None:
-            return None
-        return self._solve_cache.native_pcg_preconditioner()
 
     def apply(
         self,
@@ -453,4 +433,4 @@ class IC0Preconditioner(MatrixSetupPreconditioner, nn.Module):
         Returns:
             torch.Tensor: Preconditioned residual ``z = M^{-1}r``.
         """
-        return self._solve_cache.solve(residual)
+        return self._state().solves.solve(residual)

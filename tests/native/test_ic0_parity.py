@@ -44,8 +44,8 @@ def test_preconditioner_pair_matches_torch_path(
     request.getfixturevalue("force_torch_ic0")
     oracle = IC0Preconditioner().setup(spd_csr)
 
-    _assert_same_factor(native._operator, oracle._operator)
-    _assert_same_factor(native._solve_cache.upper, oracle._solve_cache.upper)
+    _assert_same_factor(native._state().operator, oracle._state().operator)
+    _assert_same_factor(native._state().solves.upper, oracle._state().solves.upper)
 
 
 def test_breakdown_message_matches_torch_path(

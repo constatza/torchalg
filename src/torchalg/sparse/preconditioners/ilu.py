@@ -40,6 +40,8 @@ from torchalg.sparse.kernels.triangular import _require_csr
 from torchalg.sparse.preconditioners._ilu0_pattern import ILU0Pattern, analyze_ilu0
 from torchalg.sparse.preconditioners._pattern_index import structural_index
 from torchalg.sparse.preconditioners._triangular import (
+    Prepared,
+    PreparedTriangularMixin,
     PreparedTriangularPair,
     build_sparse_lu_solve_cache,
     write_positions,
@@ -223,7 +225,7 @@ def sparse_ilu0(matrix: torch.Tensor, pattern: ILU0Pattern | None = None) -> tor
     return _factors(matrix, pattern).operator
 
 
-class ILUPreconditioner(MatrixSetupPreconditioner, nn.Module):
+class ILUPreconditioner(PreparedTriangularMixin, MatrixSetupPreconditioner, nn.Module):
     """Incomplete LU preconditioner for sparse CSR systems: ``z = (LU)^{-1}r``.
 
     Sparse-CSR sibling of the dense
@@ -233,8 +235,8 @@ class ILUPreconditioner(MatrixSetupPreconditioner, nn.Module):
 
     Follows the ``Preconditioner`` + ``nn.Module`` pattern established by
     the dense preconditioners: ``nn.Module.__init__()`` is called explicitly
-    and the combined ``L``/``U`` factor is stored via ``register_buffer``
-    (never ``register_parameter`` - it is never learned or
+    and the combined ``L``/``U`` factor is stored via ``register_buffer`` in
+    ``Prepared`` (never ``register_parameter`` - it is never learned or
     autograd-tracked) so it participates in ``.to(device=..., dtype=...)``
     propagation.
 
@@ -293,9 +295,7 @@ class ILUPreconditioner(MatrixSetupPreconditioner, nn.Module):
         """Register the (not yet computed) combined LU-factor buffer."""
         nn.Module.__init__(self)
         self._pattern: ILU0Pattern | None = None
-        self._operator: torch.Tensor
-        self._solve_cache: PreparedTriangularPair
-        self.register_buffer("_operator", None)
+        self._prepared: Prepared | None = None
 
     def setup(
         self,
@@ -314,31 +314,10 @@ class ILUPreconditioner(MatrixSetupPreconditioner, nn.Module):
         """
         _require_csr(matrix, "ILUPreconditioner.setup")
         factors = _factors(matrix, self._pattern)
-
+        prepared = Prepared(factors.operator, factors.solves)
         self._pattern = factors.pattern
-        self._operator = factors.operator
-        self._solve_cache = factors.solves
+        self._prepared = prepared
         return self
-
-    @property
-    def is_ready(self) -> bool:
-        """Whether ``setup`` has stored a factor.
-
-        Returns:
-            bool: ``True`` once ``setup()`` has replaced the ``None`` placeholder.
-        """
-        return self._operator is not None
-
-    def native_pcg_preconditioner(self) -> native.PcgTriangularPair | None:
-        """The native PCG loop's copy of the substitution pair ``apply`` runs.
-
-        Returns:
-            native.PcgTriangularPair | None: ``None`` before ``setup`` or when either
-                substitution runs another implementation.
-        """
-        if self._operator is None:
-            return None
-        return self._solve_cache.native_pcg_preconditioner()
 
     def apply(
         self,
@@ -365,4 +344,4 @@ class ILUPreconditioner(MatrixSetupPreconditioner, nn.Module):
         Returns:
             torch.Tensor: Preconditioned residual ``z = (LU)^{-1}r``.
         """
-        return self._solve_cache.solve(residual)
+        return self._state().solves.solve(residual)
