@@ -13,7 +13,7 @@ for a CPU-resident system matrix: one already on an accelerator stays there, sin
 to the CPU would copy it back on every solve.
 
 The two thresholds are provisional: they come from an AMD gfx1030 measurement (the only GPU
-measured so far) and must be re-measured on CUDA, see ``plans/cost-audit-fixes.md``.
+measured so far) and must be re-measured on CUDA.
 """
 
 from __future__ import annotations

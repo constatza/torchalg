@@ -81,7 +81,7 @@ def _classical_gram_schmidt(
 
 
 # UNMEASURED ON A GPU: the "cuda" entry is registered on trust (fewer launches). Remove it if
-# the block variant is not faster there; plans/cost-audit-fixes.md tracks the measurement.
+# the block variant is not faster there.
 ORTHOGONALIZER_BY_DEVICE: Mapping[str, Orthogonalizer] = MappingProxyType(
     {"cuda": _classical_gram_schmidt}
 )
