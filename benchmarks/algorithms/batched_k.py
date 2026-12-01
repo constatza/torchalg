@@ -15,7 +15,9 @@ indices), timed by ``bench_batched_k.py``:
   minimised over column panels (``native_batched_seconds``);
 - (d) ``NATIVE_BLOCK``: that loop as built, ``BatchedPCGSolver.solve`` dispatched to
   ``native.pcg_block``, timed whole and per column panel; no model of its own, (c) is its
-  bound. (b) and (b') run inside ``torch_loop`` so they keep timing the torch loop.
+  bound. Only methods the dispatch takes (IC(0) and ``amg_gs``, ``runs_native_block``)
+  have it: identity and Jacobi keep the torch loop, so their (d) would be (b). (b) and
+  (b') run inside ``torch_loop`` so they keep timing the torch loop.
 
 ``iteration_bytes`` counts the compulsory bytes of one iteration pass by pass, ``V = 8``
 bytes per value and ``INDEX = 4`` per index, as ``docs/implementations/cost-model.md`` does.
@@ -664,6 +666,14 @@ def per_column_difference(
         candidates = _block_solves(matrix, preconditioner, block, iterations, widths)
     single = _single_columns(matrix, preconditioner, block, iterations)
     return max(_relative_difference(single, candidate) for candidate in candidates)
+
+
+def runs_native_block(
+    matrix: torch.Tensor, preconditioner: Preconditioner, block: torch.Tensor
+) -> bool:
+    """Whether ``BatchedPCGSolver`` dispatches this cell to the native batched loop: leg (d)."""
+    plan = _native_pcg.batched_pcg_plan(matrix=matrix, b=block, preconditioner=preconditioner)
+    return plan is not None
 
 
 def native_block_equals_columns(

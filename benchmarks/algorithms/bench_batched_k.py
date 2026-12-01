@@ -14,14 +14,15 @@ run the slowest column's count):
   ``converge`` window each panel runs its own slowest column's count;
 - ``native_block`` (d): one ``BatchedPCGSolver.solve`` on the block, dispatched to the
   native batched loop (``native.pcg_block``); ``native_panelled_<w>`` runs it per panel as
-  (b') does;
+  (b') does. Only for methods the dispatch takes (``batched_k.runs_native_block``);
+  identity and Jacobi keep the torch loop, so they have no (d);
 - ``native_batched`` (c): the roofline bound of a native batched loop
   (``batched_k.native_batched_seconds`` at ``batched_k.measured_bandwidth``), not a timing:
   ``runs`` is 0.
 
 Each measurement carries the model's ``predicted_s`` (``batched_k.predicted_seconds``). A
 fixed-window cell first asserts that (a), (b) and (b') return the same iterates to
-``AGREEMENT``, and that (d), whole and per panel, equals (a) bitwise, so all of them time
+``AGREEMENT``, and that (d), whole and per panel, equals (a) bitwise where it runs, so all of them time
 the same work. ``amg_gs`` also records the block apply
 alone in the ``apply`` window: ``batched_k.torch_cycle`` (the torch cycle on the block)
 against ``batched_k.native_cycles`` (``k`` native cycle calls), asserted equal to
@@ -82,6 +83,7 @@ from benchmarks.algorithms.batched_k import (
     predicted_panelled_seconds,
     predicted_seconds,
     rhs_block,
+    runs_native_block,
     system_matrix,
     system_shape,
     torch_loop,
@@ -174,7 +176,7 @@ def _record_legs(
     record: Record,
     result_sink: ResultSink,
 ) -> None:
-    """Time (a), (b), (b') and (d), and add (c)'s bound, for one window of one cell.
+    """Time (a), (b), (b') and (d) where it runs, and add (c)'s bound, for one window of one cell.
 
     (b), (c) and (d) run the slowest column's count of ``column_iterations``, each (b')
     panel its own slowest column's.
@@ -212,14 +214,16 @@ def _record_legs(
             repeats=ROUNDS,
             extra={**predicted(Leg.TORCH_BATCHED), "iterations": iterations},
         )
-    record(
-        Level.ALGORITHM,
-        f"{NAME}.{NATIVE_BLOCK}",
-        params,
-        whole,
-        repeats=ROUNDS,
-        extra={"iterations": iterations},
-    )
+    native_block = runs_native_block(matrix, prepared, block)
+    if native_block:
+        record(
+            Level.ALGORITHM,
+            f"{NAME}.{NATIVE_BLOCK}",
+            params,
+            whole,
+            repeats=ROUNDS,
+            extra={"iterations": iterations},
+        )
     for width in panel_widths(k):
         panels = panels_of(block, width)
         panel_iterations = [
@@ -236,14 +240,15 @@ def _record_legs(
                 repeats=ROUNDS,
                 extra={"predicted_s": predicted_s, "iterations": iterations},
             )
-        record(
-            Level.ALGORITHM,
-            f"{NAME}.{NATIVE_PANELLED}_{width}",
-            params,
-            panelled,
-            repeats=ROUNDS,
-            extra={"iterations": iterations},
-        )
+        if native_block:
+            record(
+                Level.ALGORITHM,
+                f"{NAME}.{NATIVE_PANELLED}_{width}",
+                params,
+                panelled,
+                repeats=ROUNDS,
+                extra={"iterations": iterations},
+            )
     bound = iterations * native_batched_seconds(shape, k, threads, measured_bandwidth)
     result_sink.add(
         Measurement(
@@ -275,7 +280,8 @@ def test_fixed_window(
     """``FIXED_ITERATIONS`` on every column, after checking (a), (b), (b') and (d) agree."""
     widths = panel_widths(block.shape[1])
     assert per_column_difference(matrix, prepared, block, FIXED_ITERATIONS, widths) <= AGREEMENT
-    assert native_block_equals_columns(matrix, prepared, block, FIXED_ITERATIONS, widths)
+    if runs_native_block(matrix, prepared, block):
+        assert native_block_equals_columns(matrix, prepared, block, FIXED_ITERATIONS, widths)
     _record_legs(
         params=_params(batched_case, method, threads, block.shape[1], "fixed"),
         matrix=matrix,

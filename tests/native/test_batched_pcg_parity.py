@@ -1,10 +1,11 @@
 """Parity and dispatch of the native batched PCG loop (``BatchedPCGSolver`` on the CPU).
 
-A float64 CSR solve or trace whose preconditioner exports to the extension (identity,
-sparse Jacobi, the IC(0), ILU(0) and incomplete-Cholesky triangular pairs, and a
-Gauss-Seidel AMG cycle) runs ``native.pcg_block``. Column ``j`` must equal the native
-single-column loop on ``B[:, j]`` bitwise, and every traced iterate must agree with the
-torch batched loop to ``rel <= 1e-10`` normwise (residuals relative to ``||B||``). Anything else keeps the torch loop.
+A float64 CSR solve or trace whose preconditioner is an IC(0), ILU(0) or
+incomplete-Cholesky triangular pair or a Gauss-Seidel AMG cycle runs ``native.pcg_block``.
+Column ``j`` must equal the native single-column loop on ``B[:, j]`` bitwise, and every
+traced iterate must agree with the torch batched loop to ``rel <= 1e-10`` normwise
+(residuals relative to ``||B||``). The identity and sparse Jacobi export to the
+single-column loop but keep the torch batched loop, as does anything else.
 """
 
 from __future__ import annotations
@@ -32,9 +33,12 @@ _ITERATE_REL_TOL = 1e-10
 
 type Build = Callable[[torch.Tensor], Preconditioner]
 
-_PRECONDITIONERS: dict[str, Build] = {
+_TORCH_LOOP_PRECONDITIONERS: dict[str, Build] = {
     "identity": lambda _a: Identity(),
     "jacobi": lambda a: JacobiPreconditioner().setup(a),
+}
+
+_PRECONDITIONERS: dict[str, Build] = {
     "ic0": lambda a: IC0Preconditioner().setup(a),
     "ilu": lambda a: ILUPreconditioner().setup(a),
     "icholesky": lambda a: ICholeskyPreconditioner().setup(sparse_ic0(a)),
@@ -45,6 +49,13 @@ _PRECONDITIONERS: dict[str, Build] = {
 @pytest.fixture(params=list(_PRECONDITIONERS))
 def preconditioner(request: pytest.FixtureRequest, grid_csr: torch.Tensor) -> Preconditioner:
     return _PRECONDITIONERS[request.param](grid_csr)
+
+
+@pytest.fixture(params=list(_TORCH_LOOP_PRECONDITIONERS))
+def torch_loop_preconditioner(
+    request: pytest.FixtureRequest, grid_csr: torch.Tensor
+) -> Preconditioner:
+    return _TORCH_LOOP_PRECONDITIONERS[request.param](grid_csr)
 
 
 @pytest.fixture
@@ -128,6 +139,16 @@ class TestTorchLoopOperands:
     def test_float32(self, grid_csr: torch.Tensor, block: torch.Tensor) -> None:
         BatchedPCGSolver().solve(grid_csr.to(torch.float32), block.float(), iterations=2)
 
+    def test_identity_and_jacobi(
+        self, grid_csr: torch.Tensor, block: torch.Tensor, torch_loop_preconditioner: Preconditioner
+    ) -> None:
+        assert _native_pcg.preconditioner_export(torch_loop_preconditioner) is not None
+        plan = _native_pcg.batched_pcg_plan(
+            matrix=grid_csr, b=block, preconditioner=torch_loop_preconditioner
+        )
+        assert plan is None
+        BatchedPCGSolver(torch_loop_preconditioner).solve(grid_csr, block, iterations=2)
+
     def test_preconditioner_without_an_export(
         self, grid_csr: torch.Tensor, block: torch.Tensor
     ) -> None:
@@ -136,6 +157,7 @@ class TestTorchLoopOperands:
 
 @pytest.mark.usefixtures("torch_loop")
 def test_unregistered_device_keeps_the_torch_loop(
-    grid_csr: torch.Tensor, block: torch.Tensor
+    grid_csr: torch.Tensor, block: torch.Tensor, preconditioner: Preconditioner
 ) -> None:
-    assert _native_pcg.batched_pcg_plan(matrix=grid_csr, b=block, preconditioner=Identity()) is None
+    plan = _native_pcg.batched_pcg_plan(matrix=grid_csr, b=block, preconditioner=preconditioner)
+    assert plan is None

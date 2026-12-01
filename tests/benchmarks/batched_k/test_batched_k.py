@@ -7,6 +7,7 @@ import torch
 from benchmarks.algorithms.batched_k import (
     FIXED_ITERATIONS,
     Leg,
+    Method,
     SystemShape,
     amg_block_difference,
     iteration_bytes,
@@ -15,6 +16,7 @@ from benchmarks.algorithms.batched_k import (
     panel_widths,
     panels_of,
     per_column_difference,
+    runs_native_block,
     torch_loop,
 )
 
@@ -26,6 +28,8 @@ BANDWIDTH = 1e10
 CACHE_BYTES = 4e5
 PANEL = 2
 """Splits the fixture's 3 columns into an uneven pair of panels."""
+NATIVE_BATCHED_METHODS = [Method.IC0, Method.AMG_GS]
+"""The methods ``BatchedPCGSolver`` dispatches to the native batched loop."""
 
 
 def test_one_column_costs_the_same_in_both_native_loops(system_shape: SystemShape) -> None:
@@ -76,6 +80,13 @@ def test_batched_and_per_column_solves_agree(
     assert difference <= AGREEMENT
 
 
+def test_native_block_runs_for_the_dispatched_methods_only(
+    method: Method, matrix: torch.Tensor, preconditioner: Preconditioner, block: torch.Tensor
+) -> None:
+    assert runs_native_block(matrix, preconditioner, block) == (method in NATIVE_BATCHED_METHODS)
+
+
+@pytest.mark.parametrize("method", NATIVE_BATCHED_METHODS, ids=str)
 def test_torch_loop_pins_the_batched_solver_to_torch(
     matrix: torch.Tensor, preconditioner: Preconditioner, block: torch.Tensor
 ) -> None:
@@ -85,6 +96,7 @@ def test_torch_loop_pins_the_batched_solver_to_torch(
     assert batched_pcg_plan(matrix=matrix, b=block, preconditioner=preconditioner) is not None
 
 
+@pytest.mark.parametrize("method", NATIVE_BATCHED_METHODS, ids=str)
 def test_native_block_and_its_panels_equal_native_columns_bitwise(
     matrix: torch.Tensor, preconditioner: Preconditioner, block: torch.Tensor
 ) -> None:

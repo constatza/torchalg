@@ -22,7 +22,8 @@ natively anyway.
 A ``BatchedPCGSolver`` solve or trace runs in the extension (``native.pcg_block``) when
 ``batched_pcg_plan`` returns a plan: a float64 CSR matrix outside autograd on a device
 listed in ``NATIVE_BATCHED_PCG_BY_DEVICE`` whose indices fit 32 bits, a float64 ``(n, k)``
-block on that device, and a preconditioner that exports as above. The batched loop reads
+block on that device, and a preconditioner that exports as an incomplete factorization's
+triangular pair or a compiled multigrid cycle (``_apply_unsupported``). The batched loop reads
 each matrix once per product or apply for all ``k`` columns (k-wide CSR rows,
 substitutions and multigrid cycle), where ``k`` native single-column solves read it ``k``
 times, and its column ``j`` is bitwise the native single-column loop on ``B[:, j]`` without a
@@ -257,6 +258,25 @@ def _block_unsupported(matrix: torch.Tensor, b: torch.Tensor) -> str | None:
     return None
 
 
+def _apply_unsupported(export: native.PcgPreconditioner) -> str | None:
+    """Why the native batched loop keeps the torch loop for this apply, or ``None``.
+
+    Both loops already run the substitutions and the cycle natively and ``k`` wide, so the
+    native loop saves the torch loop's launches and vector passes, and those grow with the
+    apply (about 6 launches per iteration for IC(0), 51 for a three-level cycle, 1 for
+    Jacobi). Measured against the best torch time (whole block or column panels) at 4 and
+    6 threads, 10 iterations, k 4 and 16, on lap2d n = 10 000 and the 27-point box
+    n = 27 000: IC(0) 0.49 to 1.13 (geometric mean 0.83), the Gauss-Seidel AMG cycle 0.85
+    to 1.00 in 7 of 8 cells (geometric mean 0.92), identity and Jacobi 0.58 to 1.63
+    (geometric mean 1.11, slower in 11 of 16 cells).
+    """
+    match export:
+        case native.PcgIdentity() | native.PcgJacobi():
+            return "an identity or Jacobi apply runs no faster in the native batched loop"
+        case native.PcgTriangularPair() | native.PcgMultigrid():
+            return None
+
+
 def batched_pcg_plan(
     *, matrix: object, b: torch.Tensor, preconditioner: Preconditioner
 ) -> BatchedPcgPlan | None:
@@ -276,7 +296,7 @@ def batched_pcg_plan(
     if narrowed is None:
         return None
     export = preconditioner_export(preconditioner)
-    if export is None:
+    if export is None or _apply_unsupported(export) is not None:
         return None
     return BatchedPcgPlan(narrowed, export)
 

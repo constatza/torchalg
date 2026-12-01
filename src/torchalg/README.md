@@ -32,13 +32,16 @@ shape `(iterations + 1, n, k)`. It is a separate class rather than a mode of
 telemetry and `SolverResult` assume one vector. Its preconditioner must accept
 an `(n, k)` block (`Identity`, Jacobi, the IC(0)/ILU triangular solves and the
 compiled AMG cycle do); it does not place its operands on a device. A CPU
-float64 CSR matrix (indices fitting 32 bits) with a preconditioner that
-exports to the native PCG loop (`_native_pcg.batched_pcg_plan`: identity,
-sparse Jacobi, the IC(0)/ILU(0)/incomplete-Cholesky triangular pairs, a
-compiled Gauss-Seidel cycle) runs the whole solve or trace in one extension
+float64 CSR matrix (indices fitting 32 bits) with an IC(0)/ILU(0)/
+incomplete-Cholesky triangular pair or a compiled Gauss-Seidel cycle
+(`_native_pcg.batched_pcg_plan`) runs the whole solve or trace in one extension
 call, `native.pcg_block`: each product and apply reads its matrices once per
 block, and column `j` is bitwise the native single-column loop on `B[:, j]`
-without a stopping test. Everything else runs the torch loop.
+without a stopping test. Everything else runs the torch loop, the identity and
+sparse Jacobi included: they export to the single-column loop, but with their
+cheap applies the native batched loop measured no faster than torch (0.58 to
+1.63 times the best torch time, against 0.49 to 1.13 for IC(0) and 0.85 to
+1.00 in 7 of 8 cells for the cycle).
 
 Both solvers share the step arithmetic in `utils/cg_kernels.py`: `inner`
 (per-column dot; `torch.dot` for a vector, so single-RHS results are

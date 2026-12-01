@@ -55,7 +55,7 @@ class BatchedPCGSolver:
     computes its step length unconditionally too. Runs under ``torch.inference_mode()``
     on the device of its operands; it does not place them (``torchalg.placement``).
     When ``_native_pcg.batched_pcg_plan`` accepts the call (CPU float64 CSR, an
-    exporting preconditioner), the whole run is one extension call (``native.pcg_block``)
+    IC(0)/ILU(0)/incomplete-Cholesky pair or a compiled AMG cycle), the whole run is one extension call (``native.pcg_block``)
     whose column ``j`` is bitwise the native single-column loop on ``B[:, j]``; it lets
     a breakdown go non-finite in its column the same way.
 
