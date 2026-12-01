@@ -26,7 +26,8 @@ from dataclasses import dataclass, replace
 
 import torch
 
-from torchalg.base import DEFAULT_ATOL, DEFAULT_RTOL, IterativeSolverBase
+from torchalg._native_pcg import pcg_plan, run_pcg_plan
+from torchalg.base import DEFAULT_ATOL, DEFAULT_RTOL, IterativeSolverBase, LinearSystemOperator
 from torchalg.models.diagnostics import TerminationDiagnostics
 from torchalg.models.history import DirectionHistory
 from torchalg.models.result import SolverResult
@@ -48,6 +49,7 @@ from torchalg.strategies.orthogonalization import (
     OrthogonalizationReport,
     OrthogonalizationStrategy,
 )
+from torchalg.utils import native
 from torchalg.utils.cg_kernels import cg_update, inner
 from torchalg.utils.numerics import is_finite, pair_is_finite, read_flags, stable_dot_product
 from torchalg.utils.validation import check_solution_validity, describe_breakdown_reason
@@ -176,6 +178,68 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
             residual_norm=residual_norm,
             rhs_norm=rhs_norm,
             max_history=max_history,
+        )
+
+    def _native_final_state(
+        self,
+        A: LinearSystemOperator,
+        b: torch.Tensor,
+        x0: torch.Tensor | None,
+        maxiter: int,
+    ) -> CGState | None:
+        """Run the whole loop in the extension when ``pcg_plan`` accepts the solve.
+
+        The extension returns the final vectors and every iteration's residual norm,
+        energy decrement and, given ``x_exact``, A-norm error; they are logged as the torch
+        loop logs them, and the state they form goes through the same ``_build_result``. A
+        loop that met a non-finite ``(r, w)`` or ``(d, q)``, or a non-finite error, returns
+        ``None`` before logging anything, so the solve reruns in torch, which recomputes
+        such a value with rescaled dots.
+        """
+        plan = pcg_plan(
+            direction_strategy=self.direction_strategy,
+            criterion=self.convergence_criterion,
+            trace_mode=self.trace_mode,
+            x_exact=self.iteration_history.x_exact,
+            preconditioner=self.preconditioner,
+            matrix=A,
+            b=b,
+            x0=x0,
+        )
+        if plan is None:
+            return None
+        rhs_norm = self.convergence_criterion.norm(b)
+        run = run_pcg_plan(plan, float(rhs_norm), maxiter)
+        if run.needs_torch_rerun:
+            return None
+        norms = run.residual_norms.tolist()
+        energies: list[float | None] = [None, *run.energy_decrements.tolist()]
+        errors: list[float | None] = run.error_norms.tolist() or [None] * len(norms)
+        for residual_norm, energy_decrement, error_norm in zip(
+            norms, energies, errors, strict=True
+        ):
+            self.iteration_history.log_iteration(
+                residual_norm=residual_norm,
+                energy_decrement=energy_decrement,
+                error_norm=error_norm,
+            )
+        return CGState(
+            iteration=run.iterations,
+            converged=run.status is native.PcgStatus.CONVERGED,
+            breakdown=False,
+            divergence=False,
+            residual_norm=run.residual_norms[-1],
+            rhs_norm=rhs_norm,
+            u=run.x,
+            r=run.r,
+            w=run.w,
+            d=run.d,
+            q=run.q,
+            direction_history=DirectionHistory.empty(
+                max_size=self._resolve_history_size(maxiter=maxiter, dimension=b.numel())
+            ),
+            rw_prev=torch.tensor(run.rw, dtype=b.dtype),
+            energy_decrement=run.energy_decrements[-1] if run.iterations else None,
         )
 
     def _iterate_step(

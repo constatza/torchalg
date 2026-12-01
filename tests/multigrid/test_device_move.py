@@ -31,6 +31,9 @@ from torchalg.sparse.preconditioners.amg.bootcmatch import (
 from torchalg.sparse.preconditioners.amg.bootstrap import (
     BootstrapAMGPreconditioner as SparseBootstrapAMGPreconditioner,
 )
+from torchalg.sparse.preconditioners.amg.smoothers import (
+    GaussSeidelSmoother as SparseGaussSeidelSmoother,
+)
 from torchalg.sparse.preconditioners.amg.variants import vcycle_amg as sparse_vcycle_amg
 
 GRID_SIDE = 12
@@ -49,6 +52,10 @@ DENSE_BUILDERS: dict[str, Builder] = {
 }
 SPARSE_BUILDERS: dict[str, Builder] = {
     "aggregation": lambda matrix: sparse_vcycle_amg(theta=STRENGTH_THETA),
+    # On the CPU in float64 its levels carry the native Gauss-Seidel sweeps.
+    "aggregation_gs": lambda matrix: sparse_vcycle_amg(
+        theta=STRENGTH_THETA, smoother=SparseGaussSeidelSmoother()
+    ),
     "adaptive_sa": lambda _matrix: SparseAdaptiveSAPreconditioner(),
     "bootstrap": lambda _matrix: SparseBootstrapAMGPreconditioner(),
     "bootcmatch": lambda _matrix: SparseBootCMatchPreconditioner(),

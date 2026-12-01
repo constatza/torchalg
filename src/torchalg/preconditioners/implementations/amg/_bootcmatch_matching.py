@@ -27,11 +27,14 @@ once:
    messaging efficiency - recomputing the argmax fresh each round over the
    updated ``active`` set already has the identical effect).
 
-This terminates because every round with any ``active`` vertex remaining
-matches at least the single globally-heaviest remaining edge (that edge's
-two endpoints are always mutually each other's argmax, by definition of
-"heaviest"), so progress is guaranteed each round; the round count is
-data-dependent, not a fixed small constant.
+With symmetric weights this terminates because every round with any
+``active`` vertex remaining matches at least the single globally-heaviest
+remaining edge (that edge's two endpoints are always mutually each other's
+argmax, by definition of "heaviest"), so progress is guaranteed each round;
+the round count is data-dependent, not a fixed small constant. Non-symmetric
+weights can form a pointer cycle that no round breaks; each sync check
+compares the active count with the previous check's and raises
+``ValueError`` when it stalled (``torchalg.utils.matching_rounds``).
 
 References:
     - Halappanavar, M. (2009). Algorithms for Vertex-Weighted Matching in
@@ -44,6 +47,8 @@ References:
 from __future__ import annotations
 
 import torch
+
+from torchalg.utils.matching_rounds import check_progress
 
 _SYNC_CHECK_STRIDE = 4
 """Host-sync the round-loop's stop condition every this many rounds, not every round.
@@ -75,6 +80,9 @@ def bootcmatch_parallel_matching(
         because ``fine_only_mask[v]`` was ``True``, or no valid partner
         remained). Guaranteed symmetric:
         ``match_of[match_of[v]] == v`` whenever ``match_of[v] != -1``.
+
+    Raises:
+        ValueError: A round loop made no progress (non-symmetric weights).
     """
     n = weights.shape[0]
     device = weights.device
@@ -87,7 +95,12 @@ def bootcmatch_parallel_matching(
     neg_inf = torch.full_like(weights, float("-inf"))
 
     round_index = 0
-    while round_index % _SYNC_CHECK_STRIDE != 0 or bool(active.any()):
+    checked_count = -1
+    while True:
+        if round_index % _SYNC_CHECK_STRIDE == 0:
+            checked_count = check_progress(active, checked_count)
+            if checked_count == 0:
+                break
         row_mask = active.unsqueeze(0) & active.unsqueeze(1)
         masked = torch.where(row_mask, weights, neg_inf)
         masked = masked.clone()

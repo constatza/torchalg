@@ -18,7 +18,11 @@ from torchalg.preconditioners.implementations import (
     ICholeskyPreconditioner as DenseICholeskyPreconditioner,
 )
 from torchalg.sparse.kernels import triangular as triangular_kernel
-from torchalg.sparse.kernels.triangular import LibraryTriangularSolve, PreparedTriangularSolve
+from torchalg.sparse.kernels.triangular import (
+    LibraryTriangularSolve,
+    NativeTriangularSolve,
+    PreparedTriangularSolve,
+)
 from torchalg.sparse.preconditioners.ic0 import sparse_ic0
 from torchalg.sparse.preconditioners.icholesky import ICholeskyPreconditioner
 
@@ -91,7 +95,11 @@ class TestICholeskyPreconditionerShapes:
         residual = torch.ones(poisson_1d_csr.shape[0], 3, dtype=factor.dtype)
         precond = ICholeskyPreconditioner().setup(factor)
         calls: list[tuple[int, ...]] = []
-        for solver_class in (PreparedTriangularSolve, LibraryTriangularSolve):
+        for solver_class in (
+            PreparedTriangularSolve,
+            LibraryTriangularSolve,
+            NativeTriangularSolve,
+        ):
             original = solver_class.solve
 
             def counting(self: Any, target: torch.Tensor, _original=original, **kwargs: Any):
@@ -130,7 +138,7 @@ class TestICholeskyPreconditionerShapes:
 
         actual = precond.apply(residual)
         expected = torch.cholesky_solve(
-            residual.unsqueeze(1), precond._operator.to_dense()
+            residual.unsqueeze(1), precond._state().operator.to_dense()
         ).squeeze(1)
 
         assert actual.dtype == torch.float32
@@ -145,14 +153,14 @@ class TestICholeskyPreconditionerShapes:
         first_factor = sparse_ic0(poisson_1d_csr)
         second_factor = sparse_ic0(poisson_2d_csr)
         precond = ICholeskyPreconditioner().setup(first_factor)
-        first_cache = precond._solve_cache
+        first_cache = precond._state().solves
 
         precond.setup(second_factor)
         residual = torch.ones(second_factor.shape[0], dtype=second_factor.dtype)
 
-        assert precond._solve_cache is not first_cache
+        assert precond._state().solves is not first_cache
         n = second_factor.shape[0]
-        assert sum(buffer.shape[0] == n for buffer in precond._solve_cache.buffers()) >= 2
+        assert sum(buffer.shape[0] == n for buffer in precond._state().solves.buffers()) >= 2
         assert precond.apply(residual).shape == residual.shape
 
     def test_failed_setup_preserves_previous_complete_state(
@@ -165,14 +173,14 @@ class TestICholeskyPreconditionerShapes:
         residual = torch.ones(factor.shape[0], dtype=factor.dtype)
         precond = ICholeskyPreconditioner().setup(factor)
         expected = precond.apply(residual)
-        previous_operator = precond._operator
-        previous_cache = precond._solve_cache
+        previous_operator = precond._state().operator
+        previous_cache = precond._state().solves
 
         with pytest.raises(ValueError, match="sparse CSR"):
             precond.setup(poisson_1d_dense)
 
-        assert precond._operator is previous_operator
-        assert precond._solve_cache is previous_cache
+        assert precond._state().operator is previous_operator
+        assert precond._state().solves is previous_cache
         torch.testing.assert_close(precond.apply(residual), expected)
 
     def test_cached_state_preserves_autograd(

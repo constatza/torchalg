@@ -9,14 +9,14 @@ since a ``Protocol`` never owns tensor state itself.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     import torch
 
     from torchalg.preconditioners.base import Placement
 
-    from .hierarchy import MultigridHierarchy, PreparedHierarchy
+    from .hierarchy import CycleShape, MultigridHierarchy, PreparedHierarchy
 
 
 class TransferOperator(Protocol):
@@ -166,6 +166,45 @@ class CoarseningStrategy(Protocol):
                 where ``A_coarse`` is the Galerkin coarse matrix
                 (n_c x n_c) and ``transfer`` maps between the two grids.
         """
+        ...
+
+
+class CompiledCycle(Protocol):
+    """A whole cycle over one prepared hierarchy, run as one call outside the torch cycle.
+
+    A cycle's ``export`` builds it at ``prepare`` time; the cycle applies it instead of
+    its own recursion for every right-hand side it ``takes``, with results equal to the
+    torch cycle to rounding. It stays bound to the values it copied, so a move to another
+    device or dtype drops it and the torch cycle takes over.
+    """
+
+    @property
+    def shape(self) -> CycleShape:
+        """The cycle (gamma and smoothing steps) this was compiled for."""
+        ...
+
+    def takes(self, rhs: torch.Tensor) -> bool:
+        """Whether ``__call__`` accepts ``rhs``; every other operand gets the torch cycle."""
+        ...
+
+    def __call__(self, rhs: torch.Tensor) -> torch.Tensor:
+        """One cycle from the zero guess."""
+        ...
+
+    def moved_to(self, device: torch.device, dtype: torch.dtype) -> None:
+        """Drop the compiled cycle on a move: it holds copies of the old values."""
+        ...
+
+
+@runtime_checkable
+class CompilesCycle(Protocol):
+    """A cycle that may run as a ``CompiledCycle``; ``AMGPreconditioner`` exposes it.
+
+    Kept apart from ``MultigridCycle`` so cycles that never compile need not implement it.
+    """
+
+    def compiled(self, hierarchy: PreparedHierarchy) -> CompiledCycle | None:
+        """The compiled cycle ``apply`` runs for every operand it takes, if any."""
         ...
 
 

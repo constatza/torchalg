@@ -22,10 +22,20 @@ Two permanent tiers, so a regression or win can be attributed to either level:
   and `apply` exposes lazy one-off work. `solve` runs PCG to a tolerance and asserts
   convergence, so it doubles as an end-to-end correctness check. `solve_k` is one fresh
   setup plus PCG on `k` distinct right-hand sides, the amortized cost of a shared
-  matrix. `amg_gs` is aggregation AMG with a symmetric Gauss-Seidel smoother, the only
-  cell tracking solve-time Gauss-Seidel. Besides the default ladder, the CSR tree runs
-  the large cases of `cases.large_csr_cases` (box3d n = 27 000, lap2d n = 90 000); they
+  matrix. `amg_gs` is aggregation AMG with a symmetric Gauss-Seidel smoother; the CSR-only
+  `adaptive_sa_gs`, `bootstrap_gs` and `bootcmatch_gs` swap the same smoother into their
+  Jacobi siblings. These are the cells tracking solve-time Gauss-Seidel and the native
+  Gauss-Seidel cycle export. Besides the default ladder, the CSR tree runs
+  the large cases of `cases.large_csr_cases` (box3d n = 27 000, lap2d n = 40 000); they
   are marked `slow`, so `-m "benchmark and not slow"` skips them.
+  `bench_batched_k.py` times `k` right-hand sides of one CSR matrix four ways: `k` native
+  single-column solves, `BatchedPCGSolver` on the whole block, `BatchedPCGSolver` over
+  column panels of 4, 8 and 16, and the roofline bound of a native batched loop from the
+  traffic model in `batched_k.py`. The default run is the quick subset in its module
+  docstring (under a minute: lap2d n = 10 000 and box3d n = 27 000, `k` in {4, 16}, the
+  fixed window, 3 rounds); the full sweep without `-k` is opt-in and takes over an hour.
+  `python -m benchmarks.algorithms.batched_k --predict` prints the model alone and
+  `--report RESULT.json` a session's table.
 
 `tmp/` (git-ignored) holds throwaway `compare_<topic>.py` scripts that put a
 baseline and a candidate variant side by side on identical inputs. When a candidate

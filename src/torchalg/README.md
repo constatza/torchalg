@@ -1,9 +1,28 @@
 # Solver Package
 
-`torchalg` contains the torch-native CG-family solver stack.
+`torchalg` contains the CG-family solver stack on torch tensors, with a Rust
+extension for the CPU hot paths.
 
 The solver layer is split into explicit dependency boundaries:
 
+- `_rust` is the compiled extension (crate `native/`, built by maturin), a leaf
+  that imports nothing from `torchalg`. Its kernels: the PCG loop (`pcg`), the
+  batched PCG loop on row-major `(n, k)` blocks (`pcg_block`,
+  `pcg_block_trace`), IC(0) and ILU(0) factorizations (CSR and dense),
+  triangular solves, symmetric Gauss-Seidel, Arnoldi, the AMG setup kernels
+  (strength of connection, standard and strength aggregation, BootCMatch
+  matching, independent sets, level schedules, smoothed prolongation,
+  Galerkin products) and the multigrid cycle, one column or `k` wide. Its handles are
+  validated, immutable native copies built once and applied many times:
+  `TriangularSolver`, `GaussSeidel` and `Multigrid`. Solve kernels run on a
+  pool of `torch.get_num_threads()` threads; setup kernels run on one.
+- `utils.native` is the only module that imports `_rust`: tensor in, tensor
+  out. CPU tensors cross as zero-copy numpy views and come back through
+  `torch.from_numpy`; it validates operands (`eligible`, `csr_operand`
+  narrows CSR indices to int32) and holds the `PcgPreconditioner` exports
+  (`PcgIdentity`, `PcgJacobi`, `PcgTriangularPair`, `PcgMultigrid`). Native
+  paths run from the `"cpu"` entry of a per-operation device registry, so
+  every other device keeps the torch path.
 - `utils`, `analysis`, `models`, `monitoring`, and `strategies` provide
   low-level tensor primitives, optional numerical diagnostics, immutable
   records, telemetry, and algorithm policies.
@@ -30,8 +49,18 @@ tolerance and no stopping test, so its loop has no host synchronization;
 shape `(iterations + 1, n, k)`. It is a separate class rather than a mode of
 `IterativeSolverBase`, whose scalar stopping test, overflow recompute,
 telemetry and `SolverResult` assume one vector. Its preconditioner must accept
-an `(n, k)` block (`Identity`, Jacobi and the IC(0)/ILU triangular solves do);
-it does not place its operands on a device.
+an `(n, k)` block (`Identity`, Jacobi, the IC(0)/ILU triangular solves and the
+compiled AMG cycle do); it does not place its operands on a device. A CPU
+float64 CSR matrix (indices fitting 32 bits) with an IC(0)/ILU(0)/
+incomplete-Cholesky triangular pair or a compiled Gauss-Seidel cycle
+(`_native_pcg.batched_pcg_plan`) runs the whole solve or trace in one extension
+call, `native.pcg_block`: each product and apply reads its matrices once per
+block, and column `j` is bitwise the native single-column loop on `B[:, j]`
+without a stopping test. Everything else runs the torch loop, the identity and
+sparse Jacobi included: they export to the single-column loop, but with their
+cheap applies the native batched loop measured no faster than torch (0.58 to
+1.63 times the best torch time, against 0.49 to 1.13 for IC(0) and 0.85 to
+1.00 in 7 of 8 cells for the cycle).
 
 Both solvers share the step arithmetic in `utils/cg_kernels.py`: `inner`
 (per-column dot; `torch.dot` for a vector, so single-RHS results are
@@ -91,6 +120,41 @@ direction with per-pair `stable_dot_product` projections and the same window).
 direction `w + beta d` update with fused `addcmul`, which may contract a
 multiply-add, so results agree with the unfused formulation to a few ulp
 rather than bit for bit.
+
+Native PCG loop (`_native_pcg.py`): after placement, `IterativeSolverBase.solve`
+asks `_native_final_state` for the final state before running the torch loop.
+`ConjugateGradientSolver` answers when the pure capability check `pcg_plan` returns a
+plan: Fletcher-Reeves PCG without reorthogonalization, `CombinedToleranceCriterion`
+on the Euclidean norm, `TraceMode` DISABLED or MINIMAL, an `x_exact` (if any) shaped
+as `b` in float64 on its device, a float64 CSR matrix outside autograd whose indices
+fit 32 bits on a device in `NATIVE_PCG_BY_DEVICE` (`"cpu"`), and a preconditioner that
+exports a `utils.native.PcgPreconditioner` (`Identity`; sparse Jacobi, IC(0), ILU(0)
+and incomplete Cholesky through `native_pcg_preconditioner()`; an `AMGPreconditioner`
+whose cycle compiled to a `NativeCycle` through `compiled_cycle()`, the
+`HasCompiledCycle` hop). The extension runs
+the whole loop in one call with the same recurrence, stopping threshold and
+preconditioner cores, and returns `x, r, w, d, q`, every residual norm and energy
+decrement, given `x_exact` every `||u_k - x_exact||_A` (formed as the torch history
+forms it, `sqrt(max((x_exact - u_k, r_k), 0))`, without changing any other output
+bit), the iteration count and a status. The histories are logged as the torch loop
+logs them (the errors through `log_iteration(error_norm=...)`) and the final
+`CGState` goes through the same `_build_result`. The plan holds int32 indices:
+`pcg_plan` narrows an int64 matrix once with `compact_csr_indices` (a no-op after
+placement narrowed it; it matters for a grad-requiring matrix solved outside
+autograd, which placement leaves alone) and keeps the torch loop when the indices do
+not fit. FULL tracing stays torch: it would return three vectors per iteration, and
+its consumers pass a matvec callable, which never runs natively.
+Iteration counts equal the torch loop's on every benchmark case (box3d n = 2 744 and
+27 000, lap2d n = 10 000 and 40 000); solutions agree to about `1e-15`, and every
+history to `1e-15` of its largest entry (the late `x_exact` errors, many orders
+smaller, differ entrywise by up to `7e-10` relative, as the torch loop's own do by
+`4e-11` between one and six threads). A loop that meets a non-finite `(r, w)`,
+`(d, q)` or error reruns in torch, which recomputes it with rescaled dots. The extension runs its products, dots and vector updates on a pool of
+`torch.get_num_threads()` threads: rows split freely, dots sum fixed 4096-entry chunks
+in order, so results are bitwise the same on any thread count. It takes every size:
+against torch at the same thread count it wins 1.3-3.7x up to lap2d n = 10 000,
+1.4-1.6x at lap2d n = 40 000 on four to six threads, and is at parity at box3d
+n = 27 000 (0.92-1.24x across one to six threads).
 
 System-matrix index width: `_place_on_device` narrows a CSR system matrix to
 int32 indices (`utils.csr_index.compact_csr_indices`, a shared leaf so

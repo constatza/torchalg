@@ -19,7 +19,7 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from tests.support.dispatch_counter import DispatchCounter
-from torchalg import flexible_cg, pcg
+from torchalg import _native_pcg, flexible_cg, pcg
 from torchalg.base import DEFAULT_RTOL
 from torchalg.conjugate_gradient import FCGSolver, PCGSolver
 from torchalg.models.history import DirectionWindow
@@ -607,9 +607,13 @@ class TestSystemMatrixIndexWidth:
         torch.testing.assert_close(narrow_u, wide_u, rtol=1e-12, atol=0.0)
 
     def test_spmv_sees_int32_indices_and_the_callers_matrix_keeps_int64(
-        self, spd_csr: torch.Tensor, rhs: torch.Tensor
+        self, spd_csr: torch.Tensor, rhs: torch.Tensor, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The wrapped matvec narrows; the user's object is neither replaced nor mutated."""
+        """The wrapped matvec narrows; the user's object is neither replaced nor mutated.
+
+        The torch loop is kept: the native loop dispatches no SpMV to record.
+        """
+        monkeypatch.setattr(_native_pcg, "NATIVE_PCG_BY_DEVICE", {})
         recorder = IndexWidthRecorder()
         with recorder:
             pcg(spd_csr, rhs, maxiter=ITERATIONS, rtol=NO_TOLERANCE, atol=NO_TOLERANCE)

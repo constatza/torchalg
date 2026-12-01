@@ -21,6 +21,7 @@ from dataclasses import dataclass
 
 import torch
 
+from torchalg._native_pcg import batched_pcg_plan, solve_batched_plan, trace_batched_plan
 from torchalg.base import LinearSystemOperator
 from torchalg.preconditioners.base import Identity, Preconditioner
 from torchalg.utils.cg_kernels import cg_update, inner, two_term_direction
@@ -53,6 +54,10 @@ class BatchedPCGSolver:
     zero before ``iterations``) turns non-finite in that column only, as single-RHS PCG
     computes its step length unconditionally too. Runs under ``torch.inference_mode()``
     on the device of its operands; it does not place them (``torchalg.placement``).
+    When ``_native_pcg.batched_pcg_plan`` accepts the call (CPU float64 CSR, an
+    IC(0)/ILU(0)/incomplete-Cholesky pair or a compiled AMG cycle), the whole run is one extension call (``native.pcg_block``)
+    whose column ``j`` is bitwise the native single-column loop on ``B[:, j]``; it lets
+    a breakdown go non-finite in its column the same way.
 
     Cost:
         Per iteration, beyond one preconditioner apply on the ``(n, k)`` block, with
@@ -101,7 +106,11 @@ class BatchedPCGSolver:
             ValueError: If ``iterations < 0``, ``B`` is not 2-D or not finite, or a
                 tensor ``A`` is not square, not finite, or has another row count.
         """
-        last = deque(self._run(A, B, iterations), maxlen=1)
+        _validate(A, B, iterations)
+        plan = batched_pcg_plan(matrix=A, b=B, preconditioner=self.preconditioner)
+        if plan is not None:
+            return solve_batched_plan(plan, B, iterations)
+        last = deque(self._steps(_as_operator(A), B, iterations), maxlen=1)
         return last[0][1]
 
     @torch.inference_mode()
@@ -121,20 +130,18 @@ class BatchedPCGSolver:
             ValueError: If ``iterations < 0``, ``B`` is not 2-D or not finite, or a
                 tensor ``A`` is not square, not finite, or has another row count.
         """
-        steps = self._run(A, B, iterations)
+        _validate(A, B, iterations)
+        plan = batched_pcg_plan(matrix=A, b=B, preconditioner=self.preconditioner)
+        if plan is not None:
+            residuals, iterates = trace_batched_plan(plan, B, iterations)
+            return BatchedTrace(residuals=residuals, iterates=iterates)
+        steps = self._steps(_as_operator(A), B, iterations)
         residuals = B.new_empty((iterations + 1, *B.shape))
         iterates = B.new_empty((iterations + 1, *B.shape))
         for step, (r, x) in enumerate(steps):
             residuals[step] = r
             iterates[step] = x
         return BatchedTrace(residuals=residuals, iterates=iterates)
-
-    def _run(
-        self, A: LinearSystemOperator, B: torch.Tensor, iterations: int
-    ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
-        """Validate the call, then return the lazy step sequence."""
-        _validate(A, B, iterations)
-        return self._steps(_as_operator(A), B, iterations)
 
     def _steps(
         self, op: _Operator, B: torch.Tensor, iterations: int

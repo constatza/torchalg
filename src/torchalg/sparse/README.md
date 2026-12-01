@@ -39,8 +39,9 @@ implementations; callers never branch on the device, and `solve` never consults
 it. Both implementations expose `solve(target)` with results equal to rounding:
 
 - `LibraryTriangularSolve`: one `torch.triangular_solve` call on the CSR triangle
-  (MKL on CPU, cuSPARSE `SpSV` on CUDA). Registered for `"cpu"` and `"cuda"`,
-  used when no pivot is within `diagonal_tol` of zero (checked once at setup). At n = 10000 (5-point Laplacian, 199 dependency
+  (MKL on CPU, cuSPARSE `SpSV` on CUDA). Registered for `"cuda"`, and for `"cpu"`
+  when the operand is float32 or tracks autograd; used when no pivot is within
+  `diagonal_tol` of zero (checked once at setup). At n = 10000 (5-point Laplacian, 199 dependency
   levels) an IC(0) apply takes 0.28 ms against 14.7 ms level-scheduled. A target
   that requires grad falls back to the level-scheduled solve, since the library
   call has no autograd. That fallback is built on the first such call and kept as a
@@ -49,6 +50,23 @@ it. Both implementations expose `solve(target)` with results equal to rounding:
   is then rebuilt per call. The triangle's `crow_indices` take the operand's
   `col_indices` dtype, so an int32 operand stays int32 end to end (MKL then does not
   narrow int64 indices on every call).
+- `NativeTriangularSolve(LibraryTriangularSolve)`: the `"cpu"` entry for a float64
+  operand outside autograd. It overrides only the library call: `_hold` stores a
+  validated copy of the triangle in the Rust extension (`utils.native.triangular_solver`,
+  `u32` indices when they fit), and `solve` runs one sequential faer substitution over
+  all `k` columns (CSR read as CSC, so the transpose solves apply with no copy; the
+  diagonal is last per row of a lower triangle and first per row of an upper one, which
+  the extension checks). Equal to MKL to rounding (rel <= 1e-12). Inside the native PCG
+  loop at more than one thread, a triangle whose dependency levels average at least 4096
+  rows substitutes level by level, rows of a level in parallel, bitwise equal to faer. A target that is not
+  float64 or requires grad takes the inherited path, so the autograd fallback and
+  `with_identity_rows` (which rebuilds the copy) are inherited. `.to()` rebuilds the
+  copy for the moved triangle or drops it; `copy`/`deepcopy` of the handle share it.
+  The copy does not pickle: pickling drops it and a load rebuilds it, as `.to()` does.
+  `native_copy` exposes that handle: `PreparedTriangularPair.native_pcg_preconditioner()`
+  hands both halves' copies to the native PCG loop (`torchalg._native_pcg`) when both
+  halves hold one, and IC(0), ILU(0) and incomplete Cholesky export through it; sparse
+  Jacobi exports its `inv_diag`.
 - `PreparedTriangularSolve`: level-scheduled substitution, the default for every
   unregistered device type. It handles zero pivots (row frozen to the target)
   and `active` masks. It is launch-bound (about 13 eager ops per dependency
@@ -67,10 +85,38 @@ re-resolves both halves through the registry when `.to()` moves it to another
 device type, so a preconditioner set up on the CPU and moved to a GPU uses the
 GPU's implementation.
 
+The sparse IC(0), ILU(0) and ICholesky preconditioners hold one `Prepared | None` field,
+`_prepared`: the factor (`operator`, the only persistent buffer, state-dict key
+`_prepared.operator`) and the `PreparedTriangularPair` applying it, assigned together after
+a successful `setup`. `PreparedTriangularMixin` gives all three `is_ready`, the narrowed
+`_state()` that `apply` reads and `native_pcg_preconditioner()`.
+
 Level scheduling is structural preprocessing, dispatched the same way through
 `LEVEL_SCHEDULER_BY_DEVICE`: CPU uses a linear native-integer recurrence; every
 other device the default wavefront traversal with reverse adjacency, so each
 dependency edge is processed once without per-row device scalar reads.
+
+Sparse IC(0) setup is dispatched through `IC0_FACTORS_BY_DEVICE` (`preconditioners/ic0.py`).
+On the CPU, float64 values outside autograd (`utils.native.eligible`, applied by the
+`utils.native.unless_eligible` decorator every registry `"cpu"` kernel carries) run the Rust
+extension, which analyzes and factors in one sequential pass over the rows (ascending-`k`
+dot products, sequential diagonal accumulator) and returns `L` and the structure and
+permutation of `L.T` at the torch path's index width; the result equals the torch path's
+to rounding (about 1e-16 relative). Float32, accelerators and values autograd records keep
+the level-scheduled torch loop below, which stays the oracle. Both paths raise the same
+`ValueError` for a non-positive pivot, naming the first row in forward dependency-level
+order (the native `IC0Breakdown(row, pivot)` is re-raised through one shared message
+builder). The native path builds no `IC0Pattern`; the preconditioner keeps whatever
+pattern it holds for a later torch setup, which checks `matches` before reusing it.
+
+Sparse ILU(0) setup is dispatched the same way through `ILU0_FACTORS_BY_DEVICE`
+(`preconditioners/ilu.py`). On the CPU, float64 values outside autograd run the Rust
+extension, which factors the matrix's full stored pattern (explicit zeros included) in one
+sequential pass (row-wise elimination through a column-to-position scratch array) and returns
+the combined factor's values with the unit-lower and upper triangles, all at the torch path's
+index width; values equal the torch path's to rounding (about 1e-16 relative). A row without a
+stored diagonal raises `ValueError` on both paths. Float32, accelerators and autograd keep the
+torch loop as the oracle; the native path builds no `ILU0Pattern` and passes the held one through.
 
 Sparse IC(0), ICholesky, and ILU preconditioners materialize their lower/upper
 factors and prepare both substitutions during `setup()`. Their repeated
@@ -93,7 +139,7 @@ factor's input values are gathered by the integer `pattern.lower_positions`, not
 boolean mask, so the gather needs no `nonzero` host sync on an accelerator; each step
 writes its positions in place unless grad mode is on and the matrix values require grad,
 when the out-of-place `scatter` keeps autograd's saved versions valid (shared
-`write_positions`/`tracks_autograd` in `preconditioners/_triangular.py`); `pattern=None` analyzes internally for
+`write_positions` in `preconditioners/_triangular.py` and `tracks_autograd` in `utils/grad_mode.py`); `pattern=None` analyzes internally for
 one-off use. The pattern is the stored lower-triangle entries whose value is not zero
 (`|value| > 0`, so zero and NaN drop out; any other value is pattern and there is no drop
 tolerance), and `pattern.matches(A)` compares
@@ -161,12 +207,37 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   with no clone; `smooth_from_zero` skips the first `A @ 0`. Both accept a
   vector `(n,)` or a block `(n, k)`.
 - `GaussSeidelSmoother.prepare(A)` returns a prepared symmetric Gauss-Seidel
-  (`_gauss_seidel.prepare_csr_gauss_seidel` -> `PreparedSymmetricGaussSeidel`) at every
-  size; there is no dense-backed format. Preparation compacts `A` to int32 indices once,
+  (`_gauss_seidel.prepare_csr_gauss_seidel`, resolved per device by
+  `GAUSS_SEIDEL_BY_DEVICE`) at every size; there is no dense-backed format. On the CPU a
+  float64 matrix outside autograd gets `NativeSymmetricGaussSeidel`: the extension holds a
+  validated copy of `A` (a pickle stores `A` and its products; a load prepares again
+  through the registry) and runs every sweep of a single-column `smooth` call in one
+  call, row by row over `A` itself. A block of `k > 1` columns takes the torch sweeps,
+  whose multi-column library solves load each entry once for all columns (at k = 4 the
+  row sweep took 495 against about 350 us at lap2d n = 10 000). Each row reads one half-row product off the previous sweep (the
+  backward sweep's `U` row product is the next forward sweep's, the forward sweep's `L`
+  row product the backward sweep's), so an iteration streams every stored entry once,
+  like the two torch solves. Inside a native cycle or PCG loop at more than one thread,
+  a matrix whose forward and backward dependency levels both average at least 2048 rows
+  sweeps level by level, rows of a level in parallel, bitwise equal to the row sweep;
+  standalone `smooth` calls stay row by row. It matches the torch sweeps to rounding (about 1e-16) for
+  both `SweepProducts`, masks and zero pivots, and its setups build the same hierarchies
+  and PCG iteration counts (`tests/native/test_gauss_seidel_hierarchy.py`), though not
+  bit-identical values. Measured against the torch sweeps on faer solves: prepare 8 to 35
+  times faster (2.6 against 20.5 ms at box3d n = 27 000), one iteration 2.9 times faster
+  at lap2d n = 484 and 1.2 times at box3d n = 2 744, at parity from n = 10 000, where both
+  are bound by streaming `A` once per iteration on one thread. `residual` stays the torch
+  SpMV on the int32-compacted `A`, which is multithreaded. An operand autograd would
+  record runs the torch sweeps, built on first use. Either kind moves (`.to()`, through
+  `moved_to`) by preparing its matrix again through `GAUSS_SEIDEL_BY_DEVICE` on the
+  target: a CPU float64 hierarchy moved to CUDA or to float32 gets the torch sweeps, and a
+  torch-sweep level moved back to the CPU in float64 gets the native ones. Everything below describes those
+  torch sweeps (`PreparedSymmetricGaussSeidel`), which every other device uses.
+  Preparation compacts `A` to int32 indices once,
   splits it into strict-upper and strict-lower CSR triangles and prepares `D + L` and
   `D + U` with `kernels.triangular.prepare_triangular_solve` from the compacted matrix,
   so the substitution is the vendor solve registered for the device
-  (`TRIANGULAR_SOLVER_BY_DEVICE`: MKL on CPU, cuSPARSE on CUDA) with launches independent
+  (`TRIANGULAR_SOLVER_BY_DEVICE`: faer on CPU, cuSPARSE on CUDA) with launches independent
   of the dependency depth, and MKL never narrows int64 triangle indices per call (161 to
   137 us per solve at lap2d n = 10 000). The caller chooses how a sweep gets its
   strict-triangle products (`SweepProducts`). The solve-time smoother takes
@@ -200,6 +271,43 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   (`utils.csr_index.compact_csr_indices`): PyTorch's CPU sparse BLAS narrows
   int64 indices on every product, so narrowing once at setup makes SpMV
   1.5-2.5x faster and the AMG V-cycles 1.2-1.8x faster, bit-identical.
+- `vcycle_amg`, `wcycle_amg` and the prebuilt presets' `_presets.prebuilt_cycle`
+  (adaptive SA, bootstrap AMG, BootCMatch) give their cycle
+  `export=_native_cycle.export_cycle`, which looks the finest matrix's device type up in `CYCLE_EXPORT_BY_DEVICE`. On the CPU,
+  `cycle.prepare` copies the whole prepared hierarchy into the extension
+  (`NativeCycle`, `utils.native.multigrid`) when every level exports: float64 CSR level
+  matrices and transfers outside autograd whose indices fit 32 bits (`utils.native.csr_operand`
+  narrows int64), the native Gauss-Seidel
+  smoother, and the dense LU or (pseudo-)inverse coarse solve. BootCMatch exports each
+  hierarchy of its composite; the residual products between them stay torch, and its
+  setup, which applies the composite, runs the compiled cycles too. `apply` then runs one extension call per
+  float64 `(n,)` column or `(n, k)` block outside autograd; a block runs one k-wide
+  cycle that reads every level matrix, sweep, transfer and coarse factor once for all
+  columns (column groups of 8 on stack accumulators), with column `j` bitwise the
+  one-column cycle of `rhs[:, j]` at any pool size (`Hierarchy::apply_block_into`).
+  Autograd and float32 operands, and any hierarchy with a level that does not export,
+  keep the torch cycle. The native cycle is a literal port: the Gauss-Seidel levels
+  run the very sweep core `NativeSymmetricGaussSeidel` calls, and residuals, transfers
+  (rows in storage order; torch does not sort them) and LAPACK's row swaps and LU
+  substitutions or the inverse product keep the torch operand order, so one apply matches the torch cycle to
+  rel <= 1e-12 (measured <= 3.1e-15) with identical PCG and flexible-CG iteration counts
+  (`tests/native/test_multigrid_parity.py`). In-process against the torch cycle (3
+  levels, theta 0.02): V 1.13x and W 1.19x at lap2d n = 10 000, V 1.28x and W 1.61x at
+  box3d n = 2 744; Gauss-Seidel smoothed adaptive SA and bootstrap AMG 1.22-1.28x,
+  BootCMatch 1.25x at box3d and 1.07x at lap2d (its 970-row coarse inverse is one
+  single-threaded product). Weighted-Jacobi hierarchies, the default of every preset,
+  do not export: a Jacobi level is products only, and MKL's single-threaded CSR product
+  is about 1.5x faster than the extension's row kernel (lap2d n = 40 000: 100 against
+  150 us). Compiled on row-parallel products at torch's thread count, every preset lost
+  from n = 10 000 on (0.57-0.90x over 1-4 threads). A single-hierarchy preset whose
+  cycle compiled also runs inside the native PCG loop: `AMGPreconditioner.compiled_cycle`
+  hands the `NativeCycle` to `_native_pcg.preconditioner_export`, which takes its
+  `native_pcg_preconditioner()` (`utils.native.PcgMultigrid`), so a whole PCG solve is
+  one extension call. BootCMatch's composite does not. POD two-grid keeps the torch cycle too (dense
+  basis transfer, Jacobi levels). A move (`.to`) drops the
+  compiled cycle (`NativeCycle.moved_to`), and so does pickling (it pickles as `None`): a
+  loaded preconditioner applies the torch cycle until its next `setup`; and a cycle applies a compiled cycle only of
+  its own gamma and smoothing steps (`CycleShape`).
 - `_jacobi_omega.jacobi_spectral_radius` is a pure function of the matrix,
   memoized per matrix object (`utils.weak_cache.tensor_memo`: entries die with
   the matrix, in-place edits invalidate, inference tensors are never cached).
@@ -233,15 +341,38 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   LS-ring neighborhood depends on `A` alone, so it is built once across the
   initial and every improvement hierarchy; coarse matrices are new per
   hierarchy and are dropped with their matrix. `sparse_depth_neighborhood`
-  itself runs CSR products (not COO) and sorts once at the end, because the
-  CSR product leaves columns unsorted and keeps the diagonal.
+  itself is a native host kernel on every device: per row it expands a
+  deduplicated frontier `depth` times, sorts the row and drops the diagonal.
 - `BAMGCoarsening` resolves every empty-interpolatory-set row at once
   (`_strongest_candidates_sparse`, a searchsorted over the distance matrix's row-major
   keys), so the fallback costs one `nonzero` read and one extra row fit, never a host
   read per row.
-- `form_sparse_sparse` stays on COO: a CSR `P.T @ (A @ P)` is `0.3 ms` faster
-  per call at `n = 10 000` but returns unsorted columns, and restoring sorted
-  rows costs what the COO path already spends.
+- Strength of connection runs native on the CPU for float64 values outside autograd:
+  `STRENGTH_BY_DEVICE` (`sparse_strength_of_connection`), `NODE_STRENGTH_BY_DEVICE`
+  (`sparse_node_strength`, one dof per node; blocks stay torch) and
+  `STRONG_AGGREGATION_BY_DEVICE` (`sparse_strong_aggregation`, strength fused with the
+  native aggregation so the graph is never built; `AggregationCoarsening` and
+  `TargetDimensionCoarsening` call it). torch's vectorized `sqrt` is not correctly
+  rounded (about 1% of f64 inputs are 1 ulp off), so a strength within an ulp of
+  `theta` can flip against the torch path; `tests/native/test_strength_parity.py`
+  requires identical hierarchy sizes and PCG iteration counts instead. The tentative
+  `P0` is built straight as CSR.
+- The Galerkin product and prolongation smoothing run native on the CPU for float64 CSR
+  operands outside autograd whose sizes fit 32-bit indices: `GALERKIN_BY_DEVICE`
+  (`form_sparse_sparse`) and `SMOOTHED_PROLONGATION_BY_DEVICE`
+  (`sparse_smoothed_prolongation`). Both multiply on faer's CSR products, which sum each
+  entry in the order torch's products do and sort each row, so the values are those of the
+  torch path to rounding (bitwise on the benchmark grids, except adaptive smoothed
+  aggregation's prolongation at lap2d n = 10 000, 1e-9 relative). MKL's `A @ P0` leaves
+  each row's columns unsorted while its COO conversion marks it coalesced, so the torch
+  prolongation rebuilds it as a fresh COO and coalesces (sorts) it before the COO
+  subtraction, whose sorted merge would otherwise store a column twice. Both paths store
+  each column once, ascending. Both are
+  float-greedy (coarse values feed the next level's strength test), so
+  `tests/native/test_hierarchy_parity.py` requires identical hierarchy sizes and PCG
+  iteration counts on the benchmark grids. Elsewhere `form_sparse_sparse` stays on COO: a
+  torch CSR `P.T @ (A @ P)` returns unsorted columns, and sorting them costs what the COO
+  path spends.
 - The dense coarsest-level inverse (`multigrid.coarse_solve.pseudo_inverse_coarse_solver`)
   uses a Cholesky inverse `X` for a symmetric SPD matrix of dimension
   `>= CHOLESKY_MIN_DIMENSION` when `||A||_F ||X||_F` (an upper bound on `kappa_2`)
@@ -250,6 +381,11 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   indefinite, nonsymmetric and small coarse operators are unchanged. The Cholesky
   inverse measured at least as accurate as `pinv` at every `kappa` (forward error
   2.6e-11 against 3.1e-11 at `kappa = 1e6`, c = 256), so the two differ by rounding.
-- `kernels.diagonal.sparse_diagonal` scatters masked values instead of
-  boolean-indexing them, and `repeat_interleave` row-index expansion passes
+- `kernels.diagonal.sparse_diagonal` is dispatched through `DIAGONAL_BY_DEVICE`: the CPU
+  runs the Rust extension for float64 values outside autograd (bit-identical to the torch
+  path, missing diagonals read `0.0`); the torch path scatters masked values instead of
+  boolean-indexing them, and its `repeat_interleave` row-index expansion passes
   `output_size`, so neither reads a count back from the device.
+- The compatible-relaxation greedy independent set (`_compatible_relaxation._independent_set_of`)
+  is integer-only graph work, so it runs in the Rust extension on every device after a host
+  copy of the adjacency, priority order and candidate mask; the priority sort stays in torch.

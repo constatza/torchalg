@@ -19,10 +19,15 @@ References:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
+from types import MappingProxyType
+
 import torch
 
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.sparse.kernels.rowscale import sparse_row_scale
+from torchalg.sparse.kernels.strength import sparse_strength_of_connection
+from torchalg.utils import native
 
 _NEAR_ZERO_DIAGONAL_TOL = 1e-14
 """Diagonal entries with magnitude below this are treated as 1.0 when
@@ -44,19 +49,19 @@ def sparse_standard_aggregation(strength: torch.Tensor) -> torch.Tensor:
 
     Identical three-pass algorithm to the dense
     ``_aggregation.standard_aggregation`` (see that function's docstring for
-    the full description of each pass); only the neighbor-list construction
-    changes, reading CSR's already row-grouped ``col_indices()`` directly
-    instead of scanning a dense boolean matrix.
+    the full description of each pass), run in the native extension over
+    CSR's already row-grouped indices instead of scanning a dense boolean
+    matrix.
 
     Cost:
         With ``s = nnz`` of ``strength``: ``W = 0`` and ``I = O(n + s)`` (the
-        three passes visit each node and neighbor a constant number of times,
-        the dense version's ``O(n^2)`` scan is gone), ``D = 3n + s`` (a pass
-        reads the markers its own earlier picks wrote, so each is a
-        sequential recurrence), ``Q = O(s w)`` for the one host copy of the
-        index arrays, ``L = 0`` tensor kernels in the loop and ``S = O(1)``
-        (the bulk ``tolist`` reads and the final upload). The step runs on
-        the host at any device placement.
+        three passes visit each node and neighbor a constant number of times),
+        ``D = 3n + s`` (a pass reads the markers its own earlier picks wrote,
+        so each is a sequential recurrence), ``Q = O(s w)`` for the index
+        copies to the host and ``8n`` bytes for the int64 result back,
+        ``L = 1`` native call (the loop is compiled, no per-node tensor or
+        interpreter work) and ``S = 0`` host syncs beyond the index copies. The
+        step runs on the host at any device placement.
         Work-depth: ``I/D`` is about 1, essentially no parallelism; a
         parallel MIS aggregation is a different algorithm with a different
         hierarchy.
@@ -70,59 +75,112 @@ def sparse_standard_aggregation(strength: torch.Tensor) -> torch.Tensor:
         torch.Tensor: Long tensor of length n where entry i is the
             aggregate index of node i, or ``-1`` if node i is isolated.
     """
-    n = strength.shape[0]
-    crow = strength.crow_indices().tolist()
-    col = strength.col_indices().tolist()
-    neighbor_lists: list[list[int]] = [col[crow[i] : crow[i + 1]] for i in range(n)]
+    # integer-only graph work: runs on the host on every device (docs/rust-native.md section 2)
+    crow = strength.crow_indices().cpu()
+    col = strength.col_indices().cpu()
+    aggregate = native.standard_aggregation(crow, col, strength.shape[0])
+    return aggregate.to(strength.device)
 
-    isolated_marker = -n
-    state = [0] * n  # 0 = unmarked
-    next_aggregate = 1
 
-    # Pass 1.
-    for i in range(n):
-        if state[i]:
-            continue
-        neighbors = neighbor_lists[i]
-        if not neighbors:
-            state[i] = isolated_marker
-            continue
-        has_aggregated_neighbor = any(state[j] for j in neighbors)
-        if not has_aggregated_neighbor:
-            state[i] = next_aggregate
-            for j in neighbors:
-                state[j] = next_aggregate
-            next_aggregate += 1
+def _torch_strong_aggregation(matrix: torch.Tensor, theta: float) -> torch.Tensor:
+    return sparse_standard_aggregation(sparse_strength_of_connection(matrix, theta))
 
-    # Pass 2.
-    for i in range(n):
-        if state[i]:
-            continue
-        for j in neighbor_lists[i]:
-            if state[j] > 0:
-                state[i] = -state[j]
-                break
 
-    next_aggregate -= 1
+@native.unless_eligible(_torch_strong_aggregation)
+def _native_strong_aggregation(matrix: torch.Tensor, theta: float) -> torch.Tensor:
+    return native.strength_aggregation(
+        matrix.crow_indices(), matrix.col_indices(), matrix.values(), matrix.shape[0], theta
+    )
 
-    # Pass 3.
-    for i in range(n):
-        current = state[i]
-        if current != 0:
-            if current > 0:
-                state[i] = current - 1
-            elif current == isolated_marker:
-                state[i] = -1
-            else:
-                state[i] = -current - 1
-            continue
-        state[i] = next_aggregate
-        for j in neighbor_lists[i]:
-            if state[j] == 0:
-                state[j] = next_aggregate
-        next_aggregate += 1
 
-    return torch.tensor(state, dtype=torch.long, device=strength.device)
+type StrongAggregationBuilder = Callable[[torch.Tensor, float], torch.Tensor]
+"""Aggregate index per node of the strength graph of a sparse CSR matrix and a threshold."""
+
+STRONG_AGGREGATION_BY_DEVICE: Mapping[str, StrongAggregationBuilder] = MappingProxyType(
+    {"cpu": _native_strong_aggregation}
+)
+"""Device type to fused strength-and-aggregation; unlisted devices run the torch path.
+
+CPU runs one Rust call for float64 values outside autograd (the strength graph is never
+built) and strength then aggregation in torch otherwise."""
+
+
+def sparse_strong_aggregation(matrix: torch.Tensor, theta: float) -> torch.Tensor:
+    """Aggregate index per node of ``sparse_strength_of_connection(matrix, theta)``.
+
+    Equal to ``sparse_standard_aggregation(sparse_strength_of_connection(matrix,
+    theta))``; on the CPU one native call computes both and skips building the
+    strength tensor.
+
+    Cost:
+        Strength ``W = O(z)`` for ``z = nnz`` and aggregation ``W = 0``,
+        ``I = O(n + z_S)``, ``D = 3n + z_S`` with ``z_S`` the strong entries, all
+        host-sequential in one pass: ``D = O(z + n)``, ``L = 1`` native call,
+        ``S = 0`` beyond the ``8n``-byte result.
+
+    Args:
+        matrix (torch.Tensor): Sparse CSR matrix ``A``, shape ``(n, n)``, symmetric.
+        theta (float): Strength-of-connection threshold theta in (0, 1).
+
+    Returns:
+        torch.Tensor: Long tensor of length n, the aggregate index of each node, or
+            ``-1`` for an isolated node.
+    """
+    return STRONG_AGGREGATION_BY_DEVICE.get(matrix.device.type, _torch_strong_aggregation)(
+        matrix, theta
+    )
+
+
+def _torch_smoothed_prolongation(
+    matrix: torch.Tensor, tentative: torch.Tensor, omega: float | torch.Tensor
+) -> torch.Tensor:
+    diag = sparse_diagonal(matrix)
+    diag_safe = torch.where(
+        diag.abs() > _NEAR_ZERO_DIAGONAL_TOL,
+        diag,
+        torch.ones_like(diag),
+    )
+    update = matrix @ tentative
+    scaled_update = sparse_row_scale(update, omega / diag_safe).to_sparse_coo()
+    # MKL's A @ P0 leaves each row's columns unsorted, yet the COO conversion marks
+    # it coalesced, so the subtraction's sorted merge would store a column twice. A
+    # fresh COO is not marked coalesced, so coalesce sorts it first.
+    sorted_update = torch.sparse_coo_tensor(
+        scaled_update.indices(),
+        scaled_update.values(),
+        scaled_update.shape,
+        check_invariants=False,
+    ).coalesce()
+    # CSR - CSR has no kernel in this torch build ("unsupported tensor
+    # layout: SparseCsr"); COO subtraction does, and round-trips losslessly.
+    difference = tentative.to_sparse_coo() - sorted_update
+    return difference.to_sparse_csr()
+
+
+@native.unless_eligible(_torch_smoothed_prolongation)
+def _native_smoothed_prolongation(
+    matrix: torch.Tensor, tentative: torch.Tensor, omega: float | torch.Tensor
+) -> torch.Tensor:
+    a, p0 = native.csr_operand(matrix), native.csr_operand(tentative)
+    tensor_omega = isinstance(omega, torch.Tensor)
+    if a is None or p0 is None or (tensor_omega and not native.host_operand(omega)):
+        return _torch_smoothed_prolongation(matrix, tentative, omega)
+    return native.smoothed_prolongation(a, p0, float(omega), _NEAR_ZERO_DIAGONAL_TOL)
+
+
+type SmoothedProlongation = Callable[
+    [torch.Tensor, torch.Tensor, float | torch.Tensor], torch.Tensor
+]
+"""``(A, P0, omega) -> P0 - omega D^-1 A P0`` of sparse CSR operands, as sparse CSR."""
+
+SMOOTHED_PROLONGATION_BY_DEVICE: Mapping[str, SmoothedProlongation] = MappingProxyType(
+    {"cpu": _native_smoothed_prolongation}
+)
+"""Device type to prolongation smoothing; unlisted devices run the torch path.
+
+CPU runs one Rust call for float64 CSR operands outside autograd whose sizes fit 32-bit
+indices (the product ``A P0`` on faer, summed in torch's order, then the row scaling and
+the subtraction over the union pattern) and the torch path otherwise."""
 
 
 def sparse_smoothed_prolongation(
@@ -133,7 +191,9 @@ def sparse_smoothed_prolongation(
     Computes ``P = (I - omega * D^{-1} A) P0`` (Vanek et al. 1996, Eq. 3.2) -
     identical formula to the dense ``_aggregation.smoothed_prolongation``,
     via sparse-sparse matmul (``A @ P0``) and per-row scaling
-    (``sparse_row_scale``) instead of dense broadcasting.
+    (``sparse_row_scale``) instead of dense broadcasting. Dispatched through
+    ``SMOOTHED_PROLONGATION_BY_DEVICE``: on the CPU one native call computes
+    the same values. Both paths store each row's columns once, ascending.
 
     Args:
         matrix (torch.Tensor): Sparse CSR fine-grid matrix ``A``, shape
@@ -146,15 +206,6 @@ def sparse_smoothed_prolongation(
         torch.Tensor: Sparse CSR smoothed prolongation matrix ``P``, shape
             ``(n, n_coarse)``.
     """
-    diag = sparse_diagonal(matrix)
-    diag_safe = torch.where(
-        diag.abs() > _NEAR_ZERO_DIAGONAL_TOL,
-        diag,
-        torch.ones_like(diag),
+    return SMOOTHED_PROLONGATION_BY_DEVICE.get(matrix.device.type, _torch_smoothed_prolongation)(
+        matrix, tentative, omega
     )
-    update = matrix @ tentative
-    scaled_update = sparse_row_scale(update, omega / diag_safe)
-    # CSR - CSR has no kernel in this torch build ("unsupported tensor
-    # layout: SparseCsr"); COO subtraction does, and round-trips losslessly.
-    difference = tentative.to_sparse_coo() - scaled_update.to_sparse_coo()
-    return difference.to_sparse_csr()

@@ -53,6 +53,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import zipfile
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -74,21 +75,24 @@ from benchmarks.harness import COUNT_ENV, OUTPUT_ENV, RESULTS_DIR
 EXACT_RESULT_FIELDS = ("iterations", "max_iterations", "converged")
 """Measurement outputs compared exactly; residuals are floats and may move with rounding."""
 
-DEFAULT_ROUNDS = 3
-DEFAULT_CONFIRM_ROUNDS = 6
+DEFAULT_ROUNDS = 2
+DEFAULT_CONFIRM_ROUNDS = 3
 """Rounds of the rerun of every flagged cell. A pure-noise cell separates with probability
-``2 / C(2r, r)``: 1/10 at the 3 screen rounds, 1/462 at 6, so it passes both 1 in 4620."""
+``2 / C(2r, r)``: 1/3 at the 2 screen rounds, 1/10 at 3, so it passes both 1 in 30. Sized for
+a proof-of-concept gate of a few minutes; raise both for a release gate."""
 SCREEN_DIR = "screen"
 CONFIRM_DIR = "confirm"
-DEFAULT_CHUNK = 1
-"""Benchmarks per pytest process. One costs ~2 s of start-up per run but measures both refs
-of a cell within seconds of each other: whole-suite runs of identical code drifted 7-15 %
-apart on a shared, loaded machine, which per-run interleaving cannot cancel."""
+DEFAULT_CHUNK = 8
+"""Benchmarks per pytest process. Eight amortize the ~2 s start-up per run. ``--chunk 1``
+measures both refs of a cell within seconds of each other, which matters on a shared,
+loaded machine: whole-suite runs of identical code drifted 7-15 % apart there."""
 DEFAULT_THRESHOLD = 0.05
 DEFAULT_MIN_TIME_S = 1e-3
 """Time floor of a verdict. Identical code measured in separate processes differs by 10-30 %
 on 2 us - 100 us cells (CPU, lap2d n = 484), against about 2 % above a millisecond."""
 SUITE_MARKER = "benchmark"
+NATIVE_MANIFEST = Path("native") / "Cargo.toml"
+NATIVE_MEMBER_PREFIX = "torchalg/_rust"
 AB_DIR = RESULTS_DIR / "ab"
 LOG_TAIL_LINES = 15
 """Lines of a failing run's log echoed to the terminal (the full log is kept on disk)."""
@@ -352,6 +356,40 @@ def _checkouts(repo: Path, refs: Mapping[Side, str]) -> Iterator[dict[Side, Path
         for tree in trees.values():
             _git(repo, "worktree", "remove", "--force", str(tree))
         shutil.rmtree(root, ignore_errors=True)
+
+
+def _install_native(repo: Path, tree: Path) -> None:
+    """Build ``tree`` as a wheel and unpack its ``torchalg/_rust*`` into ``tree/src/torchalg``.
+
+    Trees without ``native/Cargo.toml`` are pure torch and left alone. The cargo target
+    directory is shared with the current checkout so each side reuses compiled dependencies.
+    """
+    if not (tree / NATIVE_MANIFEST).is_file():
+        return
+    env = dict(os.environ, CARGO_TARGET_DIR=str(repo / "native" / "target"))
+    # Cargo's fingerprint is mtime-based and path-independent in the shared target
+    # directory: sources checked out before the other side's build would look fresh and
+    # reuse its stale library. Touching them forces this side's own build.
+    for source in (tree / "native").rglob("*"):
+        if source.is_file() and "target" not in source.parts:
+            source.touch()
+    wheels = tree / "dist"
+    subprocess.run(
+        ["uv", "build", "--wheel", "--out-dir", str(wheels), str(tree)],
+        cwd=repo,
+        env=env,
+        check=True,
+        capture_output=True,
+    )
+    for wheel in wheels.glob("*.whl"):
+        _extract_native(wheel, tree / "src")
+
+
+def _extract_native(wheel: Path, src: Path) -> None:
+    """Copy the wheel's ``torchalg/_rust*`` members (the compiled module) under ``src``."""
+    with zipfile.ZipFile(wheel) as archive:
+        members = [name for name in archive.namelist() if name.startswith(NATIVE_MEMBER_PREFIX)]
+        archive.extractall(src, members)
 
 
 def _suite_env(tree: Path) -> dict[str, str]:
@@ -619,6 +657,7 @@ def main() -> None:
     tolerance = Tolerance(args.threshold, args.min_time)
     with _checkouts(repo, refs) as trees:
         for tree in trees.values():
+            _install_native(repo, tree)
             _verify_import(repo, tree)
         suite = Suite(repo=repo, refs=refs, trees=trees, pytest_args=pytest_args)
         nodes = _collect(repo, trees[Side.HEAD], pytest_args)

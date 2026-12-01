@@ -26,8 +26,32 @@ jobs:
       - name: Set up Python
         run: uv python install ${{ matrix.python-version }}
 
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+
       - name: Synchronize dependencies
         run: uv sync --dev --group benchmark
+
+      - name: Run cargo fmt check
+        run: cargo fmt --manifest-path native/Cargo.toml --check
+
+      - name: Run clippy
+        env:
+          PYO3_PYTHON: ${{ github.workspace }}/.venv/bin/python
+        run: cargo clippy --manifest-path native/Cargo.toml --all-targets --all-features -- -D warnings
+
+      - name: Run cargo test
+        run: cargo test --manifest-path native/Cargo.toml --no-default-features
+
+      # The binding tests (python/index.rs) compile only with the python feature.
+      - name: Run cargo test with the Python bindings
+        env:
+          PYO3_PYTHON: ${{ github.workspace }}/.venv/bin/python
+        run: cargo test --manifest-path native/Cargo.toml --all-features
 
       - name: Run Ruff lint
         run: uv run ruff check .
@@ -62,6 +86,13 @@ jobs:
 
       - name: Set up Python
         run: uv python install ${{ matrix.python-version }}
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
 
       - name: Synchronize dependencies
         run: uv sync --dev --group benchmark

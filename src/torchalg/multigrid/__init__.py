@@ -25,8 +25,9 @@ from .coarse_solve import (
     lu_coarse_solver,
     pseudo_inverse_coarse_solver,
 )
-from .cycle import VCycle, WCycle
+from .cycle import CycleExport, VCycle, WCycle, keep_torch_cycle
 from .hierarchy import (
+    CycleShape,
     MultigridCoarsestLevel,
     MultigridFineLevel,
     MultigridHierarchy,
@@ -39,12 +40,24 @@ from .hierarchy import (
     build_hierarchy,
     prepare_hierarchy,
 )
-from .protocols import CoarseningStrategy, MultigridCycle, MultigridSmoother, TransferOperator
+from .protocols import (
+    CoarseningStrategy,
+    CompiledCycle,
+    CompilesCycle,
+    MultigridCycle,
+    MultigridSmoother,
+    TransferOperator,
+)
 
 __all__ = [
     "AMGPreconditioner",
     "VCycle",
     "WCycle",
+    "CycleExport",
+    "CycleShape",
+    "CompiledCycle",
+    "CompilesCycle",
+    "keep_torch_cycle",
     "CoarseSolve",
     "CoarseSolverFactory",
     "HierarchyNotPreparedError",

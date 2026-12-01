@@ -194,7 +194,7 @@ def analyze_ilu0(matrix: torch.Tensor) -> ILU0Pattern:
         ILU0Pattern: Reusable plan for ``sparse_ilu0``.
 
     Raises:
-        ValueError: If ``matrix`` is not sparse CSR.
+        ValueError: If ``matrix`` is not sparse CSR or a row stores no diagonal entry.
     """
     _require_csr(matrix, "analyze_ilu0")
 
@@ -205,6 +205,12 @@ def analyze_ilu0(matrix: torch.Tensor) -> ILU0Pattern:
     row = _expand_row_index(matrix)
     nnz = col.numel()
     extent = max(n, nnz)
+
+    on_diagonal = col == row
+    if int(on_diagonal.sum()) < n:
+        stored = torch.zeros(n, dtype=torch.bool, device=matrix.device)
+        stored[row[on_diagonal]] = True
+        raise ValueError(f"row {int((~stored).nonzero()[0])} stores no diagonal entry")
 
     row_start = crow[:-1].to(torch.int64)
     degrees = crow[1:].to(torch.int64) - row_start

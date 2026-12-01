@@ -96,16 +96,14 @@ class TestSparseIC0:
         two_breakdown_tridiagonal_csr: torch.Tensor,
     ) -> None:
         precond = IC0Preconditioner().setup(poisson_2d_csr)
-        previous = (precond._operator, precond._solve_cache, precond._pattern)
+        previous = (precond._prepared, precond._pattern)
 
         with pytest.raises(ValueError, match="breakdown at pivot 2"):
             precond.setup(two_breakdown_tridiagonal_csr)
 
         assert all(
             now is before
-            for now, before in zip(
-                (precond._operator, precond._solve_cache, precond._pattern), previous, strict=True
-            )
+            for now, before in zip((precond._prepared, precond._pattern), previous, strict=True)
         )
 
     def test_factorization_leaves_the_input_values_untouched(
@@ -194,7 +192,8 @@ class TestIC0PreconditionerPatternReuse:
 
     @pytest.fixture
     def analysis_calls(self, monkeypatch: pytest.MonkeyPatch) -> list[torch.Tensor]:
-        """Matrices handed to ``analyze_ic0`` through ``ic0``'s own namespace."""
+        """Matrices handed to ``analyze_ic0`` through ``ic0``'s own namespace (torch path)."""
+        monkeypatch.setattr(ic0_module, "IC0_FACTORS_BY_DEVICE", {})
         calls: list[torch.Tensor] = []
 
         def spy(matrix: torch.Tensor) -> IC0Pattern:
@@ -256,7 +255,7 @@ class TestIC0PreconditionerPatternReuse:
 
         fresh = IC0Preconditioner().setup(tridiagonal_csr)
         assert len(analysis_calls) == 3
-        _assert_same_factor(precond._operator, fresh._operator)
+        _assert_same_factor(precond._state().operator, fresh._state().operator)
 
     def test_int32_matrix_setup_reuses_the_pattern(
         self,
@@ -269,7 +268,8 @@ class TestIC0PreconditionerPatternReuse:
 
         assert len(analysis_calls) == 1
         _assert_same_factor(
-            precond._operator, IC0Preconditioner().setup(poisson_2d_rescaled_int32_csr)._operator
+            precond._state().operator,
+            IC0Preconditioner().setup(poisson_2d_rescaled_int32_csr)._state().operator,
         )
 
     def test_alternating_index_dtypes_re_analyze_each_time_and_stay_correct(
@@ -284,8 +284,8 @@ class TestIC0PreconditionerPatternReuse:
 
         assert len(analysis_calls) == 3
         torch.testing.assert_close(
-            precond._operator.to_dense(),
-            IC0Preconditioner().setup(poisson_2d_csr)._operator.to_dense(),
+            precond._state().operator.to_dense(),
+            IC0Preconditioner().setup(poisson_2d_csr)._state().operator.to_dense(),
         )
 
     def test_single_entry_matrix_setup(self, single_entry_csr: torch.Tensor) -> None:
@@ -321,16 +321,14 @@ class TestIC0PreconditionerPatternReuse:
         residual = torch.ones(poisson_2d_csr.shape[0], dtype=poisson_2d_csr.dtype)
         precond = IC0Preconditioner().setup(poisson_2d_csr)
         expected = precond.apply(residual)
-        previous = (precond._operator, precond._solve_cache, precond._pattern)
+        previous = (precond._prepared, precond._pattern)
 
         with pytest.raises(ValueError, match="breakdown|sparse CSR"):
             precond.setup(request.getfixturevalue(failing))
 
         assert all(
             now is before
-            for now, before in zip(
-                (precond._operator, precond._solve_cache, precond._pattern), previous, strict=True
-            )
+            for now, before in zip((precond._prepared, precond._pattern), previous, strict=True)
         )
         assert torch.equal(precond.apply(residual), expected)
 
@@ -350,6 +348,16 @@ def test_moving_to_gpu_re_resolves_the_triangular_backend(poisson_2d_csr: torch.
     second = moved.apply(residual.cuda())
 
     expected_solver = type(prepare_triangular_solve(poisson_2d_csr.cuda(), "forward"))
-    assert isinstance(moved._solve_cache.forward_solve, expected_solver)
+    assert isinstance(moved._state().solves.forward_solve, expected_solver)
     torch.testing.assert_close(first.cpu(), expected)
     torch.testing.assert_close(second.cpu(), expected)
+
+
+def test_state_dict_holds_the_factor_under_the_prepared_key(poisson_1d_csr: torch.Tensor) -> None:
+    """The factor is the one persistent buffer; the solve pair's triangles are derived."""
+    precond = IC0Preconditioner().setup(poisson_1d_csr)
+
+    state = precond.state_dict()
+
+    assert list(state) == ["_prepared.operator"]
+    assert torch.equal(state["_prepared.operator"].to_dense(), precond._state().operator.to_dense())

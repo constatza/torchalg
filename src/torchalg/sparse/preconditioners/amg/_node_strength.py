@@ -26,12 +26,16 @@ this computation does not actually need).
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
+from types import MappingProxyType
+
 import torch
 
 from torchalg.sparse.kernels.triangular import _expand_row_index, _require_csr
+from torchalg.utils import native
 
 
-def sparse_node_strength(matrix: torch.Tensor, dofs_per_node: int, theta: float) -> torch.Tensor:
+def _torch_node_strength(matrix: torch.Tensor, dofs_per_node: int, theta: float) -> torch.Tensor:
     """Boolean strong-connection graph between nodes (diagonal excluded), sparse CSR.
 
     Args:
@@ -45,10 +49,6 @@ def sparse_node_strength(matrix: torch.Tensor, dofs_per_node: int, theta: float)
     Raises:
         ValueError: If ``matrix`` is not sparse CSR, or if ``theta`` is negative.
     """
-    _require_csr(matrix, "sparse_node_strength")
-    if theta < 0:
-        raise ValueError("expected a positive theta")
-
     n_dofs = matrix.shape[0]
     n_nodes = n_dofs // dofs_per_node
     row = _expand_row_index(matrix)
@@ -94,4 +94,58 @@ def sparse_node_strength(matrix: torch.Tensor, dofs_per_node: int, theta: float)
         torch.ones_like(kept_col, dtype=torch.bool),
         size=(n_nodes, n_nodes),
         check_invariants=False,
+    )
+
+
+@native.unless_eligible(_torch_node_strength)
+def _native_node_strength(matrix: torch.Tensor, dofs_per_node: int, theta: float) -> torch.Tensor:
+    """Scalar-node strength through the Rust extension; torch path for blocks, autograd, float32."""
+    if dofs_per_node != 1:
+        return _torch_node_strength(matrix, dofs_per_node, theta)
+    n = matrix.shape[0]
+    crow, col = native.node_strength(
+        matrix.crow_indices(), matrix.col_indices(), matrix.values(), n, theta**2
+    )
+    return torch.sparse_csr_tensor(
+        crow, col, torch.ones_like(col, dtype=torch.bool), size=(n, n), check_invariants=False
+    )
+
+
+type NodeStrengthBuilder = Callable[[torch.Tensor, int, float], torch.Tensor]
+"""Node strength graph of a sparse CSR matrix for a block size and a threshold."""
+
+NODE_STRENGTH_BY_DEVICE: Mapping[str, NodeStrengthBuilder] = MappingProxyType(
+    {"cpu": _native_node_strength}
+)
+"""Device type to node-strength builder; unlisted devices run the torch path.
+
+CPU runs the Rust extension for one dof per node with float64 values outside autograd
+(``theta ** 2`` is computed here so both paths share its rounding) and the torch path
+otherwise."""
+
+
+def sparse_node_strength(matrix: torch.Tensor, dofs_per_node: int, theta: float) -> torch.Tensor:
+    """Boolean strong-connection graph between nodes (diagonal excluded), sparse CSR.
+
+    Cost:
+        ``W = O(z)`` for ``z = nnz``. The torch path pays a COO coalesce
+        (``D = O(log z)``, about 10 launches); the native path (``dofs_per_node = 1``)
+        is one sequential pass, ``D = z``, ``L = 1``, ``S = 0`` beyond its outputs.
+
+    Args:
+        matrix (torch.Tensor): Sparse CSR matrix, shape ``(n_dofs, n_dofs)``.
+        dofs_per_node (int): Block size (1 for a scalar matrix).
+        theta (float): Strength threshold, at least 0.
+
+    Returns:
+        torch.Tensor: Sparse CSR boolean ``(n_nodes, n_nodes)`` strength matrix.
+
+    Raises:
+        ValueError: If ``matrix`` is not sparse CSR, or if ``theta`` is negative.
+    """
+    _require_csr(matrix, "sparse_node_strength")
+    if theta < 0:
+        raise ValueError("expected a positive theta")
+    return NODE_STRENGTH_BY_DEVICE.get(matrix.device.type, _torch_node_strength)(
+        matrix, dofs_per_node, theta
     )

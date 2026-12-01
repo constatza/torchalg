@@ -23,6 +23,9 @@ non-uniform-batch formula.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Self
 
 import torch
@@ -35,12 +38,16 @@ from torchalg.preconditioners.base import (
 )
 from torchalg.sparse.kernels.triangular import _require_csr
 from torchalg.sparse.preconditioners._ilu0_pattern import ILU0Pattern, analyze_ilu0
+from torchalg.sparse.preconditioners._pattern_index import structural_index
 from torchalg.sparse.preconditioners._triangular import (
+    Prepared,
+    PreparedTriangularMixin,
     PreparedTriangularPair,
     build_sparse_lu_solve_cache,
-    tracks_autograd,
     write_positions,
 )
+from torchalg.utils import native
+from torchalg.utils.grad_mode import tracks_autograd
 
 
 def _factorize(matrix: torch.Tensor, pattern: ILU0Pattern) -> torch.Tensor:
@@ -60,7 +67,7 @@ def _factorize(matrix: torch.Tensor, pattern: ILU0Pattern) -> torch.Tensor:
     # See ``.ic0._factorize``'s comment on why autograd forces the out-of-place
     # path. In place, ``values`` must be a private copy: ``matrix.values()``
     # aliases the caller's storage.
-    in_place = not tracks_autograd(matrix)
+    in_place = not tracks_autograd(matrix.values())
     values = matrix.values().clone() if in_place else matrix.values()
 
     for step in pattern.steps:
@@ -84,6 +91,100 @@ def _factorize(matrix: torch.Tensor, pattern: ILU0Pattern) -> torch.Tensor:
         size=matrix.shape,
         check_invariants=False,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class ILU0Factors:
+    """The ILU(0) combined factor, its prepared solve pair and the plan that produced it, if any.
+
+    Attributes:
+        operator (torch.Tensor): Combined ``L``/``U`` sparse CSR factor.
+        solves (PreparedTriangularPair): The unit-lower and upper solves of ``(L U)^{-1}``.
+        pattern (ILU0Pattern | None): Plan the factorization used or was handed
+            (``None`` when native ran with none held), so a later autograd setup reuses it.
+    """
+
+    operator: torch.Tensor
+    solves: PreparedTriangularPair
+    pattern: ILU0Pattern | None
+
+
+def _torch_factors(matrix: torch.Tensor, held: ILU0Pattern | None) -> ILU0Factors:
+    """Level-scheduled torch factorization, reusing ``held`` when it matches ``matrix``.
+
+    Cost:
+        As ``_factorize``, plus ``analyze_ilu0`` when ``held`` is absent or stale and the two
+        triangle gathers of ``build_sparse_lu_solve_cache``.
+
+    Args:
+        matrix (torch.Tensor): Sparse CSR matrix.
+        held (ILU0Pattern | None): Plan kept from an earlier setup.
+
+    Returns:
+        ILU0Factors: The factor, its solves and the plan used.
+    """
+    pattern = held if held is not None and held.matches(matrix) else analyze_ilu0(matrix)
+    operator = _factorize(matrix, pattern)
+    return ILU0Factors(operator, build_sparse_lu_solve_cache(operator, pattern), pattern)
+
+
+@native.unless_eligible(_torch_factors)
+def _native_factors(matrix: torch.Tensor, held: ILU0Pattern | None) -> ILU0Factors:
+    """Rust factorization for float64 values outside autograd, else the torch path.
+
+    The extension analyzes and factors in one pass, so ``held`` is only passed through:
+    a later autograd setup (torch path) checks ``held.matches`` itself before reusing it.
+
+    Cost:
+        W: ``2 sum_{(i,j)} |{k < min(i, j) : (i,k), (k,j) in pattern}| + nnz(L)``, the
+        algorithmic minimum, in one sequential pass with no padding. ``D = n`` (rows in
+        order), ``L = 1`` extension call plus about 12 torch dispatches (the index casts of
+        the three CSR tensors and their constructors), ``S = 0``.
+
+    Args:
+        matrix (torch.Tensor): Sparse CSR matrix.
+        held (ILU0Pattern | None): Plan kept from an earlier setup, returned unchanged.
+
+    Returns:
+        ILU0Factors: The factor, its solves and ``held``.
+
+    Raises:
+        ValueError: If a row stores no diagonal entry.
+    """
+    n = matrix.shape[0]
+    crow, col = matrix.crow_indices(), matrix.col_indices()
+    factor = native.ilu0_factor(crow, col, matrix.values(), n)
+    extent = max(n, col.numel())  # the width the torch path's pattern picks
+
+    def csr(c: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        return torch.sparse_csr_tensor(
+            structural_index(c, extent),
+            structural_index(k, extent),
+            v,
+            size=matrix.shape,
+            check_invariants=False,
+        )
+
+    operator = csr(crow.to(torch.int64), col.to(torch.int64), factor.values)
+    solves = PreparedTriangularPair(
+        csr(factor.lower.crow, factor.lower.col, factor.lower.values),
+        csr(factor.upper.crow, factor.upper.col, factor.upper.values),
+    )
+    return ILU0Factors(operator, solves, held)
+
+
+type ILU0FactorBuilder = Callable[[torch.Tensor, ILU0Pattern | None], ILU0Factors]
+"""Factors a sparse CSR matrix given the plan held from an earlier setup, if any."""
+
+ILU0_FACTORS_BY_DEVICE: Mapping[str, ILU0FactorBuilder] = MappingProxyType({"cpu": _native_factors})
+"""Device type to ILU(0) factorization; unlisted devices run the torch path.
+
+CPU runs the Rust extension for float64 values outside autograd and the torch path
+otherwise; an accelerator keeps the level-scheduled torch loop, whose batches suit it."""
+
+
+def _factors(matrix: torch.Tensor, held: ILU0Pattern | None) -> ILU0Factors:
+    return ILU0_FACTORS_BY_DEVICE.get(matrix.device.type, _torch_factors)(matrix, held)
 
 
 def sparse_ilu0(matrix: torch.Tensor, pattern: ILU0Pattern | None = None) -> torch.Tensor:
@@ -115,18 +216,16 @@ def sparse_ilu0(matrix: torch.Tensor, pattern: ILU0Pattern | None = None) -> tor
         torch.Tensor: Combined ``L``/``U`` sparse CSR factor tensor.
 
     Raises:
-        ValueError: If ``matrix`` is not sparse CSR or ``pattern`` does not
-            match ``matrix``.
+        ValueError: If ``matrix`` is not sparse CSR, ``pattern`` does not
+            match ``matrix``, or a row stores no diagonal entry.
     """
     _require_csr(matrix, "sparse_ilu0")
-    if pattern is None:
-        pattern = analyze_ilu0(matrix)
-    elif not pattern.matches(matrix):
+    if pattern is not None and not pattern.matches(matrix):
         raise ValueError("sparse_ilu0: pattern does not match the matrix's stored structure")
-    return _factorize(matrix, pattern)
+    return _factors(matrix, pattern).operator
 
 
-class ILUPreconditioner(MatrixSetupPreconditioner, nn.Module):
+class ILUPreconditioner(PreparedTriangularMixin, MatrixSetupPreconditioner, nn.Module):
     """Incomplete LU preconditioner for sparse CSR systems: ``z = (LU)^{-1}r``.
 
     Sparse-CSR sibling of the dense
@@ -136,19 +235,21 @@ class ILUPreconditioner(MatrixSetupPreconditioner, nn.Module):
 
     Follows the ``Preconditioner`` + ``nn.Module`` pattern established by
     the dense preconditioners: ``nn.Module.__init__()`` is called explicitly
-    and the combined ``L``/``U`` factor is stored via ``register_buffer``
-    (never ``register_parameter`` - it is never learned or
+    and the combined ``L``/``U`` factor is stored via ``register_buffer`` in
+    ``Prepared`` (never ``register_parameter`` - it is never learned or
     autograd-tracked) so it participates in ``.to(device=..., dtype=...)``
     propagation.
 
     Pattern reuse:
-        The instance keeps the ``ILU0Pattern`` of its last ``setup`` and reuses it
+        The torch path keeps the ``ILU0Pattern`` of its last ``setup`` and reuses it
         for the next matrix with the same stored structure
         (``ILU0Pattern.matches``); otherwise it analyzes anew. Re-running
-        ``setup`` after the values change therefore skips all structural work.
+        ``setup`` after the values change therefore skips all structural work. The
+        native path (float64 on the CPU outside autograd) needs no plan: it keeps
+        whatever pattern is held, possibly ``None``, for a later torch setup to check.
 
     Cost:
-        Setup, once per matrix values (the pattern analysis, ``O(n + nnz)`` host index
+        Setup, torch path (float32, accelerator, autograd; the native path is in ``_native_factors``), once per matrix values (the pattern analysis, ``O(n + nnz)`` host index
         work, is reused for later matrices of the same structure), ``z = nnz``,
         ``V = 8`` bytes per ``float64``: algorithmic
         ``W = 2 sum_{(i,j)} |{k < min(i, j) : (i,k), (k,j) in pattern}| + nnz(L)``
@@ -194,9 +295,7 @@ class ILUPreconditioner(MatrixSetupPreconditioner, nn.Module):
         """Register the (not yet computed) combined LU-factor buffer."""
         nn.Module.__init__(self)
         self._pattern: ILU0Pattern | None = None
-        self._operator: torch.Tensor
-        self._solve_cache: PreparedTriangularPair
-        self.register_buffer("_operator", None)
+        self._prepared: Prepared | None = None
 
     def setup(
         self,
@@ -213,29 +312,12 @@ class ILUPreconditioner(MatrixSetupPreconditioner, nn.Module):
                 ``(n, n)``.
             context (PreconditionerContext | None): Ignored.
         """
-        pattern = self._pattern_for(matrix)
-        operator = _factorize(matrix, pattern)
-        solve_cache = build_sparse_lu_solve_cache(operator, pattern)
-
-        self._pattern = pattern
-        self._operator = operator
-        self._solve_cache = solve_cache
+        _require_csr(matrix, "ILUPreconditioner.setup")
+        factors = _factors(matrix, self._pattern)
+        prepared = Prepared(factors.operator, factors.solves)
+        self._pattern = factors.pattern
+        self._prepared = prepared
         return self
-
-    def _pattern_for(self, matrix: torch.Tensor) -> ILU0Pattern:
-        """Return the held pattern when it matches ``matrix``, else a fresh analysis."""
-        if self._pattern is not None and self._pattern.matches(matrix):
-            return self._pattern
-        return analyze_ilu0(matrix)
-
-    @property
-    def is_ready(self) -> bool:
-        """Whether ``setup`` has stored a factor.
-
-        Returns:
-            bool: ``True`` once ``setup()`` has replaced the ``None`` placeholder.
-        """
-        return self._operator is not None
 
     def apply(
         self,
@@ -262,4 +344,4 @@ class ILUPreconditioner(MatrixSetupPreconditioner, nn.Module):
         Returns:
             torch.Tensor: Preconditioned residual ``z = (LU)^{-1}r``.
         """
-        return self._solve_cache.solve(residual)
+        return self._state().solves.solve(residual)

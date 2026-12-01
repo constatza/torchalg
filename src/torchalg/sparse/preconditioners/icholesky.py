@@ -21,14 +21,19 @@ from typing import Self
 import torch
 from torch import nn
 
-from torchalg.preconditioners.base import LinearPreconditioner, Placement, PreconditionerContext
+from torchalg.preconditioners.base import (
+    MatrixSetupPreconditioner,
+    Placement,
+    PreconditionerContext,
+)
 from torchalg.sparse.preconditioners._triangular import (
-    PreparedTriangularPair,
+    Prepared,
+    PreparedTriangularMixin,
     build_sparse_cholesky_solve_cache,
 )
 
 
-class ICholeskyPreconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
+class ICholeskyPreconditioner(PreparedTriangularMixin, MatrixSetupPreconditioner, nn.Module):
     """Incomplete Cholesky preconditioner for sparse CSR systems, using a provided factor ``L``.
 
     Uses an externally supplied sparse CSR lower triangular matrix ``L``
@@ -40,7 +45,7 @@ class ICholeskyPreconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
 
     Follows the ``Preconditioner`` + ``nn.Module`` pattern established by the
     dense sibling: ``nn.Module.__init__()`` is called explicitly and ``L``
-    is stored via ``register_buffer`` (never ``register_parameter`` - it is
+    is stored via ``register_buffer`` in ``Prepared`` (never ``register_parameter`` - it is
     never learned or autograd-tracked) so it participates in
     ``.to(device=..., dtype=...)`` propagation.
 
@@ -58,7 +63,7 @@ class ICholeskyPreconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
 
     Cost:
         Setup, ``z_L = nnz(L)``, ``w`` the index width, ``V = 8`` bytes per
-        ``float64``: no factorization (``_compute_operator`` returns ``L``). The
+        ``float64``: no factorization (``L`` is stored as supplied). The
         transpose is a COO round trip, a sort of the stored entries
         (``W = 0``, ``I = O(z_L log z_L)``, ``Q = O(z_L(V + w))``, ``D = O(log z_L)``),
         and each of the two ``prepare_triangular_solve`` calls extracts its triangle
@@ -90,9 +95,7 @@ class ICholeskyPreconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
     def __init__(self) -> None:
         """Register the (not yet stored) lower-triangular-factor buffer."""
         nn.Module.__init__(self)
-        self._operator: torch.Tensor
-        self._solve_cache: PreparedTriangularPair
-        self.register_buffer("_operator", None)
+        self._prepared: Prepared | None = None
 
     def setup(
         self,
@@ -106,22 +109,8 @@ class ICholeskyPreconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
                 shape ``(n, n)``.
             context (PreconditionerContext | None): Ignored.
         """
-        operator = self._compute_operator(matrix)
-        solve_cache = build_sparse_cholesky_solve_cache(operator)
-        self._operator = operator
-        self._solve_cache = solve_cache
+        self._prepared = Prepared(matrix, build_sparse_cholesky_solve_cache(matrix))
         return self
-
-    def _compute_operator(self, matrix: torch.Tensor) -> torch.Tensor:
-        """Return the supplied factor ``L`` unchanged.
-
-        Args:
-            matrix (torch.Tensor): Sparse CSR lower triangular factor ``L``.
-
-        Returns:
-            torch.Tensor: ``matrix`` itself - no factorization to compute.
-        """
-        return matrix
 
     def apply(
         self,
@@ -139,4 +128,4 @@ class ICholeskyPreconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
         Returns:
             torch.Tensor: Preconditioned residual ``z = (L @ L.T)^{-1}r``.
         """
-        return self._solve_cache.solve(residual)
+        return self._state().solves.solve(residual)

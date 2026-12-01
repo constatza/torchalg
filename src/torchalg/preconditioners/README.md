@@ -125,11 +125,12 @@ the caller is responsible for calling `.setup()` first.
 
 Readiness is derived from state, never stored: the abstract read-only property
 `Preconditioner.is_ready` is what the guard reads, and each concrete class defines it
-from the state its `setup()` builds. The `_operator` buffer family (dense IC0, ILU, ICholesky
-and sparse ICholesky derive from `LinearPreconditioner`, whose `setup` calls the
-`_compute_operator` hook; sparse IC0 and ILU extend `MatrixSetupPreconditioner` and define
-`is_ready` themselves, because their `setup` also stores a pattern and a solve pair) is
-ready once `_operator` is not `None` (`register_buffer("_operator", None)` until `setup`),
+from the state its `setup()` builds. The dense `_operator` buffer family (IC0, ILU, ICholesky
+derive from `LinearPreconditioner`, whose `setup` calls the `_compute_operator` hook) is
+ready once `_operator` is not `None` (`register_buffer("_operator", None)` until `setup`);
+sparse IC0, ILU and ICholesky share `PreparedTriangularMixin` (`sparse/preconditioners/_triangular.py`)
+and are ready once `_prepared` holds a `Prepared` (the factor buffer, state-dict key
+`_prepared.operator`, beside its substitution pair),
 Jacobi once `inv_diag` is,
 `AMGPreconditioner` once it holds a `PreparedHierarchy`, BootCMatch once its matrix buffer
 is bound, and `ScheduledPreconditioner` once both wrapped preconditioners are ready.
@@ -227,6 +228,11 @@ synchronizes with the device per entry or per pivot (IC(0) reports a
 non-positive pivot once, after the loop). `ILUPreconditioner.apply` solves
 directly against the packed `L`/`U` factor (`solve_triangular` reads only its
 own triangle), so it builds no `tril`/`triu`/identity matrices.
+Both factorizations dispatch through `DENSE_IC0_BY_DEVICE` / `DENSE_ILU0_BY_DEVICE`: CPU
+float64 matrices outside autograd run the Rust kernels (`torchalg.utils.native`), which
+apply the same right-looking pivot order, one multiply-subtract per masked entry per
+pivot, over the numpy view of the dense matrix; float32, autograd and accelerator
+matrices keep the torch elimination, which is also the oracle the native results match.
 
 Weighted-Jacobi damping has two roles with separate parameters, both
 defaulting to a spectral rule with `rho = rho(D^-1 A)` (`amg/_jacobi_omega.py`,
@@ -245,10 +251,18 @@ is the sharing channel. `apply()` never estimates anything. Bootstrap and
 BootCMatch estimate each distinct level matrix once. Adaptive SA also estimates
 inside its prolongator smoothing from the shared `draw` stream, so repeated
 estimates of one matrix start from different vectors and differ at the 1e-5
-level; they are not merged (merging changes the hierarchy). The Arnoldi
-orthogonalizes each new vector against the whole basis by classical
-Gram-Schmidt with one reorthogonalization (two block products per step, O(m)
-launches per pass), not a per-vector modified Gram-Schmidt loop.
+level; they are not merged (merging changes the hierarchy). The Krylov loop
+of each Arnoldi pass is chosen per device (`utils.spectral.KRYLOV_BY_DEVICE`).
+On the CPU a float64 CSR matrix outside autograd whose indices fit 32 bits
+(`utils.native.csr_operand`, which narrows int64) runs the
+whole loop in the Rust extension, one call per pass instead of about 530 ATen
+dispatches. It keeps PyAMG's modified Gram-Schmidt order (one dot, then one
+update, per basis vector) and differs from the torch loop only in summation
+order. Hierarchy sizes and iteration counts are identical on every benchmark
+case up to lap2d n = 40 000. Other CPU matrices run the torch modified
+Gram-Schmidt loop, bit-identical to PyAMG's. `"cuda"` runs the torch loop with
+classical Gram-Schmidt and one reorthogonalization (`ORTHOGONALIZER_BY_DEVICE`:
+four block products per step, O(m) launches per pass).
 For `rho ~= 2` the rules give about 0.5 and 0.67; unlike a fixed 0.67 they keep
 the smoother convergent when `rho > 3` (`omega` must stay below `2 / rho`).
 The POD helpers `apply_jacobi_damping[_trajectory]` and

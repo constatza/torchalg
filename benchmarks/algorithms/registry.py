@@ -279,7 +279,7 @@ REGISTRY: tuple[PreconditionerSpec, ...] = (
         lambda _p: sparse_vcycle_amg(n_levels=AMG_LEVELS, theta=AMG_THETA),
         _fixed_cap(60),
     ),
-    # The only cells whose solve-time smoother is Gauss-Seidel, so its sweeps are tracked.
+    # Gauss-Seidel-smoothed cells track the sweeps and the native GS cycle export.
     PreconditionerSpec(
         "amg_gs",
         Tree.DENSE,
@@ -315,6 +315,16 @@ REGISTRY: tuple[PreconditionerSpec, ...] = (
         setup_warmups=0,
     ),
     PreconditionerSpec(
+        "adaptive_sa_gs",
+        Tree.CSR,
+        lambda _p: SparseAdaptiveSAPreconditioner(
+            seed=ALGORITHM_SEED, smoother=SparseGaussSeidelSmoother()
+        ),
+        _fixed_cap(80),
+        setup_repeats=1,
+        setup_warmups=0,
+    ),
+    PreconditionerSpec(
         "bootstrap",
         Tree.DENSE,
         lambda _p: BootstrapAMGPreconditioner(seed=ALGORITHM_SEED),
@@ -328,6 +338,18 @@ REGISTRY: tuple[PreconditionerSpec, ...] = (
         "bootstrap",
         Tree.CSR,
         lambda _p: SparseBootstrapAMGPreconditioner(seed=ALGORITHM_SEED),
+        _fixed_cap(150),
+        max_n=SPARSE_BOOTSTRAP_CAP,
+        cap_reason=SPARSE_BOOTSTRAP_REASON,
+        setup_repeats=1,
+        setup_warmups=0,
+    ),
+    PreconditionerSpec(
+        "bootstrap_gs",
+        Tree.CSR,
+        lambda _p: SparseBootstrapAMGPreconditioner(
+            seed=ALGORITHM_SEED, smoother=SparseGaussSeidelSmoother()
+        ),
         _fixed_cap(150),
         max_n=SPARSE_BOOTSTRAP_CAP,
         cap_reason=SPARSE_BOOTSTRAP_REASON,
@@ -349,6 +371,18 @@ REGISTRY: tuple[PreconditionerSpec, ...] = (
         Tree.CSR,
         lambda _p: SparseBootCMatchPreconditioner(
             seed=ALGORITHM_SEED, max_levels=BOOTCMATCH_MAX_LEVELS
+        ),
+        _sqrt_cap(BOOTCMATCH_CAP_FACTOR),
+        setup_repeats=2,
+        setup_warmups=0,
+    ),
+    PreconditionerSpec(
+        "bootcmatch_gs",
+        Tree.CSR,
+        lambda _p: SparseBootCMatchPreconditioner(
+            seed=ALGORITHM_SEED,
+            max_levels=BOOTCMATCH_MAX_LEVELS,
+            smoother=SparseGaussSeidelSmoother(),
         ),
         _sqrt_cap(BOOTCMATCH_CAP_FACTOR),
         setup_repeats=2,

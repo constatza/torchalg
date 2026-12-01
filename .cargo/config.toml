@@ -1,0 +1,5 @@
+[build]
+# Align every loop to 64 bytes. Without it, an edit anywhere in the crate can shift the
+# PCG loop's hot loops across fetch boundaries: a bindings-only change slowed the native
+# Jacobi and unpreconditioned solves 10-20 %; with the alignment both builds time the same.
+rustflags = ["-C", "llvm-args=-align-loops=64"]

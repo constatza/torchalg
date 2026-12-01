@@ -21,6 +21,9 @@ from types import MappingProxyType
 
 import torch
 
+from torchalg.utils import native
+from torchalg.utils.csr_index import compact_csr_indices
+
 
 def _breakdown_tolerance(dtype: torch.dtype) -> float:
     """PyAMG's ``set_tol``: a precision-based Arnoldi breakdown threshold.
@@ -92,6 +95,56 @@ by about ``1e-10`` on tiny coarse matrices, which moved a preconditioner applica
 by up to ``2e-10``."""
 
 
+def _torch_krylov(
+    matrix: torch.Tensor, first: torch.Tensor, steps: int, orthogonalize: Orthogonalizer
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``steps`` Arnoldi steps in torch: the basis ``(steps + 1, n)`` and Hessenberg matrix.
+
+    The loop never reads a device value back; ``_arnoldi`` scans for breakdown afterwards.
+    """
+    basis = torch.zeros(steps + 1, matrix.shape[0], dtype=first.dtype, device=matrix.device)
+    basis[0] = first
+    hessenberg = torch.zeros(steps + 1, steps, dtype=first.dtype, device=matrix.device)
+    for j in range(steps):
+        w = matrix @ basis[j]
+        coefficients, w = orthogonalize(basis[: j + 1], w)
+        hessenberg[: j + 1, j] = coefficients
+        norm = torch.linalg.norm(w)
+        hessenberg[j + 1, j] = norm
+        # A zero norm leaves ``w`` unscaled, as the early-exit form did.
+        basis[j + 1] = w / torch.where(norm == 0.0, torch.ones_like(norm), norm)
+    return basis, hessenberg
+
+
+def _default_torch_krylov(
+    matrix: torch.Tensor, first: torch.Tensor, steps: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    orthogonalize = ORTHOGONALIZER_BY_DEVICE.get(matrix.device.type, _modified_gram_schmidt)
+    return _torch_krylov(matrix, first, steps, orthogonalize)
+
+
+def _native_krylov(
+    matrix: torch.Tensor, first: torch.Tensor, steps: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    narrowed = native.csr_operand(matrix)
+    if narrowed is None:
+        return _default_torch_krylov(matrix, first, steps)
+    return native.arnoldi(narrowed, first, steps)
+
+
+KrylovLoop = Callable[[torch.Tensor, torch.Tensor, int], tuple[torch.Tensor, torch.Tensor]]
+"""``(matrix, first, steps) -> (basis, hessenberg)``: ``steps`` Arnoldi steps from the unit
+vector ``first``; basis vectors as rows."""
+
+KRYLOV_BY_DEVICE: Mapping[str, KrylovLoop] = MappingProxyType({"cpu": _native_krylov})
+"""Device type to Krylov loop; unlisted types run the torch loop with the Gram-Schmidt variant
+of ``ORTHOGONALIZER_BY_DEVICE``. The CPU runs the Rust loop for a float64 CSR matrix with
+int32 indices outside autograd: one extension call per pass in place of about 530 ATen
+dispatches. It keeps modified Gram-Schmidt's sequential projections, so it differs from the
+torch loop only in the summation order of the products and dots (rounding). Other CPU
+matrices run the torch loop, whose modified Gram-Schmidt stays bit-identical to PyAMG's."""
+
+
 def _arnoldi(
     matrix: torch.Tensor,
     start: torch.Tensor,
@@ -134,24 +187,16 @@ def _arnoldi(
             data and ``H`` live on the host, ``V`` (basis vectors as rows,
             ``count + 1`` of them) on the matrix's device.
     """
-    orthogonalize = orthogonalize or ORTHOGONALIZER_BY_DEVICE.get(
-        matrix.device.type, _modified_gram_schmidt
-    )
     steps = min(matrix.shape[0], maxiter)
     first = start / torch.linalg.norm(start)
     dtype = torch.promote_types(first.dtype, matrix.dtype)
     matrix = matrix.to(dtype)
-    basis = torch.zeros(steps + 1, matrix.shape[0], dtype=dtype, device=matrix.device)
-    basis[0] = first
-    hessenberg = torch.zeros(steps + 1, steps, dtype=dtype, device=matrix.device)
-    for j in range(steps):
-        w = matrix @ basis[j]
-        coefficients, w = orthogonalize(basis[: j + 1], w)
-        hessenberg[: j + 1, j] = coefficients
-        norm = torch.linalg.norm(w)
-        hessenberg[j + 1, j] = norm
-        # A zero norm leaves ``w`` unscaled, as the early-exit form did.
-        basis[j + 1] = w / torch.where(norm == 0.0, torch.ones_like(norm), norm)
+    first = first.to(dtype)
+    if orthogonalize is not None:
+        basis, hessenberg = _torch_krylov(matrix, first, steps, orthogonalize)
+    else:
+        loop = KRYLOV_BY_DEVICE.get(matrix.device.type, _default_torch_krylov)
+        basis, hessenberg = loop(matrix, first, steps)
     hessenberg = hessenberg.cpu()
     threshold = _breakdown_tolerance(dtype)
     below = (hessenberg.diagonal(-1).real < threshold).tolist()
@@ -189,7 +234,9 @@ def approximate_spectral_radius(
         ``D = m (ceil(log2 n) + 1) * O(1)`` (block variant; the modified variant adds a factor
         of the basis size), ``L = O(m)`` block against ``O(m^2)`` modified, and ``S = 1`` (the
         Hessenberg copy), so the call costs ``P`` times these with ``P``
-        usually 1 to 2. A call is independent: two calls on one matrix cost
+        usually 1 to 2. A CSR matrix is applied through int32 indices
+        (``compact_csr_indices``), narrowed once per call in ``O(n + nnz)``
+        instead of by each of the ``P m`` SpMVs. A call is independent: two calls on one matrix cost
         twice, so callers memoize per matrix (``jacobi_spectral_radius``).
         Roofline: ``W/Q`` is below 0.2 flop per byte (memory-bound).
         Work-depth: ``W/D`` is large in the basis products; the ``m``-step
@@ -209,6 +256,9 @@ def approximate_spectral_radius(
         torch.Tensor: Largest-magnitude Ritz value, 0-d, ``matrix``'s
             real dtype and device.
     """
+    # Narrowed once: int64 indices would be copied and narrowed again by every SpMV.
+    if not matrix.requires_grad:
+        matrix = compact_csr_indices(matrix)
     start = (draw(matrix.shape[0]) if initial_guess is None else initial_guess).to(
         dtype=matrix.dtype, device=matrix.device
     )

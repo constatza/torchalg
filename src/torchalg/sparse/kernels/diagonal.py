@@ -7,10 +7,15 @@ function.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
+from types import MappingProxyType
+
 import torch
 
+from torchalg.utils import native
 
-def sparse_diagonal(matrix: torch.Tensor) -> torch.Tensor:
+
+def _torch_diagonal(matrix: torch.Tensor) -> torch.Tensor:
     """Extract the diagonal of a sparse CSR matrix without densifying it.
 
     Vectorized via a row-index expansion of ``crow_indices()`` (mirroring
@@ -27,15 +32,7 @@ def sparse_diagonal(matrix: torch.Tensor) -> torch.Tensor:
 
     Returns:
         torch.Tensor: Dense ``(n,)`` diagonal.
-
-    Raises:
-        ValueError: If ``matrix`` is not sparse CSR.
     """
-    if matrix.layout != torch.sparse_csr:
-        raise ValueError(
-            f"sparse_diagonal requires a sparse CSR tensor, got layout {matrix.layout}"
-        )
-
     n = matrix.shape[0]
     crow = matrix.crow_indices()
     col = matrix.col_indices()
@@ -49,3 +46,51 @@ def sparse_diagonal(matrix: torch.Tensor) -> torch.Tensor:
     return torch.zeros(n, dtype=matrix.dtype, device=matrix.device).scatter_add(
         0, row_index, diagonal_values
     )
+
+
+@native.unless_eligible(_torch_diagonal)
+def _native_diagonal(matrix: torch.Tensor) -> torch.Tensor:
+    n_rows, n_cols = matrix.shape
+    return native.csr_diagonal(
+        matrix.crow_indices(), matrix.col_indices(), matrix.values(), n_rows, n_cols
+    )
+
+
+type DiagonalExtractor = Callable[[torch.Tensor], torch.Tensor]
+"""Reads the diagonal of a sparse CSR matrix."""
+
+DIAGONAL_BY_DEVICE: Mapping[str, DiagonalExtractor] = MappingProxyType({"cpu": _native_diagonal})
+"""Device type to diagonal extraction; unlisted devices run the torch path.
+
+CPU runs the Rust extension for float64 values outside autograd and the torch path
+otherwise; an accelerator keeps the sync-free torch scatter."""
+
+
+def sparse_diagonal(matrix: torch.Tensor) -> torch.Tensor:
+    """Extract the diagonal of a sparse CSR matrix without densifying it.
+
+    A row with no stored diagonal entry (structural zero) reads back as
+    ``0.0``, matching ``torch.diagonal``'s dense behavior. On the CPU a float64
+    matrix outside autograd takes the Rust extension; every other case takes
+    the vectorized torch scatter.
+
+    Cost:
+        ``W = nnz`` additions, ``D = O(1)`` on an accelerator (one scatter,
+        no host synchronisation) and ``D = nnz`` on the CPU extension (one
+        pass over the stored entries), ``L = O(1)`` launches.
+
+    Args:
+        matrix (torch.Tensor): Sparse CSR matrix, shape ``(n, n)``.
+
+    Returns:
+        torch.Tensor: Dense ``(n,)`` diagonal.
+
+    Raises:
+        ValueError: If ``matrix`` is not sparse CSR.
+    """
+    if matrix.layout != torch.sparse_csr:
+        raise ValueError(
+            f"sparse_diagonal requires a sparse CSR tensor, got layout {matrix.layout}"
+        )
+
+    return DIAGONAL_BY_DEVICE.get(matrix.device.type, _torch_diagonal)(matrix)

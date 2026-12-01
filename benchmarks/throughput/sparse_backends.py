@@ -29,7 +29,7 @@ from torchalg.sparse.kernels.triangular import PreparedTriangularSolve
 from torchalg.sparse.preconditioners.ic0 import sparse_ic0
 from torchalg.utils.csr_index import compact_csr_indices
 
-CASES = (box3d_case(2744), lap2d_case(10000), box3d_case(27000), lap2d_case(90000))
+CASES = (box3d_case(2744), lap2d_case(10000), box3d_case(27000), lap2d_case(40000))
 ALL_ROWS = ("trsv", "spmv-idx", "spmm", "spmv-coo", "spmv-gather", "dense-ic0")
 DENSE_IC0_MAX_N = 6000
 BLOCK_COLUMNS = (1, 8)

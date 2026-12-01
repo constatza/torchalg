@@ -21,6 +21,7 @@ from torch import nn
 
 from torchalg.preconditioners.base import LinearPreconditioner, PreconditionerContext
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
+from torchalg.utils import native
 
 _NEAR_ZERO_DIAGONAL_TOL = 1e-14
 """Matches the dense sibling's tolerance - see its docstring."""
@@ -118,6 +119,18 @@ class JacobiPreconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
             diag,
         )
         return 1.0 / safe_diag
+
+    def native_pcg_preconditioner(self) -> native.PcgJacobi | None:
+        """The native PCG loop's copy of ``apply``: the inverse diagonal itself.
+
+        Returns:
+            native.PcgJacobi | None: ``None`` before ``setup`` or when ``inv_diag`` is
+                not a float64 CPU tensor outside autograd.
+        """
+        inv_diag = self.inv_diag
+        if inv_diag is None or not native.host_operand(inv_diag):
+            return None
+        return native.PcgJacobi(inv_diag)
 
     def apply(
         self,

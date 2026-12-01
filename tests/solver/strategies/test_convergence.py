@@ -9,6 +9,8 @@ cross-check here, not just isolated unit tests.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 import torch
@@ -84,6 +86,19 @@ class TestCombinedToleranceCriterion:
         criterion = CombinedToleranceCriterion(rtol=1e-6, atol=1e-14)
         with pytest.raises(dataclasses.FrozenInstanceError):
             criterion.rtol = 1e-3  # ty: ignore[invalid-assignment]
+
+    @pytest.mark.parametrize("field", ["rtol", "atol"])
+    @pytest.mark.parametrize("value", [-1e-8, math.inf, -math.inf, math.nan])
+    def test_rejects_a_negative_or_non_finite_tolerance(self, field: str, value: float) -> None:
+        """A negative or non-finite tolerance raises, as the native loop's ``Tolerance`` does."""
+        rtol, atol = (value, 1e-14) if field == "rtol" else (1e-6, value)
+        with pytest.raises(ValueError, match=field):
+            CombinedToleranceCriterion(rtol=rtol, atol=atol)
+
+    def test_accepts_zero_tolerances(self) -> None:
+        """Zero is a valid tolerance for both bounds."""
+        criterion = CombinedToleranceCriterion(rtol=0.0, atol=0.0)
+        assert criterion.threshold(1.0) == 0.0
 
 
 class TestHasConvergedFromNorm:

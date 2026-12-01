@@ -43,13 +43,12 @@ def sparse_piecewise_constant_prolongation(
             "at this level (lower theta)"
         )
     assigned = aggregate >= 0
-    rows = torch.arange(n, device=aggregate.device)[assigned]
+    # One entry per assigned row in row order: the CSR arrays directly, no COO round trip.
+    crow = torch.zeros(n + 1, dtype=torch.long, device=aggregate.device)
+    crow[1:] = torch.cumsum(assigned, dim=0)
     cols = aggregate[assigned]
-    values = torch.ones(rows.shape[0], dtype=dtype, device=aggregate.device)
-    indices = torch.stack([rows, cols])
-    return torch.sparse_coo_tensor(
-        indices, values, size=(n, n_coarse), check_invariants=False
-    ).to_sparse_csr()
+    values = torch.ones(cols.shape[0], dtype=dtype, device=aggregate.device)
+    return torch.sparse_csr_tensor(crow, cols, values, size=(n, n_coarse), check_invariants=False)
 
 
 def sparse_interpolation_prolongation(

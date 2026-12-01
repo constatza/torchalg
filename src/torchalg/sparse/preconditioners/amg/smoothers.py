@@ -21,7 +21,7 @@ from torchalg.preconditioners.base import Placement
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.utils.csr_index import compact_csr_indices
 
-from ._gauss_seidel import PreparedSymmetricGaussSeidel, SweepProducts, prepare_csr_gauss_seidel
+from ._gauss_seidel import SweepProducts, SymmetricGaussSeidel, prepare_csr_gauss_seidel
 from ._jacobi_omega import RELAXATION_NOMINAL, jacobi_omega
 
 if TYPE_CHECKING:
@@ -182,7 +182,9 @@ class GaussSeidelSmoother:
     ``A``'s own entries; ``prepare`` splits ``A`` and prepares the vendor
     triangular solves once. Its sweeps take their strict-triangle products from
     the solves (``SweepProducts.FROM_SOLVES``), within rounding of the explicit
-    products.
+    products. On the CPU a float64 matrix gets the native sweeps instead
+    (``GAUSS_SEIDEL_BY_DEVICE``, ``NativeSymmetricGaussSeidel``'s Cost); the costs below
+    are the torch sweeps'.
 
     Cost:
         Setup (``prepare``, once per matrix) is ``prepare_csr_gauss_seidel`` with
@@ -204,14 +206,14 @@ class GaussSeidelSmoother:
 
     placement = Placement.SEQUENTIAL_SWEEP
 
-    def prepare(self, A: torch.Tensor) -> PreparedSymmetricGaussSeidel:
+    def prepare(self, A: torch.Tensor) -> SymmetricGaussSeidel:
         """Prepare symmetric Gauss-Seidel on ``A``.
 
         Args:
             A (torch.Tensor): System matrix (n x n), sparse CSR.
 
         Returns:
-            PreparedSymmetricGaussSeidel: Symmetric Gauss-Seidel bound to ``A``.
+            SymmetricGaussSeidel: Symmetric Gauss-Seidel bound to ``A``.
         """
         return prepare_csr_gauss_seidel(A, SweepProducts.FROM_SOLVES)
 
@@ -235,23 +237,25 @@ class GaussSeidelMemo:
     except that its sweeps apply the strict-triangle products explicitly
     (``SweepProducts.EXPLICIT``): setup coarsening and fitting amplify the
     ``1e-16`` rounding of products read off the solves to ``1e-10`` in the
-    hierarchy, so explicit products keep every setup bit-identical.
+    hierarchy, so explicit products keep every torch-sweep setup bit-identical. The
+    native CPU sweeps ignore the choice and build the same hierarchies, not bit-identical
+    ones.
     """
 
     placement = Placement.SEQUENTIAL_SWEEP
 
     def __init__(self) -> None:
         """Start with no prepared matrices."""
-        self._prepared: dict[int, tuple[torch.Tensor, PreparedSymmetricGaussSeidel]] = {}
+        self._prepared: dict[int, tuple[torch.Tensor, SymmetricGaussSeidel]] = {}
 
-    def prepare(self, A: torch.Tensor) -> PreparedSymmetricGaussSeidel:
+    def prepare(self, A: torch.Tensor) -> SymmetricGaussSeidel:
         """Return the prepared Gauss-Seidel of ``A``, preparing it on first use.
 
         Args:
             A (torch.Tensor): System matrix (n x n), sparse CSR.
 
         Returns:
-            PreparedSymmetricGaussSeidel: Shared by every later call with this tensor.
+            SymmetricGaussSeidel: Shared by every later call with this tensor.
         """
         key = id(A)
         entry = self._prepared.get(key)

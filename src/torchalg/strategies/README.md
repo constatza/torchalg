@@ -9,7 +9,9 @@ orchestration:
   conversion launches when both norms are tensors of one dtype and device);
   `has_converged_from_norm` is the same test read to the host with one
   synchronization. The CG step reads the flag together with its finiteness
-  flag in a single transfer.
+  flag in a single transfer. `CombinedToleranceCriterion` rejects a negative
+  or non-finite `rtol` or `atol` at construction (`ValueError`), the same
+  inputs the native PCG loop's `Tolerance` rejects, so both paths fail alike.
 - `orthogonalization.py` defines A-conjugacy orthogonalization strategies for
   FCG and optional PCG reorthogonalization. They consume a `DirectionWindow`
   (`models/history.py`): classical Gram-Schmidt (`PeriodicRestartOrthogonalization`,

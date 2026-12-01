@@ -22,11 +22,10 @@ import torch
 
 from torchalg.sparse.kernels.galerkin import form_sparse_sparse
 from torchalg.sparse.kernels.prolongation import sparse_piecewise_constant_prolongation
-from torchalg.sparse.kernels.strength import sparse_strength_of_connection
 from torchalg.sparse.preconditioners.amg._jacobi_omega import PROLONGATION_NOMINAL, jacobi_omega
 from torchalg.sparse.preconditioners.amg.aggregation import (
     sparse_smoothed_prolongation,
-    sparse_standard_aggregation,
+    sparse_strong_aggregation,
 )
 from torchalg.sparse.preconditioners.amg.transfer import SparseTransferOperator
 from torchalg.utils.theta_search import adaptive_theta_scan
@@ -44,7 +43,8 @@ class AggregationCoarsening:
     intermediate at any step):
 
     1. Strength-of-connection (``sparse_strength_of_connection``).
-    2. Aggregation (``sparse_standard_aggregation``).
+    2. Aggregation (``sparse_standard_aggregation``); on the CPU both run as one native
+       call, ``sparse_strong_aggregation``.
     3. Tentative prolongation P0 (``sparse_piecewise_constant_prolongation``).
     4. Smoothed prolongation (``sparse_smoothed_prolongation``).
     5. Galerkin coarse matrix (``form_sparse_sparse``).
@@ -112,7 +112,8 @@ class AggregationCoarsening:
             strength ``W = O(z)`` (a constant number of passes over the
             ``z``-sized index and value arrays); aggregation ``W = 0``,
             ``I = O(n + z_S)``, ``D = 3n + z_S`` (``sparse_standard_aggregation``,
-            host-sequential); tentative ``P0`` ``O(n)``; spectral estimate
+            host-sequential; on the CPU strength and aggregation are one native call with no
+            data-sized strength-filter syncs); tentative ``P0`` ``O(n)``; spectral estimate
             ``W = P (2zm + 2nm(m + 1) + 25m^3)`` (``jacobi_spectral_radius`` with
             the CPU's modified Gram-Schmidt and the host eigensolve, paid
             once per level matrix because the smoother of the same level
@@ -129,8 +130,8 @@ class AggregationCoarsening:
             at ``m = 15``) plus 81 for the other stages; ``S = P + 11``: on a memo
             miss the Hessenberg copy of each Arnoldi pass and the row expansion of
             its scaled matrix, then four data-sized outputs in the strength filter
-            (a row expansion, two mask gathers, a ``bincount``), the two ``tolist``
-            copies of the aggregation, three reads sizing the tentative
+            (a row expansion, two mask gathers, a ``bincount``), the two host index
+            copies of the aggregation (native call), three reads sizing the tentative
             prolongation (a count read and two mask gathers) and the row expansion
             of the ``AP0`` scaling (a GPU's sparse products and coalesces add their
             own sizing reads). A fixed ``omega`` or a memo hit drops the ``P + 1``
@@ -153,8 +154,7 @@ class AggregationCoarsening:
                 coarsest level in a hierarchy is eventually densified, by
                 the coarse solver, not here.
         """
-        strength = sparse_strength_of_connection(A, self._theta)
-        aggregate = sparse_standard_aggregation(strength)
+        aggregate = sparse_strong_aggregation(A, self._theta)
         tentative = sparse_piecewise_constant_prolongation(aggregate, dtype=A.dtype)
         omega = jacobi_omega(A, PROLONGATION_NOMINAL, self._omega)
         prolongation = sparse_smoothed_prolongation(A, tentative, omega)
@@ -315,7 +315,7 @@ class TargetDimensionCoarsening:
             (``bt``, that method's Cost; a cache hit with ``cache_candidates`` skips
             it). A probe is one strength filter and one host aggregation, ``z = nnz(A)``,
             ``z_S`` its strong entries: ``W = O(z)``, ``D = 3n + z_S + O(log z)``,
-            ``L = 37`` and ``S = 7`` (four data-sized strength outputs, two ``tolist``
+            ``L = 37`` and ``S = 7`` (four data-sized strength outputs, two host index
             copies and the realized-dimension read). Totals:
             ``W = T O(z) + W_bt``, ``D = T (3n + z_S) + D_bt`` (the probes run one
             after another, though they are independent), ``L = 37 T + L_bt`` and
@@ -358,7 +358,7 @@ class TargetDimensionCoarsening:
         """
 
         def realized_dimension(theta: float) -> int:
-            aggregate = sparse_standard_aggregation(sparse_strength_of_connection(A, theta))
+            aggregate = sparse_strong_aggregation(A, theta)
             return int(aggregate.max().item()) + 1 if aggregate.numel() else 0
 
         samples = adaptive_theta_scan(

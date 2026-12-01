@@ -93,6 +93,22 @@ class TestSparseBootcmatchEdgeWeights:
 
         assert fine_only_mask.tolist() == [True, False, False, False]
 
+    def test_keeps_the_index_width_of_int32_input(
+        self, tridiagonal_4x4_csr: torch.Tensor, smooth_vector_4: torch.Tensor
+    ) -> None:
+        """Row pointer and columns share ``A``'s width; the native matching requires it."""
+        compact = torch.sparse_csr_tensor(
+            tridiagonal_4x4_csr.crow_indices().int(),
+            tridiagonal_4x4_csr.col_indices().int(),
+            tridiagonal_4x4_csr.values(),
+            tridiagonal_4x4_csr.shape,
+            check_invariants=False,
+        )
+        weights, _ = bootcmatch_edge_weights(smooth_vector_4, compact)
+
+        assert weights.crow_indices().dtype == torch.int32
+        assert weights.col_indices().dtype == torch.int32
+
     def test_rejects_non_csr_input(
         self, tridiagonal_4x4: torch.Tensor, smooth_vector_4: torch.Tensor
     ) -> None:

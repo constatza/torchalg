@@ -2,8 +2,10 @@ name: Release
 
 # Release procedure: bump the version in pyproject.toml, run
 # `uvx git-cliff --tag vX.Y.Z -o CHANGELOG.md`, commit both, push, then push tag vX.Y.Z.
-# The tag publishes to TestPyPI and opens a draft GitHub Release with the git-cliff notes;
-# publishing that draft publishes the same build to PyPI. Both uploads use PyPI trusted
+# The tag tests, builds and publishes to TestPyPI, and opens a draft GitHub Release holding
+# the built wheels and sdist with the git-cliff notes. Publishing that draft builds nothing:
+# the pypi job downloads the release's assets, the exact files TestPyPI received, and
+# uploads them to PyPI. Both uploads use PyPI trusted
 # publishing (OIDC), so no API token is stored in the repository. Each index needs a
 # pending publisher registered for this repository, this workflow file and the matching
 # environment name.
@@ -19,9 +21,10 @@ on:
 
 jobs:
   test:
+    if: github.event_name == 'push'
     uses: ./.github/workflows/testing.yml
 
-  build:
+  check:
     needs: test
     runs-on: ubuntu-latest
     steps:
@@ -48,17 +51,79 @@ jobs:
             exit 1
           }
 
-      - name: Build sdist and wheel
-        run: uv build
+  wheels:
+    needs: check
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64 }
+          - { os: windows-latest, target: x64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: "2_28"
+          args: --release --out dist
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: latest
+
+      - name: Smoke-test the wheel in a clean environment, building nothing
+        shell: bash
+        run: |
+          uv run --isolated --no-project --no-build --python 3.14 --with "$(ls dist/*.whl)" python -c '
+          import torch, torchalg._rust as n
+          from torchalg import pcg
+          from torchalg.sparse.preconditioners.ic0 import IC0Preconditioner
+          assert n.build_profile() == "release"
+          assert "-align-loops=64" in n.build_rustflags(), n.build_rustflags()
+          e = torch.ones(49, dtype=torch.float64)
+          a = (torch.diag(torch.full((50,), 4.0, dtype=torch.float64)) - torch.diag(e, 1) - torch.diag(e, -1)).to_sparse_csr()
+          _, r = pcg(a, torch.ones(50, dtype=torch.float64), preconditioner=IC0Preconditioner().setup(a))
+          assert r.converged'
 
       - uses: actions/upload-artifact@v4
         with:
-          name: dist
-          path: dist/
+          name: dist-${{ matrix.os }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: latest
+
+      - name: Check the sdist builds a wheel
+        run: uv build --wheel --out-dir sdist-check dist/*.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-sdist
+          path: dist/*.tar.gz
           if-no-files-found: error
 
   testpypi:
-    needs: build
+    needs: [wheels, sdist]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     environment:
@@ -69,7 +134,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: dist
+          pattern: dist-*
+          merge-multiple: true
           path: dist/
 
       - uses: pypa/gh-action-pypi-publish@release/v1
@@ -90,7 +156,8 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: dist
+          pattern: dist-*
+          merge-multiple: true
           path: dist/
 
       - name: Generate the release notes of this tag
@@ -106,18 +173,23 @@ jobs:
         run: gh release create "${GITHUB_REF_NAME}" dist/* --draft --verify-tag --title "${GITHUB_REF_NAME}" --notes-file RELEASE_NOTES.md
 
   pypi:
-    needs: build
+    # No needs: a published release reuses the draft's tested assets instead of rebuilding.
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
     environment:
       name: pypi
       url: https://pypi.org/project/torchalg/
     permissions:
+      contents: read
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist
-          path: dist/
+      - name: Download the release's wheels and sdist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" --dir dist \
+            --pattern '*.whl' --pattern '*.tar.gz'
+          ls -l dist
 
       - uses: pypa/gh-action-pypi-publish@release/v1

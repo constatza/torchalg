@@ -94,7 +94,9 @@ def prolongation_csr(case: MatrixCase, dtype: torch.dtype, device: torch.device)
     rows = torch.arange(case.n)
     cols = (rows // AGGREGATE_SIZE).clamp(max=n_coarse - 1)
     values = 0.5 + torch.rand(case.n, dtype=dtype, generator=_generator(3))
-    coo = torch.sparse_coo_tensor(torch.stack([rows, cols]), values, size=(case.n, n_coarse))
+    coo = torch.sparse_coo_tensor(
+        torch.stack([rows, cols]), values, size=(case.n, n_coarse), check_invariants=False
+    )
     return coo.to_sparse_csr().to(device)
 
 
