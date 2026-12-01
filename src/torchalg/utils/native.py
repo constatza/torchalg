@@ -44,7 +44,7 @@ Multigrid = _rust.Multigrid
 class MultigridLevel:
     """One Gauss-Seidel smoothed level of a native hierarchy; float64 CSR.
 
-    Each CSR has int32 or int64 indices, ``crow`` and ``col`` of one dtype; int64 is
+    Each CSR has int32 or int64 indices (a mixed pair is widened to int64); int64 is
     narrowed to 32 bits and raises ``ValueError`` when a dimension or the stored count
     does not fit. ``matrix`` stores its columns ascending per row; the transfers may store theirs in any
     order. ``zero_pivot_tol`` freezes the rows whose diagonal is at most it in magnitude.
@@ -104,6 +104,14 @@ def _view(tensor: torch.Tensor) -> NDArray[Any]:
     return tensor.detach().contiguous().numpy()
 
 
+def _indices(crow: torch.Tensor, col: torch.Tensor) -> tuple[NDArray[Any], NDArray[Any]]:
+    # `sparse_csr_tensor(..., check_invariants=False)` skips torch's same-dtype check, and
+    # the torch strength path pairs an int64 `cumsum` crow with int32 input columns; the
+    # extension takes one width per pair, so widen (a no-op when they already match).
+    dtype = torch.promote_types(crow.dtype, col.dtype)
+    return _view(crow.to(dtype)), _view(col.to(dtype))
+
+
 def eligible(values: torch.Tensor) -> bool:
     """Whether a native kernel may consume ``values``: float64 and outside autograd.
 
@@ -153,7 +161,7 @@ def depth_neighborhood(
     Returns:
         tuple[torch.Tensor, torch.Tensor]: int64 ``crow`` and ``col``, columns ascending.
     """
-    out_crow, out_col = _rust.depth_neighborhood(_view(crow), _view(col), n, max(depth, 1))
+    out_crow, out_col = _rust.depth_neighborhood(*_indices(crow, col), n, max(depth, 1))
     return torch.from_numpy(out_crow), torch.from_numpy(out_col)
 
 
@@ -173,7 +181,7 @@ def ic0_factor(crow: torch.Tensor, col: torch.Tensor, values: torch.Tensor, n: i
         IC0Breakdown: On a non-positive pivot; ``args`` are ``(row, pivot)``.
     """
     lc, lk, lv, uc, uk, perm = map(
-        torch.from_numpy, _rust.ic0_factor(_view(crow), _view(col), _view(values), n)
+        torch.from_numpy, _rust.ic0_factor(*_indices(crow, col), _view(values), n)
     )
     return Ic0Arrays(CsrArrays(lc, lk, lv), uc, uk, perm)
 
@@ -189,7 +197,7 @@ def standard_aggregation(crow: torch.Tensor, col: torch.Tensor, n: int) -> torch
     Returns:
         torch.Tensor: int64 aggregate index per node, ``-1`` for an isolated node.
     """
-    return torch.from_numpy(_rust.standard_aggregation(_view(crow), _view(col), n))
+    return torch.from_numpy(_rust.standard_aggregation(*_indices(crow, col), n))
 
 
 def dense_ic0_factor(matrix: torch.Tensor) -> torch.Tensor:
@@ -234,7 +242,7 @@ def bootcmatch_matching(
         torch.Tensor: int64 ``(n,)``; ``match_of[v]`` is ``v``'s partner or ``-1``.
     """
     return torch.from_numpy(
-        _rust.bootcmatch_matching(_view(crow), _view(col), _view(values), _view(fine_only))
+        _rust.bootcmatch_matching(*_indices(crow, col), _view(values), _view(fine_only))
     )
 
 
@@ -255,7 +263,7 @@ def ilu0_factor(crow: torch.Tensor, col: torch.Tensor, values: torch.Tensor, n: 
         ValueError: If a row stores no diagonal entry.
     """
     values, lc, lk, lv, uc, uk, uv = map(
-        torch.from_numpy, _rust.ilu0_factor(_view(crow), _view(col), _view(values), n)
+        torch.from_numpy, _rust.ilu0_factor(*_indices(crow, col), _view(values), n)
     )
     return Ilu0Arrays(values, CsrArrays(lc, lk, lv), CsrArrays(uc, uk, uv))
 
@@ -275,9 +283,7 @@ def csr_diagonal(
     Returns:
         torch.Tensor: float64 ``(n_rows,)`` diagonal.
     """
-    return torch.from_numpy(
-        _rust.csr_diagonal(_view(crow), _view(col), _view(values), n_rows, n_cols)
-    )
+    return torch.from_numpy(_rust.csr_diagonal(*_indices(crow, col), _view(values), n_rows, n_cols))
 
 
 def independent_set(
@@ -295,7 +301,7 @@ def independent_set(
         torch.Tensor: Boolean ``(n,)`` mask of the selected nodes.
     """
     return torch.from_numpy(
-        _rust.independent_set(_view(order), _view(eligible), _view(crow), _view(col))
+        _rust.independent_set(_view(order), _view(eligible), *_indices(crow, col))
     )
 
 
@@ -318,7 +324,7 @@ def strength_of_connection(
     Returns:
         tuple[torch.Tensor, torch.Tensor]: int64 ``crow`` and ``col`` of the strong pattern.
     """
-    return _graph(*_rust.strength_of_connection(_view(crow), _view(col), _view(values), n, theta))
+    return _graph(*_rust.strength_of_connection(*_indices(crow, col), _view(values), n, theta))
 
 
 def node_strength(
@@ -336,7 +342,7 @@ def node_strength(
     Returns:
         tuple[torch.Tensor, torch.Tensor]: int64 ``crow`` and ``col`` of the strong pattern.
     """
-    return _graph(*_rust.node_strength(_view(crow), _view(col), _view(values), n, theta_sq))
+    return _graph(*_rust.node_strength(*_indices(crow, col), _view(values), n, theta_sq))
 
 
 def strength_aggregation(
@@ -355,7 +361,7 @@ def strength_aggregation(
         torch.Tensor: int64 aggregate index per node, ``-1`` for an isolated node.
     """
     return torch.from_numpy(
-        _rust.strength_aggregation(_view(crow), _view(col), _view(values), n, theta)
+        _rust.strength_aggregation(*_indices(crow, col), _view(values), n, theta)
     )
 
 
@@ -376,8 +382,7 @@ def triangular_solver(
         ValueError: If the CSR is invalid or a row does not store its diagonal.
     """
     return _rust.triangular_solver(
-        _view(triangle.crow_indices()),
-        _view(triangle.col_indices()),
+        *_indices(triangle.crow_indices(), triangle.col_indices()),
         _view(triangle.values()),
         triangle.shape[0],
         direction,
@@ -412,8 +417,7 @@ def gauss_seidel(matrix: torch.Tensor, zero_pivot_tol: float) -> GaussSeidel:
         ValueError: If the CSR is invalid.
     """
     return _rust.gauss_seidel(
-        _view(matrix.crow_indices()),
-        _view(matrix.col_indices()),
+        *_indices(matrix.crow_indices(), matrix.col_indices()),
         _view(matrix.values()),
         matrix.shape[0],
         zero_pivot_tol,
@@ -448,8 +452,7 @@ def gauss_seidel_smooth(
 def _csr(matrix: torch.Tensor) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], int, int]:
     rows, cols = matrix.shape
     return (
-        _view(matrix.crow_indices()),
-        _view(matrix.col_indices()),
+        *_indices(matrix.crow_indices(), matrix.col_indices()),
         _view(matrix.values()),
         rows,
         cols,

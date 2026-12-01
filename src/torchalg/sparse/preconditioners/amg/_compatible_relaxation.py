@@ -203,11 +203,8 @@ def _independent_set_of(
     adjacency_cpu = adjacency.cpu()
     crow = adjacency_cpu.crow_indices()
     col = adjacency_cpu.col_indices()
-    index_dtype = torch.promote_types(crow.dtype, col.dtype)  # a derived graph may mix widths
     order = torch.argsort(priority, descending=True).cpu()
-    selected = native.independent_set(
-        order, candidates.cpu(), crow.to(index_dtype), col.to(index_dtype)
-    )
+    selected = native.independent_set(order, candidates.cpu(), crow, col)
     return selected.to(device)
 
 

@@ -78,10 +78,7 @@ def sparse_standard_aggregation(strength: torch.Tensor) -> torch.Tensor:
     # integer-only graph work: runs on the host on every device (docs/rust-native.md section 2)
     crow = strength.crow_indices().cpu()
     col = strength.col_indices().cpu()
-    index_dtype = torch.promote_types(crow.dtype, col.dtype)  # a derived strength may mix widths
-    aggregate = native.standard_aggregation(
-        crow.to(index_dtype), col.to(index_dtype), strength.shape[0]
-    )
+    aggregate = native.standard_aggregation(crow, col, strength.shape[0])
     return aggregate.to(strength.device)
 
 
