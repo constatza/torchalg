@@ -862,3 +862,66 @@ def pcg(
         iterations=run.iterations,
         status=PcgStatus(run.status),
     )
+
+
+def pcg_block(
+    matrix: torch.Tensor, b: torch.Tensor, preconditioner: PcgPreconditioner, iterations: int
+) -> torch.Tensor:
+    """Batched PCG on the columns of ``b``: exactly ``iterations`` steps from zero, whole.
+
+    ``BatchedPCGSolver`` semantics: no stopping test, unguarded step lengths, so a column
+    that breaks down turns non-finite in that column only. Each product and preconditioner
+    apply reads its matrices once for the block, and column ``j`` is bitwise ``pcg`` on
+    ``b[:, j]`` run for ``iterations`` steps without a stopping test. Runs on the
+    extension's pool of ``torch.get_num_threads()`` threads, bitwise the same on any count.
+
+    Args:
+        matrix: float64 CPU CSR system matrix with int32 or int64 indices.
+        b: float64 right-hand sides, shape ``(n, k)``.
+        preconditioner: The preconditioner the loop applies.
+        iterations: Exact number of iterations, ``>= 0``.
+
+    Returns:
+        torch.Tensor: The iterate after ``iterations`` steps, shape ``(n, k)``.
+
+    Raises:
+        ValueError: If the CSR is invalid or an operand has the wrong length.
+    """
+    return torch.from_numpy(
+        _rust.pcg_block(
+            _csr(matrix),
+            _view(b),
+            _pcg_preconditioner_arg(preconditioner),
+            iterations,
+            torch.get_num_threads(),
+        )
+    )
+
+
+def pcg_block_trace(
+    matrix: torch.Tensor, b: torch.Tensor, preconditioner: PcgPreconditioner, iterations: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``pcg_block`` recording the residual and iterate block of every step.
+
+    Args:
+        matrix: float64 CPU CSR system matrix with int32 or int64 indices.
+        b: float64 right-hand sides, shape ``(n, k)``.
+        preconditioner: The preconditioner the loop applies.
+        iterations: Exact number of iterations, ``>= 0``.
+
+    Returns:
+        tuple[torch.Tensor, torch.Tensor]: Residuals and iterates, each of shape
+            ``(iterations + 1, n, k)``; row 0 is ``b`` and zero.
+
+    Raises:
+        ValueError: If the CSR is invalid or an operand has the wrong length.
+        MemoryError: If the histories cannot be allocated.
+    """
+    residuals, iterates = _rust.pcg_block_trace(
+        _csr(matrix),
+        _view(b),
+        _pcg_preconditioner_arg(preconditioner),
+        iterations,
+        torch.get_num_threads(),
+    )
+    return torch.from_numpy(residuals), torch.from_numpy(iterates)

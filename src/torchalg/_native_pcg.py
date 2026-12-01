@@ -19,6 +19,15 @@ leaves every other output bitwise unchanged; FULL tracing would return three vec
 iteration and stays torch, since its consumers pass a matvec callable that never runs
 natively anyway.
 
+A ``BatchedPCGSolver`` solve or trace runs in the extension (``native.pcg_block``) when
+``batched_pcg_plan`` returns a plan: a float64 CSR matrix outside autograd on a device
+listed in ``NATIVE_BATCHED_PCG_BY_DEVICE`` whose indices fit 32 bits, a float64 ``(n, k)``
+block on that device, and a preconditioner that exports as above. The batched loop reads
+each matrix once per product or apply for all ``k`` columns (k-wide CSR rows,
+substitutions and multigrid cycle), where ``k`` native single-column solves read it ``k``
+times, and its column ``j`` is bitwise the native single-column loop on ``B[:, j]`` without a
+stopping test.
+
 Why: per iteration the torch loop spends 50-115 us on Python dispatch, launches and its
 host read outside the SpMV and the preconditioner (measured CPU, float64, six torch
 threads, at the 27-point box n = 2744 and the 2-d Laplacian n = 10 000), more than the
@@ -122,6 +131,31 @@ NATIVE_PCG_BY_DEVICE: Mapping[str, NativePcg] = MappingProxyType({"cpu": _run_ex
 """Device types with a native PCG loop; an unlisted device keeps the torch loop."""
 
 
+@dataclass(frozen=True, slots=True)
+class BatchedPcgPlan:
+    """Everything the native batched loop takes besides the block and iteration count."""
+
+    matrix: torch.Tensor
+    preconditioner: native.PcgPreconditioner
+
+
+@dataclass(frozen=True, slots=True)
+class NativeBatchedPcg:
+    """A device's native batched loop: the final iterate, or every step's residual and iterate."""
+
+    solve: Callable[[torch.Tensor, torch.Tensor, native.PcgPreconditioner, int], torch.Tensor]
+    trace: Callable[
+        [torch.Tensor, torch.Tensor, native.PcgPreconditioner, int],
+        tuple[torch.Tensor, torch.Tensor],
+    ]
+
+
+NATIVE_BATCHED_PCG_BY_DEVICE: Mapping[str, NativeBatchedPcg] = MappingProxyType(
+    {"cpu": NativeBatchedPcg(solve=native.pcg_block, trace=native.pcg_block_trace)}
+)
+"""Device types with a native batched PCG loop; an unlisted device keeps the torch loop."""
+
+
 def _native_operand(tensor: torch.Tensor, device: torch.device) -> bool:
     return tensor.device == device and native.eligible(tensor)
 
@@ -210,6 +244,73 @@ def pcg_plan(
     if export is None:
         return None
     return PcgPlan(narrowed, b, x0, export, criterion.rtol, criterion.atol, x_exact)
+
+
+def _block_unsupported(matrix: torch.Tensor, b: torch.Tensor) -> str | None:
+    """Why the native batched loop cannot take this matrix and block, or ``None``."""
+    if matrix.device.type not in NATIVE_BATCHED_PCG_BY_DEVICE:
+        return f"no native batched loop is registered for {matrix.device.type}"
+    if b.ndim != 2:
+        return "B is not an (n, k) block"
+    if not _native_operand(b, matrix.device):
+        return "B is not float64 outside autograd on the matrix's device"
+    return None
+
+
+def batched_pcg_plan(
+    *, matrix: object, b: torch.Tensor, preconditioner: Preconditioner
+) -> BatchedPcgPlan | None:
+    """The native batched loop's plan, or ``None`` to run the torch loop.
+
+    Args:
+        matrix (object): The system operator.
+        b (torch.Tensor): The ``(n, k)`` right-hand-side block.
+        preconditioner (Preconditioner): The solver's preconditioner.
+
+    Returns:
+        BatchedPcgPlan | None: The plan when every condition of the module docstring holds.
+    """
+    if not isinstance(matrix, torch.Tensor) or _block_unsupported(matrix, b) is not None:
+        return None
+    narrowed = native.csr_operand(matrix)
+    if narrowed is None:
+        return None
+    export = preconditioner_export(preconditioner)
+    if export is None:
+        return None
+    return BatchedPcgPlan(narrowed, export)
+
+
+def solve_batched_plan(plan: BatchedPcgPlan, b: torch.Tensor, iterations: int) -> torch.Tensor:
+    """The iterate after ``iterations`` steps of ``plan``'s device loop.
+
+    Args:
+        plan (BatchedPcgPlan): A plan from ``batched_pcg_plan``.
+        b (torch.Tensor): The ``(n, k)`` block the plan was made for.
+        iterations (int): Exact number of iterations.
+
+    Returns:
+        torch.Tensor: The ``(n, k)`` iterate.
+    """
+    loop = NATIVE_BATCHED_PCG_BY_DEVICE[plan.matrix.device.type]
+    return loop.solve(plan.matrix, b, plan.preconditioner, iterations)
+
+
+def trace_batched_plan(
+    plan: BatchedPcgPlan, b: torch.Tensor, iterations: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Every step's residual and iterate of ``plan``'s device loop.
+
+    Args:
+        plan (BatchedPcgPlan): A plan from ``batched_pcg_plan``.
+        b (torch.Tensor): The ``(n, k)`` block the plan was made for.
+        iterations (int): Exact number of iterations.
+
+    Returns:
+        tuple[torch.Tensor, torch.Tensor]: Residuals and iterates, ``(iterations + 1, n, k)``.
+    """
+    loop = NATIVE_BATCHED_PCG_BY_DEVICE[plan.matrix.device.type]
+    return loop.trace(plan.matrix, b, plan.preconditioner, iterations)
 
 
 def run_pcg_plan(plan: PcgPlan, rhs_norm: float, maxiter: int) -> native.PcgRun:

@@ -30,8 +30,15 @@ tolerance and no stopping test, so its loop has no host synchronization;
 shape `(iterations + 1, n, k)`. It is a separate class rather than a mode of
 `IterativeSolverBase`, whose scalar stopping test, overflow recompute,
 telemetry and `SolverResult` assume one vector. Its preconditioner must accept
-an `(n, k)` block (`Identity`, Jacobi and the IC(0)/ILU triangular solves do);
-it does not place its operands on a device.
+an `(n, k)` block (`Identity`, Jacobi, the IC(0)/ILU triangular solves and the
+compiled AMG cycle do); it does not place its operands on a device. A CPU
+float64 CSR matrix (indices fitting 32 bits) with a preconditioner that
+exports to the native PCG loop (`_native_pcg.batched_pcg_plan`: identity,
+sparse Jacobi, the IC(0)/ILU(0)/incomplete-Cholesky triangular pairs, a
+compiled Gauss-Seidel cycle) runs the whole solve or trace in one extension
+call, `native.pcg_block`: each product and apply reads its matrices once per
+block, and column `j` is bitwise the native single-column loop on `B[:, j]`
+without a stopping test. Everything else runs the torch loop.
 
 Both solvers share the step arithmetic in `utils/cg_kernels.py`: `inner`
 (per-column dot; `torch.dot` for a vector, so single-RHS results are

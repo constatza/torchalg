@@ -3,9 +3,14 @@
 use super::multigrid::Multigrid;
 use super::trsv::TriangularSolver;
 use super::{CsrArg, slice};
+use crate::error::NativeError;
 use crate::par::install;
-use crate::pcg::{Preconditioner, Run, Status, Tolerance, pcg as run_pcg};
-use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
+use crate::pcg::{Preconditioner, Run, Status, Tolerance, pcg as run_pcg, pcg_block as run_block};
+use ndarray::{Array2, Array3};
+use numpy::{
+    IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2,
+    PyUntypedArrayMethods,
+};
 use pyo3::prelude::*;
 
 /// A preconditioner the loop applies itself; `None` on the Python side is the identity.
@@ -90,7 +95,17 @@ fn pcg<'py>(
     let b = slice("b", &b)?;
     let x0 = x0.as_ref().map(|x| slice("x0", x)).transpose()?;
     let x_exact = x_exact.as_ref().map(|x| slice("x_exact", x)).transpose()?;
-    let m = match &preconditioner {
+    let m = preconditioner_of(preconditioner.as_ref())?;
+    let stop = Tolerance::new(rtol, atol)?.stop(rhs_norm);
+    let run = matrix.with_view(|a| {
+        Ok(py.detach(|| install(threads, || run_pcg(a, b, x0, &m, stop, maxiter, x_exact)))?)
+    })?;
+    Ok(PcgRun::new(py, run))
+}
+
+/// The core preconditioner borrowed from its Python argument; `None` is the identity.
+fn preconditioner_of<'a>(arg: Option<&'a PreconditionerArg<'_>>) -> PyResult<Preconditioner<'a>> {
+    Ok(match arg {
         None => Preconditioner::Identity,
         Some(PreconditionerArg::Jacobi(inv_diag)) => {
             Preconditioner::Jacobi(slice("inv_diag", inv_diag)?)
@@ -102,15 +117,100 @@ fn pcg<'py>(
         Some(PreconditionerArg::Multigrid(handle)) => {
             Preconditioner::Multigrid(handle.get().hierarchy())
         }
-    };
-    let stop = Tolerance::new(rtol, atol)?.stop(rhs_norm);
-    let run = matrix.with_view(|a| {
-        Ok(py.detach(|| install(threads, || run_pcg(a, b, x0, &m, stop, maxiter, x_exact)))?)
+    })
+}
+
+/// The row-major `(n, k)` entries of a C-contiguous block.
+fn block<'a>(what: &'static str, b: &'a PyReadonlyArray2<'_, f64>) -> PyResult<&'a [f64]> {
+    // `as_slice` also accepts Fortran order, which is not the row-major block.
+    if !b.is_c_contiguous() {
+        return Err(NativeError::NotContiguous { what }.into());
+    }
+    Ok(slice(what, b)?)
+}
+
+/// Batched PCG on the columns of the C-contiguous float64 `(n, k)` block `b`: exactly
+/// `iterations` steps from zero, no stopping test, on the shared pool of `threads`
+/// threads. Returns the final `(n, k)` iterate.
+///
+/// Raises `ValueError` on a CSR violation, an operand of the wrong length or zero threads.
+#[pyfunction]
+fn pcg_block<'py>(
+    matrix: CsrArg<'py>,
+    b: PyReadonlyArray2<'py, f64>,
+    preconditioner: Option<PreconditionerArg<'py>>,
+    iterations: usize,
+    threads: usize,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let py = b.py();
+    let threads = super::threads(threads)?;
+    let (rows, columns) = (b.shape()[0], b.shape()[1]);
+    let entries = block("b", &b)?;
+    let preconditioner = preconditioner_of(preconditioner.as_ref())?;
+    let x = matrix.with_view(|a| {
+        Ok(py.detach(|| {
+            install(threads, || {
+                run_block(a, entries, columns, &preconditioner, iterations, |_, _| {})
+            })
+        })?)
     })?;
-    Ok(PcgRun::new(py, run))
+    Ok(Array2::from_shape_vec((rows, columns), x)
+        .expect("the loop keeps n * k entries")
+        .into_pyarray(py))
+}
+
+/// The residual and iterate histories of a block trace.
+type Trace<'py> = (Bound<'py, PyArray3<f64>>, Bound<'py, PyArray3<f64>>);
+
+/// [`pcg_block`] recording the residual and iterate block at iteration 0 and after every
+/// iteration: two `(iterations + 1, n, k)` arrays.
+#[pyfunction]
+fn pcg_block_trace<'py>(
+    matrix: CsrArg<'py>,
+    b: PyReadonlyArray2<'py, f64>,
+    preconditioner: Option<PreconditionerArg<'py>>,
+    iterations: usize,
+    threads: usize,
+) -> PyResult<Trace<'py>> {
+    let py = b.py();
+    let threads = super::threads(threads)?;
+    let (rows, columns) = (b.shape()[0], b.shape()[1]);
+    let entries = block("b", &b)?;
+    let preconditioner = preconditioner_of(preconditioner.as_ref())?;
+    let steps = iterations.saturating_add(1);
+    let capacity = iterations
+        .checked_add(1)
+        .and_then(|steps| steps.checked_mul(entries.len()));
+    // Reserved up front, so a trace too large to hold fails before the loop runs.
+    let reserve = |what| -> Result<Vec<f64>, NativeError> {
+        let mut v = Vec::new();
+        v.try_reserve_exact(capacity.ok_or(NativeError::Allocation { what })?)
+            .map_err(|_| NativeError::Allocation { what })?;
+        Ok(v)
+    };
+    let (residuals, iterates) = matrix.with_view(|a| {
+        Ok(py.detach(|| {
+            install(threads, || {
+                let (mut residuals, mut iterates) = (reserve("residuals")?, reserve("iterates")?);
+                run_block(a, entries, columns, &preconditioner, iterations, |r, x| {
+                    residuals.extend_from_slice(r);
+                    iterates.extend_from_slice(x);
+                })?;
+                Ok((residuals, iterates))
+            })
+        })?)
+    })?;
+    let shaped = |v: Vec<f64>| {
+        Array3::from_shape_vec((steps, rows, columns), v)
+            .expect("one (n, k) block per step")
+            .into_pyarray(py)
+    };
+    Ok((shaped(residuals), shaped(iterates)))
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PcgRun>()?;
-    m.add_function(wrap_pyfunction!(pcg, m)?)
+    m.add_function(wrap_pyfunction!(pcg, m)?)?;
+    m.add_function(wrap_pyfunction!(pcg_block, m)?)?;
+    m.add_function(wrap_pyfunction!(pcg_block_trace, m)?)
 }

@@ -268,3 +268,21 @@ def pcg(
     threads: int,
 ) -> PcgRun:
     """Run PCG from ``x0`` (zero for ``None``) on ``threads`` threads."""
+
+def pcg_block(
+    matrix: CsrArg,
+    b: F64,
+    preconditioner: PcgPreconditionerArg,
+    iterations: int,
+    threads: int,
+) -> F64:
+    """Return the ``(n, k)`` iterate after exactly ``iterations`` batched PCG steps from zero on the C-contiguous block ``b``."""
+
+def pcg_block_trace(
+    matrix: CsrArg,
+    b: F64,
+    preconditioner: PcgPreconditionerArg,
+    iterations: int,
+    threads: int,
+) -> tuple[F64, F64]:
+    """Return the ``(iterations + 1, n, k)`` residual and iterate histories of ``pcg_block``."""
