@@ -50,6 +50,18 @@ pub enum Triangle {
     Upper,
 }
 
+impl Triangle {
+    /// Whether entry `(row, col)` lies strictly inside the triangle, so `row` depends on
+    /// `col`.
+    #[must_use]
+    pub fn strict(self, row: usize, col: usize) -> bool {
+        match self {
+            Triangle::Lower => col < row,
+            Triangle::Upper => col > row,
+        }
+    }
+}
+
 impl std::fmt::Display for Triangle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -150,16 +162,15 @@ impl<I: Index> Triangular<I> {
     /// # Errors
     /// [`NativeError::Length`] when `x` does not have one entry per row.
     pub fn solve_column(&self, x: &mut [f64]) -> Result<(), NativeError> {
-        match levels::parallel().then(|| self.levels()).flatten() {
-            Some(levels) if x.len() == self.n() => {
-                self.substitute_levels(levels, x);
-                Ok(())
-            }
-            _ => {
-                let n = x.len();
-                self.solve_in_place(MatMut::from_column_major_slice_mut(x, n, 1))
-            }
+        if levels::parallel()
+            && let Some(levels) = self.levels()
+            && x.len() == self.n()
+        {
+            self.substitute_levels(levels, x);
+            return Ok(());
         }
+        let n = x.len();
+        self.solve_in_place(MatMut::from_column_major_slice_mut(x, n, 1))
     }
 
     /// The level schedule when wide, built once on first use, so setup and single-thread
@@ -288,9 +299,7 @@ mod tests {
         for row in 0..1200 {
             for p in crow[row] as usize..crow[row + 1] as usize {
                 let c = col[p] as usize;
-                if (triangle == Triangle::Lower && c <= row)
-                    || (triangle == Triangle::Upper && c >= row)
-                {
+                if c == row || triangle.strict(row, c) {
                     t_col.push(col[p]);
                     t_values.push(values[p]);
                 }

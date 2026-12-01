@@ -65,8 +65,10 @@ pub fn strength_of_connection<I: Index>(
         .collect();
     Ok(keep_where(a, |i, j, p| {
         let v = a.values()[p];
-        let normalizer = (safe[i] * safe[j]).sqrt();
-        v.abs() / normalizer >= theta && i != j && v != 0.0
+        if i == j || v == 0.0 {
+            return false;
+        }
+        v.abs() / (safe[i] * safe[j]).sqrt() >= theta
     }))
 }
 
@@ -93,7 +95,11 @@ pub fn node_strength<I: Index>(
         .collect();
     Ok(keep_where(a, |i, j, p| {
         let square = a.values()[p] * a.values()[p];
-        square >= theta_sq * diag[i] * diag[j] && square != 0.0 && i != j
+        // `square`, not the value: a tiny value whose square underflows is dropped.
+        if i == j || square == 0.0 {
+            return false;
+        }
+        square >= theta_sq * diag[i] * diag[j]
     }))
 }
 

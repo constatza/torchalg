@@ -4,6 +4,7 @@
 use crate::csr::{CsrRef, Order};
 use crate::error::NativeError;
 use faer::Index;
+use std::cmp::Ordering;
 
 /// Round-based matching over the stored entries of a CSR weight matrix: each vertex's
 /// partner, `None` for a vertex that stays unmatched.
@@ -59,13 +60,11 @@ pub fn matching<I: Index>(
         for &v in &dirty {
             match candidate[v] {
                 None => removed.push(v),
-                Some(c) if candidate[c] == Some(v) => {
-                    // With both ends recomputed the pair is met twice; record it once.
-                    if match_of[v].is_none() {
-                        match_of[v] = Some(c);
-                        match_of[c] = Some(v);
-                        removed.extend([v, c]);
-                    }
+                // With both ends recomputed the pair is met twice; record it once.
+                Some(c) if candidate[c] == Some(v) && match_of[v].is_none() => {
+                    match_of[v] = Some(c);
+                    match_of[c] = Some(v);
+                    removed.extend([v, c]);
                 }
                 Some(_) => {}
             }
@@ -104,13 +103,15 @@ fn heaviest<I: Index>(a: CsrRef<'_, I>, v: usize, active: &[bool]) -> Option<usi
         if w.is_nan() {
             return None;
         }
-        // Exact equality: ties are bitwise ties of stored values.
-        #[allow(clippy::float_cmp)]
-        if w > best {
-            best = w;
-            lowest = Some(c);
-        } else if w == best {
-            lowest = lowest.map_or(Some(c), |l| Some(l.min(c)));
+        // Exact comparison: ties are bitwise ties of stored values. Neither side is NaN
+        // (`w` is checked above, `best` only takes such a `w`), so `None` cannot occur.
+        match w.partial_cmp(&best) {
+            Some(Ordering::Greater) => {
+                best = w;
+                lowest = Some(c);
+            }
+            Some(Ordering::Equal) => lowest = Some(lowest.map_or(c, |l| l.min(c))),
+            Some(Ordering::Less) | None => {}
         }
     }
     lowest.filter(|_| best.is_finite())
@@ -168,7 +169,9 @@ mod tests {
                 }
             }
             for v in 0..n {
-                active[v] = active[v] && candidate[v].is_some() && match_of[v].is_none();
+                if candidate[v].is_none() || match_of[v].is_some() {
+                    active[v] = false;
+                }
             }
         }
         match_of

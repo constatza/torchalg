@@ -49,7 +49,7 @@ fn ilu0<I: Index>(matrix: SparseRowMatRef<'_, I, f64>) -> Result<Ilu0, NativeErr
         }
         // Columns ascend, so the diagonal is the first entry not below `row`.
         let at = start + col[start..].partition_point(|&c| c < row);
-        if at == col.len() || col[at] != row {
+        if col.get(at) != Some(&row) {
             return Err(NativeError::MissingDiagonal { row });
         }
         diag.push(at);

@@ -40,10 +40,7 @@ impl Schedule {
             a.row(row)
                 .iter()
                 .map(|c| c.zx())
-                .filter(move |&c| match triangle {
-                    Triangle::Lower => c < row,
-                    Triangle::Upper => c > row,
-                })
+                .filter(move |&c| triangle.strict(row, c))
         })?;
         // Levels are counted before sorting, so a narrow schedule costs one pass.
         let num_levels = level.iter().max().map_or(0, |&m| m + 1);
@@ -125,11 +122,7 @@ pub fn schedule<I: Index>(
     let mut previous = 0;
     for (position, (&r, &c)) in dep_row.iter().zip(dep_col).enumerate() {
         let (r, c) = (r.zx(), c.zx());
-        let strict = match triangle {
-            Triangle::Lower => c < r,
-            Triangle::Upper => c > r,
-        };
-        if r < previous || r >= n || c >= n || !strict {
+        if !((previous..n).contains(&r) && c < n && triangle.strict(r, c)) {
             return Err(NativeError::Edge { position });
         }
         previous = r;

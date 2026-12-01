@@ -31,10 +31,15 @@ struct Lower {
 }
 
 impl Lower {
+    /// The position of `row`'s diagonal, if its last entry is on the diagonal.
+    fn diagonal_position(&self, row: usize) -> Option<usize> {
+        let end = self.crow[row + 1];
+        (self.col[self.crow[row]..end].last() == Some(&row)).then(|| end - 1)
+    }
+
     /// The stored diagonal of `row`, if its last entry is on the diagonal.
     fn diagonal(&self, row: usize) -> Option<f64> {
-        let end = self.crow[row + 1];
-        (end > self.crow[row] && self.col[end - 1] == row).then(|| self.values[end - 1])
+        self.diagonal_position(row).map(|p| self.values[p])
     }
 }
 
@@ -84,6 +89,20 @@ struct Flagged {
     pivot: f64,
 }
 
+impl Flagged {
+    /// Whether `self` has the smaller `(level, row)`.
+    fn precedes(&self, other: &Flagged) -> bool {
+        (self.level, self.row) < (other.level, other.row)
+    }
+
+    /// Keeps the smaller of `kept` and `self`.
+    fn keep_lowest(self, kept: &mut Option<Flagged>) {
+        if kept.as_ref().is_none_or(|k| self.precedes(k)) {
+            *kept = Some(self);
+        }
+    }
+}
+
 /// IC(0) of the lower triangle of `matrix`, rows in ascending order.
 ///
 /// Row `i` of `L` is `l_ij = (a_ij - sum_k l_ik l_jk) / l_jj` over the ascending
@@ -107,9 +126,9 @@ fn ic0<I: Index>(matrix: SparseRowMatRef<'_, I, f64>) -> Result<Ic0, NativeError
     let mut slot: Vec<Option<usize>> = vec![None; n];
 
     for i in 0..n {
-        let (start, end) = (lower.crow[i], lower.crow[i + 1]);
-        let has_diag = end > start && lower.col[end - 1] == i;
-        let off_end = if has_diag { end - 1 } else { end };
+        let start = lower.crow[i];
+        let diagonal = lower.diagonal_position(i);
+        let off_end = diagonal.unwrap_or(lower.crow[i + 1]);
         for p in start..off_end {
             slot[lower.col[p]] = Some(p);
         }
@@ -129,23 +148,21 @@ fn ic0<I: Index>(matrix: SparseRowMatRef<'_, I, f64>) -> Result<Ic0, NativeError
             slot[lower.col[p]] = None;
         }
         level[i] = row_level;
-        let a_ii = if has_diag { lower.values[end - 1] } else { 0.0 };
+        let a_ii = diagonal.map_or(0.0, |d| lower.values[d]);
         let pivot = a_ii - dot_diag;
-        if has_diag {
-            lower.values[end - 1] = pivot.sqrt();
-        } else {
-            missing.get_or_insert(i);
+        match diagonal {
+            Some(d) => lower.values[d] = pivot.sqrt(),
+            None => {
+                missing.get_or_insert(i);
+            }
         }
-        if pivot <= 0.0
-            && flagged
-                .as_ref()
-                .is_none_or(|f| (row_level, i) < (f.level, f.row))
-        {
-            flagged = Some(Flagged {
+        if pivot <= 0.0 {
+            let row = Flagged {
                 level: row_level,
                 row: i,
                 pivot,
-            });
+            };
+            row.keep_lowest(&mut flagged);
         }
     }
     if let Some(f) = flagged {

@@ -4,6 +4,7 @@
 use crate::csr::{self, Order};
 use crate::error::NativeError;
 use faer::Index;
+use std::cmp::Ordering;
 
 /// A node's state before the last pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,9 +69,12 @@ pub(crate) fn aggregate<'g, I: Index + 'g>(
         if mark[i] != Mark::Unmarked {
             continue;
         }
-        let member = neighbors(i).iter().find_map(|&j| match mark[j.zx()] {
-            Mark::Member(k) => Some(k),
-            _ => None,
+        let member = neighbors(i).iter().find_map(|&j| {
+            if let Mark::Member(k) = mark[j.zx()] {
+                Some(k)
+            } else {
+                None
+            }
         });
         if let Some(k) = member {
             mark[i] = Mark::Attached(k);
@@ -88,12 +92,15 @@ pub(crate) fn aggregate<'g, I: Index + 'g>(
                 let seed = next_aggregate;
                 for &j in neighbors(i) {
                     let j = j.zx();
-                    if j < i && aggregate[j] == 0 {
-                        aggregate[j] = seed;
-                    } else if j > i && mark[j] == Mark::Unmarked && seed > 0 {
+                    match j.cmp(&i) {
+                        Ordering::Less if aggregate[j] == 0 => aggregate[j] = seed,
                         // The reference stores the 0-based `seed` where pass 3 expects a
                         // 1-based number; a `seed` of 0 reads as still unmarked.
-                        mark[j] = Mark::Member(seed);
+                        Ordering::Greater if mark[j] == Mark::Unmarked && seed > 0 => {
+                            mark[j] = Mark::Member(seed);
+                        }
+                        // A self-loop, or a neighbour already numbered or marked.
+                        Ordering::Less | Ordering::Equal | Ordering::Greater => {}
                     }
                 }
                 next_aggregate += 1;
