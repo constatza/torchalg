@@ -29,7 +29,7 @@
 use crate::csr::{CsrRef, check};
 use crate::error::NativeError;
 use crate::multigrid::{Hierarchy, Workspace};
-use crate::par::{DOT_CHUNK, ROW_MIN, chunks, dense_dot, dot_with, sum};
+use crate::par::{DOT_CHUNK, ROW_MIN, chunks, dense_dot, dot_with, serial, sum};
 use crate::trsv::{Triangle, Triangular};
 use faer::{Index, MatMut};
 use rayon::prelude::*;
@@ -148,7 +148,8 @@ impl Pointwise<'_> {
                 rr
             }
             Pointwise::Jacobi(inv_diag) => {
-                for ((out, d), x) in w.iter_mut().zip(&inv_diag[first..]).zip(r) {
+                let inv_diag = &inv_diag[first..first + w.len()];
+                for ((out, d), x) in w.iter_mut().zip(inv_diag).zip(r) {
                     *out = d * x;
                 }
                 dense_dot(r, w)
@@ -233,18 +234,41 @@ impl Stage<'_> {
 /// `q = A d` chunk by chunk, each chunk's `(d, q)` partial taken as soon as its rows are
 /// done; returns `(d, q)`.
 fn product(a: CsrRef<'_>, d: &[f64], q: &mut [f64], partials: &mut [f64]) -> f64 {
-    (
-        q.par_chunks_mut(DOT_CHUNK),
-        d.par_chunks(DOT_CHUNK),
-        partials.par_iter_mut(),
-    )
-        .into_par_iter()
-        .enumerate()
-        .for_each(|(k, (q, d_chunk, partial))| {
-            a.mul_rows_into(k * DOT_CHUNK, d, q);
-            *partial = dense_dot(d_chunk, q);
-        });
+    let chunk = |k: usize, q: &mut [f64], d_chunk: &[f64], partial: &mut f64| {
+        a.mul_rows_into(k * DOT_CHUNK, d, q);
+        *partial = dense_dot(d_chunk, q);
+    };
+    if serial(partials.len()) {
+        let chunks = q.chunks_mut(DOT_CHUNK).zip(d.chunks(DOT_CHUNK));
+        for (k, ((q, d_chunk), partial)) in chunks.zip(partials.iter_mut()).enumerate() {
+            chunk(k, q, d_chunk, partial);
+        }
+    } else {
+        (
+            q.par_chunks_mut(DOT_CHUNK),
+            d.par_chunks(DOT_CHUNK),
+            partials.par_iter_mut(),
+        )
+            .into_par_iter()
+            .enumerate()
+            .for_each(|(k, (q, d_chunk, partial))| chunk(k, q, d_chunk, partial));
+    }
     sum(partials)
+}
+
+/// One chunk of each of `(x, r)` and `(d, q)`.
+type UpdateChunk<'s> = ((&'s mut [f64], &'s mut [f64]), (&'s [f64], &'s [f64]));
+
+/// The `(x, r)` and `(d, q)` chunks of a serial update pass.
+fn update_chunks<'s>(
+    x: &'s mut [f64],
+    r: &'s mut [f64],
+    d: &'s [f64],
+    q: &'s [f64],
+) -> impl Iterator<Item = UpdateChunk<'s>> {
+    x.chunks_mut(DOT_CHUNK)
+        .zip(r.chunks_mut(DOT_CHUNK))
+        .zip(d.chunks(DOT_CHUNK).zip(q.chunks(DOT_CHUNK)))
 }
 
 /// `x += alpha d` and `r -= alpha q` chunk by chunk, each chunk's `(r, r)` partial into
@@ -257,7 +281,7 @@ fn update(
     (d, q): (&[f64], &[f64]),
     rr: &mut [f64],
 ) {
-    let step = |x: &mut [f64], r: &mut [f64], d: &[f64], q: &[f64]| {
+    let step = |x: &mut [f64], r: &mut [f64], d: &[f64], q: &[f64], rr: &mut f64| {
         x.par_iter_mut()
             .zip(r.par_iter_mut())
             .zip(d.par_iter().zip(q))
@@ -266,36 +290,58 @@ fn update(
                 *xi += alpha * di;
                 *ri -= alpha * qi;
             });
+        *rr = dense_dot(r, r);
     };
-    let (x, r) = (x.par_chunks_mut(DOT_CHUNK), r.par_chunks_mut(DOT_CHUNK));
-    let (d, q) = (d.par_chunks(DOT_CHUNK), q.par_chunks(DOT_CHUNK));
+    let serial = serial(rr.len());
     match stage {
         Stage::Ahead { m, w_next, rw } => {
             let m = *m;
-            (
-                x,
-                r,
-                d,
-                q,
-                rr.par_iter_mut(),
-                w_next.par_chunks_mut(DOT_CHUNK),
-            )
-                .into_par_iter()
-                .zip(rw.par_iter_mut())
-                .enumerate()
-                .for_each(|(k, ((x, r, d, q, rr, w), rw))| {
-                    step(x, r, d, q);
-                    *rr = dense_dot(r, r);
-                    *rw = m.chunk(k * DOT_CHUNK, r, w, *rr);
-                });
+            let ahead =
+                |k: usize, r: &[f64], w: &mut [f64], rr: f64| m.chunk(k * DOT_CHUNK, r, w, rr);
+            if serial {
+                let next = rr
+                    .iter_mut()
+                    .zip(w_next.chunks_mut(DOT_CHUNK).zip(rw.iter_mut()));
+                for (k, (((x, r), (d, q)), (rr, (w, rw)))) in
+                    update_chunks(x, r, d, q).zip(next).enumerate()
+                {
+                    step(x, r, d, q, rr);
+                    *rw = ahead(k, r, w, *rr);
+                }
+            } else {
+                (
+                    x.par_chunks_mut(DOT_CHUNK),
+                    r.par_chunks_mut(DOT_CHUNK),
+                    d.par_chunks(DOT_CHUNK),
+                    q.par_chunks(DOT_CHUNK),
+                    rr.par_iter_mut(),
+                    w_next.par_chunks_mut(DOT_CHUNK),
+                )
+                    .into_par_iter()
+                    .zip(rw.par_iter_mut())
+                    .enumerate()
+                    .for_each(|(k, ((x, r, d, q, rr, w), rw))| {
+                        step(x, r, d, q, rr);
+                        *rw = ahead(k, r, w, *rr);
+                    });
+            }
         }
         Stage::Triangular { .. } | Stage::Multigrid { .. } => {
-            (x, r, d, q, rr.par_iter_mut())
-                .into_par_iter()
-                .for_each(|(x, r, d, q, rr)| {
-                    step(x, r, d, q);
-                    *rr = dense_dot(r, r);
-                });
+            if serial {
+                for (((x, r), (d, q)), rr) in update_chunks(x, r, d, q).zip(rr.iter_mut()) {
+                    step(x, r, d, q, rr);
+                }
+            } else {
+                (
+                    x.par_chunks_mut(DOT_CHUNK),
+                    r.par_chunks_mut(DOT_CHUNK),
+                    d.par_chunks(DOT_CHUNK),
+                    q.par_chunks(DOT_CHUNK),
+                    rr.par_iter_mut(),
+                )
+                    .into_par_iter()
+                    .for_each(|(x, r, d, q, rr)| step(x, r, d, q, rr));
+            }
         }
     }
 }

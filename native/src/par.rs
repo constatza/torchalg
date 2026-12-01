@@ -110,11 +110,28 @@ pub fn chunks(n: usize) -> usize {
 /// reuses one buffer.
 pub fn dot_with(a: &[f64], b: &[f64], partials: &mut [f64]) -> f64 {
     debug_assert_eq!(partials.len(), chunks(a.len()));
-    partials
-        .par_iter_mut()
-        .zip(a.par_chunks(DOT_CHUNK).zip(b.par_chunks(DOT_CHUNK)))
-        .for_each(|(p, (x, y))| *p = dense_dot(x, y));
+    if serial(partials.len()) {
+        for (p, (x, y)) in partials
+            .iter_mut()
+            .zip(a.chunks(DOT_CHUNK).zip(b.chunks(DOT_CHUNK)))
+        {
+            *p = dense_dot(x, y);
+        }
+    } else {
+        partials
+            .par_iter_mut()
+            .zip(a.par_chunks(DOT_CHUNK).zip(b.par_chunks(DOT_CHUNK)))
+            .for_each(|(p, (x, y))| *p = dense_dot(x, y));
+    }
     sum(partials)
+}
+
+/// Whether a loop over `chunks` reduction chunks runs as a plain loop: with one chunk or a
+/// one-thread pool a parallel loop has nothing to split, and its overhead measured up to
+/// 25 % of a PCG iteration at n = 2744.
+#[must_use]
+pub fn serial(chunks: usize) -> bool {
+    chunks <= 1 || rayon::current_num_threads() == 1
 }
 
 /// Chunk partials added in chunk order, as every reduction here adds them; zero for none.
