@@ -28,6 +28,7 @@ def sparse_lsr_correction(
     test_vectors: torch.Tensor,
     matrix: torch.Tensor,
     target_rows: torch.Tensor,
+    product: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Residual-based "adaptive relaxation" correction ([STATUS14] eq. 3.2), sparse CSR.
 
@@ -40,6 +41,8 @@ def sparse_lsr_correction(
         matrix (torch.Tensor): Sparse CSR matrix ``A``, shape ``(n, n)``.
         target_rows (torch.Tensor): Long tensor of row indices to correct,
             shape ``(t,)``.
+        product (torch.Tensor | None): ``matrix @ test_vectors``, shape ``(n, k)``,
+            when the caller already holds it; ``None`` computes it here.
 
     Returns:
         torch.Tensor: New test vectors, shape ``(n, k)``, equal to
@@ -52,7 +55,9 @@ def sparse_lsr_correction(
     diagonal_safe = torch.where(
         diagonal.abs() > _NEAR_ZERO_DIAGONAL_TOL, diagonal, torch.ones_like(diagonal)
     )
-    residual_at_targets = (matrix @ test_vectors)[target_rows]
+    if product is None:
+        product = matrix @ test_vectors
+    residual_at_targets = product[target_rows]
     corrected = test_vectors.clone()
     corrected[target_rows] = test_vectors[
         target_rows

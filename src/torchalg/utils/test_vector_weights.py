@@ -26,7 +26,10 @@ computing weights, protecting against division by near-zero."""
 
 
 def test_vector_weights(
-    test_vectors: torch.Tensor, matrix: torch.Tensor, composite: torch.Tensor | None = None
+    test_vectors: torch.Tensor,
+    matrix: torch.Tensor,
+    composite: torch.Tensor | None = None,
+    product: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Per-test-vector weights ``omega_kappa``.
 
@@ -51,11 +54,15 @@ def test_vector_weights(
         composite (torch.Tensor | None): Composite interpolation ``C``
             (dense or sparse CSR), shape ``(m, n)``; ``None`` for the
             ``T = I`` reduction.
+        product (torch.Tensor | None): ``matrix @ test_vectors``, shape ``(n, k)``,
+            when the caller already holds it; ``None`` computes it here.
 
     Returns:
         torch.Tensor: Weight vector, shape ``(k,)``.
     """
-    energy = (test_vectors * (matrix @ test_vectors)).sum(dim=0)
+    if product is None:
+        product = matrix @ test_vectors
+    energy = (test_vectors * product).sum(dim=0)
     energy_safe = torch.where(energy.abs() > _NEAR_ZERO_ENERGY_TOL, energy, torch.ones_like(energy))
     numerator = (
         (test_vectors**2).sum(dim=0)

@@ -354,8 +354,9 @@ class BAMGCoarsening:
             ``compatible_relaxation_coarsening``, which runs one rate pass more than
             it has stages) and ``D = (s + 1) nu D_sweep + s n``, the ``n`` being the
             host-sequential
-            independent set, which dominates ``D`` of the whole step; the LSR
-            correction ``W = 2zk``; the depth ``d + 2`` neighborhood
+            independent set, which dominates ``D`` of the whole step; one level
+            product ``A V``, ``W = 2zk``, shared by the weights, the distance's
+            correction and the LSR residual; the depth ``d + 2`` neighborhood
             (``sparse_depth_neighborhood``, memoized per level matrix and setup run,
             so the finest level pays it once, not once per hierarchy build);
             the interpolatory-set selection ``W = (8 caliber - 1) k sum_b m_b c_b`` over
@@ -396,10 +397,15 @@ class BAMGCoarsening:
             tuple[torch.Tensor, SparseTransferOperator]: ``(A_coarse, transfer)``.
         """
         test_vectors = self._vectors[A.shape[0]]
-        weights = test_vector_weights(test_vectors, A, composite=self._composite)
-        distance = sparse_algebraic_distance(test_vectors, A, depth=self._depth, weights=weights)
+        product = A @ test_vectors
+        weights = test_vector_weights(test_vectors, A, composite=self._composite, product=product)
+        distance = sparse_algebraic_distance(
+            test_vectors, A, depth=self._depth, weights=weights, product=product
+        )
         coarse_mask = self._coarse_mask(A, distance)
-        prolongation = self._prolongation(A, test_vectors, coarse_mask, distance, weights)
+        prolongation = self._prolongation(
+            A, test_vectors, coarse_mask, distance, weights, product=product
+        )
         coarse_matrix = form_sparse_sparse(prolongation, A)
         self._last_prolongation = prolongation
 
@@ -441,6 +447,7 @@ class BAMGCoarsening:
         A: torch.Tensor,
         test_vectors: torch.Tensor,
         fine_points: torch.Tensor,
+        product: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Test vectors the LS fit uses: LSR-corrected if enabled, else as-is.
 
@@ -448,6 +455,8 @@ class BAMGCoarsening:
             A (torch.Tensor): Sparse CSR fine-grid matrix, shape ``(n, n)``.
             test_vectors (torch.Tensor): Test vectors, shape ``(n, k)``.
             fine_points (torch.Tensor): Long tensor of fine-point indices.
+            product (torch.Tensor | None): ``A @ test_vectors``, shape ``(n, k)``,
+                when the caller already holds it; ``None`` computes it here.
 
         Returns:
             torch.Tensor: Test vectors to fit, shape ``(n, k)``.
@@ -457,7 +466,7 @@ class BAMGCoarsening:
         top_count = max(
             min(math.ceil(_LSR_TARGET_FRACTION * fine_points.numel()), fine_points.numel()), 1
         )
-        residual = A @ test_vectors
+        residual = A @ test_vectors if product is None else product
         residual_magnitude = residual[fine_points].abs()
         top_local = torch.topk(residual_magnitude, top_count, dim=0).indices
         target_rows = fine_points[top_local]
@@ -534,6 +543,7 @@ class BAMGCoarsening:
         coarse_mask: torch.Tensor,
         distance: torch.Tensor,
         weights: torch.Tensor,
+        product: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """LS/LSR-fitted sparse CSR prolongation ``P`` (identity on ``C``, fitted rows on ``F``).
 
@@ -553,6 +563,8 @@ class BAMGCoarsening:
             weights (torch.Tensor): Per-test-vector LS/LSR fit weights
                 ``omega_kappa``, shape ``(k,)``, from ``test_vector_weights`` with the
                 sparse CSR composite interpolation ``C`` (``T = C^T C``).
+            product (torch.Tensor | None): ``A @ test_vectors``, shape ``(n, k)``,
+                for the LSR residual; ``None`` computes it on demand.
 
         Returns:
             torch.Tensor: Sparse CSR prolongation matrix, shape
@@ -567,7 +579,7 @@ class BAMGCoarsening:
         coarse_index = torch.full((n,), -1, dtype=torch.long, device=device)
         coarse_index[coarse_points] = torch.arange(n_coarse, device=device)
 
-        fit_vectors = self._fit_vectors(A, test_vectors, fine_points)
+        fit_vectors = self._fit_vectors(A, test_vectors, fine_points, product)
         neighborhood = self._neighborhood_of(A, self._depth + 2)
 
         row_indices: list[torch.Tensor] = [coarse_points]

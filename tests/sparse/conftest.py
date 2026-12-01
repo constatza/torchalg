@@ -132,6 +132,15 @@ def poisson_2d_dense(anisotropic_2d_factory: Callable[[int, float], torch.Tensor
 
 
 @pytest.fixture
+def poisson_2d_test_vectors(
+    poisson_2d_dense: torch.Tensor, torch_dtype: torch.dtype, test_seed: int
+) -> torch.Tensor:
+    """Seeded three-column test vectors for ``poisson_2d_dense``."""
+    generator = torch.Generator().manual_seed(test_seed)
+    return torch.randn((poisson_2d_dense.shape[0], 3), dtype=torch_dtype, generator=generator)
+
+
+@pytest.fixture
 def poisson_2d_csr(poisson_2d_dense: torch.Tensor) -> torch.Tensor:
     """``poisson_2d_dense`` converted to sparse CSR.
 

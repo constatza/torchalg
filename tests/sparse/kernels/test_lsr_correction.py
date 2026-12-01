@@ -65,3 +65,16 @@ class TestSparseLsrCorrection:
         target_rows = torch.tensor([0], dtype=torch.long)
         with pytest.raises(ValueError, match="sparse CSR"):
             sparse_lsr_correction(test_vectors, poisson_1d_dense, target_rows)
+
+
+def test_given_product_is_bitwise_equal_to_computing_it(
+    poisson_2d_csr: torch.Tensor, poisson_2d_test_vectors: torch.Tensor
+) -> None:
+    """A caller's ``A @ V`` replaces the kernel's own: same op, same inputs, same bits."""
+    target_rows = torch.tensor([0, 2, 5])
+    product = poisson_2d_csr @ poisson_2d_test_vectors
+    expected = sparse_lsr_correction(poisson_2d_test_vectors, poisson_2d_csr, target_rows)
+    actual = sparse_lsr_correction(
+        poisson_2d_test_vectors, poisson_2d_csr, target_rows, product=product
+    )
+    assert torch.equal(actual, expected)

@@ -13,10 +13,11 @@ for ``AggregationCoarsening``.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from tests.support.dispatch_counter import DispatchCounter
 from torchalg import pcg
@@ -546,3 +547,42 @@ def test_build_transfer_computes_test_vector_weights_once_per_level(
     ).build_transfer(poisson_1d_large_csr)
 
     assert len(calls) == 1
+
+
+class _LevelProductCounter(TorchDispatchMode):
+    """Counts sparse-dense products whose dense operand is one given tensor's storage."""
+
+    def __init__(self, vectors: torch.Tensor) -> None:
+        super().__init__()
+        self._pointer = vectors.data_ptr()
+        self.count = 0
+
+    def __torch_dispatch__(
+        self,
+        func: Any,
+        types: Any,
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        if func in (torch.ops.aten.mm.default, torch.ops.aten.matmul.default):
+            left, right = args[0], args[1]
+            if left.layout == torch.sparse_csr and right.layout == torch.strided:
+                self.count += right.data_ptr() == self._pointer
+        return func(*args, **(kwargs or {}))
+
+
+def test_build_transfer_computes_the_level_product_once(
+    sparse_relaxation: GaussSeidelMemo,
+    poisson_1d_large_csr: torch.Tensor,
+    bamg_default_test_vectors: torch.Tensor,
+    seeded_draw_factory: Callable[[int], Callable[[int], torch.Tensor]],
+) -> None:
+    """The weights, the distance's LSR correction and the LS fit share one ``A @ V``."""
+    coarsening = BAMGCoarsening(
+        bamg_default_test_vectors, sparse_relaxation, draw=seeded_draw_factory(0)
+    )
+    counter = _LevelProductCounter(bamg_default_test_vectors)
+    with torch.inference_mode(), counter:
+        coarsening.build_transfer(poisson_1d_large_csr)
+
+    assert counter.count == 1
