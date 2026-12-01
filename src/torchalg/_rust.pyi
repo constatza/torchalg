@@ -233,8 +233,10 @@ def pcg(
     rtol: float,
     atol: float,
     maxiter: int,
+    x_exact: F64 | None,
     threads: int,
 ) -> tuple[
+    F64,
     F64,
     F64,
     F64,
@@ -246,4 +248,8 @@ def pcg(
     int,
     Literal["converged", "max_iterations", "non_finite"],
 ]:
-    """Return ``(x, r, w, d, q, residual_norms, energy_decrements, rw, iterations, status)``."""
+    """Return the final vectors, the histories, ``rw``, the iteration count and the status.
+
+    The tuple is ``(x, r, w, d, q, residual_norms, energy_decrements, error_norms, rw,
+    iterations, status)``; ``error_norms`` is empty without ``x_exact``.
+    """

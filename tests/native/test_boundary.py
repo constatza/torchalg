@@ -89,7 +89,7 @@ def _pcg(
     crow, col, values = matrix
     n = crow.size - 1
     _rust.pcg(
-        (crow, col, values, n, n), np.ones(n), None, pair, float(np.sqrt(n)), 1e-8, 0.0, 10, 1
+        (crow, col, values, n, n), np.ones(n), None, pair, float(np.sqrt(n)), 1e-8, 0.0, 10, None, 1
     )
 
 
@@ -180,7 +180,7 @@ def test_pcg_accepts_either_index_width(
 ) -> None:
     crow, col, values = _as_index(laplacian_csr, dtype)
     x, *_, iterations, status = _rust.pcg(
-        (crow, col, values, 4, 4), np.ones(4), None, None, 2.0, 1e-12, 0.0, 10, 1
+        (crow, col, values, 4, 4), np.ones(4), None, None, 2.0, 1e-12, 0.0, 10, None, 1
     )
     assert status == "converged"
     assert iterations <= 4
@@ -192,7 +192,16 @@ def test_pcg_matches_bitwise_across_index_widths(
 ) -> None:
     runs = [
         _rust.pcg(
-            (*_as_index(laplacian_csr, dtype), 4, 4), np.ones(4), None, None, 2.0, 1e-12, 0.0, 10, 1
+            (*_as_index(laplacian_csr, dtype), 4, 4),
+            np.ones(4),
+            None,
+            None,
+            2.0,
+            1e-12,
+            0.0,
+            10,
+            None,
+            1,
         )
         for dtype in (np.int32, np.int64)
     ]
@@ -254,6 +263,7 @@ def test_pcg_rejects_mixed_index_widths(
             1e-12,
             0.0,
             10,
+            None,
             1,
         )
 

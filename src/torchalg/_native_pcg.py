@@ -2,12 +2,22 @@
 
 A CG solve runs its loop in the extension, one call, when ``pcg_plan`` returns a plan:
 the Fletcher-Reeves two-term recurrence without reorthogonalization, the
-``CombinedToleranceCriterion`` on the Euclidean norm, ``TraceMode`` DISABLED or MINIMAL
-without ``x_exact``, a float64 CSR matrix with int32 indices outside autograd on a device
-listed in ``NATIVE_PCG_BY_DEVICE``, and a preconditioner that exports a
-``native.PcgPreconditioner`` (the identity directly; others through
-``ExportsPcgPreconditioner``, multigrid through the ``CompiledCycle`` that
-``HasCompiledCycle`` hands over). Anything else keeps the torch loop.
+``CombinedToleranceCriterion`` on the Euclidean norm, ``TraceMode`` DISABLED or MINIMAL,
+an ``x_exact`` (if any) of ``b``'s shape on its device in float64, a float64 CSR matrix
+outside autograd on a device listed in ``NATIVE_PCG_BY_DEVICE`` whose indices fit 32
+bits, and a preconditioner that exports a ``native.PcgPreconditioner`` (the identity
+directly; others through ``ExportsPcgPreconditioner``, multigrid through the
+``CompiledCycle`` that ``HasCompiledCycle`` hands over). Anything else keeps the torch
+loop.
+
+The plan holds int32 indices: ``compact_csr_indices`` narrows int64 ones, a no-op when
+placement already narrowed them (every matrix that does not require grad), so the
+extension never narrows per call. Narrowing at all costs 16-19 us per solve on the 2-d Laplacian
+n = 10 000 (0.1-0.2 % of a Jacobi or IC(0) solve), too little to cache per matrix.
+``x_exact`` adds one difference and one dot per iteration, as in the torch history, and
+leaves every other output bitwise unchanged; FULL tracing would return three vectors per
+iteration and stays torch, since its consumers pass a matvec callable that never runs
+natively anyway.
 
 Why: per iteration the torch loop spends 50-115 us on Python dispatch, launches and its
 host read outside the SpMV and the preconditioner (measured CPU, float64, six torch
@@ -34,6 +44,7 @@ from torchalg.strategies.convergence import CombinedToleranceCriterion, IConverg
 from torchalg.strategies.direction import DirectionStrategy, TwoTermRecurrenceStrategy
 from torchalg.strategies.norms import euclidean_norm
 from torchalg.utils import native
+from torchalg.utils.csr_index import compact_csr_indices
 
 
 @runtime_checkable
@@ -84,6 +95,7 @@ class PcgPlan:
     preconditioner: native.PcgPreconditioner
     rtol: float
     atol: float
+    x_exact: torch.Tensor | None
 
 
 type NativePcg = Callable[[PcgPlan, float, int], native.PcgRun]
@@ -100,6 +112,7 @@ def _run_extension(plan: PcgPlan, rhs_norm: float, maxiter: int) -> native.PcgRu
         plan.rtol,
         plan.atol,
         maxiter,
+        plan.x_exact,
     )
 
 
@@ -109,6 +122,11 @@ NATIVE_PCG_BY_DEVICE: Mapping[str, NativePcg] = MappingProxyType({"cpu": _run_ex
 
 def _native_operand(tensor: torch.Tensor, device: torch.device) -> bool:
     return tensor.device == device and native.eligible(tensor)
+
+
+def _native_vector(tensor: torch.Tensor | None, b: torch.Tensor) -> bool:
+    """``tensor`` absent, or shaped as ``b`` and native on its device."""
+    return tensor is None or (tensor.shape == b.shape and _native_operand(tensor, b.device))
 
 
 def pcg_plan(
@@ -143,20 +161,23 @@ def pcg_plan(
         or not isinstance(criterion, CombinedToleranceCriterion)
         or criterion.norm is not euclidean_norm
         or trace_mode not in (TraceMode.DISABLED, TraceMode.MINIMAL)
-        or x_exact is not None
         or not isinstance(matrix, torch.Tensor)
         or matrix.layout != torch.sparse_csr
         or matrix.device.type not in NATIVE_PCG_BY_DEVICE
-        or matrix.crow_indices().dtype != torch.int32
         or not _native_operand(matrix.values(), matrix.device)
         or not _native_operand(b, matrix.device)
-        or (x0 is not None and not _native_operand(x0, matrix.device))
+        or not _native_vector(x0, b)
+        or not _native_vector(x_exact, b)
     ):
+        return None
+    matrix = compact_csr_indices(matrix)
+    # Still int64: a dimension or the stored count exceeds 32-bit indices.
+    if matrix.crow_indices().dtype != torch.int32:
         return None
     export = preconditioner_export(preconditioner)
     if export is None:
         return None
-    return PcgPlan(matrix, b, x0, export, criterion.rtol, criterion.atol)
+    return PcgPlan(matrix, b, x0, export, criterion.rtol, criterion.atol, x_exact)
 
 
 def run_pcg_plan(plan: PcgPlan, rhs_norm: float, maxiter: int) -> native.PcgRun:

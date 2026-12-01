@@ -324,7 +324,7 @@ path = "torchalg.base"
 depends_on = ["torchalg.placement", "torchalg.models.protocols", "torchalg.models.result", "torchalg.models.state", "torchalg.monitoring", "torchalg.preconditioners.base", "torchalg.strategies", "torchalg.utils.csr_index", "torchalg.utils.grad_mode", "torchalg.utils.validation"]
 [[modules]]
 path = "torchalg._native_pcg"
-depends_on = ["torchalg.monitoring", "torchalg.preconditioners.base", "torchalg.strategies", "torchalg.utils.native"]
+depends_on = ["torchalg.monitoring", "torchalg.preconditioners.base", "torchalg.strategies", "torchalg.utils.csr_index", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.conjugate_gradient"
 depends_on = ["torchalg._native_pcg", "torchalg.base", "torchalg.models.diagnostics", "torchalg.models.history", "torchalg.models.result", "torchalg.models.state", "torchalg.monitoring", "torchalg.preconditioners.base", "torchalg.strategies", "torchalg.utils.cg_kernels", "torchalg.utils.native", "torchalg.utils.numerics", "torchalg.utils.validation"]

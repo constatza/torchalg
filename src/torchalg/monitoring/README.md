@@ -32,7 +32,9 @@ strategies, or preconditioners.
   never vectors):
   - `error_norms`: exact `||u_k - x_exact||_A`, populated whenever an
     `x_exact` (known solution) is supplied to the constructor, via a single
-    dot product - no extra matvec, no stored vectors.
+    dot product - no extra matvec, no stored vectors. A caller that holds the
+    vectors elsewhere (the native PCG loop) passes the value it computed the
+    same way as `log_iteration(error_norm=...)`.
   - `energy_decrements`: CG's exact per-iteration `alpha_k * rho_k` (decrease
     in `||e_k||_A^2`), populated automatically whenever history is enabled at
     all - no ground truth required.

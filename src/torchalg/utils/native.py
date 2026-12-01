@@ -593,7 +593,8 @@ class PcgRun:
     """The native PCG loop's final vectors, per-iteration telemetry and outcome.
 
     ``residual_norms`` holds iteration 0 and every iteration after it;
-    ``energy_decrements`` one ``alpha * (r, w)`` per iteration; ``rw`` the last
+    ``energy_decrements`` one ``alpha * (r, w)`` per iteration; ``error_norms`` one
+    ``||x_exact - x||_A`` per residual norm, empty without ``x_exact``; ``rw`` the last
     ``(r, w)`` (0 before any iteration).
     """
 
@@ -604,6 +605,7 @@ class PcgRun:
     q: torch.Tensor
     residual_norms: torch.Tensor
     energy_decrements: torch.Tensor
+    error_norms: torch.Tensor
     rw: float
     iterations: int
     status: PcgStatus
@@ -632,11 +634,14 @@ def pcg(
     rtol: float,
     atol: float,
     maxiter: int,
+    x_exact: torch.Tensor | None = None,
 ) -> PcgRun:
     """Fletcher-Reeves PCG with the combined-tolerance Euclidean stopping test, whole.
 
     Runs on the extension's pool of ``torch.get_num_threads()`` threads; the result is
-    bitwise the same on any thread count.
+    bitwise the same on any thread count. With ``x_exact`` it also records
+    ``sqrt(max((x_exact - x, r), 0))`` after every residual norm, the torch history's
+    ``||x - x_exact||_A``; tracking it leaves every other output bitwise unchanged.
 
     Args:
         matrix: float64 CPU CSR system matrix with int32 or int64 indices.
@@ -647,6 +652,7 @@ def pcg(
         rtol: Relative tolerance of ``||r|| <= max(rtol * rhs_norm, atol)``.
         atol: Absolute tolerance of that test.
         maxiter: Iteration limit.
+        x_exact: float64 exact solution, shape ``(n,)``, or ``None`` for no error history.
 
     Returns:
         PcgRun: The final state and telemetry.
@@ -655,7 +661,7 @@ def pcg(
         ValueError: If the CSR is invalid, an operand has the wrong length, or ``rtol`` or
             ``atol`` is negative or not finite.
     """
-    x, r, w, d, q, norms, energies, rw, iterations, status = _rust.pcg(
+    x, r, w, d, q, norms, energies, errors, rw, iterations, status = _rust.pcg(
         _csr(matrix),
         _view(b),
         None if x0 is None else _view(x0),
@@ -664,10 +670,11 @@ def pcg(
         rtol,
         atol,
         maxiter,
+        None if x_exact is None else _view(x_exact),
         torch.get_num_threads(),
     )
     return PcgRun(
-        *(torch.from_numpy(v) for v in (x, r, w, d, q, norms, energies)),
+        *(torch.from_numpy(v) for v in (x, r, w, d, q, norms, energies, errors)),
         rw=rw,
         iterations=iterations,
         status=PcgStatus(status),

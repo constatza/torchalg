@@ -21,8 +21,10 @@ enum PreconditionerArg<'py> {
 
 type Vector<'py> = Bound<'py, PyArray1<f64>>;
 
-/// `(x, r, w, d, q, residual_norms, energy_decrements, rw, iterations, status)`.
+/// `(x, r, w, d, q, residual_norms, energy_decrements, error_norms, rw, iterations,
+/// status)`.
 type RunTuple<'py> = (
+    Vector<'py>,
     Vector<'py>,
     Vector<'py>,
     Vector<'py>,
@@ -52,6 +54,7 @@ fn into_tuple(py: Python<'_>, run: Run) -> RunTuple<'_> {
         run.q.into_pyarray(py),
         run.residual_norms.into_pyarray(py),
         run.energy_decrements.into_pyarray(py),
+        run.error_norms.into_pyarray(py),
         // The torch loop's `rw` starts at 0 before any iteration.
         run.rw.unwrap_or(0.0),
         run.iterations,
@@ -60,7 +63,7 @@ fn into_tuple(py: Python<'_>, run: Run) -> RunTuple<'_> {
 }
 
 /// Runs PCG on the CSR `matrix` from `x0` (zero when `None`) on the shared pool of
-/// `threads` threads.
+/// `threads` threads, recording `||x_exact - x||_A` per iteration when `x_exact` is given.
 ///
 /// Raises `ValueError` on a CSR violation, an operand of the wrong length, a negative or
 /// non-finite tolerance or zero threads.
@@ -76,11 +79,13 @@ fn pcg<'py>(
     rtol: f64,
     atol: f64,
     maxiter: usize,
+    x_exact: Option<PyReadonlyArray1<'py, f64>>,
     threads: usize,
 ) -> PyResult<RunTuple<'py>> {
     let threads = super::threads(threads)?;
     let b = slice("b", &b)?;
     let x0 = x0.as_ref().map(|x| slice("x0", x)).transpose()?;
+    let x_exact = x_exact.as_ref().map(|x| slice("x_exact", x)).transpose()?;
     let m = match &preconditioner {
         None => Preconditioner::Identity,
         Some(PreconditionerArg::Jacobi(inv_diag)) => {
@@ -98,7 +103,7 @@ fn pcg<'py>(
     let run = matrix.with_view(|a| {
         Ok(py.detach(|| {
             install(threads, || {
-                run_pcg(a, b, x0, &m, rhs_norm, tolerance, maxiter)
+                run_pcg(a, b, x0, &m, rhs_norm, tolerance, maxiter, x_exact)
             })
         })?)
     })?;

@@ -395,6 +395,9 @@ pub struct Run {
     pub residual_norms: Vec<f64>,
     /// `alpha * (r, w)` of every iteration.
     pub energy_decrements: Vec<f64>,
+    /// `||x_exact - x||_A` at iteration 0 and after every iteration; empty without
+    /// `x_exact`.
+    pub error_norms: Vec<f64>,
     /// The last `(r, w)`; `None` before any iteration.
     pub rw: Option<f64>,
     /// Iterations run.
@@ -405,14 +408,15 @@ pub struct Run {
 
 /// Runs PCG on `A x = b` from `x0` (zero when `None`) for at most `maxiter` iterations.
 ///
-/// `rhs_norm` is `||b||` as the caller's stopping test measured it. Products, dots and
+/// `rhs_norm` is `||b||` as the caller's stopping test measured it. Given `x_exact`, the
+/// run also records [`energy_error`] after every residual norm. Products, dots and
 /// vector updates run on the current rayon pool ([`crate::par::install`]); the result is
 /// bitwise the same on any pool size.
 ///
 /// # Errors
 /// [`NativeError::Length`] when `A` is not square or an operand does not have one entry
 /// per row; a substitution's own errors.
-#[allow(clippy::many_single_char_names)] // the algorithm's own names
+#[allow(clippy::many_single_char_names, clippy::too_many_arguments)] // the algorithm's own names
 pub fn pcg(
     a: CsrRef<'_>,
     b: &[f64],
@@ -421,10 +425,14 @@ pub fn pcg(
     rhs_norm: f64,
     tolerance: Tolerance,
     maxiter: usize,
+    x_exact: Option<&[f64]>,
 ) -> Result<Run, NativeError> {
     let n = a.n_rows();
     check("A columns", n, a.n_cols())?;
     check("b", n, b.len())?;
+    if let Some(x_exact) = x_exact {
+        check("x_exact", n, x_exact.len())?;
+    }
     m.check(n)?;
     let (mut x, mut r) = match x0 {
         None => (vec![0.0; n], b.to_vec()),
@@ -440,6 +448,15 @@ pub fn pcg(
     let mut residual_norm = dot_with(&r, &r, &mut partials).sqrt();
     let mut residual_norms = vec![residual_norm];
     let mut energy_decrements = Vec::new();
+    // `x_exact - x`, allocated once when the run tracks the error.
+    let mut difference = vec![0.0; if x_exact.is_some() { n } else { 0 }];
+    let mut error_norms = Vec::new();
+    let mut track_error = |x: &[f64], r: &[f64], partials: &mut [f64]| {
+        if let Some(x_exact) = x_exact {
+            error_norms.push(energy_error(x_exact, x, r, &mut difference, partials));
+        }
+    };
+    track_error(&x, &r, &mut partials);
     let mut stage = m.stage(n);
     let mut w = vec![0.0; n];
     // `(r, w)` and `(d, q)` of the next iteration, computed as soon as their vectors are.
@@ -474,6 +491,7 @@ pub fn pcg(
         energy_decrements.push(alpha * rw);
         residual_norm = sum(&partials).sqrt();
         residual_norms.push(residual_norm);
+        track_error(&x, &r, &mut partials);
         rw_prev = Some(rw);
         iterations += 1;
     };
@@ -485,10 +503,32 @@ pub fn pcg(
         q,
         residual_norms,
         energy_decrements,
+        error_norms,
         rw: rw_prev,
         iterations,
         status,
     })
+}
+
+/// `||x_exact - x||_A` as the torch history measures it, without a product:
+/// `sqrt(max((x_exact - x, r), 0))`, exact for SPD `A` with `r = b - A x`. The difference
+/// is written to `difference` first, as torch forms it, and the dot goes through
+/// `partials`. A NaN quadratic stays NaN, as under torch's `clamp_min`.
+fn energy_error(
+    x_exact: &[f64],
+    x: &[f64],
+    r: &[f64],
+    difference: &mut [f64],
+    partials: &mut [f64],
+) -> f64 {
+    difference
+        .par_iter_mut()
+        .zip(x_exact)
+        .zip(x)
+        .with_min_len(ROW_MIN)
+        .for_each(|((out, e), xi)| *out = e - xi);
+    let quadratic = dot_with(difference, r, partials);
+    (if quadratic < 0.0 { 0.0 } else { quadratic }).sqrt()
 }
 
 #[cfg(test)]
@@ -552,7 +592,7 @@ mod tests {
     fn solve(m: &Preconditioner<'_>, maxiter: usize) -> Run {
         let a = laplacian(8);
         let b = vec![1.0; 8];
-        pcg(a.as_ref(), &b, None, m, norm(&b), TOL, maxiter).unwrap()
+        pcg(a.as_ref(), &b, None, m, norm(&b), TOL, maxiter, None).unwrap()
     }
 
     #[test]
@@ -594,6 +634,7 @@ mod tests {
                     norm(&b),
                     TOL,
                     200,
+                    None,
                 )
             })
             .unwrap()
@@ -605,6 +646,98 @@ mod tests {
             assert_eq!(bits(&one.x), bits(&many.x), "{threads} threads");
             assert_eq!(bits(&one.residual_norms), bits(&many.residual_norms));
         }
+    }
+
+    /// `x_exact` of `laplacian(n)` and Jacobi runs of `b = A x_exact`, tracking `x_exact`
+    /// when `track` is set.
+    fn tracked(n: usize, maxiter: usize, track: bool) -> (Run, Vec<f64>) {
+        let a = laplacian(n);
+        #[allow(clippy::cast_precision_loss)]
+        let x_exact: Vec<f64> = (0..n).map(|i| ((i * 31) % 17) as f64 - 8.0).collect();
+        let b = a.as_ref().mul(&x_exact);
+        let inv_diag = vec![0.5; n];
+        let m = Preconditioner::Jacobi(&inv_diag);
+        let probe = track.then_some(x_exact.as_slice());
+        let run = pcg(a.as_ref(), &b, None, &m, norm(&b), TOL, maxiter, probe).unwrap();
+        (run, x_exact)
+    }
+
+    /// `sqrt(max((x_exact - x, r), 0))` through [`dot`], as the torch history forms it.
+    fn error_of(x_exact: &[f64], run: &Run) -> f64 {
+        let difference: Vec<f64> = x_exact.iter().zip(&run.x).map(|(e, x)| e - x).collect();
+        dot(&difference, &run.r).max(0.0).sqrt()
+    }
+
+    const TRACKED_N: usize = 3 * crate::par::DOT_CHUNK + 5;
+
+    #[test]
+    fn error_norms_follow_every_residual_norm() {
+        let (run, x_exact) = tracked(TRACKED_N, 30, true);
+        assert_eq!(run.error_norms.len(), run.residual_norms.len());
+        for k in [0, 1, 7, 30] {
+            let (early, _) = tracked(TRACKED_N, k, true);
+            assert_eq!(
+                run.error_norms[k].to_bits(),
+                error_of(&x_exact, &early).to_bits()
+            );
+        }
+        assert!(run.error_norms[30] < run.error_norms[0]);
+    }
+
+    #[test]
+    fn tracking_the_error_leaves_the_run_bitwise_unchanged() {
+        let (plain, _) = tracked(TRACKED_N, 30, false);
+        assert_eq!(plain.error_norms, Vec::<f64>::new());
+        assert_bitwise(&tracked(TRACKED_N, 30, true).0, &plain, "tracked");
+    }
+
+    #[test]
+    fn error_norms_are_bitwise_equal_on_every_pool_size() {
+        let run = |threads: usize| {
+            crate::par::install(crate::par::Threads::new(threads).unwrap(), || {
+                Ok(tracked(TRACKED_N, 30, true).0)
+            })
+            .unwrap()
+        };
+        let one = run(1);
+        for threads in [3, 7] {
+            let many = run(threads);
+            assert_eq!(bits(&one.error_norms), bits(&many.error_norms), "{threads}");
+        }
+    }
+
+    #[test]
+    fn a_negative_quadratic_is_zero_and_nan_stays_nan() {
+        let mut difference = [0.0; 2];
+        let mut partials = [0.0; 1];
+        let error = |x_exact: [f64; 2], d: &mut [f64], p: &mut [f64]| {
+            energy_error(&x_exact, &[0.0; 2], &[1.0, 1.0], d, p)
+        };
+        assert_eq!(error([-1.0, 0.0], &mut difference, &mut partials), 0.0);
+        assert_eq!(error([1.0, 3.0], &mut difference, &mut partials), 2.0);
+        assert!(error([f64::NAN, 0.0], &mut difference, &mut partials).is_nan());
+    }
+
+    #[test]
+    fn short_x_exact_is_rejected() {
+        let a = laplacian(4);
+        let short = pcg(
+            a.as_ref(),
+            &[1.0; 4],
+            None,
+            &Preconditioner::Identity,
+            2.0,
+            TOL,
+            10,
+            Some(&[1.0; 3]),
+        );
+        assert!(matches!(
+            short,
+            Err(NativeError::Length {
+                what: "x_exact",
+                ..
+            })
+        ));
     }
 
     /// The preconditioner apply of the unfused loop.
@@ -702,6 +835,7 @@ mod tests {
             q,
             residual_norms,
             energy_decrements,
+            error_norms: Vec::new(),
             rw: rw_prev,
             iterations,
             status,
@@ -803,7 +937,7 @@ mod tests {
                         for threads in [1, 3, 7] {
                             let got = crate::par::install(
                                 crate::par::Threads::new(threads).unwrap(),
-                                || pcg(a.as_ref(), &b, x0, m, rhs_norm, TOL, maxiter),
+                                || pcg(a.as_ref(), &b, x0, m, rhs_norm, TOL, maxiter, None),
                             )
                             .unwrap();
                             let case = format!("{name}, n {n}, {start}, {maxiter}, {threads}");
@@ -818,7 +952,7 @@ mod tests {
                 let want = reference_pcg(a.as_ref(), &b, None, m, rhs_norm, loose, 5000);
                 assert_eq!(want.status, Status::Converged, "{name}");
                 let got = crate::par::install(crate::par::Threads::new(3).unwrap(), || {
-                    pcg(a.as_ref(), &b, None, m, rhs_norm, loose, 5000)
+                    pcg(a.as_ref(), &b, None, m, rhs_norm, loose, 5000, None)
                 })
                 .unwrap();
                 assert_bitwise(&got, &want, name);
@@ -827,7 +961,17 @@ mod tests {
         let zero = Csr::new((2, 2), &[0, 0, 0], &[], &[], Order::Any).unwrap();
         let identity = Preconditioner::Identity;
         let want = reference_pcg(zero.as_ref(), &[1.0; 2], None, &identity, 2.0, TOL, 10);
-        let got = pcg(zero.as_ref(), &[1.0; 2], None, &identity, 2.0, TOL, 10).unwrap();
+        let got = pcg(
+            zero.as_ref(),
+            &[1.0; 2],
+            None,
+            &identity,
+            2.0,
+            TOL,
+            10,
+            None,
+        )
+        .unwrap();
         assert_bitwise(&got, &want, "non-finite");
     }
 
@@ -846,6 +990,7 @@ mod tests {
             norm(&b),
             TOL,
             10,
+            None,
         )
         .unwrap();
         assert_eq!((run.status, run.iterations), (Status::Converged, 1));
@@ -857,6 +1002,7 @@ mod tests {
             1.0,
             TOL,
             10,
+            None,
         );
         assert!(matches!(
             short,
@@ -884,6 +1030,7 @@ mod tests {
             0.0,
             Tolerance::new(1e-8, 1e-12).unwrap(),
             10,
+            None,
         )
         .unwrap();
         assert_eq!((run.status, run.iterations), (Status::Converged, 0));
@@ -902,6 +1049,7 @@ mod tests {
             2.0_f64.sqrt(),
             TOL,
             10,
+            None,
         )
         .unwrap();
         assert_eq!((run.status, run.iterations), (Status::NonFinite, 1));
@@ -918,7 +1066,16 @@ mod tests {
         backward: &Triangular<u32>,
     ) -> Result<Run, NativeError> {
         let m = Preconditioner::Triangular { forward, backward };
-        pcg(laplacian(4).as_ref(), &[1.0; 4], None, &m, 2.0, TOL, 10)
+        pcg(
+            laplacian(4).as_ref(),
+            &[1.0; 4],
+            None,
+            &m,
+            2.0,
+            TOL,
+            10,
+            None,
+        )
     }
 
     #[test]
@@ -964,6 +1121,7 @@ mod tests {
             1.0,
             TOL,
             10,
+            None,
         );
         assert!(matches!(short, Err(NativeError::Length { what: "b", .. })));
         let inv_diag = [1.0; 2];
@@ -975,6 +1133,7 @@ mod tests {
             2.0,
             TOL,
             10,
+            None,
         );
         assert!(matches!(
             jacobi,

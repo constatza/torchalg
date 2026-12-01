@@ -2,17 +2,18 @@
 
 A CPU float64 CSR solve whose preconditioner exports to the extension (identity, sparse
 Jacobi, and the IC(0), ILU(0) and incomplete-Cholesky triangular pairs) runs the whole
-PCG loop in one extension call. It must take exactly the torch loop's iteration count and
-agree with its solution to ``rel <= 1e-10``, with the same residual and energy histories
-to rounding. Everything else keeps the torch loop: tracing beyond MINIMAL, ``x_exact``,
-float32, autograd, other devices, preconditioners without an export, FCG and
-reorthogonalized PCG. A loop that meets a non-finite value reruns in torch.
+PCG loop in one extension call, also when it tracks ``x_exact``. It must take exactly the
+torch loop's iteration count and agree with its solution to ``rel <= 1e-10``, with the same
+residual, energy and ``x_exact`` error histories to rounding. Everything else keeps the
+torch loop: FULL tracing, float32, autograd, other devices, preconditioners without an
+export, FCG and reorthogonalized PCG. A loop that meets a non-finite value reruns in torch.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -30,7 +31,7 @@ from torchalg.utils import native
 
 _SOLVE_RTOL = 1e-8
 _SOLUTION_REL_TOL = 1e-10
-_HISTORY_REL_TOL = 1e-8
+_HISTORY_REL_TOL = 1e-12
 _MAXITER = 2000
 _SHORT_MAXITER = 5
 _THETA = 0.02
@@ -69,6 +70,12 @@ def initial_guess(matrix: torch.Tensor) -> torch.Tensor:
 
 
 @pytest.fixture
+def exact(matrix: torch.Tensor) -> torch.Tensor:
+    generator = torch.Generator().manual_seed(13)
+    return torch.rand(matrix.shape[0], generator=generator, dtype=torch.float64) - 0.5
+
+
+@pytest.fixture
 def native_calls(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     """Counts extension loops; the real loop still runs."""
     calls: list[int] = []
@@ -99,10 +106,19 @@ def _relative(got: torch.Tensor, want: torch.Tensor) -> float:
 
 
 def _histories_close(got: tuple[float, ...] | None, want: tuple[float, ...] | None) -> bool:
+    """Equal length, every entry within ``_HISTORY_REL_TOL`` of the history's largest value.
+
+    Normwise, not entrywise: the loops differ in summation order, so their iterates drift
+    apart by rounding of the early, large values; late residuals and the ``x_exact``
+    error (which subtracts the iterate from ``x_exact``) are many orders smaller and carry
+    that drift at a large relative size (the torch loop alone moves its late errors by
+    ~4e-11 relative between 1 and 6 threads).
+    """
     if got is None or want is None:
         return got is want
+    scale = max(map(abs, want), default=0.0)
     return len(got) == len(want) and all(
-        abs(g - w) <= _HISTORY_REL_TOL * max(abs(w), 1e-300) for g, w in zip(got, want, strict=True)
+        abs(g - w) <= _HISTORY_REL_TOL * scale for g, w in zip(got, want, strict=True)
     )
 
 
@@ -212,30 +228,80 @@ def test_disabled_trace_takes_the_native_loop(
     assert info.residual_history_abs is None
 
 
+def test_native_loop_tracks_x_exact(
+    build: Build,
+    matrix: torch.Tensor,
+    exact: torch.Tensor,
+    native_calls: list[int],
+    torch_loop: Callable[..., tuple[torch.Tensor, SolverResult]],
+) -> None:
+    preconditioner = build(matrix)
+    rhs = matrix @ exact
+    options: dict[str, Any] = {
+        "preconditioner": preconditioner,
+        "rtol": _SOLVE_RTOL,
+        "maxiter": _MAXITER,
+        "x_exact": exact,
+    }
+    want_x, want = torch_loop(matrix, rhs, **options)
+    got_x, got = pcg(matrix, rhs, **options)
+    assert native_calls == [1]
+    assert got.iterations == want.iterations
+    assert _relative(got_x, want_x) <= _SOLUTION_REL_TOL
+    assert got.error_history_a_norm is not None
+    assert len(got.error_history_a_norm) == got.iterations + 1
+    assert _histories_close(got.error_history_a_norm, want.error_history_a_norm)
+    assert _histories_close(got.residual_history_abs, want.residual_history_abs)
+
+
+def test_tracking_x_exact_leaves_the_native_solve_bitwise_unchanged(
+    matrix: torch.Tensor, exact: torch.Tensor, native_calls: list[int]
+) -> None:
+    """An untimed solve that tracks ``x_exact`` reproduces the timed solve's iterates."""
+    preconditioner = JacobiPreconditioner().setup(matrix)
+    rhs = matrix @ exact
+    plain_x, plain = pcg(matrix, rhs, preconditioner=preconditioner, rtol=_SOLVE_RTOL)
+    tracked_x, tracked = pcg(
+        matrix, rhs, preconditioner=preconditioner, rtol=_SOLVE_RTOL, x_exact=exact
+    )
+    assert native_calls == [1, 1]
+    assert torch.equal(plain_x, tracked_x)
+    assert plain.residual_history_abs == tracked.residual_history_abs
+    assert plain.error_history_a_norm is None
+
+
+def _marked(**changes: Any) -> Callable[..., native.PcgRun]:
+    """``native.pcg`` with ``changes`` applied to its run."""
+    real = native.pcg
+
+    def run(*args: Any, **kwargs: Any) -> native.PcgRun:
+        return replace(real(*args, **kwargs), **changes)
+
+    return run
+
+
+def test_non_finite_error_norm_reruns_in_torch(
+    matrix: torch.Tensor,
+    exact: torch.Tensor,
+    monkeypatch: pytest.MonkeyPatch,
+    torch_loop: Callable[..., tuple[torch.Tensor, SolverResult]],
+) -> None:
+    """torch rescales a non-finite ``(x_exact - x, r)``; the native loop defers to it."""
+    rhs = matrix @ exact
+    monkeypatch.setattr(native, "pcg", _marked(error_norms=torch.tensor([torch.inf])))
+    want_x, want = torch_loop(matrix, rhs, rtol=_SOLVE_RTOL, x_exact=exact)
+    got_x, got = pcg(matrix, rhs, rtol=_SOLVE_RTOL, x_exact=exact)
+    assert torch.equal(got_x, want_x)
+    assert got.error_history_a_norm == want.error_history_a_norm
+
+
 def test_non_finite_loop_reruns_in_torch(
     matrix: torch.Tensor,
     rhs: torch.Tensor,
     monkeypatch: pytest.MonkeyPatch,
     torch_loop: Callable[..., tuple[torch.Tensor, SolverResult]],
 ) -> None:
-    real = native.pcg
-
-    def non_finite(*args: Any, **kwargs: Any) -> native.PcgRun:
-        run = real(*args, **kwargs)
-        return native.PcgRun(
-            run.x,
-            run.r,
-            run.w,
-            run.d,
-            run.q,
-            run.residual_norms,
-            run.energy_decrements,
-            run.rw,
-            run.iterations,
-            native.PcgStatus.NON_FINITE,
-        )
-
-    monkeypatch.setattr(native, "pcg", non_finite)
+    monkeypatch.setattr(native, "pcg", _marked(status=native.PcgStatus.NON_FINITE))
     want_x, want = torch_loop(matrix, rhs, rtol=_SOLVE_RTOL)
     got_x, got = pcg(matrix, rhs, rtol=_SOLVE_RTOL)
     assert got.iterations == want.iterations
@@ -258,9 +324,10 @@ class TestTorchLoopFallbacks:
     def test_full_trace(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
         assert pcg(matrix, rhs, rtol=_SOLVE_RTOL, trace_mode="full")[1].converged
 
-    def test_x_exact(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
-        exact = torch.ones_like(rhs)
-        assert pcg(matrix, matrix @ exact, rtol=_SOLVE_RTOL, x_exact=exact)[1].converged
+    def test_float32_x_exact(self, matrix: torch.Tensor, exact: torch.Tensor) -> None:
+        _, info = pcg(matrix, matrix @ exact, rtol=_SOLVE_RTOL, x_exact=exact.float())
+        assert info.converged
+        assert info.error_history_a_norm is not None
 
     def test_float32(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
         single = matrix.to(torch.float32)

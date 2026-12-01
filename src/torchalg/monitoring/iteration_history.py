@@ -109,6 +109,7 @@ class IterationHistory:
         solution: torch.Tensor | None = None,
         direction: torch.Tensor | None = None,
         energy_decrement: torch.Tensor | float | None = None,
+        error_norm: torch.Tensor | float | None = None,
     ) -> None:
         """Log data for one iteration.
 
@@ -127,6 +128,10 @@ class IterationHistory:
             energy_decrement: This iteration's ``alpha_k * rho_k`` (the exact
                 CG decrement of ``||e_k||_A^2``), recorded regardless of
                 ``mode`` — see ``torchalg.monitoring.analysis.golub_meurant_error_bound``.
+            error_norm: ``||u_k - x_exact||_A`` already computed by the caller
+                (the native PCG loop, which keeps its vectors to itself);
+                recorded in place of the value ``residual`` and ``solution``
+                would give.
         """
         if self.mode == TraceMode.DISABLED:
             return
@@ -136,7 +141,9 @@ class IterationHistory:
         if energy_decrement is not None:
             self._energy_decrements.append(as_scalar_value(energy_decrement))
 
-        if self.x_exact is not None and residual is not None and solution is not None:
+        if error_norm is not None:
+            self._error_norms.append(as_scalar_value(error_norm))
+        elif self.x_exact is not None and residual is not None and solution is not None:
             error_norm = _a_norm_error(x_exact=self.x_exact, residual=residual, solution=solution)
             self._error_norms.append(as_scalar_value(error_norm))
 

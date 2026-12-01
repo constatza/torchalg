@@ -96,21 +96,31 @@ Native PCG loop (`_native_pcg.py`): after placement, `IterativeSolverBase.solve`
 asks `_native_final_state` for the final state before running the torch loop.
 `ConjugateGradientSolver` answers when the pure capability check `pcg_plan` returns a
 plan: Fletcher-Reeves PCG without reorthogonalization, `CombinedToleranceCriterion`
-on the Euclidean norm, `TraceMode` DISABLED or MINIMAL, no `x_exact`, a float64 CSR
-matrix with int32 indices outside autograd on a device in `NATIVE_PCG_BY_DEVICE`
-(`"cpu"`), and a preconditioner that
+on the Euclidean norm, `TraceMode` DISABLED or MINIMAL, an `x_exact` (if any) shaped
+as `b` in float64 on its device, a float64 CSR matrix outside autograd whose indices
+fit 32 bits on a device in `NATIVE_PCG_BY_DEVICE` (`"cpu"`), and a preconditioner that
 exports a `utils.native.PcgPreconditioner` (`Identity`; sparse Jacobi, IC(0), ILU(0)
 and incomplete Cholesky through `native_pcg_preconditioner()`; an `AMGPreconditioner`
 whose cycle compiled to a `NativeCycle` through `compiled_cycle()`, the
 `HasCompiledCycle` hop). The extension runs
 the whole loop in one call with the same recurrence, stopping threshold and
 preconditioner cores, and returns `x, r, w, d, q`, every residual norm and energy
-decrement, the iteration count and a status. The histories are logged as the torch
-loop logs them and the final `CGState` goes through the same `_build_result`.
+decrement, given `x_exact` every `||u_k - x_exact||_A` (formed as the torch history
+forms it, `sqrt(max((x_exact - u_k, r_k), 0))`, without changing any other output
+bit), the iteration count and a status. The histories are logged as the torch loop
+logs them (the errors through `log_iteration(error_norm=...)`) and the final
+`CGState` goes through the same `_build_result`. The plan holds int32 indices:
+`pcg_plan` narrows an int64 matrix once with `compact_csr_indices` (a no-op after
+placement narrowed it; it matters for a grad-requiring matrix solved outside
+autograd, which placement leaves alone) and keeps the torch loop when the indices do
+not fit. FULL tracing stays torch: it would return three vectors per iteration, and
+its consumers pass a matvec callable, which never runs natively.
 Iteration counts equal the torch loop's on every benchmark case (box3d n = 2 744 and
-27 000, lap2d n = 10 000 and 40 000); solutions agree to about `1e-15`. A loop that
-meets a non-finite `(r, w)` or `(d, q)` reruns in torch, which recomputes it with
-rescaled dots. The extension runs its products, dots and vector updates on a pool of
+27 000, lap2d n = 10 000 and 40 000); solutions agree to about `1e-15`, and every
+history to `1e-15` of its largest entry (the late `x_exact` errors, many orders
+smaller, differ entrywise by up to `7e-10` relative, as the torch loop's own do by
+`4e-11` between one and six threads). A loop that meets a non-finite `(r, w)`,
+`(d, q)` or error reruns in torch, which recomputes it with rescaled dots. The extension runs its products, dots and vector updates on a pool of
 `torch.get_num_threads()` threads: rows split freely, dots sum fixed 4096-entry chunks
 in order, so results are bitwise the same on any thread count. It takes every size:
 against torch at the same thread count it wins 1.3-3.7x up to lap2d n = 10 000,

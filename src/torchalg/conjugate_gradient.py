@@ -189,11 +189,12 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
     ) -> CGState | None:
         """Run the whole loop in the extension when ``pcg_plan`` accepts the solve.
 
-        The extension returns the final vectors and every iteration's residual norm and
-        energy decrement; they are logged as the torch loop logs them, and the state
-        they form goes through the same ``_build_result``. A loop that met a non-finite
-        ``(r, w)`` or ``(d, q)`` returns ``None`` before logging anything, so the solve
-        reruns in torch, which recomputes such an iteration with rescaled dots.
+        The extension returns the final vectors and every iteration's residual norm,
+        energy decrement and, given ``x_exact``, A-norm error; they are logged as the torch
+        loop logs them, and the state they form goes through the same ``_build_result``. A
+        loop that met a non-finite ``(r, w)`` or ``(d, q)``, or a non-finite error, returns
+        ``None`` before logging anything, so the solve reruns in torch, which recomputes
+        such a value with rescaled dots.
         """
         plan = pcg_plan(
             direction_strategy=self.direction_strategy,
@@ -209,13 +210,18 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
             return None
         rhs_norm = self.convergence_criterion.norm(b)
         run = run_pcg_plan(plan, float(rhs_norm), maxiter)
-        if run.status is native.PcgStatus.NON_FINITE:
+        if run.status is native.PcgStatus.NON_FINITE or not bool(run.error_norms.isfinite().all()):
             return None
         norms = run.residual_norms.tolist()
         energies: list[float | None] = [None, *run.energy_decrements.tolist()]
-        for residual_norm, energy_decrement in zip(norms, energies, strict=True):
+        errors: list[float | None] = run.error_norms.tolist() or [None] * len(norms)
+        for residual_norm, energy_decrement, error_norm in zip(
+            norms, energies, errors, strict=True
+        ):
             self.iteration_history.log_iteration(
-                residual_norm=residual_norm, energy_decrement=energy_decrement
+                residual_norm=residual_norm,
+                energy_decrement=energy_decrement,
+                error_norm=error_norm,
             )
         return CGState(
             iteration=run.iterations,
