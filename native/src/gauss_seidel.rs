@@ -30,6 +30,7 @@ use crate::par::ROW_MIN;
 use crate::trsv::Triangle;
 use faer::Index;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -53,8 +54,9 @@ pub struct SymmetricGaussSeidel<I: Index> {
     a: Csr<I>,
     /// Per row, the stored positions `start..lower_end` hold `j < i` and
     /// `upper_start..end` hold `j > i`; precomputed so a sweep never branches per entry.
-    lower: Vec<(usize, usize)>,
-    upper: Vec<(usize, usize)>,
+    /// Positions are below `nnz`, so they keep the index width.
+    lower_end: Vec<I>,
+    upper_start: Vec<I>,
     pivots: Vec<Pivot>,
     /// Both sweeps' dependency levels, built by the first call that could split them and
     /// kept only when both reach a mean width of `level_width_min` rows.
@@ -86,17 +88,18 @@ impl<I: Index> SymmetricGaussSeidel<I> {
     ///
     /// # Errors
     /// A CSR violation.
-    pub fn new(
+    pub fn new<'a>(
         n: usize,
-        crow: &[I],
-        col: &[I],
+        crow: impl Into<Cow<'a, [I]>>,
+        col: impl Into<Cow<'a, [I]>>,
         values: &[f64],
         zero_pivot_tol: f64,
     ) -> Result<Self, NativeError> {
-        let a = CsrRef::new((n, n), crow, col, values, Order::Sorted)?;
+        let owned = Csr::from_cow((n, n), crow.into(), col.into(), values, Order::Sorted)?;
+        let a = owned.as_ref();
         let structure = a.structure();
-        let mut lower = Vec::with_capacity(n);
-        let mut upper = Vec::with_capacity(n);
+        let mut lower_end = Vec::with_capacity(n);
+        let mut upper_start = Vec::with_capacity(n);
         let mut pivots = Vec::with_capacity(n);
         for row in 0..n {
             let range = structure.range(row);
@@ -104,8 +107,8 @@ impl<I: Index> SymmetricGaussSeidel<I> {
             let split = range.start + structure.row(row).partition_point(|c| c.zx() < row);
             let stored = split < range.end && structure.col()[split].zx() == row;
             let diagonal = if stored { a.values()[split] } else { 0.0 };
-            lower.push((range.start, split));
-            upper.push((split + usize::from(stored), range.end));
+            lower_end.push(I::truncate(split));
+            upper_start.push(I::truncate(split + usize::from(stored)));
             pivots.push(if diagonal.abs() <= zero_pivot_tol {
                 Pivot::Frozen
             } else {
@@ -113,9 +116,9 @@ impl<I: Index> SymmetricGaussSeidel<I> {
             });
         }
         Ok(Self {
-            a: a.to_owned(),
-            lower,
-            upper,
+            a: owned,
+            lower_end,
+            upper_start,
             pivots,
             levels: OnceLock::new(),
             level_width_min: LEVEL_WIDTH_MIN,
@@ -213,8 +216,8 @@ impl<I: Index> SymmetricGaussSeidel<I> {
         // forward sweep, `lower_i` before a backward one (see `sweep`).
         match start {
             Start::Current => {
-                for (c, &range) in carried.iter_mut().zip(&self.upper) {
-                    *c = self.part(range, |j| x[j]);
+                for (row, c) in carried.iter_mut().enumerate() {
+                    *c = self.part(self.upper(row), |j| x[j]);
                 }
             }
             Start::Zero => {
@@ -245,7 +248,7 @@ impl<I: Index> SymmetricGaussSeidel<I> {
         let rows = (0..self.n()).into_par_iter().with_min_len(ROW_MIN);
         let (xs, carried): (Vec<_>, Vec<_>) = match start {
             Start::Current => rows
-                .map(|row| (shared(x[row]), shared(self.part(self.upper[row], |j| x[j]))))
+                .map(|row| (shared(x[row]), shared(self.part(self.upper(row), |j| x[j]))))
                 .unzip(),
             Start::Zero => rows.map(|_| (shared(0.0), shared(0.0))).unzip(),
         };
@@ -282,8 +285,8 @@ impl<I: Index> SymmetricGaussSeidel<I> {
         x: impl Fn(usize) -> f64,
     ) -> (f64, f64) {
         let fresh_range = match direction {
-            Sweep::Forward => self.lower[row],
-            Sweep::Backward => self.upper[row],
+            Sweep::Forward => self.lower(row),
+            Sweep::Backward => self.upper(row),
         };
         let fresh = self.part(fresh_range, x);
         let value = match self.pivots[row] {
@@ -291,6 +294,22 @@ impl<I: Index> SymmetricGaussSeidel<I> {
             Pivot::Divide(diagonal) => ((rhs[row] - first) - fresh) / diagonal,
         };
         (fresh, value)
+    }
+
+    /// The stored positions of row `row`'s entries left of the diagonal.
+    fn lower(&self, row: usize) -> (usize, usize) {
+        (
+            self.a.as_ref().structure().crow()[row].zx(),
+            self.lower_end[row].zx(),
+        )
+    }
+
+    /// The stored positions of row `row`'s entries right of the diagonal.
+    fn upper(&self, row: usize) -> (usize, usize) {
+        (
+            self.upper_start[row].zx(),
+            self.a.as_ref().structure().crow()[row + 1].zx(),
+        )
     }
 
     fn part(&self, (start, end): (usize, usize), x: impl Fn(usize) -> f64) -> f64 {
@@ -438,8 +457,8 @@ mod tests {
                     (0..gs.n()).collect()
                 };
                 for row in rows.into_iter().filter(|&r| active[r]) {
-                    let lower = gs.part(gs.lower[row], |j| x[j]);
-                    let upper = gs.part(gs.upper[row], |j| x[j]);
+                    let lower = gs.part(gs.lower(row), |j| x[j]);
+                    let upper = gs.part(gs.upper(row), |j| x[j]);
                     let (first, second) = if backward {
                         (lower, upper)
                     } else {

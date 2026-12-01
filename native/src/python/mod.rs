@@ -67,6 +67,7 @@ impl From<NativeError> for PyErr {
             | NativeError::UnsortedRow { .. }
             | NativeError::MissingDiagonal { .. }
             | NativeError::MatchingStalled { .. }
+            | NativeError::Dimension { .. }
             | NativeError::NotContiguous { .. }
             | NativeError::IndexOverflow => PyValueError::new_err(e.to_string()),
         }
@@ -132,13 +133,56 @@ macro_rules! with_pair {
 }
 pub(crate) use with_pair;
 
-/// CSR index arrays of a prepared operator's owned copy, `u32` whenever `n` and `nnz` fit.
+/// CSR index arrays of a prepared operator's owned copy, `u32` whenever [`narrowable`].
 pub(crate) enum CsrIndices<'a> {
     /// Narrowed or already int32 indices.
     Narrow(Cow<'a, [u32]>, Cow<'a, [u32]>),
     /// int64 indices too large for `u32`.
-    Wide(&'a [u64], &'a [u64]),
+    Wide(Cow<'a, [u64]>, Cow<'a, [u64]>),
 }
+
+/// Largest `n` and `nnz` kept in `u32`: faer asserts a dimension fits the index's signed
+/// type, so `u32` holds `n` only up to `i32::MAX`; `nnz` keeps the same bound.
+const NARROW_MAX: usize = i32::MAX as usize;
+
+/// Whether int64 indices of `n` rows (bounding every column) and `nnz` stored entries
+/// (bounding every row pointer entry) narrow to `u32`.
+fn narrowable(n: usize, nnz: usize) -> bool {
+    n <= NARROW_MAX && nnz <= NARROW_MAX
+}
+
+/// A prepared operator over its owned index width ([`CsrIndices`]).
+pub(crate) enum Handle<N, W> {
+    /// `u32` indices.
+    Narrow(N),
+    /// `u64` indices.
+    Wide(W),
+}
+
+/// Builds a [`Handle`] from `crow` and `col` ([`csr_indices`]), evaluating `$body` once
+/// per width with `$crow` and `$col` bound to the owned-or-borrowed index arrays.
+macro_rules! prepare {
+    ($crow_in:expr, $col_in:expr, $n:expr, |$crow:ident, $col:ident| $body:expr) => {
+        match $crate::python::csr_indices($crow_in, $col_in, $n)? {
+            $crate::python::CsrIndices::Narrow($crow, $col) => {
+                $crate::python::Handle::Narrow($body)
+            }
+            $crate::python::CsrIndices::Wide($crow, $col) => $crate::python::Handle::Wide($body),
+        }
+    };
+}
+pub(crate) use prepare;
+
+/// Evaluates `$body` with `$op` bound to the operator of a [`Handle`], once per width.
+macro_rules! with_handle {
+    ($handle:expr, |$op:ident| $body:expr) => {
+        match $handle {
+            $crate::python::Handle::Narrow($op) => $body,
+            $crate::python::Handle::Wide($op) => $body,
+        }
+    };
+}
+pub(crate) use with_handle;
 
 fn narrowed<I: Index>(s: &[I]) -> Result<Vec<u32>, NativeError> {
     s.iter()
@@ -147,7 +191,7 @@ fn narrowed<I: Index>(s: &[I]) -> Result<Vec<u32>, NativeError> {
 }
 
 /// Checks `crow` and `col` as [`IndexPair::csr`] does, narrowing int64 to `u32` when
-/// `n` (bounding every column) and `nnz` (bounding every row pointer entry) fit.
+/// [`narrowable`]; the narrowed arrays are owned, so a prepared operator moves them in.
 pub(crate) fn csr_indices<'a>(
     crow: &'a Indices<'_>,
     col: &'a Indices<'_>,
@@ -155,10 +199,10 @@ pub(crate) fn csr_indices<'a>(
 ) -> PyResult<CsrIndices<'a>> {
     Ok(match IndexPair::csr(crow, col)? {
         IndexPair::U32(r, c) => CsrIndices::Narrow(Cow::Borrowed(r), Cow::Borrowed(c)),
-        IndexPair::U64(r, c) if u32::try_from(n).is_ok() && u32::try_from(c.len()).is_ok() => {
+        IndexPair::U64(r, c) if narrowable(n, c.len()) => {
             CsrIndices::Narrow(Cow::Owned(narrowed(r)?), Cow::Owned(narrowed(c)?))
         }
-        IndexPair::U64(r, c) => CsrIndices::Wide(r, c),
+        IndexPair::U64(r, c) => CsrIndices::Wide(Cow::Borrowed(r), Cow::Borrowed(c)),
     })
 }
 
@@ -220,4 +264,16 @@ fn rust_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     strength::register(m)?;
     trsv::register(m)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrowing_stops_at_the_faer_u32_limit() {
+        assert!(narrowable(NARROW_MAX, NARROW_MAX));
+        assert!(!narrowable(NARROW_MAX + 1, 0));
+        assert!(!narrowable(0, NARROW_MAX + 1));
+    }
 }

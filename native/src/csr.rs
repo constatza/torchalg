@@ -3,8 +3,10 @@
 //!
 //! [`validate`] is the only structural check. A [`Structure`] or [`CsrRef`] exists only
 //! once its arrays passed it, so kernels index them without checking again. faer's checked
-//! constructors panic, so [`csr`] validates first and returns a `Result`; afterwards
-//! faer's assertions can no longer fire.
+//! constructors panic, so [`csr`] validates first, including [`faer_shape`], and returns
+//! a `Result`; afterwards faer's assertions can no longer fire. Those constructors check
+//! the arrays again, an `O(nnz)` pass: skipping it takes `new_unchecked`, which is
+//! `unsafe`, and this crate forbids `unsafe`.
 #![forbid(unsafe_code)]
 
 use crate::error::NativeError;
@@ -12,6 +14,7 @@ use crate::par::ROW_MIN;
 use faer::Index;
 use faer::sparse::{SparseRowMatRef, SymbolicSparseRowMatRef};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::ops::Range;
 
 /// The column order a caller needs within each row.
@@ -280,6 +283,33 @@ impl<I: Index> Csr<I> {
         Ok(CsrRef::new(shape, crow, col, values, order)?.to_owned())
     }
 
+    /// [`Csr::new`] that moves owned index arrays in instead of copying them, so an index
+    /// array narrowed at the boundary is copied once, not twice.
+    ///
+    /// # Errors
+    /// As [`CsrRef::new`].
+    pub fn from_cow(
+        shape: (usize, usize),
+        crow: Cow<'_, [I]>,
+        col: Cow<'_, [I]>,
+        values: &[f64],
+        order: Order,
+    ) -> Result<Self, NativeError> {
+        CsrRef::new(shape, &crow, &col, values, order)?;
+        Ok(Self {
+            n_cols: shape.1,
+            crow: crow.into_owned(),
+            col: col.into_owned(),
+            values: values.to_vec(),
+        })
+    }
+
+    /// The row pointer, columns and values, moved out.
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<I>, Vec<I>, Vec<f64>) {
+        (self.crow, self.col, self.values)
+    }
+
     /// The borrowed view; no validation, the copy was validated on construction.
     #[must_use]
     pub fn as_ref(&self) -> CsrRef<'_, I> {
@@ -303,6 +333,20 @@ pub struct Pattern {
     pub col: Vec<usize>,
 }
 
+/// `Ok` when both dimensions fit `I`'s signed type, as faer's checked constructors assert
+/// (`u32` indices hold `n` only up to `i32::MAX`).
+///
+/// # Errors
+/// [`NativeError::Dimension`] for the first dimension that does not fit.
+pub fn faer_shape<I: Index>((n_rows, n_cols): (usize, usize)) -> Result<(), NativeError> {
+    // The signed maximum of an unsigned width: half its own maximum.
+    let max = I::MAX.zx() / 2;
+    match [n_rows, n_cols].into_iter().find(|&n| n > max) {
+        Some(n) => Err(NativeError::Dimension { n, max }),
+        None => Ok(()),
+    }
+}
+
 /// Validated sorted CSR matrix as a faer view.
 ///
 /// # Errors
@@ -313,6 +357,7 @@ pub fn csr<'a, I: Index>(
     col: &'a [I],
     values: &'a [f64],
 ) -> Result<SparseRowMatRef<'a, I, f64>, NativeError> {
+    faer_shape::<I>(shape)?;
     let a = CsrRef::new(shape, crow, col, values, Order::Sorted)?;
     // Cannot panic: every invariant new_checked asserts was checked above.
     let symbolic = SymbolicSparseRowMatRef::new_checked(shape.0, shape.1, crow, None, col);
@@ -322,6 +367,17 @@ pub fn csr<'a, I: Index>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn faer_shape_stops_at_the_signed_maximum() {
+        let max = usize::try_from(i32::MAX).unwrap();
+        assert_eq!(faer_shape::<u32>((max, max)), Ok(()));
+        assert_eq!(
+            faer_shape::<u32>((1, max + 1)),
+            Err(NativeError::Dimension { n: max + 1, max })
+        );
+        assert_eq!(faer_shape::<u64>((max + 1, max + 1)), Ok(()));
+    }
 
     fn rejects(shape: (usize, usize), crow: &[u32], col: &[u32], order: Order, want: NativeError) {
         assert_eq!(validate(shape, crow, col, order).err(), Some(want));

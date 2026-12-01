@@ -19,7 +19,7 @@
 //! and one level's rows are not contiguous.
 #![forbid(unsafe_code)]
 
-use crate::csr::{CsrRef, Order, validate};
+use crate::csr::{Csr, Order, faer_shape, validate};
 use crate::error::NativeError;
 use crate::levels::{self, Schedule};
 use crate::par::ROW_MIN;
@@ -29,6 +29,7 @@ use faer::sparse::linalg::triangular_solve::{
 use faer::sparse::{SparseRowMat, SymbolicSparseRowMat};
 use faer::{Conj, Index, MatMut, Par};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -75,15 +76,16 @@ impl<I: Index> Triangular<I> {
     /// # Errors
     /// A CSR violation, or a row whose diagonal is not stored at the end (lower) or
     /// start (upper) of the row.
-    pub fn new(
+    pub fn new<'a>(
         triangle: Triangle,
         n: usize,
-        crow: &[I],
-        col: &[I],
+        crow: impl Into<Cow<'a, [I]>>,
+        col: impl Into<Cow<'a, [I]>>,
         values: &[f64],
     ) -> Result<Self, NativeError> {
-        let a = CsrRef::new((n, n), crow, col, values, Order::Sorted)?;
-        let structure = a.structure();
+        faer_shape::<I>((n, n))?;
+        let a = Csr::from_cow((n, n), crow.into(), col.into(), values, Order::Sorted)?;
+        let structure = a.as_ref().structure();
         for row in 0..n {
             let cols = structure.row(row);
             let diagonal = match triangle {
@@ -94,17 +96,13 @@ impl<I: Index> Triangular<I> {
                 return Err(NativeError::MissingDiagonal { row });
             }
         }
-        // Cannot panic: the sorted validation checked every invariant `new_checked` asserts.
-        let symbolic = SymbolicSparseRowMat::new_checked(
-            n,
-            n,
-            structure.crow().to_vec(),
-            None,
-            structure.col().to_vec(),
-        );
+        let (crow, col, values) = a.into_parts();
+        // Cannot panic: `faer_shape` and the sorted validation checked every invariant
+        // `new_checked` asserts.
+        let symbolic = SymbolicSparseRowMat::new_checked(n, n, crow, None, col);
         Ok(Self {
             triangle,
-            matrix: SparseRowMat::new(symbolic, a.values().to_vec()),
+            matrix: SparseRowMat::new(symbolic, values),
             levels: OnceLock::new(),
             level_width_min: LEVEL_WIDTH_MIN,
         })

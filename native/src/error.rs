@@ -92,6 +92,14 @@ pub enum NativeError {
         /// Array name.
         what: &'static str,
     },
+    /// A dimension exceeds the largest faer supports for the index width.
+    #[error("dimension {n} exceeds {max}, the largest this index width supports")]
+    Dimension {
+        /// The dimension.
+        n: usize,
+        /// The largest allowed.
+        max: usize,
+    },
     /// An output index does not fit the index dtype.
     #[error("an output index does not fit the index dtype")]
     IndexOverflow,

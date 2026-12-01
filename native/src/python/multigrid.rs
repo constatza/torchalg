@@ -62,7 +62,7 @@ impl LevelArg<'_> {
         check("matrix columns", a.3, a.4)?;
         let (crow, col) = a.narrow()?;
         let values = slice("values", &a.2)?;
-        let smoother = SymmetricGaussSeidel::new(a.3, &crow, &col, values, self.1)?;
+        let smoother = SymmetricGaussSeidel::new(a.3, crow, col, values, self.1)?;
         Ok(FineLevel::new(smoother, self.2.owned()?, self.3.owned()?))
     }
 }

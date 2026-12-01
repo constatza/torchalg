@@ -1,18 +1,12 @@
 //! Bindings for the prepared triangular solve.
 
-use super::{CsrIndices, Indices, csr_indices, slice};
+use super::{Handle, Indices, prepare, slice, with_handle};
 use crate::pcg::Substitution;
 use crate::trsv::{Triangle, Triangular};
-use faer::Mat;
+use faer::{Mat, MatMut};
 use ndarray::Array2;
 use numpy::{IntoPyArray, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::{exceptions::PyValueError, prelude::*};
-
-/// The index width of the owned copy: `u32` whenever `n` and `nnz` fit.
-enum Handle {
-    Narrow(Triangular<u32>),
-    Wide(Triangular<u64>),
-}
 
 /// The triangle a Python direction name selects: `"forward"` lower, `"backward"` upper.
 pub(super) fn triangle(name: &str) -> PyResult<Triangle> {
@@ -28,16 +22,13 @@ pub(super) fn triangle(name: &str) -> PyResult<Triangle> {
 /// A validated, immutable CSR triangle that solves `T x = b` for `(n, k)` right-hand sides.
 #[pyclass(frozen, name = "TriangularSolver")]
 pub struct TriangularSolver {
-    handle: Handle,
+    handle: Handle<Triangular<u32>, Triangular<u64>>,
 }
 
 impl TriangularSolver {
     /// The owned triangle as an in-place substitution.
     pub(super) fn substitution(&self) -> &dyn Substitution {
-        match &self.handle {
-            Handle::Narrow(t) => t,
-            Handle::Wide(t) => t,
-        }
+        with_handle!(&self.handle, |t| t)
     }
 }
 
@@ -52,11 +43,19 @@ impl TriangularSolver {
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let view = rhs.as_array();
         let (n, k) = view.dim();
+        // One column of a contiguous array is already the column-major `x`: one copy in,
+        // the solution moved out.
+        if let (1, Some(column)) = (k, view.as_slice()) {
+            let mut x = column.to_vec();
+            py.detach(|| {
+                with_handle!(&self.handle, |t| t
+                    .solve_in_place(MatMut::from_column_major_slice_mut(&mut x, n, 1)))
+            })?;
+            let x = Array2::from_shape_vec((n, 1), x).expect("n x 1 holds n entries");
+            return Ok(x.into_pyarray(py));
+        }
         let mut x = Mat::from_fn(n, k, |i, j| view[[i, j]]);
-        py.detach(|| match &self.handle {
-            Handle::Narrow(t) => t.solve_in_place(x.as_mut()),
-            Handle::Wide(t) => t.solve_in_place(x.as_mut()),
-        })?;
+        py.detach(|| with_handle!(&self.handle, |t| t.solve_in_place(x.as_mut())))?;
         Ok(Array2::from_shape_fn((n, k), |(i, j)| x[(i, j)]).into_pyarray(py))
     }
 
@@ -83,10 +82,7 @@ fn triangular_solver(
 ) -> PyResult<TriangularSolver> {
     let dir = triangle(direction_name)?;
     let v = slice("values", &values)?;
-    let handle = match csr_indices(&crow, &col, n)? {
-        CsrIndices::Narrow(r, c) => Handle::Narrow(Triangular::new(dir, n, &r, &c, v)?),
-        CsrIndices::Wide(r, c) => Handle::Wide(Triangular::new(dir, n, r, c, v)?),
-    };
+    let handle = prepare!(&crow, &col, n, |r, c| Triangular::new(dir, n, r, c, v)?);
     Ok(TriangularSolver { handle })
 }
 

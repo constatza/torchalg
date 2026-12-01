@@ -1,22 +1,17 @@
 //! Bindings for the prepared symmetric Gauss-Seidel.
 
-use super::{CsrIndices, Indices, csr_indices, slice};
+use super::{Handle, Indices, prepare, slice, with_handle};
 use crate::error::NativeError;
 use crate::gauss_seidel::SymmetricGaussSeidel;
 use ndarray::{Array2, ArrayView1};
 use numpy::{IntoPyArray, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::{exceptions::PyValueError, prelude::*};
-
-/// The index width of the owned copy: `u32` whenever `n` and `nnz` fit.
-enum Handle {
-    Narrow(SymmetricGaussSeidel<u32>),
-    Wide(SymmetricGaussSeidel<u64>),
-}
+use std::borrow::Cow;
 
 /// A validated, immutable CSR matrix that applies symmetric Gauss-Seidel sweeps.
 #[pyclass(frozen, name = "GaussSeidel")]
 pub struct GaussSeidel {
-    handle: Handle,
+    handle: Handle<SymmetricGaussSeidel<u32>, SymmetricGaussSeidel<u64>>,
 }
 
 #[pymethods]
@@ -40,16 +35,31 @@ impl GaussSeidel {
             return Err(PyValueError::new_err("rhs and x must share one shape"));
         }
         let mask = active.as_ref().map(|a| slice("active", a)).transpose()?;
+        let (n, k) = b.dim();
+        if k == 1 {
+            let x_col = start.as_ref().map(|s| contiguous(&s.column(0)));
+            let swept = py.detach(|| {
+                with_handle!(&self.handle, |g| g.smooth(
+                    &contiguous(&b.column(0)),
+                    x_col.as_deref(),
+                    steps,
+                    mask
+                ))
+            })?;
+            let out = Array2::from_shape_vec((n, 1), swept).expect("n x 1 holds n entries");
+            return Ok(out.into_pyarray(py));
+        }
         let mut out = Array2::zeros(b.dim());
         py.detach(|| -> Result<(), NativeError> {
             for (column, mut out_col) in out.columns_mut().into_iter().enumerate() {
-                // Each column is swept on its own contiguous copy.
-                let b_col = b.column(column).to_vec();
-                let x_col = start.as_ref().map(|s| s.column(column).to_vec());
-                let swept = match &self.handle {
-                    Handle::Narrow(g) => g.smooth(&b_col, x_col.as_deref(), steps, mask)?,
-                    Handle::Wide(g) => g.smooth(&b_col, x_col.as_deref(), steps, mask)?,
-                };
+                let b_col = contiguous(&b.column(column));
+                let x_col = start.as_ref().map(|s| contiguous(&s.column(column)));
+                let swept = with_handle!(&self.handle, |g| g.smooth(
+                    &b_col,
+                    x_col.as_deref(),
+                    steps,
+                    mask
+                )?);
                 out_col.assign(&ArrayView1::from(&swept));
             }
             Ok(())
@@ -80,15 +90,23 @@ fn gauss_seidel(
     zero_pivot_tol: f64,
 ) -> PyResult<GaussSeidel> {
     let v = slice("values", &values)?;
-    let handle = match csr_indices(&crow, &col, n)? {
-        CsrIndices::Narrow(r, c) => {
-            Handle::Narrow(SymmetricGaussSeidel::new(n, &r, &c, v, zero_pivot_tol)?)
-        }
-        CsrIndices::Wide(r, c) => {
-            Handle::Wide(SymmetricGaussSeidel::new(n, r, c, v, zero_pivot_tol)?)
-        }
-    };
+    let handle = prepare!(&crow, &col, n, |r, c| SymmetricGaussSeidel::new(
+        n,
+        r,
+        c,
+        v,
+        zero_pivot_tol
+    )?);
     Ok(GaussSeidel { handle })
+}
+
+/// A column of a contiguous `(n, 1)` array, borrowed; a strided column of a wider block,
+/// copied, so each sweep reads contiguous memory.
+fn contiguous<'a>(column: &ArrayView1<'a, f64>) -> Cow<'a, [f64]> {
+    match column.to_slice() {
+        Some(s) => Cow::Borrowed(s),
+        None => Cow::Owned(column.to_vec()),
+    }
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
