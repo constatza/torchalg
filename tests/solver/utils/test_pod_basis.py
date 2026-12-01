@@ -11,6 +11,7 @@ test tree.
 
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING
 
 import pytest
@@ -272,9 +273,10 @@ class TestGramRoute:
     def test_float32_never_trusts_the_gram_matrix(
         self, snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor]
     ) -> None:
-        """float32 squares an already coarse precision, so the SVD runs; dtype is kept."""
+        """float32 can never pass the Gram guard, so the SVD runs directly, silently; dtype is kept."""
         snapshots = snapshots_with_spectrum([0.8**i for i in range(40)], 40).to(torch.float32)
-        with pytest.warns(RuntimeWarning, match=FALLBACK_WARNING):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
             basis = compute_pod_basis(snapshots, 10)
         assert basis.dtype == torch.float32
         reference = _svd_reference(snapshots, 10)

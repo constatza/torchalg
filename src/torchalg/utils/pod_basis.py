@@ -104,6 +104,24 @@ def _gram_basis(snapshots: torch.Tensor, rank: float, max_rank: int) -> torch.Te
     return (snapshots.mT @ scaled).contiguous()  # (n, k), orthonormal columns
 
 
+def _svd_basis(snapshots: torch.Tensor, rank: float, max_rank: int) -> torch.Tensor:
+    """POD basis from the thin SVD of the snapshots, the route that never squares ``cond(S)``.
+
+    Args:
+        snapshots (torch.Tensor): Snapshot matrix, shape ``(N, n)``.
+        rank (int | float): Mode count or energy threshold, as in ``compute_pod_basis``.
+        max_rank (int): ``min(N, n)``.
+
+    Returns:
+        torch.Tensor: Basis ``(n, k)`` with orthonormal columns.
+    """
+    _, s, vh = torch.linalg.svd(snapshots, full_matrices=False)  # vh: (max_rank, n)
+    resolved_rank = _resolve_rank(s, rank, max_rank)
+    # Contiguous copy, not a transposed view: transfers multiply by it every cycle
+    # (1.4-3x faster than the view) and the rest of ``vh`` is released.
+    return vh[:resolved_rank].T.contiguous()  # (n, r), orthonormal columns
+
+
 def compute_pod_basis(
     snapshots: torch.Tensor,
     rank: float,
@@ -124,9 +142,9 @@ def compute_pod_basis(
     number of ``S``: an eigenvalue is only accurate to ``eps * lambda_max``. The
     Gram result is therefore kept only when the selected modes keep a subspace
     error below ``1e-10`` (smallest selected ``sigma_r^2 / sigma_1^2 > eps /
-    1e-10``; never in float32); otherwise a ``RuntimeWarning`` is emitted and
-    ``torch.linalg.svd`` computes the same modes without forming a Gram matrix,
-    after the Gram attempt. Both routes span the same subspace and select the same
+    1e-10``); otherwise a ``RuntimeWarning`` is emitted and ``torch.linalg.svd``
+    computes the same modes without forming a Gram matrix, after the Gram attempt.
+    In float32 the bound can never hold, so the SVD runs directly, without a warning. Both routes span the same subspace and select the same
     mode count to rounding; only the signs and the basis of a degenerate
     (repeated-``sigma``) eigenspace may differ.
 
@@ -236,6 +254,10 @@ def compute_pod_basis(
         snapshots_t = snapshots_t * row_scales.to(dtype=snapshots_t.dtype).unsqueeze(-1)
 
     if inner_product is None:
+        # Below this precision the guard can never pass (eps / tolerance >= 1), so the
+        # SVD is the only route and no Gram attempt or warning is spent on it.
+        if torch.finfo(snapshots_t.dtype).eps >= _GRAM_ORTHOGONALITY_TOLERANCE:
+            return _svd_basis(snapshots_t, rank, max_rank)
         gram_basis = _gram_basis(snapshots_t, rank, max_rank)
         if gram_basis is not None:
             return gram_basis
@@ -246,11 +268,7 @@ def compute_pod_basis(
             RuntimeWarning,
             stacklevel=2,
         )
-        _, s, vh = torch.linalg.svd(snapshots_t, full_matrices=False)  # vh: (max_rank, n_dofs)
-        resolved_rank = _resolve_rank(s, rank, max_rank)
-        # Contiguous copy, not a transposed view: transfers multiply by it every cycle
-        # (1.4-3x faster than the view) and the rest of ``vh`` is released.
-        return vh[:resolved_rank].T.contiguous()  # (n_dofs, r), orthonormal columns
+        return _svd_basis(snapshots_t, rank, max_rank)
 
     if inner_product.layout not in (torch.strided, torch.sparse_csr):
         raise ValueError(
