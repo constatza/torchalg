@@ -13,8 +13,21 @@ use faer::Index;
 /// whose heaviest weight is not finite (no candidate, an infinite weight, or a NaN) is
 /// deactivated, exactly as the torch loop's `isfinite(row_max)` does.
 ///
+/// The rounds are the torch loop's, run on a worklist. Deactivating a vertex that is
+/// not `v`'s target leaves `v`'s candidate unchanged: that vertex's weight was below
+/// the maximum, or tied with it at a higher column, and it was not NaN (a NaN would
+/// have deactivated `v`). So a round recomputes only the vertices whose target was
+/// deactivated in the round before, and a new mutual pair has at least one recomputed
+/// end, because two unchanged pointers that were not mutual stay so. The vertices
+/// pointing at each target are kept in an intrusive list, each vertex in the list of
+/// its current target only.
+///
 /// # Errors
 /// A CSR violation (columns in any order) of an `n x n` matrix, `n = fine_only.len()`.
+/// [`NativeError::MatchingStalled`] when a round deactivates no vertex, which can only
+/// happen on a pointer cycle of non-symmetric weights: with symmetric weights the
+/// heaviest remaining edge is always mutual. The torch loop would repeat that round
+/// forever.
 pub fn matching<I: Index>(
     crow: &[I],
     col: &[I],
@@ -24,56 +37,193 @@ pub fn matching<I: Index>(
     let n = fine_only.len();
     let a = CsrRef::new((n, n), crow, col, values, Order::Any)?;
     let mut active: Vec<bool> = fine_only.iter().map(|&f| !f).collect();
+    let mut remaining = active.iter().filter(|&&a| a).count();
     let mut match_of: Vec<Option<usize>> = vec![None; n];
     let mut candidate: Vec<Option<usize>> = vec![None; n];
-    while active.iter().any(|&a| a) {
-        for v in 0..n {
-            candidate[v] = if active[v] {
-                heaviest(a, v, &active)
-            } else {
-                None
-            };
+    // `pointed[t]` heads the list of vertices whose candidate is `t`; `next` links it.
+    let mut pointed: Vec<Option<usize>> = vec![None; n];
+    let mut next: Vec<Option<usize>> = vec![None; n];
+    let mut dirty: Vec<usize> = (0..n).filter(|&v| active[v]).collect();
+    let mut removed: Vec<usize> = Vec::new();
+    while remaining > 0 {
+        if dirty.is_empty() {
+            return Err(NativeError::MatchingStalled { active: remaining });
         }
-        // Every pointer of the round is fixed above, so deactivation order is irrelevant.
-        for v in 0..n {
-            if let Some(c) = candidate[v].filter(|&c| candidate[c] == Some(v)) {
-                match_of[v] = Some(c);
+        for &v in &dirty {
+            candidate[v] = heaviest(a, v, &active);
+            if let Some(t) = candidate[v] {
+                next[v] = pointed[t].replace(v);
             }
         }
-        for v in 0..n {
-            active[v] = active[v] && candidate[v].is_some() && match_of[v].is_none();
+        removed.clear();
+        for &v in &dirty {
+            match candidate[v] {
+                None => removed.push(v),
+                Some(c) if candidate[c] == Some(v) => {
+                    // With both ends recomputed the pair is met twice; record it once.
+                    if match_of[v].is_none() {
+                        match_of[v] = Some(c);
+                        match_of[c] = Some(v);
+                        removed.extend([v, c]);
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        // Every pointer of the round is fixed above, so deactivation order is irrelevant.
+        for &v in &removed {
+            active[v] = false;
+        }
+        remaining -= removed.len();
+        dirty.clear();
+        for &t in &removed {
+            let mut link = pointed[t].take();
+            while let Some(v) = link {
+                link = next[v];
+                if active[v] {
+                    dirty.push(v);
+                }
+            }
         }
     }
     Ok(match_of)
 }
 
 /// Lowest column among the heaviest edges of `v` to active vertices, or `None` when
-/// that heaviest weight is not finite.
+/// that heaviest weight is not finite or any of those edges is NaN; one pass.
 fn heaviest<I: Index>(a: CsrRef<'_, I>, v: usize, active: &[bool]) -> Option<usize> {
     let (col, values) = (a.structure().col(), a.values());
-    let range = a.structure().range(v);
-    let valid = |e: usize| {
-        let c = col[e].zx();
-        c != v && active[c]
-    };
     let mut best = f64::NEG_INFINITY;
-    let mut nan = false;
-    for e in range.clone().filter(|&e| valid(e)) {
-        nan |= values[e].is_nan();
-        best = best.max(values[e]);
+    let mut lowest: Option<usize> = None;
+    for e in a.structure().range(v) {
+        let c = col[e].zx();
+        if c == v || !active[c] {
+            continue;
+        }
+        let w = values[e];
+        if w.is_nan() {
+            return None;
+        }
+        // Exact equality: ties are bitwise ties of stored values.
+        #[allow(clippy::float_cmp)]
+        if w > best {
+            best = w;
+            lowest = Some(c);
+        } else if w == best {
+            lowest = lowest.map_or(Some(c), |l| Some(l.min(c)));
+        }
     }
-    if nan || !best.is_finite() {
-        return None;
-    }
-    // Exact equality: `best` is one of the stored values, and ties are bitwise ties.
-    #[allow(clippy::float_cmp)]
-    let achiever = |e: usize| valid(e) && values[e] == best;
-    range.filter(|&e| achiever(e)).map(|e| col[e].zx()).min()
+    lowest.filter(|_| best.is_finite())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The two-pass `heaviest` the one-pass scan replaced.
+    fn heaviest_reference<I: Index>(a: CsrRef<'_, I>, v: usize, active: &[bool]) -> Option<usize> {
+        let (col, values) = (a.structure().col(), a.values());
+        let range = a.structure().range(v);
+        let valid = |e: usize| {
+            let c = col[e].zx();
+            c != v && active[c]
+        };
+        let mut best = f64::NEG_INFINITY;
+        let mut nan = false;
+        for e in range.clone().filter(|&e| valid(e)) {
+            nan |= values[e].is_nan();
+            best = best.max(values[e]);
+        }
+        if nan || !best.is_finite() {
+            return None;
+        }
+        #[allow(clippy::float_cmp)]
+        let achiever = |e: usize| valid(e) && values[e] == best;
+        range.filter(|&e| achiever(e)).map(|e| col[e].zx()).min()
+    }
+
+    /// The full-recompute round loop the worklist replaced, kept as its oracle.
+    fn reference(
+        crow: &[u32],
+        col: &[u32],
+        values: &[f64],
+        fine_only: &[bool],
+    ) -> Vec<Option<usize>> {
+        let n = fine_only.len();
+        let a = CsrRef::new((n, n), crow, col, values, Order::Any).unwrap();
+        let mut active: Vec<bool> = fine_only.iter().map(|&f| !f).collect();
+        let mut match_of: Vec<Option<usize>> = vec![None; n];
+        let mut candidate: Vec<Option<usize>> = vec![None; n];
+        while active.iter().any(|&a| a) {
+            for v in 0..n {
+                candidate[v] = if active[v] {
+                    heaviest_reference(a, v, &active)
+                } else {
+                    None
+                };
+            }
+            for v in 0..n {
+                if let Some(c) = candidate[v].filter(|&c| candidate[c] == Some(v)) {
+                    match_of[v] = Some(c);
+                }
+            }
+            for v in 0..n {
+                active[v] = active[v] && candidate[v].is_some() && match_of[v].is_none();
+            }
+        }
+        match_of
+    }
+
+    /// Seeded symmetric random graph on `n` vertices: few distinct weights (so ties are
+    /// common), a stored diagonal, some infinite and NaN weights, a few fine-only vertices.
+    fn random_graph(n: usize, seed: u64) -> (Vec<u32>, Vec<u32>, Vec<f64>, Vec<bool>) {
+        let mut state = seed;
+        let mut draw = |m: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % m
+        };
+        let mut weight = vec![vec![None; n]; n];
+        for i in 0..n {
+            for j in i..n {
+                if draw(4) == 0 {
+                    let w = match draw(40) {
+                        0 => f64::INFINITY,
+                        1 => f64::NEG_INFINITY,
+                        2 => f64::NAN,
+                        k => f64::from(u32::try_from(k % 7).unwrap()),
+                    };
+                    weight[i][j] = Some(w);
+                    weight[j][i] = Some(w);
+                }
+            }
+        }
+        let fine_only = (0..n).map(|_| draw(10) == 0).collect();
+        let (mut crow, mut col, mut values) = (vec![0_u32], Vec::new(), Vec::new());
+        for row in &weight {
+            for (j, w) in row.iter().enumerate() {
+                if let Some(w) = w {
+                    col.push(u32::try_from(j).unwrap());
+                    values.push(*w);
+                }
+            }
+            crow.push(u32::try_from(col.len()).unwrap());
+        }
+        (crow, col, values, fine_only)
+    }
+
+    #[test]
+    fn worklist_equals_the_full_round_loop() {
+        for seed in 0..200 {
+            let (crow, col, values, fine_only) = random_graph(40, seed);
+            assert_eq!(
+                matching(&crow, &col, &values, &fine_only).unwrap(),
+                reference(&crow, &col, &values, &fine_only),
+                "seed {seed}"
+            );
+        }
+    }
 
     /// Path 0-1-2-3 with weights 5, 1, 10 (stored symmetrically).
     fn path() -> (Vec<u32>, Vec<u32>, Vec<f64>) {
@@ -104,6 +254,16 @@ mod tests {
         values[4] = f64::INFINITY;
         let m = matching(&crow, &col, &values, &[false; 4]).unwrap();
         assert_eq!(m[2], None);
+    }
+
+    /// A 3-cycle of non-symmetric weights: 0 -> 1 -> 2 -> 0, never mutual.
+    #[test]
+    fn rejects_a_pointer_cycle() {
+        let crow = [0_u32, 2, 4, 6];
+        let col = [1_u32, 2, 0, 2, 0, 1];
+        let values = [3.0, 1.0, 1.0, 3.0, 3.0, 1.0];
+        let r = matching(&crow, &col, &values, &[false; 3]);
+        assert_eq!(r, Err(NativeError::MatchingStalled { active: 3 }));
     }
 
     #[test]

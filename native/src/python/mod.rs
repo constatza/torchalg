@@ -66,6 +66,7 @@ impl From<NativeError> for PyErr {
             | NativeError::Tolerance { .. }
             | NativeError::UnsortedRow { .. }
             | NativeError::MissingDiagonal { .. }
+            | NativeError::MatchingStalled { .. }
             | NativeError::NotContiguous { .. }
             | NativeError::IndexOverflow => PyValueError::new_err(e.to_string()),
         }

@@ -107,6 +107,13 @@ pub enum NativeError {
         /// Requested pool size.
         threads: usize,
     },
+    /// A matching round left every active vertex active: a pointer cycle of
+    /// non-symmetric weights, which no later round can break.
+    #[error("matching made no progress with {active} vertices active: weights are not symmetric")]
+    MatchingStalled {
+        /// Vertices still active.
+        active: usize,
+    },
     /// IC(0) met a non-positive pivot; `row` is the first in dependency-level order.
     #[error("IC(0) breakdown at row {row}: pivot {pivot} is non-positive")]
     Ic0Breakdown {

@@ -87,6 +87,23 @@ def nan_weights(caller_weights: tuple[torch.Tensor, torch.Tensor]) -> torch.Tens
 
 
 @pytest.fixture
+def pointer_cycle(index_dtype: torch.dtype) -> torch.Tensor:
+    """Non-symmetric 3-cycle 0 -> 1 -> 2 -> 0 of heaviest edges, never mutual."""
+    return torch.sparse_csr_tensor(
+        torch.tensor([0, 2, 4, 6], dtype=index_dtype),
+        torch.tensor([1, 2, 0, 2, 0, 1], dtype=index_dtype),
+        torch.tensor([3.0, 1.0, 1.0, 3.0, 3.0, 1.0], dtype=torch.float64),
+        (3, 3),
+        check_invariants=False,
+    )
+
+
+@pytest.fixture
+def cycle_mask() -> torch.Tensor:
+    return torch.zeros(3, dtype=torch.bool)
+
+
+@pytest.fixture
 def force_torch_matching(monkeypatch: pytest.MonkeyPatch) -> None:
     """Empty ``MATCHING_BY_DEVICE`` so every matching takes the torch path."""
     monkeypatch.setattr(matching_module, "MATCHING_BY_DEVICE", {})
@@ -112,6 +129,18 @@ def test_native_equals_torch_on_edge_weights(
     _, mask = caller_weights
 
     assert torch.equal(bootcmatch_parallel_matching(weights, mask), _oracle(weights, mask))
+
+
+def test_native_raises_on_pointer_cycle(
+    pointer_cycle: torch.Tensor, cycle_mask: torch.Tensor
+) -> None:
+    with pytest.raises(ValueError, match="no progress"):
+        native.bootcmatch_matching(
+            pointer_cycle.crow_indices(),
+            pointer_cycle.col_indices(),
+            pointer_cycle.values(),
+            cycle_mask,
+        )
 
 
 def test_native_is_called(
