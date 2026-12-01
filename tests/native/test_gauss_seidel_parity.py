@@ -178,7 +178,7 @@ def test_grad_requiring_rhs_stays_torch_and_backprops(
 def test_grad_requiring_values_stay_torch(spd_csr: torch.Tensor) -> None:
     values = spd_csr.values().clone().requires_grad_(True)
     matrix = torch.sparse_csr_tensor(
-        spd_csr.crow_indices(), spd_csr.col_indices(), values, spd_csr.shape
+        spd_csr.crow_indices(), spd_csr.col_indices(), values, spd_csr.shape, check_invariants=False
     )
     prepared = prepare_csr_gauss_seidel(matrix, SweepProducts.FROM_SOLVES)
     assert isinstance(prepared, PreparedSymmetricGaussSeidel)
