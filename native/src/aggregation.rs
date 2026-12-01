@@ -37,7 +37,14 @@ pub fn standard_aggregation<I: Index>(
     col: &[I],
 ) -> Result<Vec<i64>, NativeError> {
     let graph = csr::validate((n, n), crow, col, Order::Sorted)?;
-    let neighbors = |i: usize| graph.row(i);
+    Ok(aggregate(n, |i| graph.row(i)))
+}
+
+/// [`standard_aggregation`] of a graph already known valid, by each node's neighbours.
+pub(crate) fn aggregate<'g, I: Index + 'g>(
+    n: usize,
+    neighbors: impl Fn(usize) -> &'g [I],
+) -> Vec<i64> {
     let mut mark = vec![Mark::Unmarked; n];
     let mut next_aggregate = 1i64;
 
@@ -94,7 +101,7 @@ pub fn standard_aggregation<I: Index>(
             }
         };
     }
-    Ok(aggregate)
+    aggregate
 }
 
 #[cfg(test)]

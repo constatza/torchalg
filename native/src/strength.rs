@@ -110,7 +110,10 @@ pub fn strength_aggregation<I: Index>(
     theta: f64,
 ) -> Result<Vec<i64>, NativeError> {
     let graph = strength_of_connection(n, crow, col, values, theta)?;
-    aggregation::standard_aggregation(n, &graph.crow, &graph.col)
+    // A sub-pattern of the validated matrix, so it is not validated again.
+    Ok(aggregation::aggregate(n, |i| {
+        &graph.col[graph.crow[i]..graph.crow[i + 1]]
+    }))
 }
 
 #[cfg(test)]
