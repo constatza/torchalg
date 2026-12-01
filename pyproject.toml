@@ -1,7 +1,7 @@
 [project]
 name = "torchalg"
-version = "0.2.1"
-description = "Pure PyTorch reimplementation of neuralls' iterative solvers and preconditioners"
+version = "0.3.0"
+description = "Iterative solvers and preconditioners for PyTorch, with a Rust extension for the CPU hot paths"
 readme = "README.md"
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
