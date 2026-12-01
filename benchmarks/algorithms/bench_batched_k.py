@@ -1,0 +1,281 @@
+"""Algorithm level: ``k`` right-hand sides of one CSR matrix, three ways (``batched_k``).
+
+Per (case, method, threads, k) cell on the CPU, float64, int32 indices, recorded as
+``batched_k.<leg>`` with ``window`` ``fixed`` (``FIXED_ITERATIONS``, (a) at
+``rtol = atol = 0``) or ``converge`` (``RTOL``; (a) stops each column on its own, (b) and (c)
+run the slowest column's count):
+
+- ``native_single`` (a): ``k`` ``torchalg.pcg`` calls on contiguous columns, each the
+  native single-column loop;
+- ``torch_batched`` (b): one ``BatchedPCGSolver.solve`` on the row-major ``(n, k)`` block;
+- ``native_batched`` (c): the roofline bound of a native batched loop
+  (``batched_k.native_batched_seconds`` at ``batched_k.measured_bandwidth``), not a timing:
+  ``runs`` is 0.
+
+Each measurement carries the model's ``predicted_s`` (``batched_k.predicted_seconds``). A
+fixed-window cell first asserts that (a) and (b) return the same iterates to ``AGREEMENT``,
+so both time the same work. ``amg_gs`` also records the block apply alone in the ``apply``
+window: ``batched_k.torch_cycle`` (the torch cycle on the block) against
+``batched_k.native_cycles`` (``k`` native cycle calls), asserted equal to ``AGREEMENT``.
+
+Run (about 15-30 minutes; the to-convergence identity cells at k = 64 dominate)::
+
+    TORCHALG_BENCH_OUT=batched_k.json uv run pytest benchmarks/algorithms/bench_batched_k.py -m benchmark
+    uv run python -m benchmarks.algorithms.batched_k --report batched_k.json
+
+Select a subset with ``-k`` (``-k "box3d-n2744 and threads1"``); ``TORCHALG_BATCHED_K_ROUNDS``
+sets the timed repeats (default ``DEFAULT_REPEATS``).
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Iterator
+
+import pytest
+import torch
+
+from benchmarks.algorithms.batched_k import (
+    AGREEMENT,
+    APPLY_WINDOW,
+    CASES,
+    CPU,
+    FIXED_ITERATIONS,
+    KS,
+    NAME,
+    NATIVE_CYCLES,
+    RTOL,
+    THREADS,
+    TORCH_CYCLE,
+    Leg,
+    Method,
+    SystemShape,
+    amg_block_difference,
+    build_preconditioner,
+    columns_of,
+    iteration_cap,
+    measured_bandwidth,
+    native_batched_seconds,
+    native_solve,
+    per_column_difference,
+    predicted_seconds,
+    rhs_block,
+    system_matrix,
+    system_shape,
+    torch_threads,
+)
+from benchmarks.cases import MatrixCase
+from benchmarks.conftest import Record
+from benchmarks.harness import DEFAULT_REPEATS, Level, Measurement, Params, ResultSink
+from torchalg.batched_cg import BatchedPCGSolver
+from torchalg.preconditioners.base import Preconditioner
+
+ROUNDS_ENV = "TORCHALG_BATCHED_K_ROUNDS"
+ROUNDS = int(os.environ.get(ROUNDS_ENV, DEFAULT_REPEATS))
+
+
+@pytest.fixture
+def device() -> torch.device:
+    """CPU only: the native legs and the model are CPU CSR."""
+    return CPU
+
+
+@pytest.fixture(scope="module", params=CASES, ids=lambda case: case.id)
+def batched_case(request: pytest.FixtureRequest) -> MatrixCase:
+    return request.param
+
+
+@pytest.fixture(scope="module")
+def matrix(batched_case: MatrixCase) -> torch.Tensor:
+    return system_matrix(batched_case)
+
+
+@pytest.fixture(scope="module", params=list(Method), ids=str)
+def method(request: pytest.FixtureRequest) -> Method:
+    return request.param
+
+
+@pytest.fixture(scope="module")
+def prepared(method: Method, batched_case: MatrixCase, matrix: torch.Tensor) -> Preconditioner:
+    return build_preconditioner(method, batched_case, matrix)
+
+
+@pytest.fixture(scope="module")
+def shape(matrix: torch.Tensor, prepared: Preconditioner) -> SystemShape:
+    return system_shape(matrix, prepared)
+
+
+@pytest.fixture(scope="module")
+def amg_gs(batched_case: MatrixCase, matrix: torch.Tensor) -> Preconditioner:
+    return build_preconditioner(Method.AMG_GS, batched_case, matrix)
+
+
+@pytest.fixture(params=THREADS, ids=lambda threads: f"threads{threads}")
+def threads(request: pytest.FixtureRequest) -> Iterator[int]:
+    with torch_threads(request.param):
+        yield request.param
+
+
+@pytest.fixture(params=KS, ids=lambda k: f"k{k}")
+def k(request: pytest.FixtureRequest) -> int:
+    return request.param
+
+
+@pytest.fixture
+def block(matrix: torch.Tensor, k: int) -> torch.Tensor:
+    return rhs_block(matrix.shape[0], k)
+
+
+def _params(case: MatrixCase, method: Method, threads: int, k: int, window: str) -> Params:
+    return {
+        "matrix": case.id,
+        "n": case.n,
+        "nnz": case.nnz,
+        "method": str(method),
+        "threads": threads,
+        "k": k,
+        "window": window,
+    }
+
+
+def _record_legs(
+    *,
+    params: Params,
+    matrix: torch.Tensor,
+    prepared: Preconditioner,
+    shape: SystemShape,
+    block: torch.Tensor,
+    single_maxiter: int,
+    single_rtol: float,
+    iterations: int,
+    record: Record,
+    result_sink: ResultSink,
+) -> None:
+    """Time (a) and (b), and add (c)'s bound, for one window of one cell."""
+    threads, k = int(params["threads"]), block.shape[1]
+    columns = columns_of(block)
+
+    def predicted(leg: Leg) -> Params:
+        return {"predicted_s": predicted_seconds(leg, shape, k, threads, iterations)}
+
+    def single() -> None:
+        for column in columns:
+            native_solve(matrix, column, prepared, maxiter=single_maxiter, rtol=single_rtol)
+
+    solver = BatchedPCGSolver(prepared)
+    record(
+        Level.ALGORITHM,
+        f"{NAME}.native_single",
+        params,
+        single,
+        repeats=ROUNDS,
+        extra=predicted(Leg.NATIVE_SINGLE),
+    )
+    record(
+        Level.ALGORITHM,
+        f"{NAME}.torch_batched",
+        params,
+        lambda: solver.solve(matrix, block, iterations=iterations),
+        repeats=ROUNDS,
+        extra={**predicted(Leg.TORCH_BATCHED), "iterations": iterations},
+    )
+    bound = iterations * native_batched_seconds(shape, k, threads, measured_bandwidth)
+    result_sink.add(
+        Measurement(
+            level=Level.ALGORITHM,
+            name=f"{NAME}.native_batched",
+            params=params,
+            device=CPU.type,
+            dtype="float64",
+            median_s=bound,
+            min_s=bound,
+            runs=0,
+            extra={**predicted(Leg.NATIVE_BATCHED), "iterations": iterations},
+        )
+    )
+
+
+@pytest.mark.benchmark
+def test_fixed_window(
+    batched_case: MatrixCase,
+    method: Method,
+    matrix: torch.Tensor,
+    prepared: Preconditioner,
+    shape: SystemShape,
+    threads: int,
+    block: torch.Tensor,
+    record: Record,
+    result_sink: ResultSink,
+) -> None:
+    """``FIXED_ITERATIONS`` on every column, after checking (a) and (b) agree."""
+    assert per_column_difference(matrix, prepared, block, FIXED_ITERATIONS) <= AGREEMENT
+    _record_legs(
+        params=_params(batched_case, method, threads, block.shape[1], "fixed"),
+        matrix=matrix,
+        prepared=prepared,
+        shape=shape,
+        block=block,
+        single_maxiter=FIXED_ITERATIONS,
+        single_rtol=0.0,
+        iterations=FIXED_ITERATIONS,
+        record=record,
+        result_sink=result_sink,
+    )
+
+
+@pytest.mark.benchmark
+def test_converge_window(
+    batched_case: MatrixCase,
+    method: Method,
+    matrix: torch.Tensor,
+    prepared: Preconditioner,
+    shape: SystemShape,
+    threads: int,
+    block: torch.Tensor,
+    record: Record,
+    result_sink: ResultSink,
+) -> None:
+    """Each column to ``RTOL`` in (a); (b) and (c) run the slowest column's count."""
+    cap = iteration_cap(method, batched_case.n)
+    counts = [
+        native_solve(matrix, column, prepared, maxiter=cap, rtol=RTOL)[1].iterations
+        for column in columns_of(block)
+    ]
+    _record_legs(
+        params=_params(batched_case, method, threads, block.shape[1], "converge"),
+        matrix=matrix,
+        prepared=prepared,
+        shape=shape,
+        block=block,
+        single_maxiter=cap,
+        single_rtol=RTOL,
+        iterations=max(counts),
+        record=record,
+        result_sink=result_sink,
+    )
+
+
+@pytest.mark.benchmark
+def test_amg_block_apply(
+    batched_case: MatrixCase,
+    amg_gs: Preconditioner,
+    threads: int,
+    block: torch.Tensor,
+    record: Record,
+) -> None:
+    """The torch cycle on the block against one native cycle per column."""
+    assert amg_block_difference(amg_gs, block) <= AGREEMENT
+    params = _params(batched_case, Method.AMG_GS, threads, block.shape[1], APPLY_WINDOW)
+    columns = columns_of(block)
+
+    def torch_cycle() -> None:
+        with torch.inference_mode():
+            amg_gs.apply(block)
+
+    def native_cycles() -> None:
+        with torch.inference_mode():
+            for column in columns:
+                amg_gs.apply(column)
+
+    record(Level.ALGORITHM, f"{NAME}.{TORCH_CYCLE}", params, torch_cycle, repeats=ROUNDS)
+    record(Level.ALGORITHM, f"{NAME}.{NATIVE_CYCLES}", params, native_cycles, repeats=ROUNDS)
