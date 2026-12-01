@@ -313,7 +313,12 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   the matrix, in-place edits invalidate, inference tensors are never cached).
   Prolongation smoothing in coarsening and the Jacobi smoother's `prepare`
   receive only the level matrix, so they share one estimate per level through
-  its identity. Nothing estimates in `apply`. Bootstrap and BootCMatch estimate
+  its identity. The memo outlives a setup, so repeated setups of one matrix
+  object skip the estimate after the first; a benchmark that times repeated
+  setups runs each inside `utils.weak_cache.fresh_memos()`, which clears every
+  live `weak_memo`/`tensor_memo` (this one, the cached aggregation build) on entry
+  and exit while keeping sharing within the block. Nothing estimates in `apply`.
+  Bootstrap and BootCMatch estimate
   each distinct level matrix once (a later BootCMatch hierarchy on the same fine
   matrix object reuses the finest estimate). Adaptive setup calls
   `approximate_spectral_radius` itself, outside the memo, with the start vector
@@ -340,7 +345,9 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   it to every `BAMGCoarsening` as `neighborhood_of`. The finest matrix's
   LS-ring neighborhood depends on `A` alone, so it is built once across the
   initial and every improvement hierarchy; coarse matrices are new per
-  hierarchy and are dropped with their matrix. `sparse_depth_neighborhood`
+  hierarchy and are dropped with their matrix. The memo registers weakly with
+  `fresh_memos()`, so it leaves the registry once its setup ends.
+  `sparse_depth_neighborhood`
   itself is a native host kernel on every device: per row it expands a
   deduplicated frontier `depth` times, sorts the row and drops the diagonal.
 - `BAMGCoarsening` resolves every empty-interpolatory-set row at once

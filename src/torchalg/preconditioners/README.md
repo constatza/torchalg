@@ -247,7 +247,12 @@ memoized per matrix object (`utils.weak_cache.tensor_memo`: entries die with the
 matrix, an in-place edit invalidates, inference tensors are never cached), so
 prolongation smoothing inside `build_transfer` and `JacobiSmoother.prepare(A)`
 of the same level share one estimate; both only receive `A`, so object identity
-is the sharing channel. `apply()` never estimates anything. Bootstrap and
+is the sharing channel. The memo outlives a setup, so repeated setups of one
+matrix object skip the estimate after the first; a benchmark that times
+repeated setups runs each inside `utils.weak_cache.fresh_memos()`, which clears
+every live `weak_memo`/`tensor_memo` on entry and exit (sharing within the
+block is kept; each memo also has its own `cache_clear()`). `apply()` never
+estimates anything. Bootstrap and
 BootCMatch estimate each distinct level matrix once. Adaptive SA also estimates
 inside its prolongator smoothing from the shared `draw` stream, so repeated
 estimates of one matrix start from different vectors and differ at the 1e-5
@@ -350,7 +355,8 @@ higher-dimensional objectives — none of which describes a single cheap
 bounded scalar with a step-function response). `cache_candidates=True`
 additionally shares that one full build across sibling instances searching
 the same matrix object (e.g. several `target_coarse_dim` values in one
-comparison sweep) via `torchalg.utils.weak_cache.weak_memo` (entries live only as long as the matrix object); off by default
+comparison sweep) via `torchalg.utils.weak_cache.weak_memo` (entries live only as long as the matrix object;
+`fresh_memos()` empties it, so a timed setup inside that block pays the full build); off by default
 since it's only a win when multiple instances against the same matrix are
 expected.
 

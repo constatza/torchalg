@@ -112,6 +112,9 @@ def jacobi_omega(
         not wait on the device, though the CPU recorder counts them as ``2P``),
         with ``z = nnz``; a memo hit (a second consumer of the same level
         matrix) costs one division. Memory-bound (``W/Q`` below 0.2 flop per byte).
+        The memo outlives a setup, so repeated setups of one matrix object skip the
+        estimate after the first; a benchmark includes it in every timed setup by
+        running each one inside ``torchalg.utils.weak_cache.fresh_memos()``.
 
     Args:
         matrix (torch.Tensor): Sparse CSR matrix the damping is applied to.
