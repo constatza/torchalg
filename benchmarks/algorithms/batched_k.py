@@ -6,6 +6,9 @@ indices), timed by ``bench_batched_k.py``:
 - (a) ``NATIVE_SINGLE``: ``k`` calls of ``torchalg.pcg``, each one native single-column loop
   (``native/src/pcg.rs``);
 - (b) ``TORCH_BATCHED``: one ``BatchedPCGSolver.solve`` on the ``(n, k)`` block;
+- (b') ``TORCH_PANELLED``: one ``BatchedPCGSolver.solve`` per contiguous column panel of
+  ``PANEL_WIDTHS`` columns, the best width per cell reported (a panel that fits the cache
+  can beat the whole block, which spills it at large ``k``);
 - (c) ``NATIVE_BATCHED``: a native batched loop that does not exist yet (row-major ``(n, k)``
   blocks, one CSR pass per product, ``k``-wide row updates, per-column dots in the fixed
   chunk order), priced as its roofline bound: the bytes of ``iteration_bytes`` over the
@@ -27,7 +30,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
@@ -110,6 +113,9 @@ NAME = "batched_k"
 APPLY_WINDOW = "apply"
 """Window of the AMG block-apply measurements, recorded as ``TORCH_CYCLE``/``NATIVE_CYCLES``."""
 TORCH_CYCLE = "torch_cycle"
+TORCH_PANELLED = "torch_panelled"
+"""Name prefix of leg (b'), one measurement ``torch_panelled_<width>`` per panel width."""
+PANEL_WIDTHS = (4, 8, 16)
 NATIVE_CYCLES = "native_cycles"
 
 
@@ -391,6 +397,16 @@ def _apply_launches(shape: PreconditionerShape) -> int:
             return AMG_GS_APPLY_LAUNCHES
 
 
+def predicted_panelled_seconds(
+    shape: SystemShape, width: int, threads: int, panel_iterations: Sequence[int]
+) -> float:
+    """Model time of leg (b'): one leg (b) call of ``width`` columns per panel."""
+    return sum(
+        predicted_seconds(Leg.TORCH_BATCHED, shape, width, threads, iterations)
+        for iterations in panel_iterations
+    )
+
+
 def predicted_seconds(leg: Leg, shape: SystemShape, k: int, threads: int, iterations: int) -> float:
     """Model time of a whole call (or ``k`` calls) at the ``ASSUMED_*`` parameters."""
     match leg:
@@ -545,21 +561,64 @@ def columns_of(block: torch.Tensor) -> list[torch.Tensor]:
     return [block[:, j].contiguous() for j in range(block.shape[1])]
 
 
+def panel_widths(k: int) -> tuple[int, ...]:
+    """Leg (b')'s widths for ``k`` columns: those of ``PANEL_WIDTHS`` splitting ``k`` in two or more.
+
+    A panel as wide as the block is leg (b) itself.
+    """
+    return tuple(width for width in PANEL_WIDTHS if width < k and k % width == 0)
+
+
+def panels_of(block: torch.Tensor, width: int) -> list[torch.Tensor]:
+    """``block``'s columns as contiguous ``(n, width)`` panels, the last one narrower if need be."""
+    return [panel.contiguous() for panel in block.split(width, dim=1)]
+
+
+def panelled_solve(
+    solver: BatchedPCGSolver,
+    matrix: torch.Tensor,
+    panels: Sequence[torch.Tensor],
+    panel_iterations: Sequence[int],
+) -> torch.Tensor:
+    """Leg (b'): one ``solver.solve`` per panel, its iterates joined back into the block."""
+    return torch.cat(
+        [
+            solver.solve(matrix, panel, iterations=iterations)
+            for panel, iterations in zip(panels, panel_iterations, strict=True)
+        ],
+        dim=1,
+    )
+
+
 def _relative_difference(reference: torch.Tensor, other: torch.Tensor) -> float:
     norm = torch.linalg.vector_norm
     return float((norm(other - reference, dim=0) / norm(reference, dim=0)).max())
 
 
 def per_column_difference(
-    matrix: torch.Tensor, preconditioner: Preconditioner, block: torch.Tensor, iterations: int
+    matrix: torch.Tensor,
+    preconditioner: Preconditioner,
+    block: torch.Tensor,
+    iterations: int,
+    widths: Sequence[int] = (),
 ) -> float:
-    """Largest relative difference between leg (b) and leg (a)'s columns after ``iterations``."""
-    batched = BatchedPCGSolver(preconditioner).solve(matrix, block, iterations=iterations)
-    single = [
-        native_solve(matrix, column, preconditioner, maxiter=iterations, rtol=0.0)[0]
-        for column in columns_of(block)
-    ]
-    return _relative_difference(torch.stack(single, dim=1), batched)
+    """Largest relative difference from leg (a)'s columns after ``iterations``.
+
+    Over leg (b) and leg (b') at each of ``widths``.
+    """
+    solver = BatchedPCGSolver(preconditioner)
+    single = torch.stack(
+        [
+            native_solve(matrix, column, preconditioner, maxiter=iterations, rtol=0.0)[0]
+            for column in columns_of(block)
+        ],
+        dim=1,
+    )
+    candidates = [solver.solve(matrix, block, iterations=iterations)]
+    for width in widths:
+        panels = panels_of(block, width)
+        candidates.append(panelled_solve(solver, matrix, panels, [iterations] * len(panels)))
+    return max(_relative_difference(single, candidate) for candidate in candidates)
 
 
 def amg_block_difference(preconditioner: Preconditioner, block: torch.Tensor) -> float:
@@ -572,7 +631,8 @@ def amg_block_difference(preconditioner: Preconditioner, block: torch.Tensor) ->
 
 def _predict() -> None:
     print(
-        f"{'case':14} {'method':8} {'p':>2} {'k':>3} {'a ms':>9} {'b ms':>9} {'c ms':>9} {'S':>6}"
+        f"{'case':14} {'method':8} {'p':>2} {'k':>3} {'a ms':>9} {'b ms':>9} "
+        f"{'b2 ms':>9} {'c ms':>9} {'S':>6}"
     )
     for case in CASES:
         matrix = system_matrix(case)
@@ -584,9 +644,19 @@ def _predict() -> None:
                     a, b, c = (
                         predicted_seconds(leg, shape, k, threads, FIXED_ITERATIONS) for leg in Leg
                     )
+                    panelled = min(
+                        (
+                            predicted_panelled_seconds(
+                                shape, width, threads, [FIXED_ITERATIONS] * (k // width)
+                            )
+                            for width in panel_widths(k)
+                        ),
+                        default=float("nan"),
+                    )
+                    best = min(a, b, panelled) if panel_widths(k) else min(a, b)
                     print(
                         f"{case.id:14} {method:8} {threads:2d} {k:3d} {a * 1e3:9.3f} "
-                        f"{b * 1e3:9.3f} {c * 1e3:9.3f} {min(a, b) / c:6.2f}"
+                        f"{b * 1e3:9.3f} {panelled * 1e3:9.3f} {c * 1e3:9.3f} {best / c:6.2f}"
                     )
 
 
@@ -604,20 +674,36 @@ def _cells(path: Path) -> dict[_Cell, dict[str, float]]:
     return cells
 
 
+def _best_panel(legs: dict[str, float]) -> tuple[float, int]:
+    """Leg (b')'s fastest width and its time; ``(nan, 0)`` when the cell has no panels."""
+    timed = [
+        (seconds, int(name.removeprefix(f"{TORCH_PANELLED}_")))
+        for name, seconds in legs.items()
+        if name.startswith(f"{TORCH_PANELLED}_")
+    ]
+    return min(timed, default=(float("nan"), 0))
+
+
 def _report(path: Path) -> None:
-    """Measured tables of a session: the legs with ``S = min(a, b) / c``, then the AMG apply."""
+    """Measured tables of a session: the legs with ``S = min(a, b, b') / c``, then the AMG apply.
+
+    ``b2`` is leg (b') at its best panel width ``w``.
+    """
     cells = _cells(path)
     print(
         f"{'case':14} {'method':8} {'p':>2} {'k':>3} {'window':8} "
-        f"{'a ms':>9} {'b ms':>9} {'c ms':>9} {'S':>6}"
+        f"{'a ms':>9} {'b ms':>9} {'b2 ms':>9} {'w':>2} {'c ms':>9} {'S':>6}"
     )
     for (case, method, threads, k, window), legs in sorted(cells.items()):
         if window == APPLY_WINDOW:
             continue
         a, b, c = (legs.get(leg.name.lower(), float("nan")) for leg in Leg)
+        panelled, width = _best_panel(legs)
+        best = min(a, b, panelled) if width else min(a, b)
         print(
             f"{case:14} {method:8} {threads:2d} {k:3d} {window:8} "
-            f"{a * 1e3:9.3f} {b * 1e3:9.3f} {c * 1e3:9.3f} {min(a, b) / c:6.2f}"
+            f"{a * 1e3:9.3f} {b * 1e3:9.3f} {panelled * 1e3:9.3f} {width:2d} "
+            f"{c * 1e3:9.3f} {best / c:6.2f}"
         )
     print(f"\n{'case':14} {'p':>2} {'k':>3} {'torch ms':>9} {'k x native ms':>13} {'ratio':>6}")
     for (case, _method, threads, k, window), legs in sorted(cells.items()):

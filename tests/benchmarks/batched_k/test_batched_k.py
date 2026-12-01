@@ -11,6 +11,8 @@ from benchmarks.algorithms.batched_k import (
     amg_block_difference,
     iteration_bytes,
     native_batched_seconds,
+    panel_widths,
+    panels_of,
     per_column_difference,
 )
 
@@ -20,6 +22,8 @@ from torchalg.preconditioners.base import Preconditioner
 AGREEMENT = 1e-12
 BANDWIDTH = 1e10
 CACHE_BYTES = 4e5
+PANEL = 2
+"""Splits the fixture's 3 columns into an uneven pair of panels."""
 
 
 def test_one_column_costs_the_same_in_both_native_loops(system_shape: SystemShape) -> None:
@@ -67,6 +71,26 @@ def test_batched_and_per_column_solves_agree(
     matrix: torch.Tensor, preconditioner: Preconditioner, block: torch.Tensor
 ) -> None:
     difference = per_column_difference(matrix, preconditioner, block, FIXED_ITERATIONS)
+    assert difference <= AGREEMENT
+
+
+@pytest.mark.parametrize(("k", "widths"), [(1, ()), (4, ()), (16, (4, 8)), (64, (4, 8, 16))])
+def test_panels_split_the_block_into_two_or_more(k: int, widths: tuple[int, ...]) -> None:
+    assert panel_widths(k) == widths
+
+
+def test_panels_rebuild_the_block(block: torch.Tensor) -> None:
+    panels = panels_of(block, PANEL)
+    assert all(panel.is_contiguous() for panel in panels)
+    assert torch.equal(torch.cat(panels, dim=1), block)
+
+
+def test_panelled_and_per_column_solves_agree(
+    matrix: torch.Tensor, preconditioner: Preconditioner, block: torch.Tensor
+) -> None:
+    difference = per_column_difference(
+        matrix, preconditioner, block, FIXED_ITERATIONS, widths=(PANEL,)
+    )
     assert difference <= AGREEMENT
 
 

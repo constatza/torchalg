@@ -28,9 +28,10 @@ Two permanent tiers, so a regression or win can be attributed to either level:
   Gauss-Seidel cycle export. Besides the default ladder, the CSR tree runs
   the large cases of `cases.large_csr_cases` (box3d n = 27 000, lap2d n = 40 000); they
   are marked `slow`, so `-m "benchmark and not slow"` skips them.
-  `bench_batched_k.py` times `k` right-hand sides of one CSR matrix three ways: `k` native
-  single-column solves, `BatchedPCGSolver`, and the roofline bound of a native batched loop
-  from the traffic model in `batched_k.py`. It runs `python -m benchmarks.algorithms.batched_k
+  `bench_batched_k.py` times `k` right-hand sides of one CSR matrix four ways: `k` native
+  single-column solves, `BatchedPCGSolver` on the whole block, `BatchedPCGSolver` over
+  column panels of 4, 8 and 16, and the roofline bound of a native batched loop from the
+  traffic model in `batched_k.py`. It runs `python -m benchmarks.algorithms.batched_k
   --predict` for the model alone and `--report RESULT.json` for a session's table.
 
 `tmp/` (git-ignored) holds throwaway `compare_<topic>.py` scripts that put a

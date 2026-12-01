@@ -8,12 +8,16 @@ run the slowest column's count):
 - ``native_single`` (a): ``k`` ``torchalg.pcg`` calls on contiguous columns, each the
   native single-column loop;
 - ``torch_batched`` (b): one ``BatchedPCGSolver.solve`` on the row-major ``(n, k)`` block;
+- ``torch_panelled_<w>`` (b'): one ``BatchedPCGSolver.solve`` per contiguous ``(n, w)``
+  panel, for each ``w`` of ``batched_k.panel_widths(k)``; in the ``converge`` window each
+  panel runs its own slowest column's count;
 - ``native_batched`` (c): the roofline bound of a native batched loop
   (``batched_k.native_batched_seconds`` at ``batched_k.measured_bandwidth``), not a timing:
   ``runs`` is 0.
 
 Each measurement carries the model's ``predicted_s`` (``batched_k.predicted_seconds``). A
-fixed-window cell first asserts that (a) and (b) return the same iterates to ``AGREEMENT``,
+fixed-window cell first asserts that (a), (b) and (b') return the same iterates to
+``AGREEMENT``,
 so both time the same work. ``amg_gs`` also records the block apply alone in the ``apply``
 window: ``batched_k.torch_cycle`` (the torch cycle on the block) against
 ``batched_k.native_cycles`` (``k`` native cycle calls), asserted equal to ``AGREEMENT``.
@@ -30,7 +34,8 @@ sets the timed repeats (default ``DEFAULT_REPEATS``).
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
+from functools import partial
 
 import pytest
 import torch
@@ -47,6 +52,7 @@ from benchmarks.algorithms.batched_k import (
     RTOL,
     THREADS,
     TORCH_CYCLE,
+    TORCH_PANELLED,
     Leg,
     Method,
     SystemShape,
@@ -57,7 +63,11 @@ from benchmarks.algorithms.batched_k import (
     measured_bandwidth,
     native_batched_seconds,
     native_solve,
+    panel_widths,
+    panelled_solve,
+    panels_of,
     per_column_difference,
+    predicted_panelled_seconds,
     predicted_seconds,
     rhs_block,
     system_matrix,
@@ -147,12 +157,17 @@ def _record_legs(
     block: torch.Tensor,
     single_maxiter: int,
     single_rtol: float,
-    iterations: int,
+    column_iterations: Sequence[int],
     record: Record,
     result_sink: ResultSink,
 ) -> None:
-    """Time (a) and (b), and add (c)'s bound, for one window of one cell."""
+    """Time (a), (b) and (b'), and add (c)'s bound, for one window of one cell.
+
+    (b) and (c) run the slowest column's count of ``column_iterations``, each (b') panel
+    its own slowest column's.
+    """
     threads, k = int(params["threads"]), block.shape[1]
+    iterations = max(column_iterations)
     columns = columns_of(block)
 
     def predicted(leg: Leg) -> Params:
@@ -179,6 +194,20 @@ def _record_legs(
         repeats=ROUNDS,
         extra={**predicted(Leg.TORCH_BATCHED), "iterations": iterations},
     )
+    for width in panel_widths(k):
+        panels = panels_of(block, width)
+        panel_iterations = [
+            max(column_iterations[start : start + width]) for start in range(0, k, width)
+        ]
+        predicted_s = predicted_panelled_seconds(shape, width, threads, panel_iterations)
+        record(
+            Level.ALGORITHM,
+            f"{NAME}.{TORCH_PANELLED}_{width}",
+            params,
+            partial(panelled_solve, solver, matrix, panels, panel_iterations),
+            repeats=ROUNDS,
+            extra={"predicted_s": predicted_s, "iterations": iterations},
+        )
     bound = iterations * native_batched_seconds(shape, k, threads, measured_bandwidth)
     result_sink.add(
         Measurement(
@@ -207,8 +236,9 @@ def test_fixed_window(
     record: Record,
     result_sink: ResultSink,
 ) -> None:
-    """``FIXED_ITERATIONS`` on every column, after checking (a) and (b) agree."""
-    assert per_column_difference(matrix, prepared, block, FIXED_ITERATIONS) <= AGREEMENT
+    """``FIXED_ITERATIONS`` on every column, after checking (a), (b) and (b') agree."""
+    widths = panel_widths(block.shape[1])
+    assert per_column_difference(matrix, prepared, block, FIXED_ITERATIONS, widths) <= AGREEMENT
     _record_legs(
         params=_params(batched_case, method, threads, block.shape[1], "fixed"),
         matrix=matrix,
@@ -217,7 +247,7 @@ def test_fixed_window(
         block=block,
         single_maxiter=FIXED_ITERATIONS,
         single_rtol=0.0,
-        iterations=FIXED_ITERATIONS,
+        column_iterations=[FIXED_ITERATIONS] * block.shape[1],
         record=record,
         result_sink=result_sink,
     )
@@ -235,7 +265,7 @@ def test_converge_window(
     record: Record,
     result_sink: ResultSink,
 ) -> None:
-    """Each column to ``RTOL`` in (a); (b) and (c) run the slowest column's count."""
+    """Each column to ``RTOL`` in (a); (b), (b') and (c) run the slowest column's count."""
     cap = iteration_cap(method, batched_case.n)
     counts = [
         native_solve(matrix, column, prepared, maxiter=cap, rtol=RTOL)[1].iterations
@@ -249,7 +279,7 @@ def test_converge_window(
         block=block,
         single_maxiter=cap,
         single_rtol=RTOL,
-        iterations=max(counts),
+        column_iterations=counts,
         record=record,
         result_sink=result_sink,
     )
