@@ -618,7 +618,7 @@ class NativeTriangularSolve(LibraryTriangularSolve):
     def _native_copy(self) -> native.TriangularSolver | None:
         """The extension's copy of ``triangle``, or ``None`` when it does not qualify."""
         triangle = self.triangle
-        if triangle.device.type != "cpu" or not native.eligible(triangle.values()):
+        if not native.host_operand(triangle.values()):
             return None
         return native.triangular_solver(triangle, self._direction)
 
@@ -641,9 +641,9 @@ class NativeTriangularSolve(LibraryTriangularSolve):
         """
         if torch.is_grad_enabled() and self.triangle.requires_grad:
             return False
-        if target.device.type != "cpu" or target.shape[0] != self.triangle.shape[0]:
+        if target.shape[0] != self.triangle.shape[0]:
             return False
-        return native.eligible(target)
+        return native.host_operand(target)
 
     def solve(self, target: torch.Tensor) -> torch.Tensor:
         """Solve the triangular system for ``target`` (``(n,)`` or ``(n, k)``).
@@ -695,12 +695,11 @@ def _library_unless_zero_pivot(
     return _unless_zero_pivot(matrix, direction, diagonal_tol, LibraryTriangularSolve)
 
 
+# Float32 and autograd operands keep the library call: the extension is float64-only.
+@native.unless_eligible(_library_unless_zero_pivot)
 def _native_unless_zero_pivot(
     matrix: torch.Tensor, direction: Literal["forward", "backward"], diagonal_tol: float
 ) -> TriangularSolver:
-    # Float32 and autograd operands keep the library call: the extension is float64-only.
-    if not native.eligible(matrix.values()):
-        return _library_unless_zero_pivot(matrix, direction, diagonal_tol)
     return _unless_zero_pivot(matrix, direction, diagonal_tol, NativeTriangularSolve)
 
 

@@ -126,15 +126,10 @@ def _default_torch_krylov(
 def _native_krylov(
     matrix: torch.Tensor, first: torch.Tensor, steps: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    native_ready = (
-        matrix.layout == torch.sparse_csr
-        and native.eligible(matrix.values())
-        and matrix.crow_indices().dtype == torch.int32
-        and matrix.col_indices().dtype == torch.int32
-    )
-    if not native_ready:
+    narrowed = native.csr_operand(matrix)
+    if narrowed is None:
         return _default_torch_krylov(matrix, first, steps)
-    return native.arnoldi(matrix, first, steps)
+    return native.arnoldi(narrowed, first, steps)
 
 
 KrylovLoop = Callable[[torch.Tensor, torch.Tensor, int], tuple[torch.Tensor, torch.Tensor]]

@@ -10,7 +10,7 @@ directly; others through ``ExportsPcgPreconditioner``, multigrid through the
 ``CompiledCycle`` that ``HasCompiledCycle`` hands over). Anything else keeps the torch
 loop.
 
-The plan holds int32 indices: ``compact_csr_indices`` narrows int64 ones, a no-op when
+The plan holds int32 indices: ``native.csr_operand`` narrows int64 ones, a no-op when
 placement already narrowed them (every matrix that does not require grad), so the
 extension never narrows per call. Narrowing at all costs 16-19 us per solve on the 2-d Laplacian
 n = 10 000 (0.1-0.2 % of a Jacobi or IC(0) solve), too little to cache per matrix.
@@ -34,7 +34,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import torch
 
@@ -44,7 +44,9 @@ from torchalg.strategies.convergence import CombinedToleranceCriterion, IConverg
 from torchalg.strategies.direction import DirectionStrategy, TwoTermRecurrenceStrategy
 from torchalg.strategies.norms import euclidean_norm
 from torchalg.utils import native
-from torchalg.utils.csr_index import compact_csr_indices
+
+if TYPE_CHECKING:
+    from torchalg.multigrid import CompiledCycle
 
 
 @runtime_checkable
@@ -60,7 +62,7 @@ class ExportsPcgPreconditioner(Protocol):
 class HasCompiledCycle(Protocol):
     """A preconditioner whose apply is one compiled cycle (``AMGPreconditioner``)."""
 
-    def compiled_cycle(self) -> object:
+    def compiled_cycle(self) -> CompiledCycle | None:
         """The compiled cycle its apply runs, or ``None``."""
         ...
 
@@ -155,12 +157,8 @@ def _operands_unsupported(
     x_exact: torch.Tensor | None,
 ) -> str | None:
     """Why the native loop cannot take these operands, or ``None``."""
-    if matrix.layout != torch.sparse_csr:
-        return "the matrix is not sparse CSR"
     if matrix.device.type not in NATIVE_PCG_BY_DEVICE:
         return f"no native loop is registered for {matrix.device.type}"
-    if not _native_operand(matrix.values(), matrix.device):
-        return "the matrix values are not float64 outside autograd"
     if not _native_operand(b, matrix.device):
         return "b is not float64 outside autograd on the matrix's device"
     if not _native_vector(x0, b):
@@ -205,14 +203,13 @@ def pcg_plan(
         return None
     if _operands_unsupported(matrix, b, x0, x_exact) is not None:
         return None
-    matrix = compact_csr_indices(matrix)
-    # Still int64: a dimension or the stored count exceeds 32-bit indices.
-    if matrix.crow_indices().dtype != torch.int32:
+    narrowed = native.csr_operand(matrix)
+    if narrowed is None:
         return None
     export = preconditioner_export(preconditioner)
     if export is None:
         return None
-    return PcgPlan(matrix, b, x0, export, criterion.rtol, criterion.atol, x_exact)
+    return PcgPlan(narrowed, b, x0, export, criterion.rtol, criterion.atol, x_exact)
 
 
 def run_pcg_plan(plan: PcgPlan, rhs_norm: float, maxiter: int) -> native.PcgRun:

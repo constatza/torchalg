@@ -99,14 +99,6 @@ def bootcmatch_parallel_matching(
     return MATCHING_BY_DEVICE.get(weights.device.type, _torch_matching)(weights, fine_only_mask)
 
 
-def _native_matching(weights: torch.Tensor, fine_only_mask: torch.Tensor) -> torch.Tensor:
-    if not native.eligible(weights.values()):
-        return _torch_matching(weights, fine_only_mask)
-    return native.bootcmatch_matching(
-        weights.crow_indices(), weights.col_indices(), weights.values(), fine_only_mask
-    )
-
-
 def _torch_matching(weights: torch.Tensor, fine_only_mask: torch.Tensor) -> torch.Tensor:
     """The torch round loop: the oracle the native kernel must equal exactly."""
     n = weights.shape[0]
@@ -177,6 +169,14 @@ def _torch_matching(weights: torch.Tensor, fine_only_mask: torch.Tensor) -> torc
 
 type Matching = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 """Matches a CSR weight matrix under a fine-only mask; returns ``match_of``."""
+
+
+@native.unless_eligible(_torch_matching)
+def _native_matching(weights: torch.Tensor, fine_only_mask: torch.Tensor) -> torch.Tensor:
+    return native.bootcmatch_matching(
+        weights.crow_indices(), weights.col_indices(), weights.values(), fine_only_mask
+    )
+
 
 MATCHING_BY_DEVICE: Mapping[str, Matching] = MappingProxyType({"cpu": _native_matching})
 """Device type to matching; unlisted devices run the torch round loop.

@@ -86,9 +86,8 @@ def _torch_strong_aggregation(matrix: torch.Tensor, theta: float) -> torch.Tenso
     return sparse_standard_aggregation(sparse_strength_of_connection(matrix, theta))
 
 
+@native.unless_eligible(_torch_strong_aggregation)
 def _native_strong_aggregation(matrix: torch.Tensor, theta: float) -> torch.Tensor:
-    if not native.eligible(matrix.values()):
-        return _torch_strong_aggregation(matrix, theta)
     return native.strength_aggregation(
         matrix.crow_indices(), matrix.col_indices(), matrix.values(), matrix.shape[0], theta
     )

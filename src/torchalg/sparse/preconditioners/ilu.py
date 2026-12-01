@@ -126,6 +126,7 @@ def _torch_factors(matrix: torch.Tensor, held: ILU0Pattern | None) -> ILU0Factor
     return ILU0Factors(operator, build_sparse_lu_solve_cache(operator, pattern), pattern)
 
 
+@native.unless_eligible(_torch_factors)
 def _native_factors(matrix: torch.Tensor, held: ILU0Pattern | None) -> ILU0Factors:
     """Rust factorization for float64 values outside autograd, else the torch path.
 
@@ -148,8 +149,6 @@ def _native_factors(matrix: torch.Tensor, held: ILU0Pattern | None) -> ILU0Facto
     Raises:
         ValueError: If a row stores no diagonal entry.
     """
-    if not native.eligible(matrix.values()):
-        return _torch_factors(matrix, held)
     n = matrix.shape[0]
     crow, col = matrix.crow_indices(), matrix.col_indices()
     factor = native.ilu0_factor(crow, col, matrix.values(), n)

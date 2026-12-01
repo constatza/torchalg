@@ -81,10 +81,9 @@ def _torch_strength_of_connection(matrix: torch.Tensor, theta: float) -> torch.T
     )
 
 
+@native.unless_eligible(_torch_strength_of_connection)
 def _native_strength_of_connection(matrix: torch.Tensor, theta: float) -> torch.Tensor:
     """Strength graph through the Rust extension; torch path for autograd and float32."""
-    if not native.eligible(matrix.values()):
-        return _torch_strength_of_connection(matrix, theta)
     n = matrix.shape[0]
     crow, col = native.strength_of_connection(
         matrix.crow_indices(), matrix.col_indices(), matrix.values(), n, theta

@@ -405,10 +405,7 @@ class NativeSymmetricGaussSeidel:
     def _takes(self, *operands: torch.Tensor) -> bool:
         # A block of several columns keeps the torch sweeps: the library's multi-column
         # solve loads each entry once for all columns, which the row sweep here does not.
-        return all(
-            t.device.type == "cpu" and native.eligible(t) and (t.ndim == 1 or t.shape[-1] == 1)
-            for t in operands
-        )
+        return all(native.host_column(t) for t in operands)
 
     def _sweep(
         self,
@@ -520,10 +517,9 @@ def _prepare_torch(matrix: torch.Tensor, products: SweepProducts) -> PreparedSym
     )
 
 
+# Float32 and autograd operands keep the torch sweeps: the extension is float64-only.
+@native.unless_eligible(_prepare_torch)
 def _prepare_native(matrix: torch.Tensor, products: SweepProducts) -> SymmetricGaussSeidel:
-    # Float32 and autograd operands keep the torch sweeps: the extension is float64-only.
-    if not native.eligible(matrix.values()):
-        return _prepare_torch(matrix, products)
     return NativeSymmetricGaussSeidel(
         matrix=compact_csr_indices(matrix),
         handle=native.gauss_seidel(matrix, ZERO_PIVOT_TOL),

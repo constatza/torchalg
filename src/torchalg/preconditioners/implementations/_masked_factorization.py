@@ -197,19 +197,10 @@ def _raise_on_breakdown(pivots: torch.Tensor) -> None:
     if not bool(non_positive.any()):
         return
     k = int(non_positive.nonzero()[0])
-    raise _breakdown_error(k, pivots[k].item())
+    raise native.ic0_breakdown_error(k, pivots[k].item())
 
 
-def _breakdown_error(k: int, pivot: float) -> ValueError:
-    """The IC(0) breakdown error, one message for the torch and native paths."""
-    return ValueError(
-        f"IC(0) breakdown at pivot {k}: diagonal value {pivot} is "
-        "non-positive, so no real factor L exists for this matrix "
-        "(Saad, Iterative Methods for Sparse Linear Systems, 2nd ed., "
-        "Sec. 10.3) - not every SPD matrix admits an IC(0) factorization."
-    )
-
-
+@native.unless_eligible(_torch_ic0)
 def _native_ic0(matrix: torch.Tensor) -> torch.Tensor:
     """Rust IC(0) for float64 outside autograd, else the torch path.
 
@@ -227,15 +218,11 @@ def _native_ic0(matrix: torch.Tensor) -> torch.Tensor:
     Raises:
         ValueError: On a non-positive pivot (IC(0) breakdown).
     """
-    if not native.eligible(matrix):
-        return _torch_ic0(matrix)
-    try:
+    with native.ic0_breakdown():
         return native.dense_ic0_factor(matrix)
-    except native.IC0Breakdown as breakdown:
-        row, pivot = breakdown.args
-        raise _breakdown_error(row, pivot) from None
 
 
+@native.unless_eligible(_torch_ilu0)
 def _native_ilu0(matrix: torch.Tensor) -> torch.Tensor:
     """Rust ILU(0) for float64 outside autograd, else the torch path.
 
@@ -250,8 +237,6 @@ def _native_ilu0(matrix: torch.Tensor) -> torch.Tensor:
     Returns:
         torch.Tensor: Combined ``L``/``U`` factor, shape ``(n, n)``.
     """
-    if not native.eligible(matrix):
-        return _torch_ilu0(matrix)
     return native.dense_ilu0_factor(matrix)
 
 

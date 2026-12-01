@@ -252,7 +252,8 @@ inside its prolongator smoothing from the shared `draw` stream, so repeated
 estimates of one matrix start from different vectors and differ at the 1e-5
 level; they are not merged (merging changes the hierarchy). The Krylov loop
 of each Arnoldi pass is chosen per device (`utils.spectral.KRYLOV_BY_DEVICE`).
-On the CPU a float64 CSR matrix with int32 indices outside autograd runs the
+On the CPU a float64 CSR matrix outside autograd whose indices fit 32 bits
+(`utils.native.csr_operand`, which narrows int64) runs the
 whole loop in the Rust extension, one call per pass instead of about 530 ATen
 dispatches. It keeps PyAMG's modified Gram-Schmidt order (one dot, then one
 update, per basis vector) and differs from the torch loop only in summation

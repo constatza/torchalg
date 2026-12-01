@@ -128,7 +128,7 @@ class JacobiPreconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
                 not a float64 CPU tensor outside autograd.
         """
         inv_diag = self.inv_diag
-        if inv_diag is None or inv_diag.device.type != "cpu" or not native.eligible(inv_diag):
+        if inv_diag is None or not native.host_operand(inv_diag):
             return None
         return native.PcgJacobi(inv_diag)
 

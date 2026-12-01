@@ -97,9 +97,10 @@ def _torch_node_strength(matrix: torch.Tensor, dofs_per_node: int, theta: float)
     )
 
 
+@native.unless_eligible(_torch_node_strength)
 def _native_node_strength(matrix: torch.Tensor, dofs_per_node: int, theta: float) -> torch.Tensor:
     """Scalar-node strength through the Rust extension; torch path for blocks, autograd, float32."""
-    if dofs_per_node != 1 or not native.eligible(matrix.values()):
+    if dofs_per_node != 1:
         return _torch_node_strength(matrix, dofs_per_node, theta)
     n = matrix.shape[0]
     crow, col = native.node_strength(

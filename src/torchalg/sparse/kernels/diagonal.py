@@ -48,9 +48,8 @@ def _torch_diagonal(matrix: torch.Tensor) -> torch.Tensor:
     )
 
 
+@native.unless_eligible(_torch_diagonal)
 def _native_diagonal(matrix: torch.Tensor) -> torch.Tensor:
-    if not native.eligible(matrix.values()):
-        return _torch_diagonal(matrix)
     n_rows, n_cols = matrix.shape
     return native.csr_diagonal(
         matrix.crow_indices(), matrix.col_indices(), matrix.values(), n_rows, n_cols

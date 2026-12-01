@@ -5,7 +5,7 @@
 BootCMatch presets through ``_presets.prebuilt_cycle``). It looks the finest matrix's
 device type up in ``CYCLE_EXPORT_BY_DEVICE``; on the CPU, ``export_native_cycle`` copies
 a hierarchy into the extension when every level exports: float64 CSR matrices and
-transfers with int32 indices outside autograd, the native symmetric Gauss-Seidel
+transfers whose indices fit 32 bits (``native.csr_operand``) outside autograd, the native symmetric Gauss-Seidel
 smoother (``NativeSymmetricGaussSeidel``), and the dense LU or (pseudo-)inverse coarse
 solve. One level that does not export keeps the torch cycle for the whole hierarchy.
 BootCMatch exports each hierarchy of its composite; the products between them stay torch.
@@ -57,7 +57,9 @@ class NativeCycle:
         + 2c^2`` (sweeps, ``U x`` once for the post-smoothing, residual, both transfers,
         correction, LU substitutions or the inverse product), ``Q`` one read of each stored entry per use,
         ``L = 1`` and ``S = 0`` per apply instead of the torch cycle's per-level
-        launches. Single-threaded, so ``D = W``.
+        launches. The products run on one thread; a sweep splits its rows over
+        ``torch.get_num_threads()`` threads only when both of its triangles' dependency
+        levels are wide (``LEVEL_WIDTH_MIN`` rows on average), so otherwise ``D = W``.
 
     Attributes:
         shape (CycleShape): The cycle compiled.
@@ -79,8 +81,7 @@ class NativeCycle:
         Returns:
             bool: ``True`` when ``__call__`` accepts ``rhs``.
         """
-        column = rhs.ndim == 1 or (rhs.ndim == 2 and rhs.shape[-1] == 1)
-        return column and rhs.device.type == "cpu" and native.eligible(rhs)
+        return native.host_column(rhs)
 
     def __call__(self, rhs: torch.Tensor) -> torch.Tensor:
         """One cycle from the zero guess.
@@ -113,13 +114,9 @@ class NativeCycle:
         del device, dtype
 
 
-def _exportable_csr(matrix: torch.Tensor) -> bool:
-    return (
-        matrix.is_sparse_csr
-        and matrix.crow_indices().dtype == torch.int32
-        and native.eligible(matrix.values())
-        and not matrix.requires_grad
-    )
+def _exportable_csr(matrix: torch.Tensor) -> torch.Tensor | None:
+    # The copy outlives this call, so a grad-tracked matrix stays torch even under no_grad.
+    return None if matrix.requires_grad else native.csr_operand(matrix)
 
 
 def _exportable_dense(values: torch.Tensor) -> bool:
@@ -133,11 +130,13 @@ def _native_level(level: PreparedFineLevel) -> native.MultigridLevel | None:
     smoother = level.smoother
     if not isinstance(smoother, NativeSymmetricGaussSeidel):
         return None
-    prolongation, restriction = transfer.prolongation, transfer.restriction
-    if not all(_exportable_csr(t) for t in (smoother.matrix, prolongation, restriction)):
+    matrix = _exportable_csr(smoother.matrix)
+    prolongation = _exportable_csr(transfer.prolongation)
+    restriction = _exportable_csr(transfer.restriction)
+    if matrix is None or prolongation is None or restriction is None:
         return None
     # The tolerance ``_prepare_native`` gave the standalone sweeps.
-    return native.MultigridLevel(smoother.matrix, ZERO_PIVOT_TOL, prolongation, restriction)
+    return native.MultigridLevel(matrix, ZERO_PIVOT_TOL, prolongation, restriction)
 
 
 def _native_coarse(coarse: object) -> native.CoarseLu | native.CoarseInverse | None:
@@ -165,11 +164,13 @@ def export_native_cycle(hierarchy: PreparedHierarchy, shape: CycleShape) -> Nati
     coarse = _native_coarse(hierarchy.coarsest.coarse_solve)
     if coarse is None:
         return None
-    levels = [_native_level(level) for level in hierarchy.fine]
-    exported = [level for level in levels if level is not None]
-    if len(exported) != len(levels):
-        return None
-    handle = native.multigrid(exported, coarse, shape.gamma, shape.n_pre, shape.n_post)
+    levels: list[native.MultigridLevel] = []
+    for level in hierarchy.fine:
+        exported = _native_level(level)
+        if exported is None:
+            return None
+        levels.append(exported)
+    handle = native.multigrid(levels, coarse, shape.gamma, shape.n_pre, shape.n_post)
     return NativeCycle(shape, handle)
 
 

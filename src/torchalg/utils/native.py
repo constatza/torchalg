@@ -14,18 +14,21 @@ copies and are unaffected.
 
 from __future__ import annotations
 
+import functools
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Concatenate, Literal, Protocol
 
 import torch
 from numpy.typing import NDArray
 
 from torchalg import _rust
+from torchalg.utils.csr_index import compact_csr_indices
 from torchalg.utils.grad_mode import tracks_autograd
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
 IC0Breakdown = _rust.IC0Breakdown
 """Raised by ``ic0_factor`` with ``args == (row, pivot)``; a ``ValueError``."""
@@ -123,6 +126,123 @@ def eligible(values: torch.Tensor) -> bool:
             torch path so gradients still flow.
     """
     return values.dtype == torch.float64 and not tracks_autograd(values)
+
+
+def host_operand(tensor: torch.Tensor) -> bool:
+    """Whether a native kernel may read ``tensor`` now: on the CPU, float64, outside autograd.
+
+    Args:
+        tensor: The operand about to cross into the extension.
+
+    Returns:
+        bool: ``True`` when ``tensor`` is on the host and ``eligible``.
+    """
+    return tensor.device.type == "cpu" and eligible(tensor)
+
+
+def host_column(tensor: torch.Tensor) -> bool:
+    """``host_operand`` for one column: shape ``(n,)`` or ``(n, 1)``.
+
+    Args:
+        tensor: The right-hand side about to cross into the extension.
+
+    Returns:
+        bool: ``True`` for a single host column a native kernel may read.
+    """
+    column = tensor.ndim == 1 or (tensor.ndim == 2 and tensor.shape[-1] == 1)
+    return column and host_operand(tensor)
+
+
+def csr_operand(matrix: torch.Tensor) -> torch.Tensor | None:
+    """``matrix`` with int32 indices when a native kernel may consume it, else ``None``.
+
+    A native CSR operand is sparse CSR with ``eligible`` values whose dimensions and stored
+    count fit 32-bit indices; ``compact_csr_indices`` narrows int64 ones (a no-op for int32).
+
+    Args:
+        matrix: The operator about to cross into the extension.
+
+    Returns:
+        torch.Tensor | None: The int32-indexed operator, or ``None`` to keep the torch path.
+    """
+    if matrix.layout != torch.sparse_csr or not eligible(matrix.values()):
+        return None
+    narrowed = compact_csr_indices(matrix)
+    if torch.int32 != narrowed.crow_indices().dtype or torch.int32 != narrowed.col_indices().dtype:
+        return None
+    return narrowed
+
+
+class _Decorator[**P, R](Protocol):
+    def __call__[S](
+        self, kernel: Callable[Concatenate[torch.Tensor, P], S], /
+    ) -> Callable[Concatenate[torch.Tensor, P], R | S]: ...
+
+
+def unless_eligible[**P, R](
+    fallback: Callable[Concatenate[torch.Tensor, P], R],
+) -> _Decorator[P, R]:
+    """Decorate a device registry's ``"cpu"`` kernel to run ``fallback`` on other operands.
+
+    The kernel runs when its first argument is ``eligible`` (a sparse operand by its
+    ``values()``); otherwise ``fallback``, the torch path, gets the same arguments, so
+    float32 and autograd operands keep the path gradients flow through.
+
+    Args:
+        fallback: The torch implementation with the kernel's parameters.
+
+    Returns:
+        A decorator that wraps the native kernel.
+    """
+
+    def decorate[S](
+        kernel: Callable[Concatenate[torch.Tensor, P], S],
+    ) -> Callable[Concatenate[torch.Tensor, P], R | S]:
+        @functools.wraps(kernel)
+        def dispatch(operand: torch.Tensor, /, *args: P.args, **kwargs: P.kwargs) -> R | S:
+            values = operand.values() if operand.layout == torch.sparse_csr else operand
+            if eligible(values):
+                return kernel(operand, *args, **kwargs)
+            return fallback(operand, *args, **kwargs)
+
+        return dispatch
+
+    return decorate
+
+
+def ic0_breakdown_error(row: int, pivot: float) -> ValueError:
+    """The IC(0) breakdown error, one message for the torch and native paths.
+
+    Args:
+        row: The pivot row that broke down.
+        pivot: Its non-positive pivot.
+
+    Returns:
+        ValueError: The error to raise.
+    """
+    return ValueError(
+        f"IC(0) breakdown at pivot {row}: diagonal value {pivot} is "
+        "non-positive, so no real factor L exists for this matrix "
+        "(Saad, Iterative Methods for Sparse Linear Systems, 2nd ed., "
+        "Sec. 10.3) - not every SPD matrix admits an IC(0) factorization."
+    )
+
+
+@contextmanager
+def ic0_breakdown() -> Iterator[None]:
+    """Raise ``ic0_breakdown_error`` in place of the extension's ``IC0Breakdown``.
+
+    Yields:
+        None: The block that calls a native IC(0) factorization.
+
+    Raises:
+        ValueError: On a non-positive pivot, with the torch path's message.
+    """
+    try:
+        yield
+    except IC0Breakdown as breakdown:
+        row, pivot = breakdown.args
+        raise ic0_breakdown_error(row, pivot) from None
 
 
 def level_schedule(

@@ -142,17 +142,7 @@ def _raise_on_breakdown(pattern: IC0Pattern, level_pivots: list[torch.Tensor]) -
         return
     first = int(non_positive.nonzero(as_tuple=True)[0][0])
     bad = int(torch.cat([level.rows for level in pattern.levels])[first])
-    raise _breakdown_error(bad, float(pivots[first]))
-
-
-def _breakdown_error(row: int, pivot: float) -> ValueError:
-    """The exception both factorization paths raise for a non-positive pivot."""
-    return ValueError(
-        f"IC(0) breakdown at pivot {row}: diagonal value {pivot} is "
-        "non-positive, so no real factor L exists for this matrix "
-        "(Saad, Iterative Methods for Sparse Linear Systems, 2nd ed., "
-        "Sec. 10.3) - not every SPD matrix admits an IC(0) factorization."
-    )
+    raise native.ic0_breakdown_error(bad, float(pivots[first]))
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,6 +180,7 @@ def _torch_factors(matrix: torch.Tensor, held: IC0Pattern | None) -> IC0Factors:
     return IC0Factors(lower, transpose_cholesky_factor(lower, pattern), pattern)
 
 
+@native.unless_eligible(_torch_factors)
 def _native_factors(matrix: torch.Tensor, held: IC0Pattern | None) -> IC0Factors:
     """Rust factorization for float64 values outside autograd, else the torch path.
 
@@ -213,14 +204,9 @@ def _native_factors(matrix: torch.Tensor, held: IC0Pattern | None) -> IC0Factors
     Raises:
         ValueError: On a non-positive pivot (IC(0) breakdown).
     """
-    if not native.eligible(matrix.values()):
-        return _torch_factors(matrix, held)
     n = matrix.shape[0]
-    try:
+    with native.ic0_breakdown():
         factor = native.ic0_factor(matrix.crow_indices(), matrix.col_indices(), matrix.values(), n)
-    except native.IC0Breakdown as breakdown:
-        row, pivot = breakdown.args
-        raise _breakdown_error(row, pivot) from None
     extent = max(n, matrix.col_indices().numel())  # the width the torch path's pattern picks
     lower = torch.sparse_csr_tensor(
         structural_index(factor.lower.crow, extent),

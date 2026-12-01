@@ -11,7 +11,7 @@ depends_on = []
 # The only importer of torchalg._rust.
 [[modules]]
 path = "torchalg.utils.native"
-depends_on = ["torchalg._rust", "torchalg.utils.grad_mode"]
+depends_on = ["torchalg._rust", "torchalg.utils.csr_index", "torchalg.utils.grad_mode"]
 [[modules]]
 path = "torchalg.utils.device"
 depends_on = []

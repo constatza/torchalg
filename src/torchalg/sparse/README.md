@@ -90,7 +90,8 @@ other device the default wavefront traversal with reverse adjacency, so each
 dependency edge is processed once without per-row device scalar reads.
 
 Sparse IC(0) setup is dispatched through `IC0_FACTORS_BY_DEVICE` (`preconditioners/ic0.py`).
-On the CPU, float64 values outside autograd (`utils.native.eligible`) run the Rust
+On the CPU, float64 values outside autograd (`utils.native.eligible`, applied by the
+`utils.native.unless_eligible` decorator every registry `"cpu"` kernel carries) run the Rust
 extension, which analyzes and factors in one sequential pass over the rows (ascending-`k`
 dot products, sequential diagonal accumulator) and returns `L` and the structure and
 permutation of `L.T` at the torch path's index width; the result equals the torch path's
@@ -267,7 +268,8 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   `export=_native_cycle.export_cycle`, which looks the finest matrix's device type up in `CYCLE_EXPORT_BY_DEVICE`. On the CPU,
   `cycle.prepare` copies the whole prepared hierarchy into the extension
   (`NativeCycle`, `utils.native.multigrid`) when every level exports: float64 CSR level
-  matrices and transfers with int32 indices outside autograd, the native Gauss-Seidel
+  matrices and transfers outside autograd whose indices fit 32 bits (`utils.native.csr_operand`
+  narrows int64), the native Gauss-Seidel
   smoother, and the dense LU or (pseudo-)inverse coarse solve. BootCMatch exports each
   hierarchy of its composite; the residual products between them stay torch, and its
   setup, which applies the composite, runs the compiled cycles too. `apply` then runs one extension call per
