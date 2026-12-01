@@ -1,4 +1,4 @@
-"""Algorithm level: ``k`` right-hand sides of one CSR matrix, three ways (``batched_k``).
+r"""Algorithm level: ``k`` right-hand sides of one CSR matrix, four ways (``batched_k``).
 
 Per (case, method, threads, k) cell on the CPU, float64, int32 indices, recorded as
 ``batched_k.<leg>`` with ``window`` ``fixed`` (``FIXED_ITERATIONS``, (a) at
@@ -17,18 +17,22 @@ run the slowest column's count):
 
 Each measurement carries the model's ``predicted_s`` (``batched_k.predicted_seconds``). A
 fixed-window cell first asserts that (a), (b) and (b') return the same iterates to
-``AGREEMENT``,
-so both time the same work. ``amg_gs`` also records the block apply alone in the ``apply``
-window: ``batched_k.torch_cycle`` (the torch cycle on the block) against
-``batched_k.native_cycles`` (``k`` native cycle calls), asserted equal to ``AGREEMENT``.
+``AGREEMENT``, so all of them time the same work. ``amg_gs`` also records the block apply
+alone in the ``apply`` window: ``batched_k.torch_cycle`` (the torch cycle on the block)
+against ``batched_k.native_cycles`` (``k`` native cycle calls), asserted equal to
+``AGREEMENT``.
 
-Run (about 15-30 minutes; the to-convergence identity cells at k = 64 dominate)::
+Run the quick subset (lap2d n = 10 000 and box3d n = 27 000, every method, k in {4, 16},
+1 and 6 threads, the fixed window and the AMG apply, 3 rounds; under a minute)::
 
-    TORCHALG_BENCH_OUT=batched_k.json uv run pytest benchmarks/algorithms/bench_batched_k.py -m benchmark
+    TORCHALG_BATCHED_K_ROUNDS=3 TORCHALG_BENCH_OUT=batched_k.json \
+        uv run pytest benchmarks/algorithms/bench_batched_k.py -m benchmark \
+        -k "(test_fixed_window or test_amg_block_apply) and (lap2d-n10000 or box3d-n27000) and (k4 or k16)"
     uv run python -m benchmarks.algorithms.batched_k --report batched_k.json
 
-Select a subset with ``-k`` (``-k "box3d-n2744 and threads1"``); ``TORCHALG_BATCHED_K_ROUNDS``
-sets the timed repeats (default ``DEFAULT_REPEATS``).
+The full sweep is opt-in: drop ``-k`` (every case, k and window; over an hour, dominated
+by the to-convergence cells at k = 64). ``TORCHALG_BATCHED_K_ROUNDS`` sets the timed repeats
+(default ``DEFAULT_REPEATS``).
 """
 
 from __future__ import annotations

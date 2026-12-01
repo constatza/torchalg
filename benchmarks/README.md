@@ -31,8 +31,11 @@ Two permanent tiers, so a regression or win can be attributed to either level:
   `bench_batched_k.py` times `k` right-hand sides of one CSR matrix four ways: `k` native
   single-column solves, `BatchedPCGSolver` on the whole block, `BatchedPCGSolver` over
   column panels of 4, 8 and 16, and the roofline bound of a native batched loop from the
-  traffic model in `batched_k.py`. It runs `python -m benchmarks.algorithms.batched_k
-  --predict` for the model alone and `--report RESULT.json` for a session's table.
+  traffic model in `batched_k.py`. The default run is the quick subset in its module
+  docstring (under a minute: lap2d n = 10 000 and box3d n = 27 000, `k` in {4, 16}, the
+  fixed window, 3 rounds); the full sweep without `-k` is opt-in and takes over an hour.
+  `python -m benchmarks.algorithms.batched_k --predict` prints the model alone and
+  `--report RESULT.json` a session's table.
 
 `tmp/` (git-ignored) holds throwaway `compare_<topic>.py` scripts that put a
 baseline and a candidate variant side by side on identical inputs. When a candidate
