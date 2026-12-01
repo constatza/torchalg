@@ -38,21 +38,19 @@ impl Lower {
     }
 }
 
-/// `sum_k l_ik l_jk` over the ascending columns `k` common to row `i`'s entries in
-/// `span` (its positions before the one being computed) and row `j`.
-fn common_dot(lower: &Lower, span: (usize, usize), j: usize) -> f64 {
-    let (mut left, end) = span;
-    let (mut right, right_end) = (lower.crow[j], lower.crow[j + 1]);
+/// `sum_k l_ik l_jk` over the ascending columns `k < j` of row `j` that row `i` also
+/// stores; `slot[k]` is row `i`'s position of column `k`. Every such position precedes the
+/// one being computed (columns ascend), so this is the merge over row `i`'s earlier
+/// entries, summed in the same column order.
+fn common_dot(lower: &Lower, slot: &[Option<usize>], j: usize) -> f64 {
     let mut dot = 0.0;
-    while left < end && right < right_end {
-        match lower.col[left].cmp(&lower.col[right]) {
-            std::cmp::Ordering::Less => left += 1,
-            std::cmp::Ordering::Greater => right += 1,
-            std::cmp::Ordering::Equal => {
-                dot += lower.values[left] * lower.values[right];
-                left += 1;
-                right += 1;
-            }
+    for right in lower.crow[j]..lower.crow[j + 1] {
+        let k = lower.col[right];
+        if k >= j {
+            break;
+        }
+        if let Some(left) = slot[k] {
+            dot += lower.values[left] * lower.values[right];
         }
     }
     dot
@@ -105,22 +103,30 @@ fn ic0<I: Index>(matrix: SparseRowMatRef<'_, I, f64>) -> Result<Ic0, NativeError
     let mut level = vec![0_usize; n];
     let mut flagged: Option<Flagged> = None;
     let mut missing: Option<usize> = None;
+    // `slot[k]`: the position of column `k` in row `i`'s off-diagonal entries, if stored.
+    let mut slot: Vec<Option<usize>> = vec![None; n];
 
     for i in 0..n {
         let (start, end) = (lower.crow[i], lower.crow[i + 1]);
         let has_diag = end > start && lower.col[end - 1] == i;
         let off_end = if has_diag { end - 1 } else { end };
+        for p in start..off_end {
+            slot[lower.col[p]] = Some(p);
+        }
         let mut dot_diag = 0.0;
         let mut row_level = 0;
         for p in start..off_end {
             let j = lower.col[p];
             row_level = row_level.max(level[j] + 1);
-            let dot = common_dot(&lower, (start, p), j);
+            let dot = common_dot(&lower, &slot, j);
             // Row j is flagged or reported missing when it stores no diagonal.
             let diag_j = lower.diagonal(j).unwrap_or(f64::NAN);
             let l_ij = (lower.values[p] - dot) / diag_j;
             lower.values[p] = l_ij;
             dot_diag += l_ij * l_ij;
+        }
+        for p in start..off_end {
+            slot[lower.col[p]] = None;
         }
         level[i] = row_level;
         let a_ii = if has_diag { lower.values[end - 1] } else { 0.0 };
@@ -201,6 +207,84 @@ pub fn ic0_from_parts<I: Index>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The merge-intersection factor the dense marker replaced: values of `L` only, for
+    /// a matrix that does not break down.
+    fn reference_values(crow: &[u32], col: &[u32], values: &[f64], n: usize) -> Vec<f64> {
+        let mut lower = lower_pattern(csr::csr((n, n), crow, col, values).unwrap());
+        for i in 0..n {
+            let (start, end) = (lower.crow[i], lower.crow[i + 1]);
+            let mut dot_diag = 0.0;
+            for p in start..end - 1 {
+                let j = lower.col[p];
+                let (mut left, mut right) = (start, lower.crow[j]);
+                let mut dot = 0.0;
+                while left < p && right < lower.crow[j + 1] {
+                    match lower.col[left].cmp(&lower.col[right]) {
+                        std::cmp::Ordering::Less => left += 1,
+                        std::cmp::Ordering::Greater => right += 1,
+                        std::cmp::Ordering::Equal => {
+                            dot += lower.values[left] * lower.values[right];
+                            left += 1;
+                            right += 1;
+                        }
+                    }
+                }
+                let l_ij = (lower.values[p] - dot) / lower.diagonal(j).unwrap();
+                lower.values[p] = l_ij;
+                dot_diag += l_ij * l_ij;
+            }
+            lower.values[end - 1] = (lower.values[end - 1] - dot_diag).sqrt();
+        }
+        lower.values
+    }
+
+    /// Seeded symmetric, diagonally dominant matrix with a random pattern of `n` rows.
+    fn random_spd(n: usize, seed: u64) -> (Vec<u32>, Vec<u32>, Vec<f64>) {
+        let mut state = seed;
+        let mut draw = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            #[allow(clippy::cast_precision_loss)]
+            let unit = (state >> 11) as f64 / (1_u64 << 53) as f64;
+            unit
+        };
+        let mut dense = vec![vec![0.0; n]; n];
+        for i in 0..n {
+            for j in 0..i {
+                if draw() < 0.08 {
+                    let v = draw() - 0.5;
+                    dense[i][j] = v;
+                    dense[j][i] = v;
+                }
+            }
+        }
+        let (mut crow, mut col, mut values) = (vec![0_u32], Vec::new(), Vec::new());
+        for (i, row) in dense.iter().enumerate() {
+            let off: f64 = row.iter().map(|v: &f64| v.abs()).sum();
+            for (j, &v) in row.iter().enumerate() {
+                if i == j || v != 0.0 {
+                    col.push(u32::try_from(j).unwrap());
+                    values.push(if i == j { off + 1.0 + draw() } else { v });
+                }
+            }
+            crow.push(u32::try_from(col.len()).unwrap());
+        }
+        (crow, col, values)
+    }
+
+    #[test]
+    fn marker_equals_the_merge_intersection_bitwise() {
+        for seed in 0..20 {
+            let n = 150;
+            let (crow, col, values) = random_spd(n, seed);
+            let got = ic0_from_parts(n, &crow, &col, &values).unwrap().values;
+            let want = reference_values(&crow, &col, &values, n);
+            let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&got), bits(&want), "seed {seed}");
+        }
+    }
 
     /// 1-D Laplacian `tridiag(-1, 2, -1)` of order 3.
     fn laplacian() -> (Vec<u32>, Vec<u32>, Vec<f64>) {
