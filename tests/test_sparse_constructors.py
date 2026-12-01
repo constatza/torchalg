@@ -17,6 +17,8 @@ import torchalg
 PACKAGE_ROOT = Path(torchalg.__file__).parent
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 SCANNED_ROOTS = (PACKAGE_ROOT, REPOSITORY_ROOT / "tests", REPOSITORY_ROOT / "benchmarks")
+# Gitignored scratch space: it holds source trees and wheels of older commits for A/B runs.
+UNSCANNED_ROOT = REPOSITORY_ROOT / "benchmarks" / "tmp"
 SPARSE_CONSTRUCTOR_PREFIX = "sparse_"
 SPARSE_CONSTRUCTOR_SUFFIX = "_tensor"
 
@@ -45,6 +47,7 @@ def test_sparse_constructors_opt_out_of_invariant_checks() -> None:
         f"{path}:{node.lineno}"
         for root in SCANNED_ROOTS
         for path in root.rglob("*.py")
+        if not path.is_relative_to(UNSCANNED_ROOT)
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
         if isinstance(node, ast.Call) and _is_sparse_constructor(node) and not _opts_out(node)
     }
