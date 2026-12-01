@@ -11,7 +11,7 @@
 
 use crate::csr::{CsrRef, check};
 use crate::error::{NativeError, zeros};
-use crate::par::{ROW_MIN, dot, norm};
+use crate::par::{DOT_CHUNK, ROW_MIN, chunks, dense_dot, serial, sum};
 use rayon::prelude::*;
 
 /// The Arnoldi basis and Hessenberg matrix, both row-major.
@@ -24,6 +24,13 @@ pub struct Krylov {
 }
 
 /// Runs `steps` Arnoldi steps of the square `a` from the unit vector `first`.
+///
+/// Each step makes `j + 2` passes over `w` instead of `2 j + 3`: the product takes
+/// `(v_0, w)`, each update `w -= h_ij v_i` takes the next `(v_{i+1}, w)`, and the last
+/// update takes `(w, w)`. A pass computes its dot as [`crate::par::dot`] does, one
+/// [`dense_dot`] partial per [`DOT_CHUNK`] chunk as soon as the chunk's entries are
+/// final, partials added in chunk order, so the result is bitwise that of separate
+/// passes on any pool size.
 ///
 /// # Errors
 /// [`NativeError::Length`] when `a` is not square or `first` does not have one entry per
@@ -38,20 +45,29 @@ pub fn arnoldi(a: CsrRef<'_>, first: &[f64], steps: usize) -> Result<Krylov, Nat
     let mut hessenberg = zeros("hessenberg", rows.and_then(|r| r.checked_mul(steps)))?;
     basis[..n].copy_from_slice(first);
     let mut w = vec![0.0; n];
+    let mut partials = vec![0.0; chunks(n)];
     for j in 0..steps {
         let (done, rest) = basis.split_at_mut((j + 1) * n);
-        a.mul_into(&done[j * n..], &mut w);
         // Sliced by index, not `chunks_exact(n)`, which panics on an empty matrix.
+        let vector = |i: usize| &done[i * n..(i + 1) * n];
+        let current = vector(j);
+        let mut coefficient = pass(&mut w, &mut partials, |k, w| {
+            a.mul_rows_into(k * DOT_CHUNK, current, w);
+            dense_dot(chunk(vector(0), k), w)
+        });
         for i in 0..=j {
-            let vector = &done[i * n..(i + 1) * n];
-            let coefficient = dot(vector, &w);
-            w.par_iter_mut()
-                .zip(vector)
-                .with_min_len(ROW_MIN)
-                .for_each(|(x, v)| *x -= coefficient * v);
             hessenberg[i * steps + j] = coefficient;
+            let projected = vector(i);
+            let next = (i < j).then(|| vector(i + 1));
+            coefficient = pass(&mut w, &mut partials, |k, w| {
+                w.par_iter_mut()
+                    .zip(chunk(projected, k))
+                    .with_min_len(ROW_MIN)
+                    .for_each(|(x, v)| *x -= coefficient * v);
+                next.map_or_else(|| dense_dot(w, w), |next| dense_dot(chunk(next, k), w))
+            });
         }
-        let length = norm(&w);
+        let length = coefficient.sqrt();
         hessenberg[(j + 1) * steps + j] = length;
         let scale = if length == 0.0 { 1.0 } else { length };
         rest[..n]
@@ -63,10 +79,115 @@ pub fn arnoldi(a: CsrRef<'_>, first: &[f64], steps: usize) -> Result<Krylov, Nat
     Ok(Krylov { basis, hessenberg })
 }
 
+/// Chunk `k` of `v`.
+fn chunk(v: &[f64], k: usize) -> &[f64] {
+    let start = k * DOT_CHUNK;
+    &v[start..v.len().min(start + DOT_CHUNK)]
+}
+
+/// Runs `body(k, chunk k of w)` over the [`DOT_CHUNK`] chunks of `w`, each returning its
+/// dot partial, and adds the partials in chunk order.
+fn pass(
+    w: &mut [f64],
+    partials: &mut [f64],
+    body: impl Fn(usize, &mut [f64]) -> f64 + Sync,
+) -> f64 {
+    if serial(partials.len()) {
+        for (k, (w, partial)) in w.chunks_mut(DOT_CHUNK).zip(partials.iter_mut()).enumerate() {
+            *partial = body(k, w);
+        }
+    } else {
+        w.par_chunks_mut(DOT_CHUNK)
+            .zip(partials.par_iter_mut())
+            .enumerate()
+            .for_each(|(k, (w, partial))| *partial = body(k, w));
+    }
+    sum(partials)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::csr::{Csr, Order};
+    use crate::par::{Threads, dot, install, norm};
+
+    /// The unfused loop: one pass per dot, per update and for the norm.
+    fn reference(a: CsrRef<'_>, first: &[f64], steps: usize) -> Krylov {
+        let n = a.n_rows();
+        let mut basis = vec![0.0; (steps + 1) * n];
+        let mut hessenberg = vec![0.0; (steps + 1) * steps];
+        basis[..n].copy_from_slice(first);
+        let mut w = vec![0.0; n];
+        for j in 0..steps {
+            let (done, rest) = basis.split_at_mut((j + 1) * n);
+            a.mul_into(&done[j * n..], &mut w);
+            for i in 0..=j {
+                let vector = &done[i * n..(i + 1) * n];
+                let coefficient = dot(vector, &w);
+                w.par_iter_mut()
+                    .zip(vector)
+                    .with_min_len(ROW_MIN)
+                    .for_each(|(x, v)| *x -= coefficient * v);
+                hessenberg[i * steps + j] = coefficient;
+            }
+            let length = norm(&w);
+            hessenberg[(j + 1) * steps + j] = length;
+            let scale = if length == 0.0 { 1.0 } else { length };
+            rest[..n]
+                .par_iter_mut()
+                .zip(&w)
+                .with_min_len(ROW_MIN)
+                .for_each(|(out, x)| *out = x / scale);
+        }
+        Krylov { basis, hessenberg }
+    }
+
+    /// A seeded, sign-mixed unit vector whose sums are rounding-sensitive.
+    fn rough_unit(n: usize) -> Vec<f64> {
+        let mut state = 9_u64;
+        let raw: Vec<f64> = (0..n)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                #[allow(clippy::cast_precision_loss)]
+                let unit = (state >> 11) as f64 / (1_u64 << 53) as f64;
+                (unit - 0.5) * 10f64.powi(i32::try_from(state % 7).unwrap() - 3)
+            })
+            .collect();
+        let length = norm(&raw);
+        raw.iter().map(|x| x / length).collect()
+    }
+
+    fn bits(v: &[f64]) -> Vec<u64> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn fused_equals_the_unfused_loop_bitwise() {
+        // One chunk, a partial last chunk, and several full ones.
+        for n in [100, 3 * DOT_CHUNK + 17] {
+            let a = laplacian(n);
+            let first = rough_unit(n);
+            let want = install(Threads::ONE, || Ok(reference(a.as_ref(), &first, 7))).unwrap();
+            for count in [1, 3, 7] {
+                let got = install(Threads::new(count).unwrap(), || {
+                    arnoldi(a.as_ref(), &first, 7)
+                })
+                .unwrap();
+                assert_eq!(
+                    bits(&got.basis),
+                    bits(&want.basis),
+                    "n {n}, {count} threads"
+                );
+                assert_eq!(
+                    bits(&got.hessenberg),
+                    bits(&want.hessenberg),
+                    "n {n}, {count} threads"
+                );
+            }
+        }
+    }
 
     /// 1-D Laplacian of `n` rows.
     fn laplacian(n: usize) -> Csr {
