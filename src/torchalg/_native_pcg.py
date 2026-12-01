@@ -126,7 +126,48 @@ def _native_operand(tensor: torch.Tensor, device: torch.device) -> bool:
 
 def _native_vector(tensor: torch.Tensor | None, b: torch.Tensor) -> bool:
     """``tensor`` absent, or shaped as ``b`` and native on its device."""
-    return tensor is None or (tensor.shape == b.shape and _native_operand(tensor, b.device))
+    if tensor is None:
+        return True
+    if tensor.shape != b.shape:
+        return False
+    return _native_operand(tensor, b.device)
+
+
+def _loop_unsupported(
+    direction_strategy: DirectionStrategy,
+    criterion: CombinedToleranceCriterion,
+    trace_mode: TraceMode,
+) -> str | None:
+    """Why the native loop cannot run this iteration and stopping test, or ``None``."""
+    if type(direction_strategy) is not TwoTermRecurrenceStrategy:
+        return "the direction strategy is not the Fletcher-Reeves two-term recurrence"
+    if criterion.norm is not euclidean_norm:
+        return "the stopping test does not use the Euclidean norm"
+    if trace_mode not in (TraceMode.DISABLED, TraceMode.MINIMAL):
+        return "FULL tracing returns vectors per iteration"
+    return None
+
+
+def _operands_unsupported(
+    matrix: torch.Tensor,
+    b: torch.Tensor,
+    x0: torch.Tensor | None,
+    x_exact: torch.Tensor | None,
+) -> str | None:
+    """Why the native loop cannot take these operands, or ``None``."""
+    if matrix.layout != torch.sparse_csr:
+        return "the matrix is not sparse CSR"
+    if matrix.device.type not in NATIVE_PCG_BY_DEVICE:
+        return f"no native loop is registered for {matrix.device.type}"
+    if not _native_operand(matrix.values(), matrix.device):
+        return "the matrix values are not float64 outside autograd"
+    if not _native_operand(b, matrix.device):
+        return "b is not float64 outside autograd on the matrix's device"
+    if not _native_vector(x0, b):
+        return "x0 is not native and shaped as b"
+    if not _native_vector(x_exact, b):
+        return "x_exact is not native and shaped as b"
+    return None
 
 
 def pcg_plan(
@@ -156,19 +197,13 @@ def pcg_plan(
     Returns:
         PcgPlan | None: The plan when every condition of the module docstring holds.
     """
-    if (
-        type(direction_strategy) is not TwoTermRecurrenceStrategy
-        or not isinstance(criterion, CombinedToleranceCriterion)
-        or criterion.norm is not euclidean_norm
-        or trace_mode not in (TraceMode.DISABLED, TraceMode.MINIMAL)
-        or not isinstance(matrix, torch.Tensor)
-        or matrix.layout != torch.sparse_csr
-        or matrix.device.type not in NATIVE_PCG_BY_DEVICE
-        or not _native_operand(matrix.values(), matrix.device)
-        or not _native_operand(b, matrix.device)
-        or not _native_vector(x0, b)
-        or not _native_vector(x_exact, b)
+    if not isinstance(criterion, CombinedToleranceCriterion) or not isinstance(
+        matrix, torch.Tensor
     ):
+        return None
+    if _loop_unsupported(direction_strategy, criterion, trace_mode) is not None:
+        return None
+    if _operands_unsupported(matrix, b, x0, x_exact) is not None:
         return None
     matrix = compact_csr_indices(matrix)
     # Still int64: a dimension or the stored count exceeds 32-bit indices.
