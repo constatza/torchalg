@@ -1,4 +1,6 @@
-//! Validation failures raised once, at the binding boundary.
+//! Native errors: validation failures raised once, at the binding boundary, and the
+//! numerical or resource outcomes a kernel reports (breakdown, a stalled matching, a
+//! failed pool or allocation).
 #![forbid(unsafe_code)]
 
 use crate::trsv::Triangle;

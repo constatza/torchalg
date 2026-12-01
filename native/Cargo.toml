@@ -2,7 +2,7 @@
 name = "torchalg-native"
 version = "0.0.0"            # unused: the wheel version comes from pyproject.toml
 edition = "2024"
-rust-version = "1.85"        # pyo3 0.30 MSRV and edition 2024
+rust-version = "1.100"       # the pinned rust-toolchain.toml channel; the only toolchain CI builds with
 license = "GPL-3.0-or-later"
 publish = false
 

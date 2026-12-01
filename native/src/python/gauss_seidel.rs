@@ -16,7 +16,8 @@ pub struct GaussSeidel {
 
 #[pymethods]
 impl GaussSeidel {
-    /// Applies `steps` symmetric iterations from `x` (float64, `(n, k)`; `None` for zero).
+    /// Applies `steps` symmetric iterations from `x` (float64, `(n, k)`; `None` for zero),
+    /// one column at a time.
     ///
     /// `active`, a boolean `(n,)` mask, freezes every row outside it at its starting value.
     #[allow(clippy::needless_pass_by_value)] // pyo3 extracts arguments by value

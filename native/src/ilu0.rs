@@ -32,8 +32,7 @@ pub struct Ilu0 {
 /// A zero pivot divides unconditionally, as the torch path does.
 ///
 /// # Errors
-/// An invalid CSR structure; [`NativeError::MissingDiagonal`] for the first row that
-/// stores no diagonal entry.
+/// [`NativeError::MissingDiagonal`] for the first row that stores no diagonal entry.
 fn ilu0<I: Index>(matrix: SparseRowMatRef<'_, I, f64>) -> Result<Ilu0, NativeError> {
     let n = matrix.nrows();
     let mut values: Vec<f64> = Vec::with_capacity(matrix.val().len());

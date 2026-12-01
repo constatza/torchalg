@@ -13,7 +13,7 @@
 //! A row whose diagonal is missing or at most `zero_pivot_tol` in magnitude is frozen
 //! to its target, as the torch path's identity rows: `x_i = b_i - upper` forward and
 //! `x_i = b_i - lower` backward. A row outside the optional `active` mask keeps its
-//! value for the whole call. A block of right-hand sides sweeps one column at a time.
+//! value for the whole call.
 //!
 //! When both sweeps' dependency levels are wide (mean width at least
 //! [`LEVEL_WIDTH_MIN`]) and a pool of more than one thread runs the call, each sweep
@@ -78,9 +78,9 @@ struct Levels {
 /// through `col`.
 fn dot<I: Index>(col: &[I], values: &[f64], x: impl Fn(usize) -> f64) -> f64 {
     let mut lanes = [0.0; LANES];
-    let (cc, ct) = col.split_at(col.len() / LANES * LANES);
-    let (vc, vt) = values.split_at(cc.len());
-    for (c, v) in cc.chunks_exact(LANES).zip(vc.chunks_exact(LANES)) {
+    let (cc, ct) = col.as_chunks::<LANES>();
+    let (vc, vt) = values.as_chunks::<LANES>();
+    for (c, v) in cc.iter().zip(vc) {
         for l in 0..LANES {
             lanes[l] += v[l] * x(c[l].zx());
         }
@@ -98,7 +98,8 @@ impl<I: Index> SymmetricGaussSeidel<I> {
     /// Validates and copies the square matrix; its rows must ascend.
     ///
     /// # Errors
-    /// A CSR violation.
+    /// As [`CsrRef::new`] with [`Order::Sorted`]: the first violated CSR invariant, an
+    /// unsorted row, or a values array of the wrong length.
     pub fn new<'a>(
         n: usize,
         crow: impl Into<Cow<'a, [I]>>,

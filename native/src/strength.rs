@@ -46,8 +46,8 @@ fn keep_where<I: Index>(
     }
 }
 
-/// The strong off-diagonal pattern: entries `|a_ij| / sqrt(d_i d_j) >= theta` with `d` the diagonal magnitude
-/// (1.0 when below the tolerance), excluding the diagonal and zero values.
+/// The strong off-diagonal pattern: entries `|a_ij| / sqrt(d_i d_j) >= theta` with `d` the
+/// diagonal magnitude (1.0 when below the tolerance), excluding the diagonal and zero values.
 ///
 /// # Errors
 /// An invalid CSR structure or a `values` length other than the stored count.
@@ -74,8 +74,8 @@ pub fn strength_of_connection<I: Index>(
     }))
 }
 
-/// The strong node pattern: entries `a_ij^2 >= theta_sq * d_i * d_j` with `d_i = sqrt(a_ii^2)` (zero when
-/// no diagonal is stored), excluding the diagonal and zero squares.
+/// The strong node pattern: entries `a_ij^2 >= theta_sq * d_i * d_j` with `d_i = sqrt(a_ii^2)`
+/// (zero when no diagonal is stored), excluding the diagonal and zero squares.
 ///
 /// `theta_sq` is `theta ** 2` computed by the caller so both paths share its rounding.
 ///
