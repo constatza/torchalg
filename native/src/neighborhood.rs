@@ -4,6 +4,7 @@
 use crate::csr::{self, Order, Pattern, Structure};
 use crate::error::NativeError;
 use faer::Index;
+use std::cell::RefCell;
 use rayon::prelude::*;
 
 /// Rows one parallel task expands: a depth-3 row walks hundreds of nodes, so blocks stay
@@ -69,9 +70,9 @@ fn reach_rows<I: Index>(
 ) -> Pattern {
     let blocks: Vec<(Vec<usize>, Vec<usize>)> = rows
         .par_chunks(ROW_BLOCK)
-        .map_init(
-            || Walk::new(n),
-            |walk, block| {
+        .map(|block| {
+            WALK.with_borrow_mut(|walk| {
+                walk.fit(n);
                 let mut counts = Vec::with_capacity(block.len());
                 let mut cols = Vec::new();
                 for &row in block {
@@ -82,8 +83,8 @@ fn reach_rows<I: Index>(
                     counts.push(cols.len() - start);
                 }
                 (counts, cols)
-            },
-        )
+            })
+        })
         .collect();
     let mut out = Pattern {
         crow: Vec::with_capacity(rows.len() + 1),
@@ -101,7 +102,14 @@ fn reach_rows<I: Index>(
     out
 }
 
-/// One task's walk buffers, reused across its rows.
+thread_local! {
+    /// One walk buffer per pool thread, reused across blocks and calls: a per-split
+    /// buffer would allocate and zero an `n`-sized mark on every rayon split. The mark
+    /// keeps the largest `n` seen on that thread.
+    static WALK: RefCell<Walk> = const { RefCell::new(Walk::new()) };
+}
+
+/// One thread's walk buffers, reused across its rows.
 struct Walk {
     mark: Vec<usize>, // generation that last queued the node
     generation: usize,
@@ -110,12 +118,20 @@ struct Walk {
 }
 
 impl Walk {
-    fn new(n: usize) -> Self {
+    const fn new() -> Self {
         Self {
-            mark: vec![0; n],
+            mark: Vec::new(),
             generation: 0,
             frontier: Vec::new(),
             next: Vec::new(),
+        }
+    }
+
+    /// Covers nodes `0..n`. Old marks stay below every later generation, so a reused
+    /// buffer needs no clearing.
+    fn fit(&mut self, n: usize) {
+        if self.mark.len() < n {
+            self.mark.resize(n, 0);
         }
     }
 
