@@ -1,11 +1,10 @@
 # torchalg
 
-Pure-PyTorch preconditioned Conjugate Gradient solvers and a real
-preconditioner library, for symmetric positive-definite (SPD) linear
-systems.
+Preconditioned Conjugate Gradient solvers and a real preconditioner library
+for symmetric positive-definite (SPD) linear systems, on PyTorch tensors, with
+a Rust extension for the CPU hot paths.
 
 ![Python 3.14](https://img.shields.io/badge/python-3.14-blue)
-![tests: 305 passed](https://img.shields.io/badge/tests-305_passed-brightgreen)
 ![code style: ruff](https://img.shields.io/badge/code_style-ruff-261230)
 [![Test](https://github.com/constatza/torchalg/actions/workflows/testing.yml/badge.svg)](https://github.com/constatza/torchalg/actions/workflows/testing.yml)
 
@@ -29,8 +28,12 @@ systems.
 `torchalg` solves linear systems `A x = b`. `A` is symmetric positive-definite
 (SPD). `b` is the right-hand-side vector. `x` is the unknown. The method:
 Conjugate Gradient, a Krylov-subspace iterative solver. The implementation:
-native [PyTorch](https://pytorch.org/) tensors, `nn.Module`-based state,
-device/dtype-aware, no numpy round-tripping.
+[PyTorch](https://pytorch.org/) tensors in and out, `nn.Module`-based state,
+device/dtype-aware. On the CPU, float64 CSR work (the whole PCG loop, the
+IC(0)/ILU(0) factorizations and triangular solves, Gauss-Seidel, the AMG
+setup and cycle, Arnoldi) runs in a compiled Rust extension, `torchalg._rust`.
+Tensors reach it as zero-copy numpy views and results come back through
+`torch.from_numpy` without a copy; GPU tensors stay in torch.
 
 It ships:
 
@@ -48,6 +51,10 @@ It ships:
 - `run_cg_comparison`/`format_results_summary` to benchmark several
   preconditioners on the same system side by side. Comparison execution,
   result records, text presentation, and ranking live in separate modules.
+- `BatchedPCGSolver`: PCG on the `k` columns of an `(n, k)` block for a fixed
+  iteration count. On the CPU, with an IC(0)/ILU(0)/incomplete-Cholesky or
+  Gauss-Seidel AMG preconditioner, the whole run is one native call that reads
+  each matrix once per block.
 - **CPU or GPU, no code changes**: the solver core has no hardcoded device —
   it runs wherever `A`/`b`/`x0` already live. Preconditioners that hold tensor
   state are `nn.Module` subclasses with registered buffers, so
@@ -65,15 +72,14 @@ and the *same residual norm at every iteration* — not just a matching final
 answer.
 
 Origin: ported from a reference implementation, `neuralls`
-(sibling `dl-experiments` repository). History lives in `docs/plan.md`.
-No runtime dependency on `neuralls`.
+(sibling `dl-experiments` repository). No runtime dependency on `neuralls`.
 
 ## Installation
 
 With [uv](https://docs.astral.sh/uv/):
 
 ```bash
-uv add torchalg
+uv add "torchalg>=0.3,<0.4"
 ```
 
 Until the first PyPI release, releases are on TestPyPI only. Resolve torchalg (and only
@@ -81,7 +87,7 @@ torchalg) from there by declaring TestPyPI as an explicit index in your `pyproje
 
 ```toml
 [project]
-dependencies = ["torchalg>=0.2,<0.3"]
+dependencies = ["torchalg>=0.3,<0.4"]
 
 [tool.uv.sources]
 torchalg = { index = "testpypi" }
@@ -95,8 +101,18 @@ explicit = true
 The development head installs straight from GitHub:
 `uv add git+https://github.com/constatza/torchalg`.
 
-Requires Python `>=3.14,<3.15` and torch `>=2.8.0,<3.0`. torchalg is pure
-PyTorch and declares only that plain `torch` requirement — it never pins a
+Wheels ship the compiled extension for Linux x86_64 (`manylinux_2_28`) and
+Windows x64, Python 3.14. On any other platform uv builds from the sdist, which
+needs a Rust toolchain ([rustup](https://rustup.rs/); the sdist pins Rust
+1.100 in `rust-toolchain.toml`).
+
+The native solve kernels run on a pool of `torch.get_num_threads()` threads, so `torch.set_num_threads(p)` sets
+both torch's and torchalg's thread count; a native PCG result is bitwise the
+same on any count. The native setup kernels (factorizations, AMG setup) run on
+one thread.
+
+Requires Python `>=3.14,<3.15`, torch `>=2.8.0,<3.0` and numpy `>=2.0,<3`.
+torchalg declares only that plain `torch` requirement — it never pins a
 package index — so **your project chooses the torch build**:
 
 - **NVIDIA GPU or CPU-only:** nothing more to do. PyPI's torch on Linux is the
@@ -371,14 +387,9 @@ dependency DAG. The solver core may depend on the `Preconditioner`
 abstraction, never on concrete preconditioner classes. A violation fails the
 build, not just a docstring claim.
 
-As of this writing:
-
 ```bash
 uv run pytest -q
-# 305 passed, 1 skipped, 28 deselected
-
 uv run pytest -q -m benchmark
-# 28 passed, 306 deselected
 ```
 
 The `benchmark` marker covers the opt-in scipy-equivalence and Notay (2000)

@@ -1,9 +1,28 @@
 # Solver Package
 
-`torchalg` contains the torch-native CG-family solver stack.
+`torchalg` contains the CG-family solver stack on torch tensors, with a Rust
+extension for the CPU hot paths.
 
 The solver layer is split into explicit dependency boundaries:
 
+- `_rust` is the compiled extension (crate `native/`, built by maturin), a leaf
+  that imports nothing from `torchalg`. Its kernels: the PCG loop (`pcg`), the
+  batched PCG loop on row-major `(n, k)` blocks (`pcg_block`,
+  `pcg_block_trace`), IC(0) and ILU(0) factorizations (CSR and dense),
+  triangular solves, symmetric Gauss-Seidel, Arnoldi, the AMG setup kernels
+  (strength of connection, standard and strength aggregation, BootCMatch
+  matching, independent sets, level schedules, smoothed prolongation,
+  Galerkin products) and the multigrid cycle, one column or `k` wide. Its handles are
+  validated, immutable native copies built once and applied many times:
+  `TriangularSolver`, `GaussSeidel` and `Multigrid`. Solve kernels run on a
+  pool of `torch.get_num_threads()` threads; setup kernels run on one.
+- `utils.native` is the only module that imports `_rust`: tensor in, tensor
+  out. CPU tensors cross as zero-copy numpy views and come back through
+  `torch.from_numpy`; it validates operands (`eligible`, `csr_operand`
+  narrows CSR indices to int32) and holds the `PcgPreconditioner` exports
+  (`PcgIdentity`, `PcgJacobi`, `PcgTriangularPair`, `PcgMultigrid`). Native
+  paths run from the `"cpu"` entry of a per-operation device registry, so
+  every other device keeps the torch path.
 - `utils`, `analysis`, `models`, `monitoring`, and `strategies` provide
   low-level tensor primitives, optional numerical diagnostics, immutable
   records, telemetry, and algorithm policies.
