@@ -37,19 +37,18 @@ impl Threads {
     pub const ONE: Self = Self(NonZeroUsize::MIN);
 }
 
-/// The last pool built; rebuilt only when the requested size changes, because building
-/// one per solve would cost more than a small solve.
-static POOL: Mutex<Option<(Threads, Arc<ThreadPool>)>> = Mutex::new(None);
+/// Every pool built, by size: building one per solve would cost more than a small solve,
+/// and a caller alternating thread counts (torch's setting changed between calls) would
+/// otherwise rebuild on every switch. The distinct sizes are bounded by the core count.
+static POOLS: Mutex<Vec<(Threads, Arc<ThreadPool>)>> = Mutex::new(Vec::new());
 
 /// The shared pool of `threads` threads.
 ///
 /// # Errors
 /// [`NativeError::ThreadPool`] when the OS refuses the threads.
 pub fn pool(threads: Threads) -> Result<Arc<ThreadPool>, NativeError> {
-    let mut cached = POOL.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((size, pool)) = cached.as_ref()
-        && *size == threads
-    {
+    let mut pools = POOLS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, pool)) = pools.iter().find(|(size, _)| *size == threads) {
         return Ok(Arc::clone(pool));
     }
     let pool = Arc::new(
@@ -60,7 +59,7 @@ pub fn pool(threads: Threads) -> Result<Arc<ThreadPool>, NativeError> {
                 threads: threads.0.get(),
             })?,
     );
-    *cached = Some((threads, Arc::clone(&pool)));
+    pools.push((threads, Arc::clone(&pool)));
     Ok(pool)
 }
 
@@ -191,6 +190,14 @@ mod tests {
             .reduce(|s, p| s + p)
             .unwrap();
         assert_eq!(dot(&a, &b).to_bits(), expected.to_bits());
+    }
+
+    #[test]
+    fn pools_are_kept_per_size() {
+        let (two, three) = (Threads::new(2).unwrap(), Threads::new(3).unwrap());
+        let first = pool(two).unwrap();
+        pool(three).unwrap();
+        assert!(Arc::ptr_eq(&first, &pool(two).unwrap()));
     }
 
     #[test]
