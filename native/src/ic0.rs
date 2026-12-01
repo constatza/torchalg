@@ -184,9 +184,7 @@ fn with_transpose(lower: Lower, n: usize) -> Ic0 {
     for &c in &lower.col {
         upper_crow[c + 1] += 1;
     }
-    for c in 0..n {
-        upper_crow[c + 1] += upper_crow[c];
-    }
+    csr::accumulate(&mut upper_crow);
     let mut next = upper_crow.clone();
     let mut upper_col = vec![0_usize; nnz];
     let mut transpose_perm = vec![0_usize; nnz];

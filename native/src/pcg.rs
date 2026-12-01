@@ -526,7 +526,8 @@ mod reference;
 mod tests {
     use super::*;
     use crate::csr::{Csr, Order};
-    use crate::multigrid::{Coarse, Gamma, Inverse, testing::three_level};
+    use crate::multigrid::testing::{Dense, three_level};
+    use crate::multigrid::{Coarse, Gamma, Inverse};
     use crate::par::{Threads, dot, install, norm};
 
     /// 1-D Laplacian `tridiag(-1, 2, -1)` of size `n`.
@@ -832,7 +833,7 @@ mod tests {
                 x0: (0..n).map(|i| ((i % 7) as f64) * 0.25).collect(),
                 inv_diag: (0..n).map(|i| 0.4 + 0.1 * (i % 3) as f64).collect(),
                 triangles: laplacian_triangles(n),
-                hierarchy: three_level(n, Gamma::V, true),
+                hierarchy: three_level(n, Gamma::V, Dense::Lu),
             }
         }
 

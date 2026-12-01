@@ -11,14 +11,16 @@ use faer::Index;
 const NEAR_ZERO_DIAGONAL_TOL: f64 = 1e-14;
 
 /// Stored value on the diagonal of row `i`, or `0.0` when none is stored.
-fn diagonal<I: Index>(a: CsrRef<'_, I>, i: usize) -> f64 {
-    let start = a.structure().range(i).start;
+fn stored_diagonal<I: Index>(a: CsrRef<'_, I>, i: usize) -> f64 {
     a.structure()
-        .row(i)
-        .binary_search_by(|c| c.zx().cmp(&i))
-        .map_or(0.0, |p| a.values()[start + p])
+        .diagonal_split(i)
+        .diagonal
+        .map_or(0.0, |p| a.values()[p])
 }
 
+/// The pattern of the stored entries `strong(i, j, position)` keeps, `(i, j)` the entry's
+/// row and column and `position` its index into the values, rows and columns in storage
+/// order.
 fn keep_where<I: Index>(
     a: CsrRef<'_, I>,
     mut strong: impl FnMut(usize, usize, usize) -> bool,
@@ -59,7 +61,7 @@ pub fn strength_of_connection<I: Index>(
     let a = CsrRef::new((n, n), crow, col, values, Order::Sorted)?;
     let safe: Vec<f64> = (0..n)
         .map(|i| {
-            let d = diagonal(a, i).abs();
+            let d = stored_diagonal(a, i).abs();
             if d > NEAR_ZERO_DIAGONAL_TOL { d } else { 1.0 }
         })
         .collect();
@@ -89,7 +91,7 @@ pub fn node_strength<I: Index>(
     let a = CsrRef::new((n, n), crow, col, values, Order::Sorted)?;
     let diag: Vec<f64> = (0..n)
         .map(|i| {
-            let d = diagonal(a, i);
+            let d = stored_diagonal(a, i);
             (d * d).sqrt()
         })
         .collect();
@@ -117,9 +119,7 @@ pub fn strength_aggregation<I: Index>(
 ) -> Result<Vec<i64>, NativeError> {
     let graph = strength_of_connection(n, crow, col, values, theta)?;
     // A sub-pattern of the validated matrix, so it is not validated again.
-    Ok(aggregation::aggregate(n, |i| {
-        &graph.col[graph.crow[i]..graph.crow[i + 1]]
-    }))
+    Ok(aggregation::aggregate(n, |i| graph.row(i)))
 }
 
 #[cfg(test)]

@@ -22,7 +22,8 @@ fn level_schedule<'py>(
     let pair = IndexPair::new(("dep_row", "dep_col"), &dep_row, &dep_col)?;
     let s = with_pair!(pair, |r, c| py
         .detach(|| levels::schedule(r, c, n, triangle))?);
-    Ok((int64(py, s.row_order)?, int64(py, s.level_sizes)?))
+    let (row_order, level_sizes) = s.into_parts();
+    Ok((int64(py, row_order)?, int64(py, level_sizes)?))
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

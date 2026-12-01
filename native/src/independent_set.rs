@@ -21,13 +21,7 @@ pub fn independent_set<I: Index>(
     crow: &[I],
     col: &[I],
 ) -> Result<Vec<bool>, NativeError> {
-    if eligible.len() != n {
-        return Err(NativeError::Length {
-            what: "eligible",
-            expected: n,
-            got: eligible.len(),
-        });
-    }
+    csr::check("eligible", n, eligible.len())?;
     let graph = csr::validate((n, n), crow, col, Order::Any)?;
     if let Some(position) = order.iter().position(|&i| i >= n) {
         return Err(NativeError::Order { position });

@@ -31,6 +31,7 @@ use crate::trsv::Triangle;
 use faer::Index;
 use rayon::prelude::*;
 use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -61,6 +62,8 @@ pub struct SymmetricGaussSeidel<I: Index> {
     /// Both sweeps' dependency levels, built by the first call that could split them and
     /// kept only when both reach a mean width of `level_width_min` rows.
     levels: OnceLock<Option<Levels>>,
+    /// A test override of [`LEVEL_WIDTH_MIN`].
+    #[cfg(test)]
     level_width_min: usize,
 }
 
@@ -86,6 +89,11 @@ fn dot<I: Index>(col: &[I], values: &[f64], x: impl Fn(usize) -> f64) -> f64 {
     ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3])) + tail
 }
 
+/// Whether `row` is outside the `active` mask, so a sweep leaves it alone.
+fn inactive(active: Option<&[bool]>, row: usize) -> bool {
+    active.is_some_and(|mask| !mask[row])
+}
+
 impl<I: Index> SymmetricGaussSeidel<I> {
     /// Validates and copies the square matrix; its rows must ascend.
     ///
@@ -105,13 +113,10 @@ impl<I: Index> SymmetricGaussSeidel<I> {
         let mut upper_start = Vec::with_capacity(n);
         let mut pivots = Vec::with_capacity(n);
         for row in 0..n {
-            let range = structure.range(row);
-            // Columns ascend, so the diagonal, if stored, is the first column `>= row`.
-            let split = range.start + structure.row(row).partition_point(|c| c.zx() < row);
-            let stored = split < range.end && structure.col()[split].zx() == row;
-            let diagonal = if stored { a.values()[split] } else { 0.0 };
-            lower_end.push(I::truncate(split));
-            upper_start.push(I::truncate(split + usize::from(stored)));
+            let split = structure.diagonal_split(row);
+            let diagonal = split.diagonal.map_or(0.0, |p| a.values()[p]);
+            lower_end.push(I::truncate(split.below.end));
+            upper_start.push(I::truncate(split.above.start));
             pivots.push(if diagonal.abs() <= zero_pivot_tol {
                 Pivot::Frozen
             } else {
@@ -124,6 +129,7 @@ impl<I: Index> SymmetricGaussSeidel<I> {
             upper_start,
             pivots,
             levels: OnceLock::new(),
+            #[cfg(test)]
             level_width_min: LEVEL_WIDTH_MIN,
         })
     }
@@ -136,7 +142,7 @@ impl<I: Index> SymmetricGaussSeidel<I> {
             .get_or_init(|| {
                 let structure = self.a.as_ref().structure();
                 let schedule = |triangle| {
-                    Schedule::of_csr(structure, triangle, self.level_width_min)
+                    Schedule::of_csr(structure, triangle, self.level_width_min())
                         .ok()
                         .flatten()
                 };
@@ -146,6 +152,19 @@ impl<I: Index> SymmetricGaussSeidel<I> {
                 })
             })
             .as_ref()
+    }
+
+    /// The fewest mean rows per level a kept schedule needs.
+    #[cfg(not(test))]
+    #[allow(clippy::unused_self)] // `self` carries the override under test
+    fn level_width_min(&self) -> usize {
+        LEVEL_WIDTH_MIN
+    }
+
+    /// The fewest mean rows per level a kept schedule needs: the test override.
+    #[cfg(test)]
+    fn level_width_min(&self) -> usize {
+        self.level_width_min
     }
 
     /// The number of rows.
@@ -261,7 +280,7 @@ impl<I: Index> SymmetricGaussSeidel<I> {
                 (Sweep::Backward, &levels.backward),
             ] {
                 schedule.for_each_row(|row| {
-                    if active.is_some_and(|mask| !mask[row]) {
+                    if inactive(active, row) {
                         return;
                     }
                     let first = load(&carried[row]);
@@ -300,24 +319,19 @@ impl<I: Index> SymmetricGaussSeidel<I> {
     }
 
     /// The stored positions of row `row`'s entries left of the diagonal.
-    fn lower(&self, row: usize) -> (usize, usize) {
-        (
-            self.a.as_ref().structure().crow()[row].zx(),
-            self.lower_end[row].zx(),
-        )
+    fn lower(&self, row: usize) -> Range<usize> {
+        self.a.as_ref().structure().crow()[row].zx()..self.lower_end[row].zx()
     }
 
     /// The stored positions of row `row`'s entries right of the diagonal.
-    fn upper(&self, row: usize) -> (usize, usize) {
-        (
-            self.upper_start[row].zx(),
-            self.a.as_ref().structure().crow()[row + 1].zx(),
-        )
+    fn upper(&self, row: usize) -> Range<usize> {
+        self.upper_start[row].zx()..self.a.as_ref().structure().crow()[row + 1].zx()
     }
 
-    fn part(&self, (start, end): (usize, usize), x: impl Fn(usize) -> f64) -> f64 {
+    /// `sum_j a_ij x_j` over the stored positions `range`.
+    fn part(&self, range: Range<usize>, x: impl Fn(usize) -> f64) -> f64 {
         let a = self.a.as_ref();
-        dot(&a.structure().col()[start..end], &a.values()[start..end], x)
+        dot(&a.structure().col()[range.clone()], &a.values()[range], x)
     }
 
     /// One sweep, computing only the half-row product whose columns it has updated.
@@ -337,7 +351,7 @@ impl<I: Index> SymmetricGaussSeidel<I> {
         active: Option<&[bool]>,
     ) {
         let mut visit = |row: usize| {
-            if active.is_some_and(|mask| !mask[row]) {
+            if inactive(active, row) {
                 return;
             }
             let (fresh, value) = self.update(direction, row, rhs, carried[row], |j| x[j]);

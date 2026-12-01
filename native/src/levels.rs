@@ -1,7 +1,7 @@
 //! Triangular level schedule: the CPU dependency-level recurrence.
 #![forbid(unsafe_code)]
 
-use crate::csr::Structure;
+use crate::csr::{Structure, accumulate, check};
 use crate::error::{NativeError, zeros};
 use crate::trsv::Triangle;
 use faer::Index;
@@ -14,12 +14,18 @@ pub const GRAIN: usize = 256;
 #[derive(Debug, PartialEq, Eq)]
 pub struct Schedule {
     /// Rows sorted by level, stable within a level.
-    pub row_order: Vec<usize>,
+    row_order: Vec<usize>,
     /// Number of rows per level.
-    pub level_sizes: Vec<usize>,
+    level_sizes: Vec<usize>,
 }
 
 impl Schedule {
+    /// The rows sorted by level and the number of rows per level, moved out.
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<usize>, Vec<usize>) {
+        (self.row_order, self.level_sizes)
+    }
+
     /// The schedule of the strict `triangle` entries of `a`, kept only when its mean level
     /// width (rows over levels) reaches `min_width`.
     ///
@@ -43,8 +49,7 @@ impl Schedule {
                 .filter(move |&c| triangle.strict(row, c))
         })?;
         // Levels are counted before sorting, so a narrow schedule costs one pass.
-        let num_levels = level.iter().max().map_or(0, |&m| m + 1);
-        if a.n_rows() < min_width.saturating_mul(num_levels) {
+        if a.n_rows() < min_width.saturating_mul(num_levels(&level)) {
             return Ok(None);
         }
         sorted(&level).map(Some)
@@ -111,13 +116,7 @@ pub fn schedule<I: Index>(
     n: usize,
     triangle: Triangle,
 ) -> Result<Schedule, NativeError> {
-    if dep_col.len() != dep_row.len() {
-        return Err(NativeError::Length {
-            what: "dep_col",
-            expected: dep_row.len(),
-            got: dep_col.len(),
-        });
-    }
+    check("dep_col", dep_row.len(), dep_col.len())?;
     let mut bounds: Vec<usize> = zeros("level bounds", n.checked_add(1))?;
     let mut previous = 0;
     for (position, (&r, &c)) in dep_row.iter().zip(dep_col).enumerate() {
@@ -128,9 +127,7 @@ pub fn schedule<I: Index>(
         previous = r;
         bounds[r + 1] += 1;
     }
-    for r in 0..n {
-        bounds[r + 1] += bounds[r];
-    }
+    accumulate(&mut bounds);
     let level = levels(n, triangle, |row| {
         dep_col[bounds[row]..bounds[row + 1]].iter().map(|c| c.zx())
     })?;
@@ -157,23 +154,22 @@ fn levels<D: Iterator<Item = usize>>(
     Ok(level)
 }
 
+/// The number of levels: one more than the largest, zero for no rows.
+fn num_levels(level: &[usize]) -> usize {
+    level.iter().max().map_or(0, |&m| m + 1)
+}
+
 /// The rows sorted by `level`, ties by row.
 fn sorted(level: &[usize]) -> Result<Schedule, NativeError> {
     let n = level.len();
-    let num_levels = level.iter().max().map_or(0, |&m| m + 1);
-    let mut level_sizes = vec![0usize; num_levels];
+    let mut level_sizes = vec![0usize; num_levels(level)];
     for &l in level {
         level_sizes[l] += 1;
     }
     // Counting sort by level: stable, so ties keep ascending row order.
-    let mut next: Vec<usize> = level_sizes
-        .iter()
-        .scan(0, |at, &size| {
-            let start = *at;
-            *at += size;
-            Some(start)
-        })
-        .collect();
+    let mut next = vec![0usize; level_sizes.len() + 1];
+    next[1..].copy_from_slice(&level_sizes);
+    accumulate(&mut next);
     let mut row_order: Vec<usize> = zeros("row order", Some(n))?;
     for (row, &l) in level.iter().enumerate() {
         row_order[next[l]] = row;

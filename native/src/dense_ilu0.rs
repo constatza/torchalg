@@ -1,6 +1,7 @@
 //! Zero-fill incomplete LU of a dense row-major matrix.
 #![forbid(unsafe_code)]
 
+use crate::csr::check;
 use crate::error::NativeError;
 
 /// ILU(0) of the row-major `n x n` matrix `a`, `L` (unit diagonal implied) and `U` packed.
@@ -14,13 +15,7 @@ use crate::error::NativeError;
 /// # Errors
 /// [`NativeError::Length`] when `a.len() != n * n`.
 pub fn dense_ilu0(a: &[f64], n: usize) -> Result<Vec<f64>, NativeError> {
-    if a.len() != n.saturating_mul(n) {
-        return Err(NativeError::Length {
-            what: "matrix",
-            expected: n.saturating_mul(n),
-            got: a.len(),
-        });
-    }
+    check("matrix", n.saturating_mul(n), a.len())?;
     let stored = |i: usize, j: usize| a[i * n + j] != 0.0;
     let mut factor = a.to_vec();
     let mut rows_below: Vec<Vec<usize>> = vec![Vec::new(); n];

@@ -133,6 +133,30 @@ impl<'a, I: Index> Structure<'a, I> {
         &self.col[self.range(row)]
     }
 
+    /// `row`'s stored positions split at its diagonal; the columns must ascend
+    /// ([`Order::Sorted`]).
+    #[must_use]
+    pub fn diagonal_split(&self, row: usize) -> DiagonalSplit {
+        let range = self.range(row);
+        let split = range.start + self.row(row).partition_point(|c| c.zx() < row);
+        let diagonal = self.col[split..range.end]
+            .first()
+            .filter(|c| c.zx() == row)
+            .map(|_| split);
+        let above = split + usize::from(diagonal.is_some());
+        DiagonalSplit {
+            below: range.start..split,
+            diagonal,
+            above: above..range.end,
+        }
+    }
+
+    /// A structure over arrays already known to pass [`validate`], such as an owned copy
+    /// validated on construction; nothing is checked again.
+    pub(crate) fn trusted(n_cols: usize, crow: &'a [I], col: &'a [I]) -> Self {
+        Self { n_cols, crow, col }
+    }
+
     /// Attaches one value per stored entry.
     ///
     /// # Errors
@@ -144,6 +168,17 @@ impl<'a, I: Index> Structure<'a, I> {
             values,
         })
     }
+}
+
+/// One row's stored positions around its diagonal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiagonalSplit {
+    /// Positions of the columns below the row.
+    pub below: Range<usize>,
+    /// Position of the diagonal, when stored.
+    pub diagonal: Option<usize>,
+    /// Positions of the columns above the row.
+    pub above: Range<usize>,
 }
 
 /// A validated CSR matrix borrowed from its arrays, `u32`-indexed unless stated.
@@ -314,11 +349,7 @@ impl<I: Index> Csr<I> {
     #[must_use]
     pub fn as_ref(&self) -> CsrRef<'_, I> {
         CsrRef {
-            structure: Structure {
-                n_cols: self.n_cols,
-                crow: &self.crow,
-                col: &self.col,
-            },
+            structure: Structure::trusted(self.n_cols, &self.crow, &self.col),
             values: &self.values,
         }
     }
@@ -331,6 +362,23 @@ pub struct Pattern {
     pub crow: Vec<usize>,
     /// Column indices.
     pub col: Vec<usize>,
+}
+
+impl Pattern {
+    /// The columns of row `i`.
+    #[must_use]
+    pub fn row(&self, i: usize) -> &[usize] {
+        &self.col[self.crow[i]..self.crow[i + 1]]
+    }
+}
+
+/// Turns `counts`, `counts[0] = 0` and `counts[i + 1]` the size of bucket `i`, into the
+/// buckets' offsets in place: `counts[i]` becomes the start of bucket `i`, and the last
+/// entry the total.
+pub(crate) fn accumulate(counts: &mut [usize]) {
+    for i in 1..counts.len() {
+        counts[i] += counts[i - 1];
+    }
 }
 
 /// `Ok` when both dimensions fit `I`'s signed type, as faer's checked constructors assert
@@ -367,6 +415,27 @@ pub fn csr<'a, I: Index>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagonal_split_finds_the_stored_diagonal() {
+        // Row 0 stores its diagonal, row 1 skips it, row 2 is empty.
+        let a = validate((3, 3), &[0_u32, 2, 4, 4], &[0, 2, 0, 2], Order::Sorted).unwrap();
+        let split = |below, diagonal, above| DiagonalSplit {
+            below,
+            diagonal,
+            above,
+        };
+        assert_eq!(a.diagonal_split(0), split(0..0, Some(0), 1..2));
+        assert_eq!(a.diagonal_split(1), split(2..3, None, 3..4));
+        assert_eq!(a.diagonal_split(2), split(4..4, None, 4..4));
+    }
+
+    #[test]
+    fn accumulate_turns_shifted_counts_into_offsets() {
+        let mut counts = [0, 2, 0, 3];
+        accumulate(&mut counts);
+        assert_eq!(counts, [0, 2, 2, 5]);
+    }
 
     #[test]
     fn faer_shape_stops_at_the_signed_maximum() {

@@ -1,6 +1,7 @@
 //! Zero-fill incomplete Cholesky of a dense row-major matrix.
 #![forbid(unsafe_code)]
 
+use crate::csr::check;
 use crate::error::NativeError;
 
 /// IC(0) of the lower triangle of the row-major `n x n` matrix `a`, as a dense lower factor.
@@ -16,13 +17,7 @@ use crate::error::NativeError;
 /// first pivot that is `<= 0.0` (NaN is not flagged), which also covers a zero or missing
 /// diagonal.
 pub fn dense_ic0(a: &[f64], n: usize) -> Result<Vec<f64>, NativeError> {
-    if a.len() != n.saturating_mul(n) {
-        return Err(NativeError::Length {
-            what: "matrix",
-            expected: n.saturating_mul(n),
-            got: a.len(),
-        });
-    }
+    check("matrix", n.saturating_mul(n), a.len())?;
     let in_pattern = |i: usize, j: usize| j <= i && a[i * n + j].abs() > 0.0;
     let mut rows_below: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut factor = vec![0.0; n * n];

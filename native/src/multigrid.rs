@@ -46,8 +46,20 @@ impl FineLevel {
         self.smoother.n()
     }
 
+    /// The prolongation to this level from the next.
+    fn p(&self) -> CsrRef<'_> {
+        self.p.as_ref()
+    }
+
+    /// The restriction from this level to the next.
+    fn r(&self) -> CsrRef<'_> {
+        self.r.as_ref()
+    }
+
     /// `steps` symmetric iterations in place on `x` from `start`.
     fn smooth(&self, rhs: &[f64], x: &mut [f64], start: Start, steps: usize, carried: &mut [f64]) {
+        // `Hierarchy::new` chains the level sizes and `apply_into` checks `rhs`, `out` and
+        // the workspace against them, so every length matches here.
         self.smoother
             .smooth_into(rhs, x, start, steps, None, carried)
             .expect("level and workspace lengths are checked before a cycle");
@@ -218,7 +230,7 @@ impl Hierarchy {
             if let Some(expected) = next {
                 check("level matrix", expected, n)?;
             }
-            let (p, r) = (level.p.as_ref(), level.r.as_ref());
+            let (p, r) = (level.p(), level.r());
             check("prolongation rows", n, p.n_rows())?;
             check("restriction columns", n, r.n_cols())?;
             check("restriction rows", p.n_cols(), r.n_rows())?;
@@ -251,7 +263,7 @@ impl Hierarchy {
             .fine
             .iter()
             .map(|level| {
-                let (n, next) = (level.n(), level.p.as_ref().n_cols());
+                let (n, next) = (level.n(), level.p().n_cols());
                 LevelWork {
                     carried: vec![0.0; n],
                     residual: vec![0.0; n],
@@ -292,7 +304,7 @@ impl Hierarchy {
             check("workspace rows", level.n(), scratch.carried.len())?;
             check(
                 "workspace coarse rows",
-                level.p.as_ref().n_cols(),
+                level.p().n_cols(),
                 scratch.coarse_x.len(),
             )?;
         }
@@ -311,12 +323,9 @@ impl Hierarchy {
         level.smooth(rhs, x, Start::Zero, self.n_pre, &mut here.carried);
         for _ in 0..self.gamma.corrections() {
             level.a().residual_into(rhs, x, &mut here.residual);
-            level
-                .r
-                .as_ref()
-                .mul_into(&here.residual, &mut here.coarse_rhs);
+            level.r().mul_into(&here.residual, &mut here.coarse_rhs);
             self.cycle(coarser, deeper, &here.coarse_rhs, &mut here.coarse_x);
-            level.p.as_ref().mul_add_into(&here.coarse_x, x);
+            level.p().mul_add_into(&here.coarse_x, x);
         }
         level.smooth(rhs, x, Start::Current, self.n_post, &mut here.carried);
     }
@@ -356,9 +365,18 @@ pub(crate) mod testing {
         (p, r)
     }
 
+    /// The dense coarsest solve of [`three_level`].
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Dense {
+        /// LU factors with row swaps.
+        Lu,
+        /// An explicit inverse.
+        Inverse,
+    }
+
     /// Two Gauss-Seidel levels of `n` and `ceil(n / 8)` rows over a dense coarsest level
-    /// of `ceil(n / 64)`: LU factors with row swaps when `lu`, else an inverse.
-    pub(crate) fn three_level(n: usize, gamma: Gamma, lu: bool) -> Hierarchy {
+    /// of `ceil(n / 64)`, solved as `dense` says.
+    pub(crate) fn three_level(n: usize, gamma: Gamma, dense_solve: Dense) -> Hierarchy {
         let mid = n.div_ceil(8);
         let nc = mid.div_ceil(8);
         #[allow(clippy::cast_precision_loss)]
@@ -368,13 +386,16 @@ pub(crate) mod testing {
                 (i, j) => 0.1 * ((i + 2 * j) % 3) as f64 - 0.1,
             })
             .collect();
-        let coarsest = if lu {
-            let pivots: Vec<i32> = (0..nc)
-                .map(|i| i32::try_from(if i % 2 == 0 { (i + 2).min(nc) } else { i + 1 }).unwrap())
-                .collect();
-            Coarse::Lu(Lu::new(nc, &dense, &pivots).unwrap())
-        } else {
-            Coarse::Inverse(Inverse::new(nc, &dense).unwrap())
+        let coarsest = match dense_solve {
+            Dense::Lu => {
+                let pivots: Vec<i32> = (0..nc)
+                    .map(|i| {
+                        i32::try_from(if i % 2 == 0 { (i + 2).min(nc) } else { i + 1 }).unwrap()
+                    })
+                    .collect();
+                Coarse::Lu(Lu::new(nc, &dense, &pivots).unwrap())
+            }
+            Dense::Inverse => Coarse::Inverse(Inverse::new(nc, &dense).unwrap()),
         };
         let levels = [n, mid]
             .into_iter()
@@ -391,6 +412,7 @@ pub(crate) mod testing {
 mod tests {
     use super::*;
     use crate::csr::Order;
+    use testing::Dense;
 
     const TOL: f64 = 1e-14;
     // A = tridiag(-1, 2, -1) on 4 rows; P aggregates pairs, R = P^T.
@@ -464,10 +486,10 @@ mod tests {
         let mut correction = vec![0.0; 2];
         hierarchy
             .coarsest
-            .solve_into(&level.r.as_ref().mul(&r), &mut correction);
+            .solve_into(&level.r().mul(&r), &mut correction);
         let x: Vec<f64> = x
             .iter()
-            .zip(level.p.as_ref().mul(&correction))
+            .zip(level.p().mul(&correction))
             .map(|(x, p)| x + p)
             .collect();
         let want = gauss_seidel().smooth(&rhs, Some(&x), 2, None).unwrap();
@@ -538,19 +560,8 @@ mod tests {
         let Some(level) = h.fine.get(depth) else {
             return match &h.coarsest {
                 Coarse::Lu(lu) => {
-                    let n = lu.n;
-                    let mut b = rhs.to_vec();
-                    for (i, &p) in lu.pivots.iter().enumerate() {
-                        b.swap(i, p);
-                    }
-                    for i in 0..n {
-                        let row = &lu.factors[i * n..i * n + i];
-                        b[i] -= dense_dot(row, &b[..i]);
-                    }
-                    for i in (0..n).rev() {
-                        let row = &lu.factors[i * n..(i + 1) * n];
-                        b[i] = (b[i] - dense_dot(&row[i + 1..], &b[i + 1..])) / row[i];
-                    }
+                    let mut b = vec![0.0; lu.n];
+                    lu.solve_into(rhs, &mut b);
                     b
                 }
                 Coarse::Inverse(inverse) => (0..inverse.n)
@@ -561,8 +572,8 @@ mod tests {
         let mut x = level.smoother.smooth(rhs, None, h.n_pre, None).unwrap();
         for _ in 0..h.gamma.corrections() {
             let residual = level.a().residual(rhs, &x);
-            let coarse = reference_cycle(h, depth + 1, &level.r.as_ref().mul(&residual));
-            for (xi, pe) in x.iter_mut().zip(level.p.as_ref().mul(&coarse)) {
+            let coarse = reference_cycle(h, depth + 1, &level.r().mul(&residual));
+            for (xi, pe) in x.iter_mut().zip(level.p().mul(&coarse)) {
                 *xi += pe;
             }
         }
@@ -581,8 +592,8 @@ mod tests {
         let n = 3 * DOT_CHUNK + 5;
         #[allow(clippy::cast_precision_loss)]
         let rhs: Vec<f64> = (0..n).map(|i| ((i * 7919) % 101) as f64 - 50.0).collect();
-        for (gamma, lu) in [(Gamma::V, true), (Gamma::W, false)] {
-            let h = testing::three_level(n, gamma, lu);
+        for (gamma, dense) in [(Gamma::V, Dense::Lu), (Gamma::W, Dense::Inverse)] {
+            let h = testing::three_level(n, gamma, dense);
             let want = bits(&reference_cycle(&h, 0, &rhs));
             let mut work = h.workspace();
             for threads in [1, 3, 7] {
@@ -603,7 +614,7 @@ mod tests {
     #[test]
     fn rejects_another_hierarchys_workspace() {
         let h = two_level(Gamma::V, 1, 1);
-        let other = testing::three_level(64, Gamma::V, true);
+        let other = testing::three_level(64, Gamma::V, Dense::Lu);
         let mut out = [0.0; 4];
         assert_eq!(
             h.apply_into(&mut other.workspace(), &[1.0; 4], &mut out),

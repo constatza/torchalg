@@ -19,7 +19,7 @@
 //! and one level's rows are not contiguous.
 #![forbid(unsafe_code)]
 
-use crate::csr::{Csr, Order, faer_shape, validate};
+use crate::csr::{Csr, Order, Structure, check, faer_shape};
 use crate::error::NativeError;
 use crate::levels::{self, Schedule};
 use crate::par::ROW_MIN;
@@ -78,6 +78,8 @@ pub struct Triangular<I: Index> {
     /// The dependency levels, built by the first solve that could split them and kept only
     /// when they reach a mean width of `level_width_min` rows.
     levels: OnceLock<Option<Schedule>>,
+    /// A test override of [`LEVEL_WIDTH_MIN`].
+    #[cfg(test)]
     level_width_min: usize,
 }
 
@@ -99,12 +101,13 @@ impl<I: Index> Triangular<I> {
         let a = Csr::from_cow((n, n), crow.into(), col.into(), values, Order::Sorted)?;
         let structure = a.as_ref().structure();
         for row in 0..n {
-            let cols = structure.row(row);
-            let diagonal = match triangle {
-                Triangle::Lower => cols.last(),
-                Triangle::Upper => cols.first(),
+            let split = structure.diagonal_split(row);
+            // The diagonal ends a lower row and starts an upper one.
+            let beyond = match triangle {
+                Triangle::Lower => split.above,
+                Triangle::Upper => split.below,
             };
-            if diagonal.is_none_or(|c| c.zx() != row) {
+            if split.diagonal.is_none() || !beyond.is_empty() {
                 return Err(NativeError::MissingDiagonal { row });
             }
         }
@@ -116,6 +119,7 @@ impl<I: Index> Triangular<I> {
             triangle,
             matrix: SparseRowMat::new(symbolic, values),
             levels: OnceLock::new(),
+            #[cfg(test)]
             level_width_min: LEVEL_WIDTH_MIN,
         })
     }
@@ -124,6 +128,19 @@ impl<I: Index> Triangular<I> {
     #[must_use]
     pub fn triangle(&self) -> Triangle {
         self.triangle
+    }
+
+    /// The fewest mean rows per level a kept schedule needs.
+    #[cfg(not(test))]
+    #[allow(clippy::unused_self)] // `self` carries the override under test
+    fn level_width_min(&self) -> usize {
+        LEVEL_WIDTH_MIN
+    }
+
+    /// The fewest mean rows per level a kept schedule needs: the test override.
+    #[cfg(test)]
+    fn level_width_min(&self) -> usize {
+        self.level_width_min
     }
 
     /// The number of rows.
@@ -137,14 +154,7 @@ impl<I: Index> Triangular<I> {
     /// # Errors
     /// [`NativeError::Length`] when `x` does not have one row per matrix row.
     pub fn solve_in_place(&self, x: MatMut<'_, f64>) -> Result<(), NativeError> {
-        let n = self.matrix.nrows();
-        if x.nrows() != n {
-            return Err(NativeError::Length {
-                what: "rhs",
-                expected: n,
-                got: x.nrows(),
-            });
-        }
+        check("rhs", self.matrix.nrows(), x.nrows())?;
         let transposed = self.matrix.as_ref().transpose();
         match self.triangle {
             Triangle::Lower => {
@@ -180,10 +190,9 @@ impl<I: Index> Triangular<I> {
         self.levels
             .get_or_init(|| {
                 let a = self.matrix.as_ref();
-                let n = self.n();
-                // Validated in `new`, so this cannot fail.
-                let structure = validate((n, n), a.row_ptr(), a.col_idx(), Order::Sorted).ok()?;
-                Schedule::of_csr(structure, self.triangle, self.level_width_min)
+                // Validated in `new`.
+                let structure = Structure::trusted(self.n(), a.row_ptr(), a.col_idx());
+                Schedule::of_csr(structure, self.triangle, self.level_width_min())
                     .ok()
                     .flatten()
             })
