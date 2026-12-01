@@ -88,6 +88,7 @@ Conventional Commit history; versions follow [Semantic Versioning](https://semve
 
 - **bench:** Make the quick batched_k subset the default run
 - Describe the Rust extension, wheel platforms and threads
+- Describe the Rust extension and numpy dependency accurately
 
 ### Build and CI
 
