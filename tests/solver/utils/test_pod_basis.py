@@ -160,8 +160,11 @@ def _gram_route_subspace_error_bound(spectrum: list[float], selected: int) -> fl
     return eps * (spectrum[0] / spectrum[selected - 1]) ** 2
 
 
+FALLBACK_WARNING = "falls back to the thin SVD"
+
+
 class TestGramRoute:
-    """The unweighted fit works in the ``N x N`` Gram matrix and falls back to the SVD."""
+    """The unweighted fit works in the smaller Gram matrix and falls back to the SVD."""
 
     @pytest.mark.parametrize("rank", [10, 0.999, 0.99999])
     def test_well_conditioned_matches_svd_without_calling_svd(
@@ -191,7 +194,8 @@ class TestGramRoute:
         """Modes past the Gram matrix's accuracy limit are taken from the SVD instead."""
         spectrum = [10.0 ** (-8 * i / 39) for i in range(40)]
         snapshots = snapshots_with_spectrum(spectrum, 40)
-        basis = compute_pod_basis(snapshots, rank)
+        with pytest.warns(RuntimeWarning, match=FALLBACK_WARNING):
+            basis = compute_pod_basis(snapshots, rank)
         reference = _svd_reference(snapshots, rank)
         assert basis.shape == reference.shape
         assert _min_principal_cosine(basis, reference) >= SAME_SUBSPACE
@@ -223,12 +227,45 @@ class TestGramRoute:
             basis.T @ basis, torch.eye(basis.shape[1], dtype=basis.dtype), atol=1e-10, rtol=0.0
         )
 
-    def test_more_samples_than_dofs_matches_svd(self, test_seed: int) -> None:
-        """``N > n_dofs``: the Gram matrix would be larger than the snapshots, so use the SVD."""
-        generator = torch.Generator().manual_seed(test_seed)
-        snapshots = torch.randn(30, 12, generator=generator, dtype=torch.float64)
-        basis = compute_pod_basis(snapshots, 0.99)
-        reference = _svd_reference(snapshots, 0.99)
+    @pytest.mark.parametrize("n_samples", [200, 300], ids=["N_eq_n", "N_gt_n"])
+    @pytest.mark.parametrize("rank", [10, 0.999])
+    def test_more_samples_than_dofs_matches_svd(
+        self,
+        snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+        forbid_svd: Callable[..., tuple[torch.Tensor, ...]],
+        n_samples: int,
+        rank: float,
+    ) -> None:
+        """``N >= n_dofs``: ``eigh(S^T S)`` gives the modes directly, with no SVD.
+
+        Same subspace and the same retained singular values (``||S phi_i||``) as the
+        thin SVD, to the Gram route's documented accuracy.
+        """
+        spectrum = [0.8**i for i in range(40)]
+        snapshots = snapshots_with_spectrum(spectrum, n_samples)
+        basis = compute_pod_basis(snapshots, rank)
+        _, singular_values, _ = forbid_svd(snapshots, full_matrices=False)
+        reference = _svd_reference(snapshots, rank, svd=forbid_svd)
+        assert basis.shape == reference.shape
+        bound = _gram_route_subspace_error_bound(spectrum, basis.shape[1])
+        assert 1.0 - _min_principal_cosine(basis, reference) <= bound
+        retained = torch.linalg.vector_norm(snapshots @ basis, dim=0)
+        torch.testing.assert_close(
+            retained, singular_values[: basis.shape[1]], atol=0.0, rtol=bound
+        )
+        torch.testing.assert_close(
+            basis.T @ basis, torch.eye(basis.shape[1], dtype=basis.dtype), atol=1e-10, rtol=0.0
+        )
+
+    def test_ill_conditioned_more_samples_than_dofs_falls_back_and_warns(
+        self, snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor]
+    ) -> None:
+        """``N > n_dofs`` uses the same accuracy guard: too-small modes take the SVD, loudly."""
+        spectrum = [10.0 ** (-8 * i / 39) for i in range(40)]
+        snapshots = snapshots_with_spectrum(spectrum, 300)
+        with pytest.warns(RuntimeWarning, match=FALLBACK_WARNING):
+            basis = compute_pod_basis(snapshots, 30)
+        reference = _svd_reference(snapshots, 30)
         assert basis.shape == reference.shape
         assert _min_principal_cosine(basis, reference) >= SAME_SUBSPACE
 
@@ -237,7 +274,8 @@ class TestGramRoute:
     ) -> None:
         """float32 squares an already coarse precision, so the SVD runs; dtype is kept."""
         snapshots = snapshots_with_spectrum([0.8**i for i in range(40)], 40).to(torch.float32)
-        basis = compute_pod_basis(snapshots, 10)
+        with pytest.warns(RuntimeWarning, match=FALLBACK_WARNING):
+            basis = compute_pod_basis(snapshots, 10)
         assert basis.dtype == torch.float32
         reference = _svd_reference(snapshots, 10)
         assert _min_principal_cosine(basis, reference) >= 1.0 - 1e-5

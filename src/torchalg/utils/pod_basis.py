@@ -1,6 +1,8 @@
-"""POD basis construction (snapshot method: Gram eigenproblem, thin-SVD fallback)."""
+"""POD basis construction (eigenproblem of the smaller Gram matrix, thin-SVD fallback)."""
 
 from __future__ import annotations
+
+import warnings
 
 import torch
 
@@ -9,8 +11,9 @@ import torch
 _GRAM_ORTHOGONALITY_TOLERANCE = 1e-10
 """Largest loss of orthonormality accepted from the Gram route.
 
-An eigenvalue of ``G = S S^T`` is only accurate to ``eps * lambda_max``, so a mode with
-``lambda_k / lambda_max = q`` has orthonormality and subspace error about ``eps / q``. The
+An eigenvalue of the smaller Gram matrix ``G`` (``S S^T`` or ``S^T S``) is only accurate to
+``eps * lambda_max``, so a mode with ``lambda_k / lambda_max = q`` has subspace error (and,
+after the back-projection of the ``S S^T`` case, orthonormality error) about ``eps / q``. The
 Gram route is used only when that stays below this bound; otherwise the SVD runs.
 """
 
@@ -20,7 +23,7 @@ def _resolve_rank(singular_values: torch.Tensor, rank: float, max_rank: int) -> 
 
     Args:
         singular_values (torch.Tensor): Singular values, descending (from
-            ``torch.linalg.svd``).
+            ``torch.linalg.svd``, or the square roots of the Gram eigenvalues).
         rank (int | float): Fixed mode count (int) or minimum cumulative
             captured energy (float in (0, 1], e.g. 0.9999 - matches
             Nikolopoulos et al. 2022, §4.1: "r=8 ... over 99.99% of the
@@ -48,27 +51,34 @@ def _resolve_rank(singular_values: torch.Tensor, rank: float, max_rank: int) -> 
 
 
 def _gram_basis(snapshots: torch.Tensor, rank: float, max_rank: int) -> torch.Tensor | None:
-    """POD basis from the eigendecomposition of the ``N x N`` Gram matrix, if accurate enough.
+    """POD basis from the eigendecomposition of the smaller Gram matrix, if accurate enough.
+
+    ``N <= n``: ``eigh(S S^T)`` (``N x N``) gives the left singular vectors ``u_i`` and
+    ``sigma_i^2``; the modes are back-projected, ``phi_i = S^T u_i / sigma_i``. ``N > n``:
+    ``eigh(S^T S)`` (``n x n``) gives the right singular vectors, which are the modes
+    themselves, so nothing is back-projected.
 
     Cost:
-        ``N`` = snapshots, ``n`` = dofs, ``N <= n``, ``r`` = retained modes,
-        ``V = 8`` bytes per ``float64``. ``W = 2 n N^2`` (Gram GEMM, one
-        multiply-add per term; using the symmetry of ``S S^T`` would halve it)
-        ``+ ~9 N^3`` (``eigh``) ``+ 2 n N r`` (back-projection), against
-        ``~6 n N^2 + 20 N^3`` for the thin SVD, so about a third of its flops. ``Q = O(V (n N + N^2))`` (the snapshots are
-        read by the Gram product and by the back-projection, ``G`` and its
-        eigenvectors move through ``eigh``). ``D = O(N)``: the tridiagonalization in
+        ``N`` = snapshots, ``n`` = dofs, ``m = min(N, n)``, ``M = max(N, n)``, ``r`` =
+        retained modes, ``V = 8`` bytes per ``float64``. ``W = 2 M m^2`` (Gram GEMM, one
+        multiply-add per term; using the symmetry of the Gram matrix would halve it)
+        ``+ ~9 m^3`` (``eigh`` with eigenvectors) ``+ 2 n N r`` (back-projection, ``N <= n``
+        only), against ``~6 M m^2 + 20 m^3`` for the thin SVD (R-SVD with thin ``U``,
+        ``Sigma`` and ``V``): about a third of its flops when ``M >> m`` and ``11/26``
+        (about 0.4) at ``N = n``. ``Q = O(V (n N + m^2))`` (the snapshots are read by the
+        Gram product and, for ``N <= n``, by the back-projection; ``G`` and its
+        eigenvectors move through ``eigh``). ``D = O(m)``: the tridiagonalization in
         ``eigh`` is a chain of about a third the length of the SVD's bidiagonalization
-        chain (``~60 N``), plus ``ceil(log2 n) + 1`` per GEMM. ``L = O(1)`` (a few
+        chain (``~60 m``), plus ``ceil(log2 M) + 1`` per GEMM. ``L = O(1)`` (a few
         library calls against one for the SVD) and ``S = O(1)`` (the rank resolution and
         the accuracy test each read one value).
-        Roofline: the Gram GEMM has ``W/Q`` of about ``N / 16`` flops per byte, so it is
-        compute-bound from ``N`` of a few tens; the back-projection is memory-bound.
+        Roofline: the Gram GEMM has ``W/Q`` of about ``m / 16`` flops per byte, so it is
+        compute-bound from ``m`` of a few tens; the back-projection is memory-bound.
         Work-depth: ``W/D`` is large in the GEMMs and lowest in ``eigh``'s chain, which
         bounds the parallel speed-up of the fit.
 
     Args:
-        snapshots (torch.Tensor): Snapshot matrix, shape ``(N, n)``, ``N <= n``.
+        snapshots (torch.Tensor): Snapshot matrix, shape ``(N, n)``.
         rank (int | float): Mode count or energy threshold, as in ``compute_pod_basis``.
         max_rank (int): ``min(N, n)``.
 
@@ -77,14 +87,20 @@ def _gram_basis(snapshots: torch.Tensor, rank: float, max_rank: int) -> torch.Te
             or ``None`` when the selected modes are too small relative to the leading one
             (or the snapshots are zero or non-finite) for squared conditioning to be safe.
     """
-    eigenvalues, eigenvectors = torch.linalg.eigh(snapshots @ snapshots.mT)  # ascending
+    n_samples, n_dofs = snapshots.shape
+    samples_side = n_samples <= n_dofs
+    gram = snapshots @ snapshots.mT if samples_side else snapshots.mT @ snapshots
+    eigenvalues, eigenvectors = torch.linalg.eigh(gram)  # ascending
     energy = eigenvalues.flip(0).clamp_min(0.0)  # sigma^2, descending
     resolved_rank = _resolve_rank(energy.sqrt(), rank, max_rank)
     smallest_ratio = torch.finfo(snapshots.dtype).eps / _GRAM_ORTHOGONALITY_TOLERANCE
     if not energy[resolved_rank - 1] > smallest_ratio * energy[0]:
         return None
+    leading = eigenvectors.flip(1)[:, :resolved_rank]
+    if not samples_side:
+        return leading.contiguous()  # (n, k): right singular vectors, orthonormal columns
     # Scale the (N, k) factor, not the (n, k) result: u_i / sigma_i, then project onto S.
-    scaled = eigenvectors.flip(1)[:, :resolved_rank] / energy[:resolved_rank].sqrt()
+    scaled = leading / energy[:resolved_rank].sqrt()
     return (snapshots.mT @ scaled).contiguous()  # (n, k), orthonormal columns
 
 
@@ -98,19 +114,21 @@ def compute_pod_basis(
     """Build a truncated POD basis from a snapshot ensemble (snapshot method).
 
     Implements the reduced-basis construction of Nikolopoulos et al. (2022),
-    §3.3, eq. 26-27. The unweighted basis is the snapshot method: eigendecompose
-    the ``n_samples x n_samples`` Gram matrix ``S S^T`` and project the
-    eigenvectors back through ``S``. That is about 2 times fewer flops than the
-    thin SVD of ``S`` (which computes all ``min(n_samples, n_dofs)`` triplets
-    although only the leading ``r`` are kept) and 3 times shallower, but it
-    squares the condition number of ``S``: an eigenvalue is only accurate to
-    ``eps * lambda_max``. The Gram route is therefore taken only when the
-    selected modes keep an orthonormality error below ``1e-10`` (smallest
-    selected ``sigma_r^2 / sigma_1^2 > eps / 1e-10``; never in float32);
-    otherwise, and when ``n_samples > n_dofs``, ``torch.linalg.svd`` computes
-    the same modes without forming a Gram matrix. Both routes span the same
-    subspace and select the same mode count to rounding; only the signs and
-    the basis of a degenerate (repeated-``sigma``) eigenspace may differ.
+    §3.3, eq. 26-27. The unweighted basis eigendecomposes the smaller of the two
+    Gram matrices, for every shape: ``S S^T`` (``n_samples x n_samples``, the
+    snapshot method, eigenvectors projected back through ``S``) when
+    ``n_samples <= n_dofs``, and ``S^T S`` (``n_dofs x n_dofs``, whose eigenvectors
+    are the modes) otherwise. That is a third to 0.4 of the flops of the thin SVD
+    of ``S`` (which computes all ``min(n_samples, n_dofs)`` triplets although only
+    the leading ``r`` are kept) and 3 times shallower, but it squares the condition
+    number of ``S``: an eigenvalue is only accurate to ``eps * lambda_max``. The
+    Gram result is therefore kept only when the selected modes keep a subspace
+    error below ``1e-10`` (smallest selected ``sigma_r^2 / sigma_1^2 > eps /
+    1e-10``; never in float32); otherwise a ``RuntimeWarning`` is emitted and
+    ``torch.linalg.svd`` computes the same modes without forming a Gram matrix,
+    after the Gram attempt. Both routes span the same subspace and select the same
+    mode count to rounding; only the signs and the basis of a degenerate
+    (repeated-``sigma``) eigenspace may differ.
 
     Unlike the reference (``neuralls.domain.solver``), this port has no
     numpy in/out boundary: ``torch.linalg.svd`` was always an internal
@@ -133,19 +151,21 @@ def compute_pod_basis(
       dtype, with no separate ``device`` parameter needed.
 
     Cost:
-        ``N`` = ``n_samples``, ``n`` = ``n_dofs``, ``k`` = ``min(N, n)``, ``r`` = retained
-        modes. Unweighted, Gram route (``N <= n``, well-conditioned): ``W ~ 2 n N^2 + 9 N^3 +
-        2 n N r`` (see ``_gram_basis`` for ``Q``, ``D``, ``L``, ``S`` and the roofline). SVD
-        fallback: ``W ~ 6 n N^2 + 20 N^3``, ``Q = O(V (n N + N^2))`` with ``V = 8`` bytes per
-        ``float64``, ``D`` about ``60 N`` (the bidiagonalization chain), ``L = 1``,
-        ``S = O(1)``. Weighted (``inner_product``): ``W = O(n k^2 + k nnz(W))``, ``D = O(k)``
-        (the thin QR and the ``k x k`` factorizations are chains over ``k``).
-        Roofline: ``W/Q`` is large for every route (``O(N)`` flops per byte), so the fit is
+        ``N`` = ``n_samples``, ``n`` = ``n_dofs``, ``k`` = ``min(N, n)``, ``K`` =
+        ``max(N, n)``, ``r`` = retained modes. Unweighted, Gram route (well-conditioned):
+        ``W ~ 2 K k^2 + 9 k^3``, plus ``2 n N r`` for the back-projection when ``N <= n``
+        (see ``_gram_basis`` for ``Q``, ``D``, ``L``, ``S`` and the roofline). SVD fallback,
+        paid on top of the Gram attempt: ``W ~ 6 K k^2 + 20 k^3``, ``Q = O(V (n N + k^2))``
+        with ``V = 8`` bytes per ``float64``, ``D`` about ``60 k`` (the bidiagonalization
+        chain), ``L = 1``, ``S = O(1)``. Weighted (``inner_product``):
+        ``W = O(n k^2 + k nnz(W))``, ``D = O(k)`` (the thin QR and the ``k x k``
+        factorizations are chains over ``k``).
+        Roofline: ``W/Q`` is large for every route (``O(k)`` flops per byte), so the fit is
         compute-bound; the flop count, not the traffic, is the cost. Fitting is offline,
-        once per family of matrices, and is the dominant offline flop term when ``N`` is
-        large because it grows as ``n N^2``.
+        once per family of matrices, and is the dominant offline flop term when ``k`` is
+        large because it grows as ``K k^2``.
         Work-depth: ``W/D`` is large in the BLAS3 stages, bounded by the factorization
-        chain (``D = O(N)``).
+        chain (``D = O(k)``).
 
     Args:
         snapshots (torch.Tensor): Solution snapshot ensemble, shape
@@ -216,10 +236,16 @@ def compute_pod_basis(
         snapshots_t = snapshots_t * row_scales.to(dtype=snapshots_t.dtype).unsqueeze(-1)
 
     if inner_product is None:
-        if n_samples <= n_dofs:
-            gram_basis = _gram_basis(snapshots_t, rank, max_rank)
-            if gram_basis is not None:
-                return gram_basis
+        gram_basis = _gram_basis(snapshots_t, rank, max_rank)
+        if gram_basis is not None:
+            return gram_basis
+        warnings.warn(
+            "compute_pod_basis: the selected modes are too small for the Gram eigenproblem's "
+            f"squared conditioning in {snapshots_t.dtype} (or the snapshots are zero or "
+            "non-finite); falls back to the thin SVD",
+            RuntimeWarning,
+            stacklevel=2,
+        )
         _, s, vh = torch.linalg.svd(snapshots_t, full_matrices=False)  # vh: (max_rank, n_dofs)
         resolved_rank = _resolve_rank(s, rank, max_rank)
         # Contiguous copy, not a transposed view: transfers multiply by it every cycle
