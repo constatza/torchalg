@@ -102,6 +102,7 @@ an equally valid (near-zero-residual) interpolation point.
 
 from __future__ import annotations
 
+import functools
 import math
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -832,7 +833,9 @@ class BootstrapAMGPreconditioner(AMGPreconditioner):
         def new_bootstrap_setup() -> BootstrapSetup:
             stage = GaussSeidelMemo()
             transfers = TransferOperatorMemo()
-            neighborhoods: NeighborhoodOf = weak_memo(sparse_depth_neighborhood)
+            # Built on first call only: the CPU's fused candidate kernel never asks for it.
+            memo = functools.cache(lambda: weak_memo(sparse_depth_neighborhood))
+            neighborhoods: NeighborhoodOf = lambda matrix, depth: memo()(matrix, depth)
             return BootstrapSetup(
                 coarsening_factory=lambda vectors, relaxation, draw: BAMGCoarsening(
                     vectors,
