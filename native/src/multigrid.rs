@@ -16,7 +16,7 @@
 use crate::csr::{Csr, CsrRef, check};
 use crate::error::NativeError;
 use crate::gauss_seidel::{Start, SymmetricGaussSeidel};
-use crate::par::{DOT_CHUNK, dense_dot};
+use crate::par::{DOT_CHUNK, dense_dot, dot_group, entries, groups, with_width};
 use rayon::prelude::*;
 
 /// A non-coarsest level: its Gauss-Seidel smoother and transfers to the next level.
@@ -54,6 +54,21 @@ impl FineLevel {
     /// The restriction from this level to the next.
     fn r(&self) -> CsrRef<'_> {
         self.r.as_ref()
+    }
+
+    /// [`Self::smooth`] on a row-major `k`-column block.
+    fn smooth_block(
+        &self,
+        rhs: &[f64],
+        x: &mut [f64],
+        k: usize,
+        start: Start,
+        steps: usize,
+        carried: &mut [f64],
+    ) {
+        self.smoother
+            .smooth_block_into(rhs, x, k, start, steps, carried)
+            .expect("level and workspace lengths are checked before a cycle");
     }
 
     /// `steps` symmetric iterations in place on `x` from `start`.
@@ -115,6 +130,41 @@ impl Lu {
             b[i] = (b[i] - dense_dot(&row[i + 1..], &b[i + 1..])) / row[i];
         }
     }
+
+    /// [`Self::solve_into`] on a row-major `k`-column block, each column bitwise its own
+    /// solve: the factors are read once for all columns.
+    fn solve_block_into(&self, rhs: &[f64], b: &mut [f64], k: usize) {
+        let n = self.n;
+        b.copy_from_slice(rhs);
+        for (i, &p) in self.pivots.iter().enumerate() {
+            for j in 0..k {
+                b.swap(i * k + j, p * k + j);
+            }
+        }
+        for i in 0..n {
+            let row = &self.factors[i * n..i * n + i];
+            for (s, w) in groups(k) {
+                with_width!(w, W => {
+                    let dots = dot_group::<W>(row, |m| entries(b, m * k + s));
+                    for j in 0..W {
+                        b[i * k + s + j] -= dots[j];
+                    }
+                });
+            }
+        }
+        for i in (0..n).rev() {
+            let row = &self.factors[i * n..(i + 1) * n];
+            for (s, w) in groups(k) {
+                with_width!(w, W => {
+                    let dots = dot_group::<W>(&row[i + 1..], |m| entries(b, (i + 1 + m) * k + s));
+                    for (j, dot) in dots.iter().enumerate() {
+                        let at = i * k + s + j;
+                        b[at] = (b[at] - dot) / row[i];
+                    }
+                });
+            }
+        }
+    }
 }
 
 /// `inverse @ rhs` with a row-major `n x n` (pseudo-)inverse of the coarsest matrix.
@@ -143,6 +193,23 @@ impl Inverse {
             .with_min_len((DOT_CHUNK / self.n.max(1)).max(1))
             .for_each(|(i, o)| *o = dense_dot(&self.values[i * self.n..(i + 1) * self.n], rhs));
     }
+
+    /// [`Self::solve_into`] on a row-major `k`-column block, each column bitwise its own
+    /// product: each inverse row is read once for all columns.
+    fn solve_block_into(&self, rhs: &[f64], out: &mut [f64], k: usize) {
+        let n = self.n;
+        out.par_chunks_mut(k)
+            .enumerate()
+            .with_min_len((DOT_CHUNK / n.saturating_mul(k).max(1)).max(1))
+            .for_each(|(i, o)| {
+                let row = &self.values[i * n..(i + 1) * n];
+                for (s, w) in groups(k) {
+                    with_width!(w, W => {
+                        o[s..s + W].copy_from_slice(&dot_group::<W>(row, |m| entries(rhs, m * k + s)));
+                    });
+                }
+            });
+    }
 }
 
 /// The direct solve of the coarsest level.
@@ -165,6 +232,13 @@ impl Coarse {
         match self {
             Coarse::Lu(lu) => lu.solve_into(rhs, out),
             Coarse::Inverse(inverse) => inverse.solve_into(rhs, out),
+        }
+    }
+
+    fn solve_block_into(&self, rhs: &[f64], out: &mut [f64], k: usize) {
+        match self {
+            Coarse::Lu(lu) => lu.solve_block_into(rhs, out, k),
+            Coarse::Inverse(inverse) => inverse.solve_block_into(rhs, out, k),
         }
     }
 }
@@ -196,10 +270,13 @@ struct LevelWork {
     coarse_x: Vec<f64>,
 }
 
-/// Every vector one cycle needs, sized to one hierarchy by [`Hierarchy::workspace`], so a
-/// solve allocates it once instead of about seven vectors per level per cycle.
+/// Every vector one cycle needs, sized to one hierarchy and block width by
+/// [`Hierarchy::block_workspace`], so a solve allocates it once instead of about seven
+/// vectors per level per cycle.
 pub struct Workspace {
     levels: Vec<LevelWork>,
+    /// The block width it holds, 1 for [`Hierarchy::workspace`].
+    k: usize,
 }
 
 /// A prepared hierarchy and the cycle that applies it.
@@ -259,11 +336,17 @@ impl Hierarchy {
     /// The scratch [`Self::apply_into`] needs for this hierarchy.
     #[must_use]
     pub fn workspace(&self) -> Workspace {
+        self.block_workspace(1)
+    }
+
+    /// The scratch [`Self::apply_block_into`] needs for `k`-column blocks.
+    #[must_use]
+    pub fn block_workspace(&self, k: usize) -> Workspace {
         let levels = self
             .fine
             .iter()
             .map(|level| {
-                let (n, next) = (level.n(), level.p().n_cols());
+                let (n, next) = (level.n() * k, level.p().n_cols() * k);
                 LevelWork {
                     carried: vec![0.0; n],
                     residual: vec![0.0; n],
@@ -272,7 +355,7 @@ impl Hierarchy {
                 }
             })
             .collect();
-        Workspace { levels }
+        Workspace { levels, k }
     }
 
     /// One cycle from the zero guess.
@@ -297,18 +380,66 @@ impl Hierarchy {
         rhs: &[f64],
         out: &mut [f64],
     ) -> Result<(), NativeError> {
-        check("rhs", self.n(), rhs.len())?;
-        check("out", self.n(), out.len())?;
+        self.check_block(work, rhs, out, 1)?;
+        self.cycle(&self.fine, &mut work.levels, rhs, out);
+        Ok(())
+    }
+
+    /// One cycle from the zero guess on a row-major `(n, k)` block. Each level matrix,
+    /// sweep, transfer and the coarse factors are read once per block, and column `j` of
+    /// `out` is bitwise [`Self::apply`] of column `j` of `rhs`: every column keeps its
+    /// per-row expressions, operand order, row order and dot lanes.
+    ///
+    /// # Errors
+    /// [`NativeError::Length`] when `rhs` or `out` does not have `n * k` entries, or
+    /// `work` was built for another hierarchy or block width.
+    pub fn apply_block_into(
+        &self,
+        work: &mut Workspace,
+        rhs: &[f64],
+        out: &mut [f64],
+        k: usize,
+    ) -> Result<(), NativeError> {
+        self.check_block(work, rhs, out, k)?;
+        match k {
+            0 => {}
+            1 => self.cycle(&self.fine, &mut work.levels, rhs, out),
+            _ => self.cycle_block(&self.fine, &mut work.levels, rhs, out, k),
+        }
+        Ok(())
+    }
+
+    /// [`Self::apply_block_into`] into a new block.
+    ///
+    /// # Errors
+    /// [`NativeError::Length`] when `rhs` does not have `n * k` entries.
+    pub fn apply_block(&self, rhs: &[f64], k: usize) -> Result<Vec<f64>, NativeError> {
+        let mut out = vec![0.0; self.n().saturating_mul(k)];
+        self.apply_block_into(&mut self.block_workspace(k), rhs, &mut out, k)?;
+        Ok(out)
+    }
+
+    /// The operand and workspace lengths of a `k`-column apply.
+    fn check_block(
+        &self,
+        work: &Workspace,
+        rhs: &[f64],
+        out: &[f64],
+        k: usize,
+    ) -> Result<(), NativeError> {
+        let len = self.n().saturating_mul(k);
+        check("rhs", len, rhs.len())?;
+        check("out", len, out.len())?;
+        check("workspace columns", k, work.k)?;
         check("workspace levels", self.fine.len(), work.levels.len())?;
         for (level, scratch) in self.fine.iter().zip(&work.levels) {
-            check("workspace rows", level.n(), scratch.carried.len())?;
+            check("workspace rows", level.n() * k, scratch.carried.len())?;
             check(
                 "workspace coarse rows",
-                level.p().n_cols(),
+                level.p().n_cols() * k,
                 scratch.coarse_x.len(),
             )?;
         }
-        self.cycle(&self.fine, &mut work.levels, rhs, out);
         Ok(())
     }
 
@@ -328,6 +459,33 @@ impl Hierarchy {
             level.p().mul_add_into(&here.coarse_x, x);
         }
         level.smooth(rhs, x, Start::Current, self.n_post, &mut here.carried);
+    }
+
+    /// [`Self::cycle`] on a row-major `k`-column block.
+    fn cycle_block(
+        &self,
+        levels: &[FineLevel],
+        work: &mut [LevelWork],
+        rhs: &[f64],
+        x: &mut [f64],
+        k: usize,
+    ) {
+        let (Some((level, coarser)), Some((here, deeper))) =
+            (levels.split_first(), work.split_first_mut())
+        else {
+            self.coarsest.solve_block_into(rhs, x, k);
+            return;
+        };
+        level.smooth_block(rhs, x, k, Start::Zero, self.n_pre, &mut here.carried);
+        for _ in 0..self.gamma.corrections() {
+            level.a().residual_block_into(rhs, x, k, &mut here.residual);
+            level
+                .r()
+                .mul_rows_block_into(0, &here.residual, k, &mut here.coarse_rhs);
+            self.cycle_block(coarser, deeper, &here.coarse_rhs, &mut here.coarse_x, k);
+            level.p().mul_add_block_into(&here.coarse_x, k, x);
+        }
+        level.smooth_block(rhs, x, k, Start::Current, self.n_post, &mut here.carried);
     }
 }
 
@@ -598,6 +756,59 @@ mod tests {
             }
             assert_eq!(bits(&h.apply(&rhs).unwrap()), want);
         }
+    }
+
+    #[test]
+    fn block_cycle_columns_equal_one_column_cycles_bitwise() {
+        let n = 3 * DOT_CHUNK + 5;
+        for (gamma, dense) in [(Gamma::V, Dense::Lu), (Gamma::W, Dense::Inverse)] {
+            let h = testing::three_level(n, gamma, dense);
+            for k in [1, 2, 8, 9, 16] {
+                let rhs = crate::testing::seeded(n * k, 11);
+                let want: Vec<Vec<u64>> = (0..k)
+                    .map(|j| {
+                        let column: Vec<f64> = rhs.iter().skip(j).step_by(k).copied().collect();
+                        bits(&h.apply(&column).unwrap())
+                    })
+                    .collect();
+                let mut work = h.block_workspace(k);
+                for threads in [1, 3, 7] {
+                    let got = on_pool(threads, || {
+                        let mut out = vec![f64::NAN; n * k];
+                        // Twice through one workspace: a stale workspace must not leak in.
+                        h.apply_block_into(&mut work, &rhs, &mut out, k).unwrap();
+                        h.apply_block_into(&mut work, &rhs, &mut out, k).unwrap();
+                        out
+                    });
+                    for (j, want) in want.iter().enumerate() {
+                        let column: Vec<f64> = got.iter().skip(j).step_by(k).copied().collect();
+                        assert_eq!(
+                            &bits(&column),
+                            want,
+                            "{gamma:?}, k {k}, column {j}, {threads} threads"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn block_cycle_rejects_a_workspace_of_another_width() {
+        let h = two_level(Gamma::V, 1, 1);
+        let mut out = [0.0; 8];
+        assert_eq!(
+            h.apply_block_into(&mut h.block_workspace(3), &[1.0; 8], &mut out, 2),
+            Err(NativeError::Length {
+                what: "workspace columns",
+                expected: 2,
+                got: 3
+            })
+        );
+        assert!(matches!(
+            h.apply_block(&[1.0; 7], 2),
+            Err(NativeError::Length { what: "rhs", .. })
+        ));
     }
 
     #[test]

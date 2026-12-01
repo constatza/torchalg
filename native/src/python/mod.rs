@@ -312,9 +312,9 @@ pub(crate) fn threads(count: usize) -> PyResult<crate::par::Threads> {
 }
 
 /// Contiguous slice view of a 1-D array.
-pub(crate) fn slice<'a, T: numpy::Element>(
+pub(crate) fn slice<'a, T: numpy::Element, D: ndarray::Dimension>(
     what: &'static str,
-    a: &'a PyReadonlyArray1<'_, T>,
+    a: &'a numpy::PyReadonlyArray<'_, T, D>,
 ) -> Result<&'a [T], NativeError> {
     a.as_slice()
         .map_err(|_| NativeError::NotContiguous { what })

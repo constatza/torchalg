@@ -708,10 +708,11 @@ def multigrid_apply(handle: Multigrid, rhs: torch.Tensor) -> torch.Tensor:
 
     Args:
         handle: Handle from ``multigrid``.
-        rhs: float64 right-hand side, shape ``(n,)``.
+        rhs: float64 right-hand side, shape ``(n,)``, or a block of ``k`` columns,
+            shape ``(n, k)``, each column bitwise its own one-column cycle.
 
     Returns:
-        torch.Tensor: The cycle's result, shape ``(n,)``.
+        torch.Tensor: The cycle's result, same shape as ``rhs``.
     """
     return torch.from_numpy(handle.apply(_view(rhs), torch.get_num_threads()))
 

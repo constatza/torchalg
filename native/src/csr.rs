@@ -10,7 +10,7 @@
 #![forbid(unsafe_code)]
 
 use crate::error::NativeError;
-use crate::par::ROW_MIN;
+use crate::par::{ROW_MIN, block_row_min, entries, groups, with_width};
 use faer::Index;
 use faer::sparse::{SparseRowMatRef, SymbolicSparseRowMatRef};
 use rayon::prelude::*;
@@ -291,6 +291,69 @@ impl<'a, I: Index> CsrRef<'a, I> {
             .enumerate()
             .with_min_len(ROW_MIN)
             .for_each(|(row, (out, b))| *out = b - self.row(row, x));
+    }
+
+    /// [`Self::row`] for `W` columns of the row-major `k`-column block `x`, from column
+    /// `s`: the row's entries are read once and each column sums in storage order, so
+    /// column `j` is bitwise `row(row, x_j)`.
+    fn row_group<const W: usize>(&self, row: usize, x: &[f64], k: usize, s: usize) -> [f64; W] {
+        let range = self.structure.range(row);
+        let mut sums = [0.0; W];
+        for (&c, v) in self.structure.col[range.clone()]
+            .iter()
+            .zip(&self.values[range])
+        {
+            let xr = entries::<W>(x, c.zx() * k + s);
+            for j in 0..W {
+                sums[j] += v * xr[j];
+            }
+        }
+        sums
+    }
+
+    /// Rows `first..` of `A X` for the row-major `(n_cols, k)` block `x`, one row of `y`
+    /// per output row: `combine(out, sum, flat)` stores each column's sum, `flat` its
+    /// index in `y`. Rows split over the current pool.
+    fn rows_block(
+        &self,
+        first: usize,
+        x: &[f64],
+        k: usize,
+        y: &mut [f64],
+        combine: impl Fn(&mut f64, f64, usize) + Sync,
+    ) {
+        if k == 0 {
+            return;
+        }
+        y.par_chunks_mut(k)
+            .enumerate()
+            .with_min_len(block_row_min(k))
+            .for_each(|(i, out)| {
+                for (s, w) in groups(k) {
+                    with_width!(w, W => {
+                        let sums = self.row_group::<W>(first + i, x, k, s);
+                        for j in 0..W {
+                            combine(&mut out[s + j], sums[j], i * k + s + j);
+                        }
+                    });
+                }
+            });
+    }
+
+    /// `y = (A X)[first..]` for row-major `k`-column blocks: [`Self::mul_rows_into`] per
+    /// column, bitwise, with each stored entry read once for all columns.
+    pub fn mul_rows_block_into(&self, first: usize, x: &[f64], k: usize, y: &mut [f64]) {
+        self.rows_block(first, x, k, y, |out, sum, _| *out = sum);
+    }
+
+    /// `Y += A X` for row-major `k`-column blocks: [`Self::mul_add_into`] per column.
+    pub fn mul_add_block_into(&self, x: &[f64], k: usize, y: &mut [f64]) {
+        self.rows_block(0, x, k, y, |out, sum, _| *out += sum);
+    }
+
+    /// `RHS - A X` for row-major `k`-column blocks: [`Self::residual_into`] per column.
+    pub fn residual_block_into(&self, rhs: &[f64], x: &[f64], k: usize, out: &mut [f64]) {
+        self.rows_block(0, x, k, out, |out, sum, flat| *out = rhs[flat] - sum);
     }
 }
 
@@ -595,6 +658,40 @@ mod tests {
                 got: 0
             }
         );
+    }
+
+    #[test]
+    fn block_products_equal_column_products_bitwise() {
+        use crate::testing::{bits, each_pool, grid, seeded};
+        let (crow, col, values) = grid(70, 60, 8);
+        let a = CsrRef::new((4200, 4200), &crow, &col, &values, Order::Any).unwrap();
+        for k in [1, 5, 8, 13] {
+            let (x, rhs, base) = (
+                seeded(4200 * k, 1),
+                seeded(4200 * k, 2),
+                seeded(4200 * k, 3),
+            );
+            let column = |v: &[f64], j: usize| -> Vec<f64> {
+                v.iter().skip(j).step_by(k).copied().collect()
+            };
+            each_pool(&[1, 3, 7], |threads| {
+                let (mut product, mut added, mut residual) =
+                    (vec![0.0; 4200 * k], base.clone(), vec![0.0; 4200 * k]);
+                a.mul_rows_block_into(0, &x, k, &mut product);
+                a.mul_add_block_into(&x, k, &mut added);
+                a.residual_block_into(&rhs, &x, k, &mut residual);
+                for j in 0..k {
+                    let xj = column(&x, j);
+                    let mut added_j = column(&base, j);
+                    a.mul_add_into(&xj, &mut added_j);
+                    let case = format!("k {k}, column {j}, {threads} threads");
+                    assert_eq!(bits(&column(&product, j)), bits(&a.mul(&xj)), "{case}");
+                    assert_eq!(bits(&column(&added, j)), bits(&added_j), "{case}");
+                    let want = a.residual(&column(&rhs, j), &xj);
+                    assert_eq!(bits(&column(&residual, j)), bits(&want), "{case}");
+                }
+            });
+        }
     }
 
     #[test]

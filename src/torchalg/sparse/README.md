@@ -281,8 +281,11 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   smoother, and the dense LU or (pseudo-)inverse coarse solve. BootCMatch exports each
   hierarchy of its composite; the residual products between them stay torch, and its
   setup, which applies the composite, runs the compiled cycles too. `apply` then runs one extension call per
-  single-column float64 right-hand side outside autograd; blocks of `k > 1` columns,
-  autograd and float32 operands, and any hierarchy with a level that does not export
+  float64 `(n,)` column or `(n, k)` block outside autograd; a block runs one k-wide
+  cycle that reads every level matrix, sweep, transfer and coarse factor once for all
+  columns (column groups of 8 on stack accumulators), with column `j` bitwise the
+  one-column cycle of `rhs[:, j]` at any pool size (`Hierarchy::apply_block_into`).
+  Autograd and float32 operands, and any hierarchy with a level that does not export,
   keep the torch cycle. The native cycle is a literal port: the Gauss-Seidel levels
   run the very sweep core `NativeSymmetricGaussSeidel` calls, and residuals, transfers
   (rows in storage order; torch does not sort them) and LAPACK's row swaps and LU

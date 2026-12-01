@@ -26,7 +26,7 @@
 use crate::csr::{Csr, CsrRef, Order, check};
 use crate::error::NativeError;
 use crate::levels::{self, Schedule};
-use crate::par::{LANES, ROW_MIN};
+use crate::par::{LANES, ROW_MIN, block_row_min, dot_group, entries, groups, with_width};
 use crate::trsv::Triangle;
 use faer::Index;
 use rayon::prelude::*;
@@ -364,6 +364,181 @@ impl<I: Index> SymmetricGaussSeidel<I> {
             Sweep::Backward => (0..self.n()).rev().for_each(&mut visit),
         }
     }
+
+    /// [`Self::smooth_into`] on a row-major `(n, k)` block without an `active` mask: each
+    /// row's stored entries are read once for all `k` columns, and column `j` of the
+    /// result is bitwise the one-column smooth of `rhs[:, j]`, since every column keeps
+    /// its own per-row expression, operand order and row order.
+    ///
+    /// # Errors
+    /// [`NativeError::Length`] when `rhs`, `x` or `carried` do not have `n * k` entries.
+    pub fn smooth_block_into(
+        &self,
+        rhs: &[f64],
+        x: &mut [f64],
+        k: usize,
+        start: Start,
+        steps: usize,
+        carried: &mut [f64],
+    ) -> Result<(), NativeError> {
+        let len = self.n().saturating_mul(k);
+        check("rhs", len, rhs.len())?;
+        check("x", len, x.len())?;
+        check("carried", len, carried.len())?;
+        if k == 0 {
+            return Ok(());
+        }
+        if levels::parallel()
+            && let Some(levels) = self.levels()
+        {
+            self.smooth_block_levels(levels, rhs, x, k, start, steps);
+            return Ok(());
+        }
+        match start {
+            Start::Current => self.upper_block_into(x, k, carried),
+            Start::Zero => {
+                x.fill(0.0);
+                carried.fill(0.0);
+            }
+        }
+        for _ in 0..steps {
+            for direction in [Sweep::Forward, Sweep::Backward] {
+                let mut visit = |row: usize| {
+                    for (s, w) in groups(k) {
+                        with_width!(w, W => {
+                            let at = row * k + s;
+                            let (fresh, value) = self.update_group::<W>(
+                                direction,
+                                row,
+                                entries(rhs, at),
+                                entries(carried, at),
+                                |c| entries(x, c * k + s),
+                            );
+                            carried[at..at + W].copy_from_slice(&fresh);
+                            x[at..at + W].copy_from_slice(&value);
+                        });
+                    }
+                };
+                match direction {
+                    Sweep::Forward => (0..self.n()).for_each(&mut visit),
+                    Sweep::Backward => (0..self.n()).rev().for_each(&mut visit),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::smooth_block_into`] level by level on atomic copies, as
+    /// [`Self::smooth_levels`]; lengths are checked by the caller.
+    fn smooth_block_levels(
+        &self,
+        levels: &Levels,
+        rhs: &[f64],
+        x: &mut [f64],
+        k: usize,
+        start: Start,
+        steps: usize,
+    ) {
+        let shared = |v: f64| AtomicU64::new(v.to_bits());
+        let load = |v: &AtomicU64| f64::from_bits(v.load(Ordering::Relaxed));
+        let mut upper = vec![0.0; x.len()];
+        if start == Start::Current {
+            self.upper_block_into(x, k, &mut upper);
+        } else {
+            x.fill(0.0);
+        }
+        let atomic = |v: &[f64]| -> Vec<AtomicU64> {
+            v.par_iter()
+                .with_min_len(ROW_MIN)
+                .map(|&e| shared(e))
+                .collect()
+        };
+        let (xs, carried) = (atomic(x), atomic(&upper));
+        for _ in 0..steps {
+            for (direction, schedule) in [
+                (Sweep::Forward, &levels.forward),
+                (Sweep::Backward, &levels.backward),
+            ] {
+                schedule.for_each_row(|row| {
+                    for (s, w) in groups(k) {
+                        with_width!(w, W => {
+                            let at = row * k + s;
+                            let first = std::array::from_fn(|j| load(&carried[at + j]));
+                            let target = entries(rhs, at);
+                            let (fresh, value) = self.update_group::<W>(
+                                direction,
+                                row,
+                                target,
+                                first,
+                                |c| std::array::from_fn(|j| load(&xs[c * k + s + j])),
+                            );
+                            for j in 0..W {
+                                carried[at + j].store(fresh[j].to_bits(), Ordering::Relaxed);
+                                xs[at + j].store(value[j].to_bits(), Ordering::Relaxed);
+                            }
+                        });
+                    }
+                });
+            }
+        }
+        x.par_iter_mut()
+            .zip(&xs)
+            .with_min_len(ROW_MIN)
+            .for_each(|(v, s)| *v = load(s));
+    }
+
+    /// `carried = U x` per column of the row-major `(n, k)` block `x`, rows in parallel:
+    /// the product a forward sweep from [`Start::Current`] reads.
+    fn upper_block_into(&self, x: &[f64], k: usize, carried: &mut [f64]) {
+        carried
+            .par_chunks_mut(k)
+            .enumerate()
+            .with_min_len(block_row_min(k))
+            .for_each(|(row, out)| {
+                for (s, w) in groups(k) {
+                    with_width!(w, W => {
+                        let upper = self.part_group::<W>(self.upper(row), |c| entries(x, c * k + s));
+                        out[s..s + W].copy_from_slice(&upper);
+                    });
+                }
+            });
+    }
+
+    /// [`Self::update`] for `W` columns at once: the fresh half-row products and new
+    /// values of row `row`, given its targets, carried products and the block read
+    /// through `x` (column index to that row's `W` entries).
+    fn update_group<const W: usize>(
+        &self,
+        direction: Sweep,
+        row: usize,
+        rhs: [f64; W],
+        first: [f64; W],
+        x: impl Fn(usize) -> [f64; W],
+    ) -> ([f64; W], [f64; W]) {
+        let fresh_range = match direction {
+            Sweep::Forward => self.lower(row),
+            Sweep::Backward => self.upper(row),
+        };
+        let fresh = self.part_group::<W>(fresh_range, x);
+        let value = match self.pivots[row] {
+            Pivot::Frozen => std::array::from_fn(|j| rhs[j] - first[j]),
+            Pivot::Divide(diagonal) => {
+                std::array::from_fn(|j| ((rhs[j] - first[j]) - fresh[j]) / diagonal)
+            }
+        };
+        (fresh, value)
+    }
+
+    /// [`Self::part`] for `W` columns at once, each column bitwise its own [`Self::part`].
+    fn part_group<const W: usize>(
+        &self,
+        range: Range<usize>,
+        x: impl Fn(usize) -> [f64; W],
+    ) -> [f64; W] {
+        let a = self.a.as_ref();
+        let col = &a.structure().col()[range.clone()];
+        dot_group(&a.values()[range], |m| x(col[m].zx()))
+    }
 }
 
 /// Where [`SymmetricGaussSeidel::smooth_into`] starts.
@@ -540,6 +715,55 @@ mod tests {
                 assert_eq!(bits(&got), bits(&want), "{from:?}, {threads} threads");
             });
         }
+    }
+
+    /// Column `j` of a row-major `(n, k)` block.
+    fn column(block: &[f64], k: usize, j: usize) -> Vec<f64> {
+        block.iter().skip(j).step_by(k).copied().collect()
+    }
+
+    #[test]
+    fn block_sweeps_equal_one_column_sweeps_bitwise() {
+        // The gated grid takes the level path on pools of more than one thread.
+        let gs = gated_grid();
+        let n = gs.n();
+        for k in [1, 3, 8, 11] {
+            let (rhs, start) = (seeded(n * k, 6), seeded(n * k, 7));
+            for from in [Start::Zero, Start::Current] {
+                let want: Vec<Vec<u64>> = (0..k)
+                    .map(|j| {
+                        let mut x = column(&start, k, j);
+                        let b = column(&rhs, k, j);
+                        gs.smooth_into(&b, &mut x, from, 3, None, &mut vec![0.0; n])
+                            .unwrap();
+                        bits(&x)
+                    })
+                    .collect();
+                each_pool(&[1, 3, 7], |threads| {
+                    let mut x = start.clone();
+                    let mut carried = vec![f64::NAN; n * k];
+                    gs.smooth_block_into(&rhs, &mut x, k, from, 3, &mut carried)
+                        .unwrap();
+                    for (j, want) in want.iter().enumerate() {
+                        let got = bits(&column(&x, k, j));
+                        assert_eq!(&got, want, "k {k}, {from:?}, column {j}, {threads} threads");
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn block_sweeps_reject_a_short_block() {
+        let mut x = [0.0; 5];
+        assert_eq!(
+            tridiagonal().smooth_block_into(&[1.0; 6], &mut x, 2, Start::Zero, 1, &mut [0.0; 6]),
+            Err(NativeError::Length {
+                what: "x",
+                expected: 6,
+                got: 5
+            })
+        );
     }
 
     #[test]

@@ -192,7 +192,7 @@ class Multigrid:
     """Validated, immutable multigrid hierarchy that applies one cycle per call."""
 
     def apply(self, rhs: NDArray[np.float64], threads: int) -> NDArray[np.float64]:
-        """Return one cycle from the zero guess for a ``(n,)`` right-hand side on ``threads`` threads."""
+        """Return one cycle from the zero guess for a ``(n,)`` column or C-contiguous ``(n, k)`` block on ``threads`` threads."""
     def __deepcopy__(self, memo: object) -> Self: ...
     def __copy__(self) -> Self: ...
 

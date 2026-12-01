@@ -4,8 +4,9 @@ One apply of a Gauss-Seidel smoothed V- or W-cycle compiled into the extension m
 equal the torch cycle over the same hierarchy to ``rel <= 1e-12``, and PCG and flexible
 CG must take the same number of iterations. That holds for the aggregation presets (LU
 coarse solve) and for the prebuilt-hierarchy presets (adaptive SA, bootstrap AMG and
-BootCMatch, pseudo-inverse coarse solve). Operands the extension does not take (blocks,
-autograd, float32) and hierarchies it does not export (Jacobi smoothing, moved
+BootCMatch, pseudo-inverse coarse solve). An ``(n, k)`` block runs the k-wide native cycle,
+whose column ``j`` equals the one-column native cycle on column ``j`` bitwise. Operands the
+extension does not take (autograd, float32) and hierarchies it does not export (Jacobi smoothing, moved
 hierarchies) keep the torch cycle.
 """
 
@@ -116,6 +117,18 @@ def test_single_column_block_takes_the_native_cycle(
     assert _relative(got, torch_amg.apply(rhs.unsqueeze(-1))) <= _REL_TOL
 
 
+@pytest.mark.parametrize("k", [2, 9])
+def test_block_columns_equal_one_column_applies_bitwise(
+    native_amg: AMGPreconditioner, torch_amg: AMGPreconditioner, rhs: torch.Tensor, k: int
+) -> None:
+    block = torch.stack([rhs * (j + 1) - j for j in range(k)], dim=-1)
+    got = native_amg.apply(block)
+    assert got.shape == block.shape
+    for j in range(k):
+        assert torch.equal(got[:, j], native_amg.apply(block[:, j].contiguous()))
+    assert _relative(got, torch_amg.apply(block)) <= _REL_TOL
+
+
 @pytest.mark.parametrize("solve", [pcg, flexible_cg], ids=["pcg", "fcg"])
 def test_solver_iterations_identical(
     native_amg: AMGPreconditioner,
@@ -166,10 +179,6 @@ def test_other_cycle_shape_does_not_export_to_the_pcg_loop(native_amg: AMGPrecon
 @pytest.mark.usefixtures("forbid_native_apply")
 class TestTorchCycleOperands:
     """Operands and hierarchies the extension does not take run the torch cycle."""
-
-    def test_multi_column_block(self, native_amg: AMGPreconditioner, rhs: torch.Tensor) -> None:
-        block = torch.stack([rhs, 2 * rhs], dim=-1)
-        assert native_amg.apply(block).shape == block.shape
 
     def test_rhs_tracked_by_autograd(
         self, native_amg: AMGPreconditioner, rhs: torch.Tensor

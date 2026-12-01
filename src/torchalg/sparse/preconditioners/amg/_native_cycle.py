@@ -49,15 +49,18 @@ class NativeCycle:
     Equal to the torch cycle to rounding: the same sweeps (the very core
     ``NativeSymmetricGaussSeidel`` calls, bitwise), then residuals, transfers and the
     coarse LU substitutions or inverse product in the same order, with the products
-    summed in another order.
+    summed in another order. An ``(n, k)`` block runs one k-wide cycle: every level
+    matrix, sweep, transfer and coarse factor is read once for all ``k`` columns, and
+    column ``j`` is bitwise the one-column cycle of ``rhs[:, j]``.
 
     Cost:
-        Apply, one column, in ``VCycle``'s notation with ``NativeSymmetricGaussSeidel``'s
+        Apply, per column, in ``VCycle``'s notation with ``NativeSymmetricGaussSeidel``'s
         sweeps: ``W = sum_l [(a + b)(2z_l + 2n_l) + (z_l - n_l) + 2z_l + n_l + 4p_l + n_l]
         + 2c^2`` (sweeps, ``U x`` once for the post-smoothing, residual, both transfers,
         correction, LU substitutions or the inverse product), ``Q`` one read of each stored entry per use,
         ``L = 1`` and ``S = 0`` per apply instead of the torch cycle's per-level
-        launches. The products run on one thread; a sweep splits its rows over
+        launches. A ``k``-column block reads each stored entry once for all columns, so
+        ``Q`` keeps one matrix read per use plus ``k`` times the vector traffic. The products run on one thread; a sweep splits its rows over
         ``torch.get_num_threads()`` threads only when both of its triangles' dependency
         levels are wide (``LEVEL_WIDTH_MIN`` rows on average), so otherwise ``D = W``.
 
@@ -70,10 +73,7 @@ class NativeCycle:
     handle: native.Multigrid
 
     def takes(self, rhs: torch.Tensor) -> bool:
-        """Whether ``rhs`` is one float64 CPU column outside autograd.
-
-        Blocks keep the torch cycle, whose library products load each entry once for
-        all columns.
+        """Whether ``rhs`` is a float64 CPU column ``(n,)`` or block ``(n, k)`` outside autograd.
 
         Args:
             rhs (torch.Tensor): Right-hand side about to be applied.
@@ -81,20 +81,18 @@ class NativeCycle:
         Returns:
             bool: ``True`` when ``__call__`` accepts ``rhs``.
         """
-        return native.host_column(rhs)
+        return rhs.ndim in (1, 2) and native.host_operand(rhs)
 
     def __call__(self, rhs: torch.Tensor) -> torch.Tensor:
         """One cycle from the zero guess.
 
         Args:
-            rhs (torch.Tensor): Right-hand side, shape ``(n,)`` or ``(n, 1)``.
+            rhs (torch.Tensor): Right-hand side, shape ``(n,)`` or ``(n, k)``.
 
         Returns:
             torch.Tensor: The cycle's result, same shape as ``rhs``.
         """
-        if rhs.ndim == 1:
-            return native.multigrid_apply(self.handle, rhs)
-        return native.multigrid_apply(self.handle, rhs[:, 0]).unsqueeze(-1)
+        return native.multigrid_apply(self.handle, rhs)
 
     def native_pcg_preconditioner(self) -> native.PcgMultigrid:
         """The handle as a preconditioner the native PCG loop applies itself.

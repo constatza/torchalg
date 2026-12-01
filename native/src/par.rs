@@ -96,6 +96,104 @@ pub fn dense_dot(a: &[f64], b: &[f64]) -> f64 {
     ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3])) + tail
 }
 
+/// Columns a block kernel carries at once. A row-major `(n, k)` block is worked in
+/// column groups of at most this width, each with its accumulators on the stack; one
+/// group of `float64` is one 64-byte cache line of a block row. Columns are independent,
+/// so the grouping never changes a column's result.
+pub const GROUP: usize = 8;
+
+/// The column groups of a `k`-column block: `(first column, width)`, width in
+/// `1..=GROUP`.
+pub fn groups(k: usize) -> impl Iterator<Item = (usize, usize)> + Clone {
+    (0..k).step_by(GROUP).map(move |s| (s, GROUP.min(k - s)))
+}
+
+/// Fewest rows a block row kernel hands one task: [`ROW_MIN`] entries' worth of a
+/// `k`-column block.
+#[must_use]
+pub fn block_row_min(k: usize) -> usize {
+    (ROW_MIN / k.max(1)).max(1)
+}
+
+/// Runs `$body` with the const `$width` bound to the runtime column-group width `$w`
+/// (`1..=GROUP`), so group kernels keep their accumulators in fixed-size arrays.
+macro_rules! with_width {
+    ($w:expr, $width:ident => $body:expr) => {
+        match $w {
+            1 => {
+                const $width: usize = 1;
+                $body
+            }
+            2 => {
+                const $width: usize = 2;
+                $body
+            }
+            3 => {
+                const $width: usize = 3;
+                $body
+            }
+            4 => {
+                const $width: usize = 4;
+                $body
+            }
+            5 => {
+                const $width: usize = 5;
+                $body
+            }
+            6 => {
+                const $width: usize = 6;
+                $body
+            }
+            7 => {
+                const $width: usize = 7;
+                $body
+            }
+            8 => {
+                const $width: usize = 8;
+                $body
+            }
+            other => unreachable!("column groups are 1..=8 wide, got {other}"),
+        }
+    };
+}
+pub(crate) use with_width;
+
+/// [`dense_dot`] of `a` against `W` columns at once: `b(m)` is entry `m` of every column.
+/// Each column keeps [`dense_dot`]'s lanes, tail and combine, so column `j` is bitwise
+/// `dense_dot(a, b_j)`.
+#[must_use]
+pub fn dot_group<const W: usize>(a: &[f64], b: impl Fn(usize) -> [f64; W]) -> [f64; W] {
+    let mut lanes = [[0.0; W]; LANES];
+    let (ac, at) = a.as_chunks::<LANES>();
+    for (c, x) in ac.iter().enumerate() {
+        for l in 0..LANES {
+            let y = b(c * LANES + l);
+            for j in 0..W {
+                lanes[l][j] += x[l] * y[j];
+            }
+        }
+    }
+    let mut tail = [0.0; W];
+    for (m, x) in at.iter().enumerate() {
+        let y = b(ac.len() * LANES + m);
+        for j in 0..W {
+            tail[j] += x * y[j];
+        }
+    }
+    std::array::from_fn(|j| ((lanes[0][j] + lanes[1][j]) + (lanes[2][j] + lanes[3][j])) + tail[j])
+}
+
+/// `W` consecutive entries of a row-major block, `start` the first one's flat index.
+///
+/// # Panics
+/// When the block ends before `start + W`.
+#[must_use]
+pub fn entries<const W: usize>(block: &[f64], start: usize) -> [f64; W] {
+    block[start..start + W]
+        .try_into()
+        .expect("a W-entry slice is a W-entry array")
+}
+
 /// `a . b` over fixed [`DOT_CHUNK`] chunks summed in chunk order; equal to
 /// [`dense_dot`] up to [`DOT_CHUNK`] entries.
 #[must_use]

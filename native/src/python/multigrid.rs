@@ -5,7 +5,8 @@ use crate::csr::check;
 use crate::error::NativeError;
 use crate::gauss_seidel::SymmetricGaussSeidel;
 use crate::multigrid::{Coarse, FineLevel, Gamma, Hierarchy, Inverse, Lu};
-use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use ndarray::Array2;
+use numpy::{IntoPyArray, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::{exceptions::PyValueError, prelude::*};
 
 /// `(A, zero_pivot_tol, P, R)` of one non-coarsest level; `A`'s rows ascend.
@@ -43,20 +44,44 @@ impl Multigrid {
     }
 }
 
+/// A right-hand side: one `(n,)` column or a row-major `(n, k)` block.
+#[derive(FromPyObject)]
+enum RhsArg<'py> {
+    Column(PyReadonlyArray1<'py, f64>),
+    Block(PyReadonlyArray2<'py, f64>),
+}
+
 frozen_self_copy! {
 impl Multigrid {
-    /// One cycle from the zero guess for a float64 `(n,)` right-hand side, on the shared
-    /// pool of `threads` threads.
+    /// One cycle from the zero guess for a float64 `(n,)` column or C-contiguous `(n, k)`
+    /// block, on the shared pool of `threads` threads; the result has `rhs`'s shape.
     fn apply<'py>(
         &self,
         py: Python<'py>,
-        rhs: PyReadonlyArray1<'py, f64>,
+        rhs: RhsArg<'py>,
         threads: usize,
-    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    ) -> PyResult<Bound<'py, PyAny>> {
         let threads = super::threads(threads)?;
-        let b = slice("rhs", &rhs)?;
-        let x = py.detach(|| crate::par::install(threads, || self.hierarchy.apply(b)))?;
-        Ok(x.into_pyarray(py))
+        match rhs {
+            RhsArg::Column(rhs) => {
+                let b = slice("rhs", &rhs)?;
+                let x = py.detach(|| crate::par::install(threads, || self.hierarchy.apply(b)))?;
+                Ok(x.into_pyarray(py).into_any())
+            }
+            RhsArg::Block(rhs) => {
+                let (n, k) = (rhs.shape()[0], rhs.shape()[1]);
+                // `as_slice` also accepts Fortran order, which is not the row-major block.
+                if !rhs.is_c_contiguous() {
+                    return Err(NativeError::NotContiguous { what: "rhs" }.into());
+                }
+                let b = slice("rhs", &rhs)?;
+                let x = py.detach(|| {
+                    crate::par::install(threads, || self.hierarchy.apply_block(b, k))
+                })?;
+                let x = Array2::from_shape_vec((n, k), x).expect("the cycle keeps n * k entries");
+                Ok(x.into_pyarray(py).into_any())
+            }
+        }
     }
 }
 }
