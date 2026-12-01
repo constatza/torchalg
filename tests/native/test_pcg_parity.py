@@ -11,8 +11,8 @@ export, FCG and reorthogonalized PCG. A loop that meets a non-finite value rerun
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import replace
 from typing import Any
 
@@ -141,23 +141,6 @@ def test_native_loop_matches_torch(
     assert _histories_close(got.residual_history_abs, want.residual_history_abs)
     assert _histories_close(got.energy_decrements, want.energy_decrements)
     assert (got.info, got.stopping_criterion) == (want.info, want.stopping_criterion)
-
-
-@pytest.fixture
-def with_threads() -> Iterator[Callable[[int], AbstractContextManager[None]]]:
-    """Runs a block under ``torch.set_num_threads(count)``; restores the count after."""
-    saved = torch.get_num_threads()
-
-    @contextmanager
-    def threads(count: int) -> Iterator[None]:
-        torch.set_num_threads(count)
-        try:
-            yield
-        finally:
-            torch.set_num_threads(saved)
-
-    yield threads
-    torch.set_num_threads(saved)
 
 
 _PARALLEL_ITERATIONS = 50

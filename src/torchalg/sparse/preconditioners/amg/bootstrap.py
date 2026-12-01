@@ -112,7 +112,11 @@ from torchalg.multigrid import AMGPreconditioner
 from torchalg.multigrid.bootstrap_setup import BootstrapAMGResult, BootstrapSetup
 from torchalg.preconditioners.base import PreconditionerContext, PreconditionerNotReadyError
 from torchalg.sparse.kernels.algebraic_distance import sparse_algebraic_distance
-from torchalg.sparse.kernels.depth_neighborhood import sparse_depth_neighborhood
+from torchalg.sparse.kernels.depth_neighborhood import (
+    NeighborhoodOf,
+    sparse_depth_neighborhood,
+    sparse_ls_candidates,
+)
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.sparse.kernels.galerkin import form_sparse_sparse
 from torchalg.sparse.kernels.lsr_correction import _NEAR_ZERO_DIAGONAL_TOL
@@ -142,9 +146,6 @@ if TYPE_CHECKING:
 
 _LSR_TARGET_FRACTION = 0.2
 """Matches the dense sibling's value - see its docstring."""
-
-type NeighborhoodOf = Callable[[torch.Tensor, int], torch.Tensor]
-"""``(matrix, depth) -> boolean CSR neighborhood``: ``sparse_depth_neighborhood`` or its memo."""
 
 
 def _seeded_draw(seed: int) -> Callable[[int], torch.Tensor]:
@@ -287,9 +288,11 @@ class BAMGCoarsening:
                 hierarchy builder share one operator (one transpose) per
                 prolongation instead of building a throwaway.
             neighborhood_of (NeighborhoodOf): Evaluates the LS-ring
-                neighborhood of a level matrix. Pass a per-setup memo so the
-                finest matrix's neighborhood, which depends on ``A`` alone, is
-                built once across the initial and every improvement hierarchy.
+                neighborhood of a level matrix on the torch candidate path
+                (devices without a ``LS_CANDIDATES_BY_DEVICE`` entry). Pass a
+                per-setup memo so the finest matrix's neighborhood, which depends
+                on ``A`` alone, is built once across the initial and every
+                improvement hierarchy.
         """
         self._neighborhood_of = neighborhood_of
         self._transfer_operator = transfer_operator
@@ -356,9 +359,11 @@ class BAMGCoarsening:
             host-sequential
             independent set, which dominates ``D`` of the whole step; one level
             product ``A V``, ``W = 2zk``, shared by the weights, the distance's
-            correction and the LSR residual; the depth ``d + 2`` neighborhood
-            (``sparse_depth_neighborhood``, memoized per level matrix and setup run,
-            so the finest level pays it once, not once per hierarchy build);
+            correction and the LSR residual; the LS candidates
+            (``sparse_ls_candidates``: on the CPU one fused native pass over the fine
+            rows' depth ``d + 2`` reach per build; on an accelerator the depth
+            ``d + 2`` neighborhood, memoized per level matrix and setup run so the
+            finest level pays it once, then filtered on device);
             the interpolatory-set selection ``W = (8 caliber - 1) k sum_b m_b c_b`` over
             row-width chunks (each chunk padded to its own largest candidate count,
             not the global maximum) and the row fits ``O(m caliber^2 k)``
@@ -548,10 +553,12 @@ class BAMGCoarsening:
         """LS/LSR-fitted sparse CSR prolongation ``P`` (identity on ``C``, fitted rows on ``F``).
 
         Cost:
-            The depth ``d + 2`` neighborhood is one ``sparse_depth_neighborhood`` call
-            per distinct level matrix per setup run (``neighborhood_of`` memo), not per
-            hierarchy build, so the finest level's index-work ``I`` is paid once instead
-            of once per bootstrap pass.
+            The LS candidates are one ``sparse_ls_candidates`` call per build. On the
+            CPU it is one fused native pass over the fine rows' depth ``d + 2`` reach
+            (box3d n = 27 000, 6 threads: 22 ms against 44 ms for the full
+            neighborhood plus 60 ms per filter). Elsewhere the depth ``d + 2``
+            neighborhood is one ``sparse_depth_neighborhood`` call per distinct level
+            matrix per setup run (``neighborhood_of`` memo), then filtered per build.
 
         Args:
             A (torch.Tensor): Sparse CSR fine-grid matrix, shape ``(n, n)``.
@@ -580,24 +587,24 @@ class BAMGCoarsening:
         coarse_index[coarse_points] = torch.arange(n_coarse, device=device)
 
         fit_vectors = self._fit_vectors(A, test_vectors, fine_points, product)
-        neighborhood = self._neighborhood_of(A, self._depth + 2)
 
         row_indices: list[torch.Tensor] = [coarse_points]
         col_indices: list[torch.Tensor] = [torch.arange(n_coarse, device=device)]
         values: list[torch.Tensor] = [torch.ones(n_coarse, dtype=A.dtype, device=device)]
 
         if n_fine > 0:
+            local_row, cand_col = sparse_ls_candidates(
+                A, coarse_mask, self._depth + 2, self._neighborhood_of
+            )
             fine_row, fine_col, fine_value = self._fine_interpolation_triples(
-                neighborhood=neighborhood,
-                coarse_mask=coarse_mask,
+                local_row=local_row,
+                cand_col=cand_col,
                 coarse_points=coarse_points,
                 coarse_index=coarse_index,
                 fine_points=fine_points,
                 fit_vectors=fit_vectors,
                 weights=weights,
                 distance=distance,
-                n=n,
-                device=device,
             )
             row_indices.append(fine_row)
             col_indices.append(fine_col)
@@ -613,30 +620,29 @@ class BAMGCoarsening:
     def _fine_interpolation_triples(
         self,
         *,
-        neighborhood: torch.Tensor,
-        coarse_mask: torch.Tensor,
+        local_row: torch.Tensor,
+        cand_col: torch.Tensor,
         coarse_points: torch.Tensor,
         coarse_index: torch.Tensor,
         fine_points: torch.Tensor,
         fit_vectors: torch.Tensor,
         weights: torch.Tensor,
         distance: torch.Tensor,
-        n: int,
-        device: torch.device,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Vectorized ``(row, col, value)`` triples for every fine row's LS-fitted entries.
 
-        Replaces the old per-fine-row Python loop: one CSR-to-COO expansion
-        of ``neighborhood`` to gather every fine row's coarse-neighbor
-        candidates in a single pass, one padded-batch call each to
+        Replaces the old per-fine-row Python loop: the fine rows' coarse
+        candidates arrive as sorted ``(local_row, col)`` pairs
+        (``sparse_ls_candidates``), then one padded-batch call each to
         ``batched_select_interpolatory_set``/``batched_ls_interpolation_rows``,
         and a vectorized mask-based scatter - see this module's caller
         docstring/the originating plan for the full derivation.
 
         Args:
-            neighborhood (torch.Tensor): Sparse CSR LS-ring neighborhood,
-                shape ``(n, n)``.
-            coarse_mask (torch.Tensor): Boolean coarse mask, shape ``(n,)``.
+            local_row (torch.Tensor): Long rank, among the fine rows, of each
+                candidate's row; ascending.
+            cand_col (torch.Tensor): Long coarse column of each candidate,
+                ascending within a row.
             coarse_points (torch.Tensor): Long tensor of coarse indices.
             coarse_index (torch.Tensor): Long tensor, shape ``(n,)``, mapping
                 a global coarse index to its column in ``P``.
@@ -647,8 +653,6 @@ class BAMGCoarsening:
             distance (torch.Tensor): Sparse CSR algebraic-distance matrix,
                 shape ``(n, n)``, used only by the empty-interpolatory-set
                 fallback.
-            n (int): Fine-level dimension.
-            device (torch.device): Common device of all of the above.
 
         Returns:
             tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ``(row, col,
@@ -657,18 +661,6 @@ class BAMGCoarsening:
             ``sparse_interpolation_prolongation``.
         """
         n_fine = fine_points.numel()
-
-        all_row = _entry_rows(neighborhood)
-        all_col = neighborhood.col_indices()
-
-        keep = (~coarse_mask)[all_row] & coarse_mask[all_col]
-        cand_row = all_row[keep]
-        cand_col = all_col[keep]
-
-        fine_index = torch.full((n,), -1, dtype=torch.long, device=device)
-        fine_index[fine_points] = torch.arange(n_fine, device=device)
-        local_row = fine_index[cand_row]
-
         padded_candidates, candidate_mask = padded_candidate_sets(
             local_row, cand_col, n_fine, coarse_points
         )

@@ -13,6 +13,7 @@ for ``AggregationCoarsening``.
 from __future__ import annotations
 
 from collections.abc import Callable
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -24,6 +25,7 @@ from torchalg import pcg
 from torchalg.preconditioners.implementations.amg.bootstrap import (
     BAMGCoarsening as DenseBAMGCoarsening,
 )
+from torchalg.sparse.kernels import depth_neighborhood as depth_neighborhood_module
 from torchalg.sparse.kernels.algebraic_distance import sparse_algebraic_distance
 from torchalg.sparse.preconditioners.amg.bootstrap import BAMGCoarsening
 from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelMemo
@@ -384,11 +386,13 @@ class TestBootstrapAMGPreconditioner:
 
 class TestBootstrapNeighborhoodReuse:
     """The finest matrix's LS-ring neighborhood depends on ``A`` alone, so one setup
-    run (initial build plus every improvement build) evaluates it once."""
+    run (initial build plus every improvement build) evaluates it once on the torch
+    candidate path (devices without a native ``LS_CANDIDATES_BY_DEVICE`` entry)."""
 
     def test_finest_ls_ring_neighborhood_built_once_per_setup(
         self,
         poisson_1d_large_csr: torch.Tensor,
+        torch_ls_candidates: None,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         import torchalg.sparse.preconditioners.amg.bootstrap as module
@@ -415,6 +419,34 @@ class TestBootstrapNeighborhoodReuse:
 
         finest_builds = [d for m, d in calls if m is poisson_1d_large_csr]
         assert finest_builds == [3]
+
+
+@pytest.fixture
+def torch_ls_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every device takes the torch LS-candidate path (filter of the memoized neighborhood)."""
+    monkeypatch.setattr(depth_neighborhood_module, "LS_CANDIDATES_BY_DEVICE", MappingProxyType({}))
+
+
+def test_native_ls_candidates_build_the_torch_path_prolongation(
+    poisson_1d_large_csr: torch.Tensor,
+    bamg_default_test_vectors: torch.Tensor,
+    seeded_draw_factory: Callable[[int], Callable[[int], torch.Tensor]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def prolongation() -> torch.Tensor:
+        coarsening = BAMGCoarsening(
+            bamg_default_test_vectors.clone(), GaussSeidelMemo(), draw=seeded_draw_factory(0)
+        )
+        coarsening.build_transfer(poisson_1d_large_csr)
+        return coarsening.last_prolongation
+
+    native = prolongation()
+    monkeypatch.setattr(depth_neighborhood_module, "LS_CANDIDATES_BY_DEVICE", MappingProxyType({}))
+    reference = prolongation()
+
+    assert torch.equal(native.crow_indices(), reference.crow_indices())
+    assert torch.equal(native.col_indices(), reference.col_indices())
+    assert torch.equal(native.values(), reference.values())
 
 
 _ZEROED_ROW_STRIDE = 5

@@ -280,9 +280,35 @@ def depth_neighborhood(
 
     Returns:
         tuple[torch.Tensor, torch.Tensor]: int64 ``crow`` and ``col``, columns ascending.
+            Rows run on ``torch.get_num_threads()`` threads; the output is the same on any
+            count.
     """
-    out_crow, out_col = _rust.depth_neighborhood(*_indices(crow, col), n, max(depth, 1))
+    out_crow, out_col = _rust.depth_neighborhood(
+        *_indices(crow, col), n, max(depth, 1), torch.get_num_threads()
+    )
     return torch.from_numpy(out_crow), torch.from_numpy(out_col)
+
+
+def ls_candidates(
+    crow: torch.Tensor, col: torch.Tensor, coarse_mask: torch.Tensor, depth: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Each fine row's coarse columns of the depth-``depth`` reach, as sorted pairs.
+
+    Args:
+        crow: CSR row pointer of ``A``, on the CPU.
+        col: CSR column indices of ``A`` (strictly ascending per row), same dtype as ``crow``.
+        coarse_mask: Boolean ``(n,)`` coarse mask, on the CPU.
+        depth: Walk length ``d``; values below 1 act as 1.
+
+    Returns:
+        tuple[torch.Tensor, torch.Tensor]: int64 ``(local_row, col)`` sorted by row then
+            column, ``local_row`` the rank of the fine row among the fine rows. Rows run on
+            ``torch.get_num_threads()`` threads; the output is the same on any count.
+    """
+    local_row, out_col = _rust.ls_candidates(
+        *_indices(crow, col), _view(coarse_mask), max(depth, 1), torch.get_num_threads()
+    )
+    return torch.from_numpy(local_row), torch.from_numpy(out_col)
 
 
 def ic0_factor(crow: torch.Tensor, col: torch.Tensor, values: torch.Tensor, n: int) -> Ic0Arrays:
