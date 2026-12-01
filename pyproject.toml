@@ -101,6 +101,8 @@ cache-keys = [
     { file = "rust-toolchain.toml" },
     { file = "native/Cargo.toml" },
     { file = "native/Cargo.lock" },
+    { file = "native/build.rs" },
+    { file = ".cargo/config.toml" },
     { file = "native/src/**/*.rs" },
 ]
 
@@ -115,6 +117,9 @@ manifest-path = "native/Cargo.toml"
 # Editable dev installs must build optimized: benchmarks refuse a debug extension.
 profile = "release"
 strip = true
-# Cargo reads .cargo/config.toml (the loop alignment) from the build directory; an sdist
-# build needs it as well.
-include = [{ path = ".cargo/config.toml", format = "sdist" }]
+# Cargo reads .cargo/config.toml (the loop alignment) from the build directory, and rustup
+# picks the toolchain from rust-toolchain.toml there; an sdist build needs both.
+include = [
+    { path = ".cargo/config.toml", format = "sdist" },
+    { path = "rust-toolchain.toml", format = "sdist" },
+]

@@ -342,10 +342,17 @@ fn build_profile() -> &'static str {
     }
 }
 
+/// Reports the rustflags the extension was compiled with, space-separated.
+#[pyfunction]
+fn build_rustflags() -> &'static str {
+    env!("TORCHALG_RUSTFLAGS")
+}
+
 #[pymodule]
 #[pyo3(name = "_rust")]
 fn rust_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(build_profile, m)?)?;
+    m.add_function(wrap_pyfunction!(build_rustflags, m)?)?;
     m.add("IC0Breakdown", m.py().get_type::<IC0Breakdown>())?;
     aggregation::register(m)?;
     arnoldi::register(m)?;

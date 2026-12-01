@@ -12,6 +12,11 @@ def test_extension_is_a_release_build() -> None:
     assert _rust.build_profile() == "release"
 
 
+def test_extension_aligns_its_loops() -> None:
+    # .cargo/config.toml's flag; an exported RUSTFLAGS would silently replace it.
+    assert "-align-loops=64" in _rust.build_rustflags()
+
+
 @pytest.fixture
 def chain_edges() -> tuple[np.ndarray, np.ndarray]:
     """Strict forward dependencies of a 3-row chain: row 1 on 0, row 2 on 1."""

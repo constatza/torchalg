@@ -19,6 +19,9 @@ type IndexArray = NDArray[np.int32] | NDArray[np.int64]
 def build_profile() -> Literal["release", "debug"]:
     """Return the Cargo profile the extension was compiled with."""
 
+def build_rustflags() -> str:
+    """Return the rustflags the extension was compiled with, space-separated."""
+
 def level_schedule(
     dep_row: IndexArray,
     dep_col: IndexArray,
