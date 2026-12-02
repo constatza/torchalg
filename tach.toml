@@ -17,7 +17,7 @@ path = "torchalg.utils.device"
 depends_on = []
 [[modules]]
 path = "torchalg.utils.csr_index"
-depends_on = []
+depends_on = ["torchalg.utils.weak_cache"]
 [[modules]]
 path = "torchalg.utils.cg_kernels"
 depends_on = []

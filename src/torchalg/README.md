@@ -204,6 +204,11 @@ against torch at the same thread count it wins 1.3-3.7x up to lap2d n = 10 000,
 1.4-1.6x at lap2d n = 40 000 on four to six threads, and is at parity at box3d
 n = 27 000 (0.92-1.24x across one to six threads).
 
+Narrowing is memoized per matrix object (`tensor_memo`, cleared by
+`fresh_memos()`), so `native.csr_operand` and every other `compact_csr_indices` caller
+share one int32 view of an int64 matrix; callers holding a matrix long should still narrow
+once at their load boundary.
+
 System-matrix index width: `_place_on_device` narrows a CSR system matrix to
 int32 indices (`utils.csr_index.compact_csr_indices`, a shared leaf so
 `torchalg.base` need not import `torchalg.sparse`) before moving it, so a
