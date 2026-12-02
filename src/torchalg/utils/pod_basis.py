@@ -8,6 +8,8 @@ from collections.abc import Callable
 
 import torch
 
+from torchalg.utils.validation import is_symmetric_within_rounding, projection_rounding_scale
+
 # Judgement call: bounds the orthonormality error of the Gram route; looser inputs fall back to
 # the SVD. Same subspace and mode count as the SVD route to 1 - 1.6e-13 on the benchmark cases.
 _GRAM_ORTHOGONALITY_TOLERANCE = 1e-10
@@ -367,8 +369,9 @@ def compute_ritz_basis(snapshots: torch.Tensor, matrix: torch.Tensor, rank: int)
             ordered by ascending Ritz value.
 
     Raises:
-        ValueError: If ``rank`` is outside ``[1, min(N, n)]``, exceeds the trial space
-            dimension, or ``matrix`` is not symmetric on the trial space.
+        ValueError: If ``rank`` is outside ``[1, min(N, n)]``, the snapshots are zero or
+            non-finite, ``rank`` exceeds the trial space dimension, or ``matrix`` is not
+            symmetric on the trial space.
 
     References:
         - Iwashita (2023): Ritz selection of a data-driven coarse space.
@@ -378,6 +381,8 @@ def compute_ritz_basis(snapshots: torch.Tensor, matrix: torch.Tensor, rank: int)
     max_rank = min(snapshots.shape)
     if not 1 <= rank <= max_rank:
         raise ValueError(f"rank must be in [1, min(n_samples, n_dofs)={max_rank}], got {rank}")
+    if not bool(torch.isfinite(snapshots).all()) or not bool(snapshots.any()):
+        raise ValueError("snapshots are zero or non-finite")
     matrix = matrix.to(device=snapshots.device, dtype=snapshots.dtype)
     orthonormal = _euclidean_basis(
         snapshots,
@@ -387,7 +392,7 @@ def compute_ritz_basis(snapshots: torch.Tensor, matrix: torch.Tensor, rank: int)
     if rank > trial_dimension:
         raise ValueError(f"rank ({rank}) exceeds the trial space dimension ({trial_dimension})")
     projected = orthonormal.mT @ (matrix @ orthonormal)
-    if not torch.allclose(projected, projected.mT):
+    if not is_symmetric_within_rounding(projected, projection_rounding_scale(matrix, orthonormal)):
         raise ValueError("matrix must be symmetric")
     _, eigenvectors = torch.linalg.eigh(projected)  # ascending
     return (orthonormal @ eigenvectors[:, :rank]).contiguous()

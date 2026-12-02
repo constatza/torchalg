@@ -100,6 +100,17 @@ def tang_nonsymmetric_matrix(tang_problem: TangProblem) -> torch.Tensor:
     return tang_problem.matrix + NONSYMMETRIC_OFFSET * upper
 
 
+TANG_SMALLEST_MODES = 5
+"""Number of smallest eigenvectors of the Tang matrix used as a nontrivial deflation basis."""
+
+
+@pytest.fixture
+def tang_smallest_modes(tang_problem: TangProblem) -> torch.Tensor:
+    """Eigenvectors of the Tang matrix for its ``TANG_SMALLEST_MODES`` smallest eigenvalues."""
+    _, eigenvectors = torch.linalg.eigh(tang_problem.matrix)
+    return eigenvectors[:, :TANG_SMALLEST_MODES].contiguous()
+
+
 @pytest.fixture
 def tang_empty_basis(tang_problem: TangProblem) -> torch.Tensor:
     """A basis with zero columns."""
@@ -116,3 +127,61 @@ def tang_vector_basis(tang_problem: TangProblem) -> torch.Tensor:
 def tang_cube_basis(tang_problem: TangProblem) -> torch.Tensor:
     """A three-dimensional basis ``(n, k, 1)``."""
     return tang_problem.basis.unsqueeze(-1)
+
+
+TINY_SCALE = 1e-12
+"""Scale that puts every entry of ``E`` far below the absolute ``1e-8`` of ``allclose``."""
+
+
+@pytest.fixture
+def tang_tiny_matrix(tang_problem: TangProblem) -> torch.Tensor:
+    """The Tang matrix scaled by ``TINY_SCALE``: symmetric, with tiny entries."""
+    return TINY_SCALE * tang_problem.matrix
+
+
+@pytest.fixture
+def tang_tiny_nonsymmetric_matrix(tang_nonsymmetric_matrix: torch.Tensor) -> torch.Tensor:
+    """The nonsymmetric Tang matrix scaled by ``TINY_SCALE``: the same verdict as unscaled."""
+    return TINY_SCALE * tang_nonsymmetric_matrix
+
+
+LOW_MODE_SIZE = 16_000
+"""Rows of the 1-D Laplacian whose lowest modes expose a max-entry symmetry test: there the
+rounding asymmetry of ``Z^T A Z`` is about 39 ``eps * max|E|``."""
+LOW_MODE_COUNT = 16
+
+
+@dataclass(frozen=True, slots=True)
+class LowModeProblem:
+    """1-D Dirichlet Laplacian (CSR) and its ``LOW_MODE_COUNT`` lowest exact eigenvectors.
+
+    ``E = Z^T A Z`` holds only the smallest eigenvalues, so its entries are far below
+    ``||A||``, while the rounding of ``A Z`` scales with ``||A||``.
+
+    Attributes:
+        matrix: ``(LOW_MODE_SIZE, LOW_MODE_SIZE)`` float64 CSR matrix.
+        basis: Orthonormal sine modes, shape ``(LOW_MODE_SIZE, LOW_MODE_COUNT)``.
+    """
+
+    matrix: torch.Tensor
+    basis: torch.Tensor
+
+
+@pytest.fixture(scope="module")
+def low_mode_problem() -> LowModeProblem:
+    """The 1-D Laplacian ``tridiag(-1, 2, -1)`` and its lowest sine modes."""
+    n = LOW_MODE_SIZE
+    index = torch.arange(n)
+    rows = torch.cat([index, index[:-1], index[1:]])
+    cols = torch.cat([index, index[1:], index[:-1]])
+    values = torch.cat([torch.full((n,), 2.0), -torch.ones(n - 1), -torch.ones(n - 1)]).double()
+    matrix = (
+        torch.sparse_coo_tensor(torch.stack([rows, cols]), values, (n, n), check_invariants=False)
+        .coalesce()
+        .to_sparse_csr()
+    )
+    grid = torch.arange(1, n + 1, dtype=torch.float64) / (n + 1)
+    modes = torch.stack(
+        [torch.sin(j * torch.pi * grid) for j in range(1, LOW_MODE_COUNT + 1)], dim=1
+    )
+    return LowModeProblem(matrix, modes / torch.linalg.vector_norm(modes, dim=0))

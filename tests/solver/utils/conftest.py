@@ -268,6 +268,60 @@ def asymmetric_weight(pod_poisson_1d: torch.Tensor) -> torch.Tensor:
     return weight
 
 
+TINY_MATRIX_SCALE = 1e-12
+"""Scale that puts every entry of a Ritz projection far below the absolute ``1e-8`` of ``allclose``."""
+
+
+@pytest.fixture
+def tiny_pod_poisson_1d(pod_poisson_1d: torch.Tensor) -> torch.Tensor:
+    """The 20x20 Poisson matrix scaled by ``TINY_MATRIX_SCALE``: symmetric, tiny entries."""
+    return TINY_MATRIX_SCALE * pod_poisson_1d
+
+
+@pytest.fixture
+def tiny_asymmetric_weight(asymmetric_weight: torch.Tensor) -> torch.Tensor:
+    """``asymmetric_weight`` scaled by ``TINY_MATRIX_SCALE``: nonsymmetric, tiny entries."""
+    return TINY_MATRIX_SCALE * asymmetric_weight
+
+
+@pytest.fixture
+def graded_snapshots(
+    snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+) -> torch.Tensor:
+    """Six snapshots, spectrum ``[1, 0.1, 1e-2, 5e-3, 1e-4, 1e-8]``: the last two are below the cutoff."""
+    return snapshots_with_spectrum([1.0, 0.1, 1e-2, 5e-3, 1e-4, 1e-8], 6)
+
+
+@pytest.fixture
+def graded_float32_snapshots(graded_snapshots: torch.Tensor) -> torch.Tensor:
+    """``graded_snapshots`` in float32."""
+    return graded_snapshots.float()
+
+
+@pytest.fixture
+def trial_limited_snapshots(
+    snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+) -> torch.Tensor:
+    """Five snapshots, spectrum ``[1, 0.1, 5e-3, 1e-4, 1e-8]``: three modes pass the cutoff."""
+    return snapshots_with_spectrum([1.0, 0.1, 5e-3, 1e-4, 1e-8], 5)
+
+
+@pytest.fixture
+def resolved_spectrum_snapshots(
+    snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+) -> torch.Tensor:
+    """Five snapshots, spectrum ``[1, 0.5, 0.2, 0.1, 0.05]``: every mode passes the cutoff."""
+    return snapshots_with_spectrum([1.0, 0.5, 0.2, 0.1, 0.05], 5)
+
+
+@pytest.fixture
+def nonfinite_snapshots(poisson_snapshots: torch.Tensor) -> torch.Tensor:
+    """``poisson_snapshots`` with one entry replaced by NaN."""
+    snapshots = poisson_snapshots.clone()
+    snapshots[0, 0] = float("nan")
+    return snapshots
+
+
 # =============================================================================
 # stable_dot_product fixtures
 # =============================================================================

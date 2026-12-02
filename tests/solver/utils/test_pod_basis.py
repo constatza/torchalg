@@ -506,54 +506,74 @@ class TestComputeRitzBasis:
             compute_ritz_basis(poisson_snapshots, pod_poisson_1d, rank=16)
 
     def test_graded_snapshots_stay_in_resolved_span(
-        self,
-        snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
-        poisson_200: torch.Tensor,
+        self, graded_snapshots: torch.Tensor, poisson_200: torch.Tensor
     ) -> None:
         """Modes with ``sigma / sigma_1`` above 1.49e-3 span the trial space.
 
         The spectrum is ``[1, 0.1, 1e-2, 5e-3, 1e-4, 1e-8]``: the first four pass the cutoff,
         the 1e-4 and 1e-8 directions do not and must not reach the Ritz vectors.
         """
-        snapshots = snapshots_with_spectrum([1.0, 0.1, 1e-2, 5e-3, 1e-4, 1e-8], 6)
-        basis = compute_ritz_basis(snapshots, poisson_200, rank=3)
-        _, _, vh = torch.linalg.svd(snapshots, full_matrices=False)
+        basis = compute_ritz_basis(graded_snapshots, poisson_200, rank=3)
+        _, _, vh = torch.linalg.svd(graded_snapshots, full_matrices=False)
         resolved = vh[:4].T
         assert torch.linalg.norm(basis - resolved @ (resolved.T @ basis)) < 1e-10
 
     def test_rank_above_trial_dimension_is_rejected(
-        self,
-        snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
-        poisson_200: torch.Tensor,
+        self, trial_limited_snapshots: torch.Tensor, poisson_200: torch.Tensor
     ) -> None:
         """Only the three modes above the cutoff form the trial space, so rank 4 is refused."""
-        snapshots = snapshots_with_spectrum([1.0, 0.1, 5e-3, 1e-4, 1e-8], 5)
         with pytest.raises(ValueError, match="trial space dimension"):
-            compute_ritz_basis(snapshots, poisson_200, rank=4)
+            compute_ritz_basis(trial_limited_snapshots, poisson_200, rank=4)
 
     def test_resolved_snapshots_match_full_span_oracle(
-        self,
-        snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
-        poisson_200: torch.Tensor,
+        self, resolved_spectrum_snapshots: torch.Tensor, poisson_200: torch.Tensor
     ) -> None:
         """With every mode above the cutoff, the trial space is the whole snapshot span.
 
         The oracle keeps all thin-SVD modes and runs Rayleigh-Ritz on them directly.
         """
-        snapshots = snapshots_with_spectrum([1.0, 0.5, 0.2, 0.1, 0.05], 5)
-        basis = compute_ritz_basis(snapshots, poisson_200, rank=3)
-        _, _, vh = torch.linalg.svd(snapshots, full_matrices=False)
+        basis = compute_ritz_basis(resolved_spectrum_snapshots, poisson_200, rank=3)
+        _, _, vh = torch.linalg.svd(resolved_spectrum_snapshots, full_matrices=False)
         full = vh.T
         _, eigenvectors = torch.linalg.eigh(full.T @ poisson_200 @ full)
         oracle = full @ eigenvectors[:, :3]
         sign = torch.sign(torch.sum(oracle * basis, dim=0))
         torch.testing.assert_close(basis, oracle * sign, rtol=0.0, atol=1e-10)
 
-    def test_zero_snapshots_have_no_trial_space(
+    def test_zero_snapshots_are_rejected_without_warning(
         self, zero_snapshots: torch.Tensor, poisson_200: torch.Tensor
     ) -> None:
-        with pytest.raises(ValueError, match="trial space dimension"):
-            compute_ritz_basis(zero_snapshots, poisson_200, rank=1)
+        """Zero snapshots are refused up front: the Gram fallback warning must not fire first."""
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with pytest.raises(ValueError, match="snapshots are zero or non-finite"):
+                compute_ritz_basis(zero_snapshots, poisson_200, rank=1)
+
+    def test_nonfinite_snapshots_are_rejected_without_warning(
+        self, nonfinite_snapshots: torch.Tensor, pod_poisson_1d: torch.Tensor
+    ) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with pytest.raises(ValueError, match="snapshots are zero or non-finite"):
+                compute_ritz_basis(nonfinite_snapshots, pod_poisson_1d, rank=3)
+
+    def test_tiny_nonsymmetric_matrix_is_rejected(
+        self, poisson_snapshots: torch.Tensor, tiny_asymmetric_weight: torch.Tensor
+    ) -> None:
+        """Scaling the matrix by 1e-12 must not hide its asymmetry."""
+        with pytest.raises(ValueError, match="matrix must be symmetric"):
+            compute_ritz_basis(poisson_snapshots, tiny_asymmetric_weight, rank=3)
+
+    def test_tiny_symmetric_matrix_gives_the_same_ritz_space(
+        self,
+        poisson_snapshots: torch.Tensor,
+        pod_poisson_1d: torch.Tensor,
+        tiny_pod_poisson_1d: torch.Tensor,
+    ) -> None:
+        """A symmetric matrix scaled by 1e-12 is accepted and keeps its Ritz space."""
+        scaled = compute_ritz_basis(poisson_snapshots, tiny_pod_poisson_1d, rank=5)
+        reference = compute_ritz_basis(poisson_snapshots, pod_poisson_1d, rank=5)
+        torch.testing.assert_close(_projector(scaled), _projector(reference))
 
     def test_rank_zero_is_rejected(
         self, poisson_snapshots: torch.Tensor, pod_poisson_1d: torch.Tensor
@@ -569,13 +589,13 @@ class TestComputeRitzBasis:
 
     def test_float32_snapshots_match_float64_oracle(
         self,
-        snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+        graded_snapshots: torch.Tensor,
+        graded_float32_snapshots: torch.Tensor,
         poisson_200: torch.Tensor,
     ) -> None:
         """Float32 snapshots with a float64 matrix: the result is float32 and matches the oracle."""
-        snapshots = snapshots_with_spectrum([1.0, 0.1, 1e-2, 5e-3, 1e-4, 1e-8], 6)
-        oracle = compute_ritz_basis(snapshots, poisson_200, rank=3)
-        basis = compute_ritz_basis(snapshots.float(), poisson_200, rank=3)
+        oracle = compute_ritz_basis(graded_snapshots, poisson_200, rank=3)
+        basis = compute_ritz_basis(graded_float32_snapshots, poisson_200, rank=3)
         assert basis.dtype == torch.float32
         torch.testing.assert_close(
             _projector(basis.double()), _projector(oracle), atol=1e-4, rtol=0.0

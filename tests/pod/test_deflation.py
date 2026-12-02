@@ -11,10 +11,10 @@ from __future__ import annotations
 import pytest
 import torch
 
-from tests.pod.conftest import TangProblem
+from tests.pod.conftest import LOW_MODE_COUNT, TINY_SCALE, LowModeProblem, TangProblem
 from torchalg.base import DEFAULT_ATOL
 from torchalg.deflation import Deflation
-from torchalg.factories import deflated_pcg
+from torchalg.factories import deflated_pcg, pcg
 from torchalg.monitoring import TraceMode
 from torchalg.multigrid.amg import AMGPreconditioner
 from torchalg.multigrid.relaxation import RelaxationPreconditioner
@@ -22,6 +22,7 @@ from torchalg.preconditioners.implementations.amg.cycle import VCycle
 from torchalg.preconditioners.implementations.amg.smoothers import JacobiSmoother
 from torchalg.preconditioners.implementations.pod import PODCoarseningStrategy
 from torchalg.sparse.preconditioners.amg.smoothers import JacobiSmoother as SparseJacobiSmoother
+from torchalg.utils.pod_basis import compute_ritz_basis
 
 SOLVE_RTOL = 1e-10
 DEFLATED_COMPONENT_BOUND = 1e-12
@@ -99,6 +100,39 @@ class TestDeflation:
         """``E`` must be symmetric; Cholesky reads only its lower triangle, so check it first."""
         with pytest.raises(ValueError, match="symmetric"):
             Deflation.build(tang_nonsymmetric_matrix, tang_problem.basis)
+
+    def test_tiny_nonsymmetric_matrix_is_rejected(
+        self, tang_tiny_nonsymmetric_matrix: torch.Tensor, tang_problem: TangProblem
+    ) -> None:
+        """Scaling ``A`` by 1e-12 must not hide its asymmetry behind an absolute tolerance."""
+        with pytest.raises(ValueError, match="symmetric"):
+            Deflation.build(tang_tiny_nonsymmetric_matrix, tang_problem.basis)
+
+    def test_tiny_symmetric_matrix_is_accepted(
+        self, tang_problem: TangProblem, tang_tiny_matrix: torch.Tensor
+    ) -> None:
+        """A symmetric matrix scaled by 1e-12 is accepted, with the factor scaled by 1e-6."""
+        reference = Deflation.build(tang_problem.matrix, tang_problem.basis)
+        scaled = Deflation.build(tang_tiny_matrix, tang_problem.basis)
+        torch.testing.assert_close(
+            scaled.coarse_factor, TINY_SCALE**0.5 * reference.coarse_factor, rtol=1e-8, atol=0.0
+        )
+
+    def test_lowest_modes_of_a_symmetric_matrix_are_accepted(
+        self, low_mode_problem: LowModeProblem
+    ) -> None:
+        """Rounding of ``Z^T A Z`` scales with ``||A||``, not with its small entries."""
+        deflation = Deflation.build(low_mode_problem.matrix, low_mode_problem.basis)
+        assert deflation.coarse_factor.shape == (LOW_MODE_COUNT, LOW_MODE_COUNT)
+
+    def test_ritz_basis_of_the_lowest_modes_is_accepted(
+        self, low_mode_problem: LowModeProblem
+    ) -> None:
+        """The Ritz projection ``Q^T A Q`` of the lowest modes passes the same symmetry test."""
+        basis = compute_ritz_basis(
+            low_mode_problem.basis.mT.contiguous(), low_mode_problem.matrix, LOW_MODE_COUNT
+        )
+        assert basis.shape == low_mode_problem.basis.shape
 
     def test_non_spd_matrix_raises_linalg_error(
         self, tang_problem: TangProblem, tang_negative_matrix: torch.Tensor
@@ -211,9 +245,13 @@ class TestDeflatedPCG:
         assert iterations[1] == iterations[0]
 
     def test_deflation_cuts_iterations(
-        self, tang_problem: TangProblem, tang_rhs: torch.Tensor
+        self, tang_problem: TangProblem, tang_rhs: torch.Tensor, tang_smallest_modes: torch.Tensor
     ) -> None:
-        """Against the full-rank basis ``Z = I`` the solve is the coarse solve alone."""
+        """Against the full-rank basis ``Z = I`` the solve is the coarse solve alone.
+
+        A nontrivial basis of the smallest eigenvectors also needs fewer iterations than plain
+        PCG on the same system, so deflation does more than the full-rank identity case.
+        """
         identity = torch.eye(tang_problem.matrix.shape[0], dtype=tang_problem.matrix.dtype)
         x, result = deflated_pcg(
             tang_problem.matrix,
@@ -223,6 +261,17 @@ class TestDeflatedPCG:
         )
         assert result.iterations == 0
         torch.testing.assert_close(x, torch.linalg.solve(tang_problem.matrix, tang_rhs))
+
+        _, plain = pcg(tang_problem.matrix, tang_rhs, rtol=SOLVE_RTOL)
+        _, deflated = deflated_pcg(
+            tang_problem.matrix,
+            tang_rhs,
+            deflation=Deflation.build(tang_problem.matrix, tang_smallest_modes),
+            rtol=SOLVE_RTOL,
+        )
+        assert plain.converged
+        assert deflated.converged
+        assert deflated.iterations < plain.iterations
 
     def test_initial_guess_is_the_deflated_iterate(
         self, tang_problem: TangProblem, tang_rhs: torch.Tensor, tang_initial_guess: torch.Tensor

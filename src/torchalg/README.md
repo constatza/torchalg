@@ -43,8 +43,11 @@ Public solver entry points are `pcg()`, `flexible_cg()`, `deflated_pcg()`,
 `x = Q b + P^T x_hat` with `Q = Z E^-1 Z^T`. `deflation.Deflation.build(A, Z)` forms
 `A Z` and the Cholesky factor of `E` once per matrix and basis; the matrix enters only
 through `A @ Z`, so it is strided or CSR alike. `build` rejects a nonsymmetric `E` with
-`ValueError` and a rank-deficient or non-SPD `E` with `LinAlgError`, because Cholesky reads
-only the lower triangle. Since `b - A x = P (b - A x_hat)`, the
+`ValueError` (the test is relative to `E`'s own scale, so it does not depend on units) and a
+rank-deficient or non-SPD `E` with `LinAlgError`, because Cholesky reads only the lower
+triangle. The `LinAlgError` also covers a column whose pivot ratio `L_ii^2 / E_ii` is at most
+`sqrt(eps)`: that is an angle test (strongly correlated columns are refused), not a conditioning
+test, so an orthonormal `Z` with a widely spread diagonal `E` is always accepted. Since `b - A x = P (b - A x_hat)`, the
 residual the loop tracks is the true residual, and the stopping test is
 `||b - A x|| <= max(rtol ||b||, atol)` as in `pcg()` (passed to the inner `pcg` as an
 absolute bound, since its own right-hand side is `P b`); the returned `SolverResult`

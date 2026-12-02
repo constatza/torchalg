@@ -23,13 +23,19 @@ from dataclasses import dataclass
 
 import torch
 
+from torchalg.utils.validation import is_symmetric_within_rounding, projection_rounding_scale
+
 
 def _min_pivot_ratio(dtype: torch.dtype) -> float:
     """Smallest accepted ``L_ii^2 / E_ii`` in ``build``.
 
-    A duplicated basis column leaves a rounding-level pivot (about ``eps`` in the tests)
-    where a well-conditioned ``Z`` leaves one of order 1; ``sqrt(eps)`` separates the two
-    without rejecting merely ill-conditioned bases.
+    ``L_ii^2 / E_ii`` is the squared sine of the angle, in the ``E``-inner product, between basis
+    column ``i`` and the span of the earlier columns. A duplicated column leaves a rounding-level
+    ratio (about ``eps``), an orthonormal ``Z`` leaves a ratio of order 1, and ``sqrt(eps)`` is the
+    cutoff between them. It therefore rejects a column with sine squared at most ``sqrt(eps)``
+    (about ``1.5e-8`` in float64, an angle of about ``1.2e-4`` rad), so strongly correlated columns
+    are refused as well as exactly dependent ones. It does not measure the conditioning of ``E``:
+    an orthonormal ``Z`` with a widely spread diagonal ``E`` is never rejected.
     """
     return float(torch.finfo(dtype).eps) ** 0.5
 
@@ -40,9 +46,11 @@ class Deflation:
 
     Cost:
         Setup (``build``), ``z = nnz`` (``n^2`` dense), ``k`` basis columns, ``V = 8``
-        bytes per ``float64``: ``W = 2zk + 2nk^2 + k^3 / 3`` (``A Z``, ``E = Z^T (A Z)``,
-        its Cholesky factor), ``Q = O(V (z + nk))``, ``D = ceil(log2 n) + O(k)``,
-        ``L = O(1)`` and ``S = 0``.
+        bytes per ``float64``: ``W = 2zk + 2nk^2 + k^3 / 3 + z + 2nk + O(k^2)`` (``A Z``,
+        ``E = Z^T (A Z)``, its Cholesky factor, the symmetry test's rounding scale
+        ``projection_rounding_scale``, and the ``k x k`` symmetry and pivot checks),
+        ``Q = O(V (z + nk))``, ``D = ceil(log2 n) + O(k)``, ``L = O(1)`` and ``S = 3`` host reads
+        (the symmetry verdict, ``int(info)``, the pivot verdict).
         Apply, one of ``project``, ``project_transpose`` or ``coarse_correction`` on
         ``r`` columns: ``W = 4nkr + 2k^2 r + nr`` (two thin products, the two triangular
         solves, the update), ``Q = V(2nk + O(nr))``, ``D = 2 ceil(log2 n) + 2k + O(1)``,
@@ -71,9 +79,11 @@ class Deflation:
 
         Raises:
             ValueError: If ``basis`` is not an ``(n, k)`` block with ``k >= 1``, or if
-                ``E`` is not symmetric (``matrix`` is nonsymmetric on the span of ``basis``).
-            torch.linalg.LinAlgError: If ``E`` is not positive definite (``Z`` rank
-                deficient or ``A`` not SPD on its span).
+                ``E`` is not symmetric to rounding (``matrix`` is nonsymmetric on the span
+                of ``basis``).
+            torch.linalg.LinAlgError: If ``E`` is not positive definite, or a column's
+                pivot ratio is at most ``sqrt(eps)`` (see ``_min_pivot_ratio``): ``Z`` is
+                rank deficient or nearly so, or ``A`` is not SPD on its span.
         """
         if basis.ndim != 2 or basis.shape[0] != matrix.shape[0] or basis.shape[1] == 0:
             raise ValueError(
@@ -82,7 +92,7 @@ class Deflation:
             )
         operator_basis = matrix @ basis
         coarse = basis.mT @ operator_basis
-        if not torch.allclose(coarse, coarse.mT):
+        if not is_symmetric_within_rounding(coarse, projection_rounding_scale(matrix, basis)):
             raise ValueError("matrix must be symmetric")
         factor, info = torch.linalg.cholesky_ex(coarse)  # reads the lower triangle only
         if int(info) > 0 or bool(
