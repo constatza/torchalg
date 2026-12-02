@@ -260,6 +260,10 @@ type Stop = tuple[float, float, float, int]
 """``(rhs_norm, rtol, atol, maxiter)``: stop once ``||r|| <= max(rtol * rhs_norm, atol)``
 or after ``maxiter`` iterations."""
 
+type DeflationArg = tuple[F64, F64, F64]
+"""``(A Z, Z, factor)``: C-contiguous ``(n, k)`` blocks and the ``(k, k)`` lower Cholesky
+factor of ``E = Z^T A Z``."""
+
 class PcgRun:
     """The native PCG loop's final vectors, histories and outcome; immutable."""
 
@@ -286,9 +290,10 @@ def pcg(
     preconditioner: PcgPreconditionerArg,
     stop: Stop,
     x_exact: F64 | None,
+    deflation: DeflationArg | None,
     threads: int,
 ) -> PcgRun:
-    """Run PCG from ``x0`` (zero for ``None``) on ``threads`` threads."""
+    """Run PCG from ``x0`` (zero for ``None``) on ``threads`` threads, on ``P A`` given a ``deflation``."""
 
 def pcg_block(
     matrix: CsrArg,

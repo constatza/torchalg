@@ -24,7 +24,7 @@ import torch
 
 from torchalg.base import DEFAULT_ATOL, DEFAULT_RTOL, LinearSystemOperator
 from torchalg.conjugate_gradient import FCGSolver, PCGSolver
-from torchalg.deflation import Deflation
+from torchalg.deflation import DeflatedOperator, Deflation
 from torchalg.models.result import SolverResult
 from torchalg.monitoring import IterationHistory, TraceMode, coerce_trace_mode
 from torchalg.preconditioners.base import BindableInputs, Preconditioner
@@ -300,7 +300,10 @@ def deflated_pcg(
         Apply, per iteration: ``pcg``'s iteration with ``A`` replaced by ``P A``, so one
         ``Deflation.project`` more (``W = 4nk + 2k^2 + n``,
         ``D = 2 ceil(log2 n) + 2k + O(1)``, ``L = 5``), and once per solve ``P b``,
-        ``Q b`` and ``P^T x_hat`` (three applies). ``S`` is ``pcg``'s.
+        ``Q b`` and ``P^T x_hat`` (three applies). ``S`` is ``pcg``'s. A float64 CSR ``A``
+        on the CPU runs the whole loop, projection included, in the native PCG loop (one
+        extension call per solve; ``L = O(1)`` per solve, not per iteration); a dense or
+        float32 ``A`` keeps the torch loop.
 
     Args:
         A (torch.Tensor): SPD system matrix, strided or sparse CSR, the one
@@ -326,11 +329,7 @@ def deflated_pcg(
           two-level preconditioners derived from deflation, domain decomposition and
           multigrid methods. J. Sci. Comput. 39(3), 340-370.
     """
-    matrix = compact_csr_indices(A)
-
-    def deflated_operator(vector: torch.Tensor) -> torch.Tensor:
-        return deflation.project(matrix @ vector)
-
+    deflated_operator = DeflatedOperator(compact_csr_indices(A), deflation)
     # PCG's test is relative to its own right-hand side P b, whose norm differs from
     # ||b||: the absolute bound carries the caller's ||b||-relative tolerance instead.
     rhs_norm = float(torch.linalg.vector_norm(b))

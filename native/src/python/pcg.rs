@@ -3,9 +3,12 @@
 use super::multigrid::Multigrid;
 use super::trsv::TriangularSolver;
 use super::{CsrArg, slice};
+use crate::csr::check;
 use crate::error::NativeError;
 use crate::par::install;
-use crate::pcg::{Preconditioner, Run, Status, Tolerance, pcg as run_pcg, pcg_block as run_block};
+use crate::pcg::{
+    Deflation, Preconditioner, Run, Status, Tolerance, pcg as run_pcg, pcg_block as run_block,
+};
 use ndarray::{Array2, Array3};
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2,
@@ -74,12 +77,41 @@ impl PcgRun {
 #[derive(FromPyObject)]
 struct StopArg(f64, f64, f64, usize);
 
+/// `(A Z, Z, factor)`: the C-contiguous float64 `(n, k)` blocks of a DEF1 deflation and the
+/// `(k, k)` lower Cholesky factor of `E = Z^T A Z`.
+#[derive(FromPyObject)]
+struct DeflationArg<'py>(
+    PyReadonlyArray2<'py, f64>,
+    PyReadonlyArray2<'py, f64>,
+    PyReadonlyArray2<'py, f64>,
+);
+
+impl DeflationArg<'_> {
+    fn deflation(&self) -> PyResult<Deflation<'_>> {
+        let Self(az, z, factor) = self;
+        let k = z.shape()[1];
+        // Totals alone accept a transposed `A Z` or a `(k * k, 1)` factor, which read wrong rows.
+        check("A Z columns", k, az.shape()[1])?;
+        check("A Z rows", z.shape()[0], az.shape()[0])?;
+        check("E factor rows", k, factor.shape()[0])?;
+        check("E factor columns", k, factor.shape()[1])?;
+        Ok(Deflation::new(
+            block("az", az)?,
+            block("z", z)?,
+            block("factor", factor)?,
+            k,
+        )?)
+    }
+}
+
 /// Runs PCG on the CSR `matrix` from `x0` (zero when `None`) on the shared pool of
 /// `threads` threads, recording `||x_exact - x||_A` per iteration when `x_exact` is given.
+/// A `deflation` runs the loop on `P A` for `P = I - A Z E^-1 Z^T`.
 ///
 /// Raises `ValueError` on a CSR violation, an operand of the wrong length, a negative or
 /// non-finite tolerance or zero threads.
 #[pyfunction]
+#[allow(clippy::too_many_arguments)] // one operand per input of the solve, as the core `pcg`
 fn pcg<'py>(
     matrix: CsrArg<'py>,
     b: PyReadonlyArray1<'py, f64>,
@@ -87,6 +119,7 @@ fn pcg<'py>(
     preconditioner: Option<PreconditionerArg<'py>>,
     stop: StopArg,
     x_exact: Option<PyReadonlyArray1<'py, f64>>,
+    deflation: Option<DeflationArg<'py>>,
     threads: usize,
 ) -> PyResult<PcgRun> {
     let StopArg(rhs_norm, rtol, atol, maxiter) = stop;
@@ -96,9 +129,17 @@ fn pcg<'py>(
     let x0 = x0.as_ref().map(|x| slice("x0", x)).transpose()?;
     let x_exact = x_exact.as_ref().map(|x| slice("x_exact", x)).transpose()?;
     let m = preconditioner_of(preconditioner.as_ref())?;
+    let deflation = deflation
+        .as_ref()
+        .map(DeflationArg::deflation)
+        .transpose()?;
     let stop = Tolerance::new(rtol, atol)?.stop(rhs_norm);
     let run = matrix.with_view(|a| {
-        Ok(py.detach(|| install(threads, || run_pcg(a, b, x0, &m, stop, maxiter, x_exact)))?)
+        Ok(py.detach(|| {
+            install(threads, || {
+                run_pcg(a, b, x0, &m, stop, maxiter, x_exact, deflation)
+            })
+        })?)
     })?;
     Ok(PcgRun::new(py, run))
 }

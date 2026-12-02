@@ -111,6 +111,7 @@ def _pcg(
         pair,
         (float(np.sqrt(n)), 1e-8, 0.0, 10),
         None,
+        None,
         1,
     )
 
@@ -202,7 +203,7 @@ def test_pcg_accepts_either_index_width(
 ) -> None:
     crow, col, values = _as_index(laplacian_csr, dtype)
     run = _rust.pcg(
-        (crow, col, values, 4, 4), np.ones(4), None, None, (2.0, 1e-12, 0.0, 10), None, 1
+        (crow, col, values, 4, 4), np.ones(4), None, None, (2.0, 1e-12, 0.0, 10), None, None, 1
     )
     assert run.status == "converged"
     assert run.iterations <= 4
@@ -219,6 +220,7 @@ def test_pcg_matches_bitwise_across_index_widths(
             None,
             None,
             (2.0, 1e-12, 0.0, 10),
+            None,
             None,
             1,
         )
@@ -281,6 +283,7 @@ def test_pcg_rejects_mixed_index_widths(
             None,
             (2.0, 1e-12, 0.0, 10),
             None,
+            None,
             1,
         )
 
@@ -308,9 +311,61 @@ def test_pcg_returns_a_named_run(
 ) -> None:
     matrix, b = tridiagonal_system
     stop = (float(np.linalg.norm(b)), 1e-12, 0.0, 10)
-    run = _rust.pcg(matrix, b, None, None, stop, None, 1)
+    run = _rust.pcg(matrix, b, None, None, stop, None, None, 1)
     assert isinstance(run, _rust.PcgRun)
     assert run.status == "converged"
     assert run.iterations == len(run.residual_norms) - 1
     np.testing.assert_allclose(run.x, [1.0, 1.0, 1.0])
     assert run.error_norms.size == 0
+
+
+def test_pcg_rejects_a_deflation_of_the_wrong_shape(
+    laplacian_csr: tuple[np.ndarray, np.ndarray, np.ndarray],
+) -> None:
+    crow, col, values = laplacian_csr
+    block = np.ones((4, 2))
+    with pytest.raises(ValueError, match="E factor"):
+        _rust.pcg(
+            (crow, col, values, 4, 4),
+            np.ones(4),
+            None,
+            None,
+            (2.0, 1e-12, 0.0, 10),
+            None,
+            (block, block, np.ones((3, 3))),
+            1,
+        )
+
+
+@pytest.fixture(
+    params=[
+        ("A Z columns", np.ones((2, 4)), np.ones((2, 2))),
+        ("E factor rows", np.ones((4, 2)), np.ones((4, 1))),
+    ],
+    ids=["transposed-az", "flat-factor"],
+)
+def misshapen_deflation(
+    request: pytest.FixtureRequest,
+) -> tuple[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """A deflation whose blocks have the right totals but the wrong shapes."""
+    what, az, factor = request.param
+    return what, (az, np.ones((4, 2)), factor)
+
+
+def test_pcg_rejects_a_deflation_with_the_right_totals_but_wrong_shapes(
+    laplacian_csr: tuple[np.ndarray, np.ndarray, np.ndarray],
+    misshapen_deflation: tuple[str, tuple[np.ndarray, np.ndarray, np.ndarray]],
+) -> None:
+    crow, col, values = laplacian_csr
+    what, deflation = misshapen_deflation
+    with pytest.raises(ValueError, match=what):
+        _rust.pcg(
+            (crow, col, values, 4, 4),
+            np.ones(4),
+            None,
+            None,
+            (2.0, 1e-12, 0.0, 10),
+            None,
+            deflation,
+            1,
+        )

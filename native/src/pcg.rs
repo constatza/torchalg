@@ -21,6 +21,12 @@
 //! six separate passes, on any pool size. Scratch, the multigrid workspace included, is
 //! allocated once per solve.
 //!
+//! A deflation (DEF1, `torchalg.deflation.Deflation`) replaces `A` by `P A`,
+//! `P = I - A Z E^-1 Z^T`: after the product `q = A d`, `c = Z^T q` (one partial vector per
+//! chunk, added in chunk order), the forward and backward substitutions with the lower
+//! Cholesky factor of `E`, and `q -= (A Z) c` chunk by chunk with the `(d, q)` partial taken
+//! last. Without a deflation the product is the fused one, bitwise unchanged.
+//!
 //! The torch loop recomputes an iteration whose `(r, w)` or `(d, q)` is not finite with
 //! rescaled dots; this loop stops there with [`Status::NonFinite`] instead, and the caller
 //! reruns the solve in torch.
@@ -47,7 +53,7 @@ use crate::error::NativeError;
 use crate::multigrid::{Hierarchy, Workspace};
 use crate::par::{
     Block, DOT_CHUNK, ROW_MIN, Slots, block_dot_chunk, block_partials, block_pass, block_row_min,
-    chunks, column_sums, dense_dot, dot_with, pass, sum,
+    chunk, chunks, column_sums, dense_dot, dot_with, pass, serial, sum,
 };
 use crate::trsv::{Triangle, Triangular};
 use faer::Index;
@@ -270,6 +276,165 @@ fn product(a: CsrRef<'_>, d: &[f64], q: &mut [f64], partials: &mut [f64]) -> f64
     })
 }
 
+/// The DEF1 projection `P = I - A Z E^-1 Z^T` of a deflated run: `A Z` and `Z`, both
+/// row-major `(n, k)`, and the row-major `(k, k)` lower Cholesky factor of `E = Z^T A Z`
+/// (only its lower triangle is read).
+#[derive(Clone, Copy)]
+pub struct Deflation<'a> {
+    az: &'a [f64],
+    z: &'a [f64],
+    factor: &'a [f64],
+    k: usize,
+}
+
+impl<'a> Deflation<'a> {
+    /// The projection of the `k`-column basis `z`, its image `az` and `E`'s factor.
+    ///
+    /// # Errors
+    /// [`NativeError::Length`] when `k` is zero, `az` and `z` differ in length, their length
+    /// is not a multiple of `k` or `factor` does not have `k * k` entries.
+    pub fn new(
+        az: &'a [f64],
+        z: &'a [f64],
+        factor: &'a [f64],
+        k: usize,
+    ) -> Result<Self, NativeError> {
+        check("deflation columns", 1, k.min(1))?;
+        check("A Z", z.len(), az.len())?;
+        check("Z", z.len() / k * k, z.len())?;
+        check("E factor", k * k, factor.len())?;
+        Ok(Self { az, z, factor, k })
+    }
+
+    fn check(&self, n: usize) -> Result<(), NativeError> {
+        check("Z", n * self.k, self.z.len())
+    }
+}
+
+/// Rows per task of the deflation's thin products `Z^T q` and `q -= (A Z) c`. They cost `k`
+/// flops per row, so [`DOT_CHUNK`] rows would leave only 3 tasks at n = 10 000; the fixed
+/// size keeps `Z^T q` bitwise independent of the pool size.
+const THIN_CHUNK: usize = 1024;
+
+/// A deflation with its scratch: the `k` coefficients and one partial vector per
+/// [`THIN_CHUNK`] rows.
+struct Projector<'a> {
+    deflation: Deflation<'a>,
+    coefficients: Vec<f64>,
+    partials: Vec<f64>,
+}
+
+impl<'a> Projector<'a> {
+    fn new(deflation: Deflation<'a>, n: usize) -> Self {
+        Self {
+            deflation,
+            coefficients: vec![0.0; deflation.k],
+            partials: vec![0.0; n.div_ceil(THIN_CHUNK) * deflation.k],
+        }
+    }
+
+    /// `c = Z^T q`: chunk `i` of [`THIN_CHUNK`] rows adds them into `partials[i * k..]`, then
+    /// the partials are added in chunk order, so `c` is the same on any pool size.
+    fn coarse_residual(&mut self, q: &[f64]) {
+        let Deflation { z, k, .. } = self.deflation;
+        let rows = |i: usize, out: &mut [f64]| {
+            out.fill(0.0);
+            let q_chunk = &q[i * THIN_CHUNK..q.len().min((i + 1) * THIN_CHUNK)];
+            let z_chunk = &z[i * THIN_CHUNK * k..][..q_chunk.len() * k];
+            for (qi, zi) in q_chunk.iter().zip(z_chunk.chunks_exact(k)) {
+                for (o, zij) in out.iter_mut().zip(zi) {
+                    *o += zij * qi;
+                }
+            }
+        };
+        if serial(q.len().div_ceil(THIN_CHUNK)) {
+            for (i, out) in self.partials.chunks_exact_mut(k).enumerate() {
+                rows(i, out);
+            }
+        } else {
+            self.partials
+                .par_chunks_exact_mut(k)
+                .enumerate()
+                .for_each(|(i, out)| rows(i, out));
+        }
+        column_sums(&self.partials, k, &mut self.coefficients);
+    }
+
+    /// `c = E^-1 c` by the forward then the backward substitution with `L`.
+    fn coarse_solve(&mut self) {
+        let Deflation { factor, k, .. } = self.deflation;
+        let c = &mut self.coefficients;
+        for i in 0..k {
+            let below = (0..i).fold(0.0, |s, j| s + factor[i * k + j] * c[j]);
+            c[i] = (c[i] - below) / factor[i * k + i];
+        }
+        for i in (0..k).rev() {
+            let above = (i + 1..k).fold(0.0, |s, j| s + factor[j * k + i] * c[j]);
+            c[i] = (c[i] - above) / factor[i * k + i];
+        }
+    }
+
+    /// `q = P q` in place; each chunk's `tail(i, q chunk)` partial is summed in chunk order
+    /// and returned: `(d, q)` for the product, zero where the caller wants none.
+    fn project(
+        &mut self,
+        q: &mut [f64],
+        partials: &mut [f64],
+        tail: impl Fn(usize, &[f64]) -> f64 + Sync,
+    ) -> f64 {
+        self.coarse_residual(q);
+        self.coarse_solve();
+        let (az, k, c) = (self.deflation.az, self.deflation.k, &self.coefficients);
+        let update = |i: usize, q_chunk: &mut [f64]| {
+            let az_chunk = &az[i * THIN_CHUNK * k..][..q_chunk.len() * k];
+            for (qi, row) in q_chunk.iter_mut().zip(az_chunk.chunks_exact(k)) {
+                *qi -= dense_dot(row, c);
+            }
+        };
+        if serial(q.len().div_ceil(THIN_CHUNK)) {
+            q.chunks_mut(THIN_CHUNK)
+                .enumerate()
+                .for_each(|(i, q_chunk)| update(i, q_chunk));
+        } else {
+            q.par_chunks_mut(THIN_CHUNK)
+                .enumerate()
+                .for_each(|(i, q_chunk)| update(i, q_chunk));
+        }
+        pass(&*q, partials, tail)
+    }
+}
+
+/// `q = A d` and `(d, q)`, or `q = P A d` and its `(d, q)` when the run is deflated.
+fn projected_product(
+    a: CsrRef<'_>,
+    projector: &mut Option<Projector<'_>>,
+    d: &[f64],
+    q: &mut [f64],
+    partials: &mut [f64],
+) -> f64 {
+    let dq = product(a, d, q, partials);
+    match projector {
+        None => dq,
+        Some(p) => p.project(q, partials, |i, q_chunk| dense_dot(chunk(d, i), q_chunk)),
+    }
+}
+
+/// `b - A x0`, or `b - P A x0` when the run is deflated.
+fn initial_residual(
+    a: CsrRef<'_>,
+    projector: &mut Option<Projector<'_>>,
+    b: &[f64],
+    x0: &[f64],
+    partials: &mut [f64],
+) -> Vec<f64> {
+    let Some(p) = projector else {
+        return a.residual(b, x0);
+    };
+    let mut ax = a.mul(x0);
+    p.project(&mut ax, partials, |_, _| 0.0);
+    b.iter().zip(&ax).map(|(bi, qi)| bi - qi).collect()
+}
+
 /// `x += alpha d` and `r -= alpha q` chunk by chunk, each chunk's `(r, r)` partial into
 /// `rr`; returns `(r, r)`. An ahead stage also writes the next `w = M r` and its `(r, w)`
 /// partials.
@@ -399,13 +564,13 @@ pub enum Status {
 pub struct Run {
     /// Solution.
     pub x: Vec<f64>,
-    /// Residual `b - A x` by recurrence.
+    /// Residual `b - A x` by recurrence; `P b - P A x` with a deflation.
     pub r: Vec<f64>,
     /// Last preconditioned residual.
     pub w: Vec<f64>,
     /// Last direction.
     pub d: Vec<f64>,
-    /// Last `A d`.
+    /// Last `A d`; `P A d` with a deflation.
     pub q: Vec<f64>,
     /// `||r||` at iteration 0 and after every iteration.
     pub residual_norms: Vec<f64>,
@@ -425,6 +590,9 @@ pub struct Run {
 /// Runs PCG on `A x = b` from `x0` (zero when `None`) until `stop` is met, for at most
 /// `maxiter` iterations.
 ///
+/// Given a `deflation` the loop runs on `P A` instead of `A` (the caller passes `P b` as
+/// `b`): the initial residual is `b - P A x0` and every product is projected.
+///
 /// Given `x_exact`, the run also records [`energy_error`] after every residual norm.
 /// Products, dots and vector updates run on the current rayon pool
 /// ([`crate::par::install`]); the result is bitwise the same on any pool size.
@@ -433,8 +601,10 @@ pub struct Run {
 /// [`NativeError::Length`] when `A` is not square or an operand (`b`, `x0`, `x_exact`,
 /// the Jacobi diagonal, a substitution or the multigrid hierarchy) does not have one entry
 /// or row per row of `A`; [`NativeError::WrongTriangle`] when the triangular pair is not
-/// a lower then an upper substitution; a substitution's or multigrid cycle's own errors.
+/// a lower then an upper substitution; a substitution's or multigrid cycle's own errors;
+/// [`NativeError::Length`] when a deflation's `Z` does not have `n` rows.
 #[allow(clippy::many_single_char_names)] // the algorithm's own names
+#[allow(clippy::too_many_arguments)] // one operand per input of the solve
 pub fn pcg(
     a: CsrRef<'_>,
     b: &[f64],
@@ -443,6 +613,7 @@ pub fn pcg(
     stop: Stop,
     maxiter: usize,
     x_exact: Option<&[f64]>,
+    deflation: Option<Deflation<'_>>,
 ) -> Result<Run, NativeError> {
     let n = a.n_rows();
     check("A columns", n, a.n_cols())?;
@@ -451,15 +622,22 @@ pub fn pcg(
         check("x_exact", n, x_exact.len())?;
     }
     m.check(n)?;
+    if let Some(deflation) = &deflation {
+        deflation.check(n)?;
+    }
+    let mut projector = deflation.map(|deflation| Projector::new(deflation, n));
+    // One partial per chunk, reused by every reduction but the ahead stage's `(r, w)`.
+    let mut partials = vec![0.0; chunks(n)];
     let (mut x, mut r) = match x0 {
         None => (vec![0.0; n], b.to_vec()),
         Some(x0) => {
             check("x0", n, x0.len())?;
-            (x0.to_vec(), a.residual(b, x0))
+            (
+                x0.to_vec(),
+                initial_residual(a, &mut projector, b, x0, &mut partials),
+            )
         }
     };
-    // One partial per chunk, reused by every reduction but the ahead stage's `(r, w)`.
-    let mut partials = vec![0.0; chunks(n)];
     let mut residual_norm = dot_with(&r, &r, &mut partials).sqrt();
     let mut residual_norms = vec![residual_norm];
     let mut energy_decrements = Vec::new();
@@ -478,7 +656,7 @@ pub fn pcg(
     let mut rw = stage.apply(&r, &mut w, &mut partials)?;
     let mut d = w.clone();
     let mut q = vec![0.0; n];
-    let mut curvature = product(a, &d, &mut q, &mut partials);
+    let mut curvature = projected_product(a, &mut projector, &d, &mut q, &mut partials);
     let mut rw_prev: Option<f64> = None;
     let mut iterations = 0;
     let status = loop {
@@ -496,7 +674,7 @@ pub fn pcg(
                 .zip(&w)
                 .with_min_len(ROW_MIN)
                 .for_each(|(di, wi)| *di = wi + beta * *di);
-            curvature = product(a, &d, &mut q, &mut partials);
+            curvature = projected_product(a, &mut projector, &d, &mut q, &mut partials);
         }
         if !(rw + curvature).is_finite() {
             break Status::NonFinite;
@@ -814,7 +992,7 @@ mod reference;
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::cast_precision_loss)]
+    #![allow(clippy::cast_precision_loss, clippy::many_single_char_names)] // the algorithm's own names
 
     use super::*;
     use crate::csr::{Csr, Order};
@@ -835,7 +1013,16 @@ mod tests {
         m: &Preconditioner<'_>,
         maxiter: usize,
     ) -> Result<Run, NativeError> {
-        pcg(a.as_ref(), b, None, m, TOL.stop(norm(b)), maxiter, None)
+        pcg(
+            a.as_ref(),
+            b,
+            None,
+            m,
+            TOL.stop(norm(b)),
+            maxiter,
+            None,
+            None,
+        )
     }
 
     /// `m` on `laplacian(8)` with `b = 1`.
@@ -944,7 +1131,17 @@ mod tests {
         let inv_diag = vec![0.5; n];
         let m = Preconditioner::Jacobi(&inv_diag);
         let probe = track.then_some(x_exact.as_slice());
-        let run = pcg(a.as_ref(), &b, None, &m, TOL.stop(norm(&b)), maxiter, probe).unwrap();
+        let run = pcg(
+            a.as_ref(),
+            &b,
+            None,
+            &m,
+            TOL.stop(norm(&b)),
+            maxiter,
+            probe,
+            None,
+        )
+        .unwrap();
         (run, x_exact)
     }
 
@@ -1013,6 +1210,7 @@ mod tests {
             TOL.stop(norm(&b)),
             10,
             Some(&[1.0; 3]),
+            None,
         );
         assert!(matches!(
             short,
@@ -1126,7 +1324,7 @@ mod tests {
             let a = self.a.as_ref();
             let want = reference::pcg(a, &self.b, x0, m, stop, maxiter);
             each_pool(&[1, 3, 7], |threads| {
-                let got = pcg(a, &self.b, x0, m, stop, maxiter, None).unwrap();
+                let got = pcg(a, &self.b, x0, m, stop, maxiter, None, None).unwrap();
                 assert_bitwise(&got, &want, &format!("{case}, {threads} threads"));
             });
             want
@@ -1161,7 +1359,17 @@ mod tests {
         let identity = Preconditioner::Identity;
         let stop = TOL.stop(2.0);
         let want = reference::pcg(zero.as_ref(), &[1.0; 2], None, &identity, stop, 10);
-        let got = pcg(zero.as_ref(), &[1.0; 2], None, &identity, stop, 10, None).unwrap();
+        let got = pcg(
+            zero.as_ref(),
+            &[1.0; 2],
+            None,
+            &identity,
+            stop,
+            10,
+            None,
+            None,
+        )
+        .unwrap();
         assert_bitwise(&got, &want, "non-finite");
     }
 
@@ -1189,6 +1397,7 @@ mod tests {
                                     m,
                                     Stop::Never,
                                     iterations,
+                                    None,
                                     None,
                                 )
                                 .unwrap();
@@ -1240,7 +1449,17 @@ mod tests {
         );
         for step in [1, 7] {
             for j in 0..k {
-                let run = pcg(a, &column(&b, k, j), None, &m, Stop::Never, step, None).unwrap();
+                let run = pcg(
+                    a,
+                    &column(&b, k, j),
+                    None,
+                    &m,
+                    Stop::Never,
+                    step,
+                    None,
+                    None,
+                )
+                .unwrap();
                 assert_eq!(bits(&column(&trace[step].0, k, j)), bits(&run.r));
                 assert_eq!(bits(&column(&trace[step].1, k, j)), bits(&run.x));
             }
@@ -1262,6 +1481,7 @@ mod tests {
             &Preconditioner::Identity,
             Stop::Never,
             3,
+            None,
             None,
         )
         .unwrap();
@@ -1329,7 +1549,7 @@ mod tests {
         let stop = Tolerance::new(1e-8, 1e-12).unwrap().stop(0.0);
         let a = laplacian(4);
         let m = Preconditioner::Identity;
-        let run = pcg(a.as_ref(), &[0.0; 4], None, &m, stop, 10, None).unwrap();
+        let run = pcg(a.as_ref(), &[0.0; 4], None, &m, stop, 10, None, None).unwrap();
         assert_eq!((run.status, run.iterations), (Status::Converged, 0));
     }
 
@@ -1402,5 +1622,152 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// A deflation basis `z`, its image `a z` and the diagonal factor of `E = Z^T A Z`
+    /// (exact where the columns are orthogonal), all row-major `(n, k)` / `(k, k)`.
+    struct Basis {
+        z: Vec<f64>,
+        az: Vec<f64>,
+        factor: Vec<f64>,
+        k: usize,
+    }
+
+    impl Basis {
+        fn new(a: &Csr, z: Vec<f64>, k: usize) -> Self {
+            let n = z.len() / k;
+            let mut az = vec![0.0; n * k];
+            for j in 0..k {
+                let column: Vec<f64> = (0..n).map(|i| z[i * k + j]).collect();
+                for (i, v) in a.as_ref().mul(&column).into_iter().enumerate() {
+                    az[i * k + j] = v;
+                }
+            }
+            let mut factor = vec![0.0; k * k];
+            for j in 0..k {
+                let e: f64 = (0..n).map(|i| z[i * k + j] * az[i * k + j]).sum();
+                factor[j * k + j] = e.sqrt();
+            }
+            Self { z, az, factor, k }
+        }
+
+        /// The `k` smallest eigenvectors of the 1-D Laplacian of `n` rows.
+        fn sines(a: &Csr, k: usize) -> Self {
+            let n = a.as_ref().n_rows();
+            let z = (0..n * k)
+                .map(|e| {
+                    let (i, j) = ((e / k + 1) as f64, (e % k + 1) as f64);
+                    (i * j * std::f64::consts::PI / (n + 1) as f64).sin()
+                })
+                .collect();
+            Self::new(a, z, k)
+        }
+
+        /// `P b`, the right-hand side a deflated run solves for (`E` is the diagonal).
+        fn project(&self, b: &[f64]) -> Vec<f64> {
+            let k = self.k;
+            let coefficients: Vec<f64> = (0..k)
+                .map(|j| {
+                    let zb: f64 = b
+                        .iter()
+                        .enumerate()
+                        .map(|(i, bi)| self.z[i * k + j] * bi)
+                        .sum();
+                    zb / self.factor[j * k + j].powi(2)
+                })
+                .collect();
+            (0..b.len())
+                .map(|i| {
+                    b[i] - (0..k)
+                        .map(|j| self.az[i * k + j] * coefficients[j])
+                        .sum::<f64>()
+                })
+                .collect()
+        }
+
+        fn deflation(&self) -> Deflation<'_> {
+            Deflation::new(&self.az, &self.z, &self.factor, self.k).unwrap()
+        }
+    }
+
+    #[test]
+    fn exact_eigenvector_deflation_converges_in_at_most_n_minus_k_steps() {
+        let (n, k) = (24, 3);
+        let a = laplacian(n);
+        let basis = Basis::sines(&a, k);
+        let b: Vec<f64> = (0..n).map(|i| ((i * 7919) % 101) as f64 - 50.0).collect();
+        let b = basis.project(&b);
+        let stop = TOL.stop(norm(&b));
+        let run = |deflation| {
+            pcg(
+                a.as_ref(),
+                &b,
+                None,
+                &Preconditioner::Identity,
+                stop,
+                10 * n,
+                None,
+                deflation,
+            )
+            .unwrap()
+        };
+        let deflated = run(Some(basis.deflation()));
+        assert_eq!(deflated.status, Status::Converged);
+        assert!(deflated.iterations <= n - k, "{}", deflated.iterations);
+    }
+
+    #[test]
+    fn deflated_runs_are_bitwise_equal_on_every_pool_size() {
+        let (n, k) = (20_000, 4);
+        let a = laplacian(n);
+        let basis = Basis::new(&a, crate::testing::seeded(n * k, 5), k);
+        let b: Vec<f64> = (0..n).map(|i| ((i * 7919) % 101) as f64 - 50.0).collect();
+        let x0: Vec<f64> = (0..n).map(|i| ((i % 7) as f64) * 0.25).collect();
+        let inv_diag = vec![0.5; n];
+        let m = Preconditioner::Jacobi(&inv_diag);
+        for x0 in [None, Some(x0.as_slice())] {
+            let run = |threads| {
+                on_pool(threads, || {
+                    let stop = TOL.stop(norm(&b));
+                    let deflation = Some(basis.deflation());
+                    pcg(a.as_ref(), &b, x0, &m, stop, 25, None, deflation).unwrap()
+                })
+            };
+            let one = run(1);
+            for threads in [3, 7] {
+                assert_bitwise(&run(threads), &one, &format!("{threads} threads"));
+            }
+        }
+    }
+
+    #[test]
+    fn deflation_shapes_are_checked() {
+        let (z, factor) = ([1.0; 6], [1.0; 4]);
+        let rejects = |az: &[f64], factor: &[f64], k, what| {
+            assert!(
+                matches!(
+                    Deflation::new(az, &z, factor, k),
+                    Err(NativeError::Length { what: got, .. }) if got == what
+                ),
+                "{what}"
+            );
+        };
+        rejects(&z, &factor, 0, "deflation columns");
+        rejects(&z[..4], &factor, 2, "A Z");
+        rejects(&z, &factor, 4, "Z");
+        rejects(&z, &factor[..3], 2, "E factor");
+        let a = laplacian(4);
+        let deflation = Deflation::new(&z, &z, &factor, 2).unwrap();
+        let short = pcg(
+            a.as_ref(),
+            &[1.0; 4],
+            None,
+            &Preconditioner::Identity,
+            Stop::Never,
+            10,
+            None,
+            Some(deflation),
+        );
+        assert!(matches!(short, Err(NativeError::Length { what: "Z", .. })));
     }
 }

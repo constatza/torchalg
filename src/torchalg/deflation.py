@@ -113,3 +113,23 @@ class Deflation:
     def coarse_correction(self, vectors: torch.Tensor) -> torch.Tensor:
         """``Q v = Z E^-1 Z^T v`` for ``v`` of shape ``(n,)`` or ``(n, r)``."""
         return self.basis @ self._coarse_solve(self.basis.mT @ vectors)
+
+
+@dataclass(frozen=True, slots=True)
+class DeflatedOperator:
+    """``v -> P A v``, the operator deflated PCG iterates with.
+
+    A callable for the torch loop; ``pcg_plan`` reads ``matrix`` and ``deflation`` off it
+    to run the same operator in the native loop instead.
+
+    Attributes:
+        matrix: SPD system matrix ``A`` the deflation was built for.
+        deflation: Its ``A Z`` and the factor of ``E``.
+    """
+
+    matrix: torch.Tensor
+    deflation: Deflation
+
+    def __call__(self, vector: torch.Tensor) -> torch.Tensor:
+        """``P A v`` for ``v`` of shape ``(n,)``."""
+        return self.deflation.project(self.matrix @ vector)

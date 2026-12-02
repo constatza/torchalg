@@ -884,6 +884,15 @@ def _pcg_preconditioner_arg(
             return handle
 
 
+type DeflationOperands = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+"""``(A Z, Z, factor)`` of a DEF1 deflation, as ``pcg`` takes them."""
+
+
+def _deflation_arg(deflation: DeflationOperands) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]:
+    az, z, factor = deflation
+    return _view(az), _view(z), _view(factor)
+
+
 def pcg(
     matrix: torch.Tensor,
     b: torch.Tensor,
@@ -894,6 +903,7 @@ def pcg(
     atol: float,
     maxiter: int,
     x_exact: torch.Tensor | None = None,
+    deflation: DeflationOperands | None = None,
 ) -> PcgRun:
     """Fletcher-Reeves PCG with the combined-tolerance Euclidean stopping test, whole.
 
@@ -912,13 +922,17 @@ def pcg(
         atol: Absolute tolerance of that test.
         maxiter: Iteration limit.
         x_exact: float64 exact solution, shape ``(n,)``, or ``None`` for no error history.
+        deflation: ``(A Z, Z, factor)``, float64 with shapes ``(n, k)``, ``(n, k)`` and
+            ``(k, k)`` (the lower Cholesky factor of ``E = Z^T A Z``), or ``None``. The loop
+            then runs on ``P A``, ``P = I - A Z E^-1 Z^T``, and ``b`` and ``x0`` are the
+            caller's ``P b`` and ``x_hat``.
 
     Returns:
         PcgRun: The final state and telemetry.
 
     Raises:
-        ValueError: If the CSR is invalid, an operand has the wrong length, or ``rtol`` or
-            ``atol`` is negative or not finite.
+        ValueError: If the CSR is invalid, an operand has the wrong length or shape, or
+            ``rtol`` or ``atol`` is negative or not finite.
     """
     run = _rust.pcg(
         _csr(matrix),
@@ -927,6 +941,7 @@ def pcg(
         _pcg_preconditioner_arg(preconditioner),
         (rhs_norm, rtol, atol, maxiter),
         None if x_exact is None else _view(x_exact),
+        None if deflation is None else _deflation_arg(deflation),
         torch.get_num_threads(),
     )
     return PcgRun(

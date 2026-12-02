@@ -176,6 +176,19 @@ placement narrowed it; it matters for a grad-requiring matrix solved outside
 autograd, which placement leaves alone) and keeps the torch loop when the indices do
 not fit. FULL tracing stays torch: it would return three vectors per iteration, and
 its consumers pass a matvec callable, which never runs natively.
+`deflated_pcg()` passes a `deflation.DeflatedOperator(A, deflation)` (a callable `P A v`
+for the torch loop) instead of a bare closure, so `pcg_plan` can read the CSR matrix and
+the `Deflation` off it: a float64 CSR `A` and float64 `A Z`, `Z` and factor outside
+autograd on the matrix's device plan natively, and the plan carries the deflation. The
+loop then forms `q = P (A d)` in the order of `Deflation.project` (SpMV, `c = Z^T q` as
+one partial vector per chunk added in chunk order, the forward and backward solves with
+the Cholesky factor, `q -= (A Z) c`, and only then `(d, q)`) and `r = b - P (A x0)` for a
+given `x0`; without a deflation the fused product is bitwise unchanged, and with one the
+result is bitwise the same on any pool size. Any other callable matrix, a dense `A` or a
+float32 deflation keeps the torch loop. `tests/native/test_deflated_pcg_parity.py` takes
+the torch loop as oracle (equal iteration counts, solution rel 1e-10, histories 1e-12
+normwise) for the Identity, Jacobi, IC(0) and Gauss-Seidel AMG preconditioners, an exact
+eigenvector basis and a POD basis, with and without `x0`.
 Iteration counts equal the torch loop's on every benchmark case (box3d n = 2 744 and
 27 000, lap2d n = 10 000 and 40 000); solutions agree to about `1e-15`, and every
 history to `1e-15` of its largest entry (the late `x_exact` errors, many orders

@@ -10,6 +10,12 @@ directly; others through ``ExportsPcgPreconditioner``, multigrid through the
 ``CompiledCycle`` that ``HasCompiledCycle`` hands over). Anything else keeps the torch
 loop.
 
+The operator may be a ``DeflatedOperator`` (``deflated_pcg``): ``P A`` for a float64 CSR
+``A`` and a ``Deflation`` whose ``A Z``, ``Z`` and Cholesky factor are float64 outside
+autograd on the matrix's device. The plan then carries the deflation and the loop projects
+every product (``q = P A d``) and the initial residual, in the order of
+``Deflation.project``. Any other callable matrix keeps the torch loop.
+
 The plan holds int32 indices: ``native.csr_operand`` narrows int64 ones, a no-op when
 placement already narrowed them (every matrix that does not require grad), so the
 extension never narrows per call. Narrowing at all costs 16-19 us per solve on the 2-d Laplacian
@@ -48,6 +54,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import torch
 
+from torchalg.deflation import DeflatedOperator, Deflation
 from torchalg.monitoring import TraceMode
 from torchalg.preconditioners.base import Identity, Preconditioner
 from torchalg.strategies.convergence import CombinedToleranceCriterion, IConvergenceCriterion
@@ -108,6 +115,7 @@ class PcgPlan:
     rtol: float
     atol: float
     x_exact: torch.Tensor | None
+    deflation: Deflation | None = None
 
 
 type NativePcg = Callable[[PcgPlan, float, int], native.PcgRun]
@@ -125,6 +133,13 @@ def _run_extension(plan: PcgPlan, rhs_norm: float, maxiter: int) -> native.PcgRu
         plan.atol,
         maxiter,
         plan.x_exact,
+        None
+        if plan.deflation is None
+        else (
+            plan.deflation.operator_basis,
+            plan.deflation.basis,
+            plan.deflation.coarse_factor,
+        ),
     )
 
 
@@ -203,6 +218,14 @@ def _operands_unsupported(
     return None
 
 
+def _deflation_unsupported(deflation: Deflation, b: torch.Tensor) -> str | None:
+    """Why the native loop cannot project with ``deflation``, or ``None``."""
+    operands = (deflation.operator_basis, deflation.basis, deflation.coarse_factor)
+    if not all(_native_operand(t, b.device) for t in operands):
+        return "the deflation is not float64 outside autograd on b's device"
+    return None
+
+
 def pcg_plan(
     *,
     direction_strategy: DirectionStrategy,
@@ -223,13 +246,17 @@ def pcg_plan(
         x_exact (torch.Tensor | None): The exact solution the history measures errors
             against, if any.
         preconditioner (Preconditioner): The solver's preconditioner.
-        matrix (object): The placed system operator.
+        matrix (object): The placed system operator; a ``DeflatedOperator`` plans its
+            matrix and deflation.
         b (torch.Tensor): The placed right-hand side.
         x0 (torch.Tensor | None): The placed initial guess.
 
     Returns:
         PcgPlan | None: The plan when every condition of the module docstring holds.
     """
+    deflation = None
+    if isinstance(matrix, DeflatedOperator):
+        deflation, matrix = matrix.deflation, matrix.matrix
     if not isinstance(criterion, CombinedToleranceCriterion) or not isinstance(
         matrix, torch.Tensor
     ):
@@ -238,13 +265,15 @@ def pcg_plan(
         return None
     if _operands_unsupported(matrix, b, x0, x_exact) is not None:
         return None
+    if deflation is not None and _deflation_unsupported(deflation, b) is not None:
+        return None
     narrowed = native.csr_operand(matrix)
     if narrowed is None:
         return None
     export = preconditioner_export(preconditioner)
     if export is None:
         return None
-    return PcgPlan(narrowed, b, x0, export, criterion.rtol, criterion.atol, x_exact)
+    return PcgPlan(narrowed, b, x0, export, criterion.rtol, criterion.atol, x_exact, deflation)
 
 
 def _block_unsupported(matrix: torch.Tensor, b: torch.Tensor) -> str | None:
