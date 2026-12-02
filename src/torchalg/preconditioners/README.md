@@ -39,6 +39,21 @@ the basis, the coarse matrix `Phi^T (A Phi)` and the transfer are dense
 whatever the layout of `A`, so there is no sparse POD sibling.
 `pod2g_preconditioner` takes `snapshots` and fits the basis internally.
 
+The snapshots are the caller's: the benchmark recipes (CG errors, Jacobi probes,
+converged solutions) live in `benchmarks/algorithms/snapshots.py`. Row scaling of a
+given block stays with `compute_pod_basis(row_scales=...)` and `pod.weighting`.
+
+`utils.pod_basis.compute_ritz_basis(snapshots, A, rank)` is the Ritz alternative to the
+POD fit. Its trial space is the POD modes the Gram route resolves, `sigma_i / sigma_1 >
+1.49e-3` in float64 (`_GRAM_RESOLVED_SIGMA_RATIO`), orthonormalised by
+`compute_pod_basis`'s Euclidean route; the dropped directions are high-frequency and carry
+under `2e-6` of the leading snapshot energy. It takes `eigh(Q^T A Q)` and maps the `rank`
+eigenvectors of smallest Ritz value back, `Z = Q Y_c` (orthonormal, `Z^T A Z` diagonal);
+`rank` above the trial dimension is refused. POD keeps the directions of largest snapshot
+energy; Ritz keeps the snapshot-space approximations of the lowest modes of `A`. When the
+snapshots resolve the whole space it returns the exact smallest eigenvectors. Either basis
+feeds `PODCoarseningStrategy` or `deflation.Deflation`.
+
 The unweighted fit eigendecomposes the `n_samples x n_samples` Gram matrix
 `S S^T` and projects the eigenvectors back through `S` (about 2 times fewer
 flops and 3 times shallower than the thin SVD, which computes all

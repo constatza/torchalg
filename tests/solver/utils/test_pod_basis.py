@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 
-from torchalg.utils.pod_basis import compute_pod_basis
+from torchalg.utils.pod_basis import _svd_basis, compute_pod_basis, compute_ritz_basis
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -298,6 +298,29 @@ class TestGramRoute:
         assert _min_principal_cosine(basis, reference) >= 1.0 - 1e-5
 
 
+class TestSvdBasisLayout:
+    """Factoring ``S^T`` instead of ``S`` is the same SVD, only faster."""
+
+    RESOLVED = 1e-10  # sigma_i / sigma_1 above which a direction counts as resolved
+
+    @staticmethod
+    def resolved_count(s: torch.Tensor) -> int:
+        return int((s > TestSvdBasisLayout.RESOLVED * s[0]).sum())
+
+    def test_matches_the_row_factorisation(self, layout_snapshots: torch.Tensor) -> None:
+        _, s, vh = torch.linalg.svd(layout_snapshots, full_matrices=False)
+        count = self.resolved_count(s)
+        old = vh[:count].T.contiguous()
+        new = _svd_basis(layout_snapshots, self.resolved_count)
+        assert new.shape == old.shape
+        assert new.is_contiguous()
+        # A direction with sigma_k is fixed only to about eps * sigma_1 / sigma_k by either
+        # factorisation, so a graded set needs that bound; 1e-12 holds for well-scaled modes.
+        eps = torch.finfo(torch.float64).eps
+        tolerance = max(1e-12, 10 * eps * float(s[0] / s[count - 1]))
+        torch.testing.assert_close(_projector(new), _projector(old), rtol=0.0, atol=tolerance)
+
+
 def _projector(basis: torch.Tensor) -> torch.Tensor:
     """The sign-free projector ``Phi Phi^T`` a basis defines."""
     return basis @ basis.T
@@ -419,3 +442,141 @@ class TestWeightedPodBasis:
     ) -> None:
         with pytest.raises(torch.linalg.LinAlgError):
             compute_pod_basis(poisson_snapshots, rank=5, inner_product=-pod_poisson_1d)
+
+
+class TestComputeRitzBasis:
+    def test_spanning_snapshots_give_smallest_eigenvectors(
+        self, spanning_snapshots: torch.Tensor, pod_poisson_1d: torch.Tensor
+    ) -> None:
+        """When ``S`` spans the space, the Ritz basis is the smallest ``c`` eigenvectors."""
+        basis = compute_ritz_basis(spanning_snapshots, pod_poisson_1d, rank=4)
+        _, eigenvectors = torch.linalg.eigh(pod_poisson_1d)
+        torch.testing.assert_close(_projector(basis), _projector(eigenvectors[:, :4]))
+
+    def test_ritz_pairs_of_the_snapshot_space(
+        self, poisson_snapshots: torch.Tensor, pod_poisson_1d: torch.Tensor
+    ) -> None:
+        """Columns are orthonormal and ``Z^T A Z`` holds the smallest eigenvalues of ``Q^T A Q``."""
+        basis = compute_ritz_basis(poisson_snapshots, pod_poisson_1d, rank=5)
+        orthonormal, _ = torch.linalg.qr(poisson_snapshots.T)
+        ritz_values = torch.linalg.eigvalsh(orthonormal.T @ pod_poisson_1d @ orthonormal)[:5]
+        identity = torch.eye(5, dtype=basis.dtype)
+        torch.testing.assert_close(basis.T @ basis, identity)
+        torch.testing.assert_close(basis.T @ pod_poisson_1d @ basis, torch.diag(ritz_values))
+
+    def test_rank_deficient_snapshots_do_not_warn(
+        self, rank_deficient_snapshots: torch.Tensor, pod_poisson_1d: torch.Tensor
+    ) -> None:
+        """The span cutoff is near eps, below the Gram route's reach: valid input, no warning."""
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            compute_ritz_basis(rank_deficient_snapshots, pod_poisson_1d, rank=3)
+
+    def test_rank_deficient_snapshots_stay_in_their_span(
+        self, rank_deficient_snapshots: torch.Tensor, pod_poisson_1d: torch.Tensor
+    ) -> None:
+        """Duplicated and zero rows add no direction: ``Z`` is orthonormal, inside span(S),
+        and holds the Ritz values of the 5-dimensional span."""
+        basis = compute_ritz_basis(rank_deficient_snapshots, pod_poisson_1d, rank=3)
+        span, _ = torch.linalg.qr(rank_deficient_snapshots[:5].T)
+        ritz_values = torch.linalg.eigvalsh(span.T @ pod_poisson_1d @ span)[:3]
+        torch.testing.assert_close(basis.T @ basis, torch.eye(3, dtype=basis.dtype))
+        torch.testing.assert_close(span @ (span.T @ basis), basis)
+        torch.testing.assert_close(basis.T @ pod_poisson_1d @ basis, torch.diag(ritz_values))
+
+    def test_rank_above_span_dimension_is_rejected(
+        self, rank_deficient_snapshots: torch.Tensor, pod_poisson_1d: torch.Tensor
+    ) -> None:
+        """``rank`` may not exceed the dimension of the snapshot span, here 5."""
+        with pytest.raises(ValueError, match="trial space dimension"):
+            compute_ritz_basis(rank_deficient_snapshots, pod_poisson_1d, rank=6)
+
+    def test_csr_matrix_matches_dense(
+        self, poisson_snapshots: torch.Tensor, pod_poisson_1d: torch.Tensor
+    ) -> None:
+        """A CSR matrix gives the dense matrix's Ritz space."""
+        dense = compute_ritz_basis(poisson_snapshots, pod_poisson_1d, rank=5)
+        sparse = compute_ritz_basis(poisson_snapshots, pod_poisson_1d.to_sparse_csr(), rank=5)
+        torch.testing.assert_close(_projector(sparse), _projector(dense))
+
+    def test_rank_above_snapshot_count_is_rejected(
+        self, poisson_snapshots: torch.Tensor, pod_poisson_1d: torch.Tensor
+    ) -> None:
+        with pytest.raises(ValueError, match="rank"):
+            compute_ritz_basis(poisson_snapshots, pod_poisson_1d, rank=16)
+
+    def test_graded_snapshots_stay_in_resolved_span(
+        self,
+        snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+        poisson_200: torch.Tensor,
+    ) -> None:
+        """Modes with ``sigma / sigma_1`` above 1.49e-3 span the trial space.
+
+        The spectrum is ``[1, 0.1, 1e-2, 5e-3, 1e-4, 1e-8]``: the first four pass the cutoff,
+        the 1e-4 and 1e-8 directions do not and must not reach the Ritz vectors.
+        """
+        snapshots = snapshots_with_spectrum([1.0, 0.1, 1e-2, 5e-3, 1e-4, 1e-8], 6)
+        basis = compute_ritz_basis(snapshots, poisson_200, rank=3)
+        _, _, vh = torch.linalg.svd(snapshots, full_matrices=False)
+        resolved = vh[:4].T
+        assert torch.linalg.norm(basis - resolved @ (resolved.T @ basis)) < 1e-10
+
+    def test_rank_above_trial_dimension_is_rejected(
+        self,
+        snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+        poisson_200: torch.Tensor,
+    ) -> None:
+        """Only the three modes above the cutoff form the trial space, so rank 4 is refused."""
+        snapshots = snapshots_with_spectrum([1.0, 0.1, 5e-3, 1e-4, 1e-8], 5)
+        with pytest.raises(ValueError, match="trial space dimension"):
+            compute_ritz_basis(snapshots, poisson_200, rank=4)
+
+    def test_resolved_snapshots_match_full_span_oracle(
+        self,
+        snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+        poisson_200: torch.Tensor,
+    ) -> None:
+        """With every mode above the cutoff, the trial space is the whole snapshot span.
+
+        The oracle keeps all thin-SVD modes and runs Rayleigh-Ritz on them directly.
+        """
+        snapshots = snapshots_with_spectrum([1.0, 0.5, 0.2, 0.1, 0.05], 5)
+        basis = compute_ritz_basis(snapshots, poisson_200, rank=3)
+        _, _, vh = torch.linalg.svd(snapshots, full_matrices=False)
+        full = vh.T
+        _, eigenvectors = torch.linalg.eigh(full.T @ poisson_200 @ full)
+        oracle = full @ eigenvectors[:, :3]
+        sign = torch.sign(torch.sum(oracle * basis, dim=0))
+        torch.testing.assert_close(basis, oracle * sign, rtol=0.0, atol=1e-10)
+
+    def test_zero_snapshots_have_no_trial_space(
+        self, zero_snapshots: torch.Tensor, poisson_200: torch.Tensor
+    ) -> None:
+        with pytest.raises(ValueError, match="trial space dimension"):
+            compute_ritz_basis(zero_snapshots, poisson_200, rank=1)
+
+    def test_rank_zero_is_rejected(
+        self, poisson_snapshots: torch.Tensor, pod_poisson_1d: torch.Tensor
+    ) -> None:
+        with pytest.raises(ValueError, match="rank"):
+            compute_ritz_basis(poisson_snapshots, pod_poisson_1d, rank=0)
+
+    def test_nonsymmetric_matrix_is_rejected(
+        self, poisson_snapshots: torch.Tensor, asymmetric_weight: torch.Tensor
+    ) -> None:
+        with pytest.raises(ValueError, match="matrix must be symmetric"):
+            compute_ritz_basis(poisson_snapshots, asymmetric_weight, rank=3)
+
+    def test_float32_snapshots_match_float64_oracle(
+        self,
+        snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+        poisson_200: torch.Tensor,
+    ) -> None:
+        """Float32 snapshots with a float64 matrix: the result is float32 and matches the oracle."""
+        snapshots = snapshots_with_spectrum([1.0, 0.1, 1e-2, 5e-3, 1e-4, 1e-8], 6)
+        oracle = compute_ritz_basis(snapshots, poisson_200, rank=3)
+        basis = compute_ritz_basis(snapshots.float(), poisson_200, rank=3)
+        assert basis.dtype == torch.float32
+        torch.testing.assert_close(
+            _projector(basis.double()), _projector(oracle), atol=1e-4, rtol=0.0
+        )

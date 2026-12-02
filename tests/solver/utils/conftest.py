@@ -68,6 +68,51 @@ def poisson_snapshots(pod_poisson_1d: torch.Tensor, test_seed: int) -> torch.Ten
 
 
 @pytest.fixture
+def spanning_snapshots(pod_poisson_1d: torch.Tensor, test_seed: int) -> torch.Tensor:
+    """Seeded random snapshots, more rows than dofs, so they span the whole space.
+
+    Returns:
+        torch.Tensor: Shape (25, 20).
+    """
+    generator = torch.Generator().manual_seed(test_seed)
+    return torch.randn(25, pod_poisson_1d.shape[0], dtype=pod_poisson_1d.dtype, generator=generator)
+
+
+@pytest.fixture
+def rank_deficient_snapshots(poisson_snapshots: torch.Tensor) -> torch.Tensor:
+    """Five independent snapshots, each repeated, plus two zero rows: span dimension 5.
+
+    Returns:
+        torch.Tensor: Shape (12, 20), rank 5.
+    """
+    independent = poisson_snapshots[:5]
+    return torch.cat([independent, independent, torch.zeros_like(independent[:2])])
+
+
+@pytest.fixture
+def duplicated_snapshots(poisson_snapshots: torch.Tensor) -> torch.Tensor:
+    """Five independent snapshots, each repeated three times: span dimension 5.
+
+    Returns:
+        torch.Tensor: Shape (15, 20), rank 5.
+    """
+    return poisson_snapshots[:5].repeat(3, 1)
+
+
+@pytest.fixture(params=["graded", "rank_deficient", "duplicated"])
+def layout_snapshots(
+    request: pytest.FixtureRequest,
+    snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+    rank_deficient_snapshots: torch.Tensor,
+    duplicated_snapshots: torch.Tensor,
+) -> torch.Tensor:
+    """Snapshot sets with a graded, a rank-deficient and a duplicated-row spectrum."""
+    if request.param == "graded":
+        return snapshots_with_spectrum([1.0, 0.3, 1e-2, 1e-4, 1e-6, 1e-8], 6)
+    return rank_deficient_snapshots if request.param == "rank_deficient" else duplicated_snapshots
+
+
+@pytest.fixture
 def pod_basis(poisson_snapshots: torch.Tensor) -> torch.Tensor:
     """POD basis (rank 10) built from ``poisson_snapshots``.
 
@@ -156,6 +201,26 @@ def snapshots_with_spectrum(test_seed: int) -> Callable[[list[float], int], torc
         return (u * sigma) @ v.mT
 
     return build
+
+
+@pytest.fixture
+def poisson_200(poisson_1d_factory: Callable[[int], torch.Tensor]) -> torch.Tensor:
+    """200x200 1D Poisson matrix: the dof count of ``snapshots_with_spectrum``.
+
+    Returns:
+        torch.Tensor: Dense 200x200 SPD tridiagonal matrix.
+    """
+    return poisson_1d_factory(200)
+
+
+@pytest.fixture
+def zero_snapshots(poisson_200: torch.Tensor) -> torch.Tensor:
+    """Five all-zero snapshots of the 200-dof space: no direction at all.
+
+    Returns:
+        torch.Tensor: Shape (5, 200), zeros.
+    """
+    return torch.zeros(5, poisson_200.shape[0], dtype=poisson_200.dtype)
 
 
 @pytest.fixture

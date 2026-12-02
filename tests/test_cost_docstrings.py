@@ -47,6 +47,7 @@ COST_DOCUMENTED = [
     ("torchalg.utils.ls_interpolation", "batched_select_interpolatory_set"),
     ("torchalg.utils.pod_basis", "compute_pod_basis"),
     ("torchalg.utils.pod_basis", "_gram_basis"),
+    ("torchalg.utils.pod_basis", "compute_ritz_basis"),
 ]
 
 SETUP_AND_APPLY = ("Setup", "Apply")
@@ -98,6 +99,8 @@ PHASED_COST_DOCUMENTED = [
     # Deflation (format-free: the matrix enters only through A @ Z).
     ("torchalg.deflation", "Deflation", SETUP_AND_APPLY),
     ("torchalg.factories", "deflated_pcg", APPLY_ONLY),
+    # Snapshot generation (offline, so one whole section).
+    ("torchalg.utils.pod_basis", "compute_ritz_basis", WHOLE_SECTION),
     ("torchalg.multigrid.bootstrap_setup", "BootstrapSetup.run", WHOLE_SECTION),
     ("torchalg.multigrid.bootcmatch_setup", "BootCMatchSetup.run", WHOLE_SECTION),
     # Sparse preconditioners.

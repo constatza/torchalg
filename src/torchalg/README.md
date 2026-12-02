@@ -63,7 +63,8 @@ Laplacian plus a random diagonal, random `Z`, `k = 5`, damping `1 / rho` exactly
 | 2    | 5.069                   | 5.069                 |
 
 torchalg holds no snapshot generator: every POD entry point (`compute_pod_basis`,
-`compute_ritz_basis`, `pod2g_preconditioner`) takes a snapshot block `S`, and
+`compute_ritz_basis`, `pod2g_preconditioner`) takes a snapshot block `S` (Ritz also the
+matrix `A`), and
 `Deflation` and `PODCoarseningStrategy` take a basis `Z`. Which matrix, right-hand
 sides or probes the data come from is the caller's choice; the benchmark recipes (CG
 errors, Jacobi probes, converged solutions, sparse CSR only) live in
