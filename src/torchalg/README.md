@@ -117,8 +117,11 @@ preconditioner's `Placement` (sequential sweeps, SpMV-bound, dense-bound) and th
 CUDA only where a GPU is expected to beat the CPU. Sweep-bound preconditioners (IC(0), ILU,
 ICholesky, and AMG or BootCMatch with a Gauss-Seidel smoother) stay on the CPU; Jacobi-smoothed
 AMG, BootCMatch and POD-2G are SpMV-bound; the thresholds (`SPMV_GPU_MIN_NNZ`,
-`DENSE_GPU_MIN_N`) are provisional ROCm measurements. A matvec callable for `A` keeps the
-operands on `b`'s device. The cost of each building block is documented in its docstring's
+`DENSE_GPU_MIN_N`) come from an RTX 4090 against 4 CPU threads: a PCG iteration moves to CUDA
+from 2.5 million stored entries (`SPMV_GPU_MIN_NNZ`), below which the GPU's per-iteration
+launch floor loses. Below that bound every CSR solve stays on the CPU, POD-2G included: its
+dense coarse step ties the GPU at `n = 10 648`, `c = 100`, and the whole CPU iteration stays
+under the CUDA floor. A matvec callable for `A` keeps the operands on `b`'s device. The cost of each building block is documented in its docstring's
 `Cost:` section placed before `Args:`: flops `W`, bytes moved `Q`, depth `D`, kernel
 launches `L` and host synchronisations `S`, as formulas, never measured times.
 
@@ -127,7 +130,8 @@ Execution report and fallbacks: `SolverResult.execution` is an `ExecutionReport`
 `device=`, `RESIDENT` for an accelerator-resident matrix or a matvec callable, `POLICY` for
 `choose_device`) and the loop as `NativeLoop(apply)` (`NativeApply` NONE, JACOBI,
 TRIANGULAR, CYCLE) or `TorchLoop(reason)` (`TorchReason`, one member per refusal in
-`pcg_plan` (`DEFLATION`: a non-float64 deflation operand), plus `FORCED`, `NO_NATIVE_LOOP` and `NATIVE_NON_FINITE` for the torch rerun).
+`pcg_plan`, such as `DEFLATION` for a non-float64 deflation operand, plus `FORCED` and
+`NO_NATIVE_LOOP` for the caller's choice and `NATIVE_NON_FINITE` for the torch rerun).
 `loop=` of `solve()`, `pcg()`, `flexible_cg()` and the solver constructors takes a
 `LoopPolicy`: `AUTO` (native when the plan accepts), `NATIVE` (raises
 `NativeLoopUnavailable(reason)` when the plan refuses; a native run that reruns in torch
@@ -135,7 +139,10 @@ is not a refusal) or `TORCH` (skips the plan). `execution.py` collects every oth
 fallback: inside `with record() as log`, `log.events` lists the `FallbackEvent(kernel,
 reason)` of each native kernel that declined an operand (`native.unless_eligible`), each
 `*_BY_DEVICE` lookup that missed the device (the shared `execution.dispatch`), the native
-PCG rerun, the Krylov loop's CSR refusal and a `NativeCycle` dropped by a move. Outside
+PCG rerun, the Krylov loop's CSR refusal, a `NativeCycle` dropped by a move or not
+exportable from its hierarchy, and each refusal of the batched PCG loop (`batched_pcg`:
+callable operator, operands, CSR, preconditioner export, or an identity or Jacobi apply that
+runs torch). Outside
 `record()` an emission is one `ContextVar` read and builds nothing.
 
 System validation accepts dense and PyTorch sparse tensors. For sparse
