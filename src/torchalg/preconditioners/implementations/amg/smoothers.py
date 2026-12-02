@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from torchalg.multigrid.block_relaxation import PreparedBlockGaussSeidel, block_pseudo_inverses
 from torchalg.preconditioners.base import Placement
 
 from ._jacobi_omega import RELAXATION_NOMINAL, jacobi_omega
@@ -266,6 +267,72 @@ class GaussSeidelSmoother(SmootherBase):
             PreparedSymmetricGaussSeidel: Gauss-Seidel sweeps bound to ``A``.
         """
         return prepare_symmetric_gauss_seidel(A)
+
+
+class BlockGaussSeidelSmoother(SmootherBase):
+    """Symmetric block Gauss-Seidel: each node's dofs solved together, PyAMG's SA default.
+
+    PyAMG's ``smoothed_aggregation_solver`` smooths with ``('block_gauss_seidel',
+    {'sweep': 'symmetric'})``, one block per node of the level's BSR storage: the fine
+    level's dofs per node, a coarse level's candidate count. ``prepare_hierarchy`` hands
+    each level's ``block_size`` to ``prepare_blocks``; one dof per node (and ``prepare``)
+    is ``GaussSeidelSmoother``'s pointwise sweep. Larger blocks relax as pointwise
+    Gauss-Seidel on ``M = D^+ A`` with identity diagonal blocks and right-hand side
+    ``D^+ b`` (``multigrid.block_relaxation``), ``D^+`` the block pseudo-inverses.
+
+    Cost:
+        Setup, ``prepare_blocks`` on a dense ``(n, n)`` matrix, ``b`` dofs per node: the
+        block pseudo-inverses (``n / b`` SVDs, ``W = O(nb^2)``, ``D = O(b^2)``), the
+        block-row product ``D^+ A`` (``W = 2n^2 b``, ``D = ceil(log2 b) + 1``), the
+        identity blocks and ``prepare_symmetric_gauss_seidel`` on ``M``; ``L = 14``,
+        ``S = 2``.
+        Apply, one symmetric iteration, ``k`` columns: ``GaussSeidelSmoother``'s on ``M``
+        plus the right-hand-side scaling, ``W = 6n^2 k + 2nk + 2nbk``,
+        ``D = 2(n + ceil(log2 n) + 2) + ceil(log2 b) + 1``, ``L = 7`` and ``S = 0``.
+
+    Attributes:
+        placement (Placement): ``SEQUENTIAL_SWEEP``; each sweep is a chain of dependent
+            triangular solves.
+    """
+
+    placement = Placement.SEQUENTIAL_SWEEP
+
+    def prepare(self, A: torch.Tensor) -> PreparedSymmetricGaussSeidel:
+        """Pointwise symmetric Gauss-Seidel on ``A``: one dof per node.
+
+        Args:
+            A (torch.Tensor): System matrix (n x n), dense.
+
+        Returns:
+            PreparedSymmetricGaussSeidel: Gauss-Seidel sweeps bound to ``A``.
+        """
+        return prepare_symmetric_gauss_seidel(A)
+
+    def prepare_blocks(
+        self, A: torch.Tensor, block_size: int
+    ) -> PreparedSymmetricGaussSeidel | PreparedBlockGaussSeidel:
+        """Invert ``A``'s diagonal blocks and prepare the sweeps on ``M`` once.
+
+        Args:
+            A (torch.Tensor): System matrix (n x n), dense, rows node-major.
+            block_size (int): Dofs per node, dividing ``n``.
+
+        Returns:
+            PreparedSymmetricGaussSeidel | PreparedBlockGaussSeidel: Pointwise sweeps for
+                one dof per node, block sweeps otherwise.
+        """
+        if block_size == 1:
+            return self.prepare(A)
+        n = A.shape[0]
+        nodes = n // block_size
+        blocks = A.reshape(nodes, block_size, nodes, block_size).diagonal(dim1=0, dim2=2)
+        inverse = block_pseudo_inverses(blocks.permute(2, 0, 1))
+        scaled = (inverse @ A.reshape(nodes, block_size, n)).reshape(n, n)
+        identity = torch.eye(block_size, dtype=A.dtype, device=A.device)
+        scaled.reshape(nodes, block_size, nodes, block_size).diagonal(dim1=0, dim2=2).copy_(
+            identity.unsqueeze(-1).expand(block_size, block_size, nodes)
+        )
+        return PreparedBlockGaussSeidel(A, inverse, prepare_symmetric_gauss_seidel(scaled))
 
 
 class MulticolorGaussSeidelSmoother(SmootherBase):

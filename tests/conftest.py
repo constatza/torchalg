@@ -31,7 +31,6 @@ from tests.support.pyamg_reference import (
     PARITY_PROBLEM_NAMES,
     ParityProblem,
     sorted_aggregation,
-    with_pointwise_gauss_seidel,
 )
 from tests.support.pyamg_reference import (
     parity_problem as build_parity_problem,
@@ -291,6 +290,74 @@ def block_reference_candidates(
     )
 
 
+@pytest.fixture
+def block_reference_iterate_pair(
+    block_reference_matrix: torch.Tensor, test_seed: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Seeded ``(x, b)`` for ``block_reference_matrix``, columns ``(30, 2)``."""
+    generator = torch.Generator().manual_seed(test_seed + 3)
+    shape = (block_reference_matrix.shape[0], 2)
+    return (
+        torch.randn(shape, generator=generator, dtype=block_reference_matrix.dtype),
+        torch.randn(shape, generator=generator, dtype=block_reference_matrix.dtype),
+    )
+
+
+@pytest.fixture(params=["spd", "singular-block"])
+def block_smoothing_matrix(
+    request: pytest.FixtureRequest, block_reference_matrix: torch.Tensor
+) -> torch.Tensor:
+    """``block_reference_matrix``, and a copy whose dof 0 is decoupled to a zero row.
+
+    The copy's first node block is singular (an SA coarse level with a zero candidate
+    column has one), so its block inverse is the pseudo-inverse.
+    """
+    if request.param == "spd":
+        return block_reference_matrix
+    singular = block_reference_matrix.clone()
+    singular[0, :] = 0.0
+    singular[:, 0] = 0.0
+    return singular
+
+
+class BlockGaussSeidelOracle(Protocol):
+    """Dense symmetric block Gauss-Seidel reference, one node block at a time."""
+
+    def __call__(
+        self, matrix: torch.Tensor, block_size: int, rhs: torch.Tensor, x: torch.Tensor, steps: int
+    ) -> torch.Tensor: ...
+
+
+_ORACLE_PINV_RTOL = 1e6 * float(np.finfo(np.float64).eps)
+"""PyAMG's ``set_tol(float64)``: block singular values below this times the largest drop."""
+
+
+@pytest.fixture
+def block_gauss_seidel_oracle() -> BlockGaussSeidelOracle:
+    """First-principles symmetric block Gauss-Seidel: loop over nodes forward, then backward.
+
+    Node ``I`` takes ``x_I = pinv(A_II) (b_I - sum_{J != I} A_IJ x_J)`` with the newest
+    ``x_J``, PyAMG's ``block_gauss_seidel`` update.
+    """
+
+    def _sweeps(
+        matrix: torch.Tensor, block_size: int, rhs: torch.Tensor, x: torch.Tensor, steps: int
+    ) -> torch.Tensor:
+        x = x.clone()
+        nodes = matrix.shape[0] // block_size
+        span = [slice(node * block_size, (node + 1) * block_size) for node in range(nodes)]
+        inverses = [torch.linalg.pinv(matrix[rows, rows], rtol=_ORACLE_PINV_RTOL) for rows in span]
+        for _ in range(steps):
+            for order in (range(nodes), reversed(range(nodes))):
+                for node in order:
+                    rows = span[node]
+                    coupling = matrix[rows] @ x - matrix[rows, rows] @ x[rows]
+                    x[rows] = inverses[node] @ (rhs[rows] - coupling)
+        return x
+
+    return _sweeps
+
+
 SCALED_POISSON_GRID = 8
 """Grid side of the symmetrically scaled 2D Poisson fixture (64 unknowns)."""
 
@@ -357,14 +424,14 @@ def pyamg_asa_reference(
 ) -> MultilevelSolver:
     """PyAMG's ``adaptive_sa_solver`` with its defaults, sorted aggregation, seeded.
 
-    The cycle smooths with pointwise symmetric Gauss-Seidel V(1,1), torchalg's
-    ``GaussSeidelSmoother`` (``with_pointwise_gauss_seidel``).
+    Its default cycle smooths with ``gauss_seidel``, symmetric V(1,1), which relaxes
+    point by point on the BSR coarse levels too: torchalg's ``GaussSeidelSmoother``.
     """
     np.random.seed(PARITY_ADAPTIVE_SEED)
     solver, _ = pyamg.aggregation.adaptive_sa_solver(
         parity_problem.matrix, num_candidates=asa_num_candidates, keep=True
     )
-    return with_pointwise_gauss_seidel(solver)
+    return solver
 
 
 @pytest.fixture

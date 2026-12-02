@@ -10,6 +10,7 @@ from collections.abc import Callable
 import pytest
 import torch
 
+from tests.conftest import BLOCK_NODE_DOFS, BlockGaussSeidelOracle
 from torchalg.preconditioners.implementations.amg import _jacobi_omega, _relaxation
 from torchalg.preconditioners.implementations.amg._jacobi_omega import (
     RELAXATION_NOMINAL,
@@ -20,6 +21,7 @@ from torchalg.preconditioners.implementations.amg._relaxation import (
     prepare_symmetric_gauss_seidel,
 )
 from torchalg.preconditioners.implementations.amg.smoothers import (
+    BlockGaussSeidelSmoother,
     GaussSeidelSmoother,
     JacobiSmoother,
     SmootherBase,
@@ -381,3 +383,59 @@ class TestPreparedGaussSeidel:
 
     def test_is_a_smoother_base(self) -> None:
         assert isinstance(GaussSeidelSmoother(), SmootherBase)
+
+
+class TestPreparedBlockGaussSeidel:
+    """``BlockGaussSeidelSmoother.prepare_blocks`` relaxes one node block at a time."""
+
+    @pytest.mark.parametrize("steps", [1, 3])
+    def test_matches_block_oracle(
+        self,
+        block_smoothing_matrix: torch.Tensor,
+        block_reference_iterate_pair: tuple[torch.Tensor, torch.Tensor],
+        block_gauss_seidel_oracle: BlockGaussSeidelOracle,
+        steps: int,
+    ) -> None:
+        x, b = block_reference_iterate_pair
+        expected = block_gauss_seidel_oracle(block_smoothing_matrix, BLOCK_NODE_DOFS, b, x, steps)
+        prepared = BlockGaussSeidelSmoother().prepare_blocks(
+            block_smoothing_matrix, BLOCK_NODE_DOFS
+        )
+        torch.testing.assert_close(prepared.smooth(b, x, steps), expected)
+        torch.testing.assert_close(prepared.smooth(b[:, 0], x[:, 0], steps), expected[:, 0])
+
+    def test_from_zero_matches_smooth_from_zero_iterate(
+        self,
+        block_smoothing_matrix: torch.Tensor,
+        block_reference_iterate_pair: tuple[torch.Tensor, torch.Tensor],
+    ) -> None:
+        _, b = block_reference_iterate_pair
+        prepared = BlockGaussSeidelSmoother().prepare_blocks(
+            block_smoothing_matrix, BLOCK_NODE_DOFS
+        )
+        torch.testing.assert_close(
+            prepared.smooth_from_zero(b, 2), prepared.smooth(b, torch.zeros_like(b), 2)
+        )
+
+    def test_residual_uses_the_level_matrix(
+        self,
+        block_smoothing_matrix: torch.Tensor,
+        block_reference_iterate_pair: tuple[torch.Tensor, torch.Tensor],
+    ) -> None:
+        x, b = block_reference_iterate_pair
+        prepared = BlockGaussSeidelSmoother().prepare_blocks(
+            block_smoothing_matrix, BLOCK_NODE_DOFS
+        )
+        torch.testing.assert_close(prepared.residual(b, x), b - block_smoothing_matrix @ x)
+
+    def test_scalar_blocks_are_pointwise_gauss_seidel(
+        self, poisson: torch.Tensor, rhs_vector: torch.Tensor, x_vector: torch.Tensor
+    ) -> None:
+        smoother = BlockGaussSeidelSmoother()
+        expected = GaussSeidelSmoother().prepare(poisson).smooth(rhs_vector, x_vector, 2)
+        torch.testing.assert_close(
+            smoother.prepare_blocks(poisson, 1).smooth(rhs_vector, x_vector, 2), expected
+        )
+        torch.testing.assert_close(
+            smoother.prepare(poisson).smooth(rhs_vector, x_vector, 2), expected
+        )

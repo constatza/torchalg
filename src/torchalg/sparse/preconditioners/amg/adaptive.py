@@ -188,6 +188,11 @@ class AdaptiveSAResult:
         return assemble_hierarchy(
             self.matrices,
             [SparseTransferOperator(prolongation) for prolongation in self.prolongations],
+            # Scalar fine level; each coarse level has one dof per candidate per aggregate.
+            [
+                1 if level == 0 else self.candidates.shape[1]
+                for level in range(len(self.prolongations))
+            ],
         )
 
 

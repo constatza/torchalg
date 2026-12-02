@@ -127,7 +127,8 @@ strength uses block Frobenius norms), `_prolongation.py` (Jacobi prolongator
 smoothing with `omega / rho(D^-1 A)` and the bridging prolongator),
 `_spectral.py` (restarted-Arnoldi estimate of `rho`, random start, ~1 %
 tolerance), and `_relaxation.py` (symmetric Gauss-Seidel as triangular solves;
-PyAMG's block GS is point-wise, hence identical). Candidate construction
+PyAMG's aSA `gauss_seidel` relaxes point by point on its BSR levels too, hence
+identical). Candidate construction
 applies the hierarchy with PyAMG's symmetric-GS V(1,1)-cycle and a
 pseudo-inverse coarse solve (`cycle.pseudo_inverse_solve`), so setup remains
 faithful to PyAMG. The public preconditioner's solve-time V(1,1)-cycle also
@@ -228,16 +229,20 @@ structurally: a tuple `fine` of fine levels plus exactly one `coarsest` level, s
 without a coarsest level, or with one in the middle, cannot be represented (the
 constructors also reject a mis-typed level at runtime with `TypeError`). `levels` is the
 read-only `(*fine, coarsest)` view; a single-level hierarchy has an empty `fine`.
-`build_hierarchy` returns a `MultigridHierarchy` of `MultigridFineLevel`s (matrix and
-transfer) plus a `MultigridCoarsestLevel` (matrix only; no smoother, no coarse solve);
+`build_hierarchy` returns a `MultigridHierarchy` of `MultigridFineLevel`s (matrix,
+transfer and `block_size`, the dofs per node: the fine candidates' `dofs_per_node`, then
+the candidate count on each aggregation-coarsened level, as in PyAMG's BSR levels) plus a `MultigridCoarsestLevel` (matrix only; no smoother, no coarse solve);
 `MultigridLevel` is their union. `cycle.prepare` / `prepare_hierarchy` return a
 `PreparedHierarchy` of `PreparedFineLevel`s (matrix, transfer, bound smoother) plus a
 `PreparedCoarsestLevel` (matrix, factorized solve); `PreparedLevel` is their union. A
 cycle's `apply` takes a `PreparedHierarchy` and recurses over `fine` down to `coarsest`
 without matching on level kinds; the one runtime `HierarchyNotPreparedError` check sits
 at `apply`'s entry, where a caller can still hand in an unprepared hierarchy. `prepare`
-of a `PreparedHierarchy` returns it unchanged. `assemble_hierarchy(matrices, transfers)`
-builds a `MultigridHierarchy` from level matrices and the transfers between them.
+of a `PreparedHierarchy` returns it unchanged. `assemble_hierarchy(matrices, transfers,
+block_sizes=None)` builds a `MultigridHierarchy` from level matrices, the transfers
+between them and each fine level's block size (one by default). `prepare_hierarchy`
+prepares a `MultigridBlockSmoother` (`BlockGaussSeidelSmoother`) with
+`prepare_blocks(matrix, block_size)` and every other smoother with `prepare(matrix)`.
 
 `AMGPreconditioner(coarsening, cycle, n_levels, linear)` is configuration only: the
 constructor takes no matrix and builds nothing, and the presets (`vcycle_amg`,
@@ -322,8 +327,8 @@ Gauss-Seidel has no damping parameter.
 
 Device placement follows the smoother. `MultigridSmoother.placement` and
 `MultigridCycle.placement` are `Placement` members: `JacobiSmoother` and
-`MulticolorGaussSeidelSmoother` are `SPMV_BOUND`, `GaussSeidelSmoother` (and the sparse
-`GaussSeidelMemo`) is `SEQUENTIAL_SWEEP`, a cycle
+`MulticolorGaussSeidelSmoother` are `SPMV_BOUND`, `GaussSeidelSmoother` and
+`BlockGaussSeidelSmoother` (and the sparse `GaussSeidelMemo`) are `SEQUENTIAL_SWEEP`, a cycle
 exposes its smoother's, and `AMGPreconditioner` and `BootCMatchPreconditioner` (dense and
 sparse) set `placement` on the instance from their solve cycle. So `vcycle_amg`,
 `wcycle_amg`, `pod2g_preconditioner` and BootCMatch are `SPMV_BOUND` by default and

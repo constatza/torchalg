@@ -143,6 +143,27 @@ class MultigridSmoother(Protocol):
         ...
 
 
+@runtime_checkable
+class MultigridBlockSmoother(MultigridSmoother, Protocol):
+    """A smoother that relaxes a level one node block at a time.
+
+    ``prepare_hierarchy`` prepares it with each level's ``block_size`` (dofs per node,
+    rows node-major) instead of calling ``prepare``; ``prepare`` alone is one dof per node.
+    """
+
+    def prepare_blocks(self, A: torch.Tensor, block_size: int) -> PreparedSmoother:
+        """Do every matrix-dependent one-off computation for ``A`` in ``block_size`` blocks.
+
+        Args:
+            A (torch.Tensor): System matrix on this level (dense or sparse CSR).
+            block_size (int): Dofs per node, dividing ``A``'s dimension.
+
+        Returns:
+            PreparedSmoother: Smoother bound to ``A``.
+        """
+        ...
+
+
 class CoarseningStrategy(Protocol):
     """Builds one coarse level from a fine-grid matrix.
 

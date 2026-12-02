@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from torchalg.multigrid.block_relaxation import PreparedBlockGaussSeidel, block_pseudo_inverses
 from torchalg.preconditioners.base import Placement
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.utils.csr_index import compact_csr_indices
@@ -225,6 +226,132 @@ class GaussSeidelSmoother:
             SymmetricGaussSeidel: Symmetric Gauss-Seidel bound to ``A``.
         """
         return prepare_csr_gauss_seidel(A, SweepProducts.FROM_SOLVES)
+
+
+def _ascending_columns(matrix: torch.Tensor) -> torch.Tensor:
+    """``matrix`` with each row's columns ascending, as the Gauss-Seidel sweeps require.
+
+    MKL's CSR product may leave a row's columns unsorted; a product's rows hold no
+    duplicates, so sorting by ``(row, column)`` alone orders them.
+    """
+    n = matrix.shape[0]
+    crow, col = matrix.crow_indices(), matrix.col_indices()
+    rows = torch.repeat_interleave(
+        torch.arange(n, dtype=col.dtype, device=col.device), crow.diff(), output_size=col.numel()
+    )
+    order = (rows.to(torch.int64) * n + col).argsort()
+    return torch.sparse_csr_tensor(
+        crow, col[order], matrix.values()[order], matrix.shape, check_invariants=False
+    )
+
+
+class BlockGaussSeidelSmoother:
+    """Symmetric block Gauss-Seidel for sparse CSR matrices, PyAMG's SA default.
+
+    Sparse-CSR sibling of the dense
+    ``preconditioners.implementations.amg.smoothers.BlockGaussSeidelSmoother``: each
+    node's dofs solved together with its diagonal block's pseudo-inverse.
+    ``prepare_hierarchy`` hands each level's ``block_size`` to ``prepare_blocks``; one
+    dof per node (and ``prepare``) is ``GaussSeidelSmoother``'s pointwise sweep. Larger
+    blocks relax as pointwise Gauss-Seidel on ``M = D^+ A`` with identity diagonal
+    blocks and right-hand side ``D^+ b`` (``multigrid.block_relaxation``), so the sweeps
+    on ``M`` are ``GaussSeidelSmoother``'s, native on the CPU. A block level is not
+    exported into the native whole cycle (``_native_cycle``), so a hierarchy with one
+    runs the torch cycle.
+
+    Cost:
+        Setup (``prepare_blocks``, once per matrix), ``z = nnz``, ``b`` dofs per node,
+        ``z_o`` the entries outside the diagonal blocks: the diagonal blocks' scatter and
+        pseudo-inverses (``n / b`` SVDs, ``W = O(z + nb^2)``), the entries of ``M``
+        (``W = bz_o + n``, one sort to coalesce them, ``D = O(log(bz_o))``), then
+        ``GaussSeidelSmoother``'s setup on ``M``; ``L = 30`` plus that setup's, ``S = 1``
+        plus its.
+        Apply, one symmetric iteration, ``k`` columns: ``GaussSeidelSmoother``'s on ``M``
+        (``nnz(M) <= bz_o + n``) plus the right-hand-side scaling, ``W = 2nbk``,
+        ``D = ceil(log2 b) + 1``, ``L = 1`` and ``S = 0`` more.
+
+    Attributes:
+        placement (Placement): ``SEQUENTIAL_SWEEP``; each sweep is a chain of dependent
+            triangular solves.
+    """
+
+    placement = Placement.SEQUENTIAL_SWEEP
+
+    def prepare(self, A: torch.Tensor) -> SymmetricGaussSeidel:
+        """Pointwise symmetric Gauss-Seidel on ``A``: one dof per node.
+
+        Args:
+            A (torch.Tensor): System matrix (n x n), sparse CSR.
+
+        Returns:
+            SymmetricGaussSeidel: Symmetric Gauss-Seidel bound to ``A``.
+        """
+        return prepare_csr_gauss_seidel(A, SweepProducts.FROM_SOLVES)
+
+    def prepare_blocks(
+        self, A: torch.Tensor, block_size: int
+    ) -> SymmetricGaussSeidel | PreparedBlockGaussSeidel:
+        """Invert ``A``'s diagonal blocks and prepare the sweeps on ``M`` once.
+
+        Args:
+            A (torch.Tensor): System matrix (n x n), sparse CSR, rows node-major.
+            block_size (int): Dofs per node, dividing ``n``.
+
+        Returns:
+            SymmetricGaussSeidel | PreparedBlockGaussSeidel: Pointwise sweeps for one dof
+                per node, block sweeps otherwise.
+        """
+        if block_size == 1:
+            return self.prepare(A)
+        n = A.shape[0]
+        values = A.values()
+        rows = torch.repeat_interleave(
+            torch.arange(n, device=A.device), A.crow_indices().diff(), output_size=values.numel()
+        )
+        cols = A.col_indices().to(rows.dtype)
+        node = rows // block_size
+        inside = node == cols // block_size
+        blocks = torch.zeros(
+            n // block_size, block_size, block_size, dtype=A.dtype, device=A.device
+        )
+        blocks.index_put_(
+            (node[inside], rows[inside] % block_size, cols[inside] % block_size),
+            values[inside],
+            accumulate=True,
+        )
+        inverse = block_pseudo_inverses(blocks)
+        index = A.crow_indices().dtype
+        off_blocks = torch.sparse_csr_tensor(
+            A.crow_indices(),
+            A.col_indices(),
+            torch.where(inside, 0.0, values),
+            (n, n),
+            check_invariants=False,
+        )
+        # Row I*b + i of D^+ holds row i of D_I^+ at node I's columns.
+        block_columns = (torch.arange(n, dtype=index, device=A.device) // block_size) * block_size
+        block_diagonal = torch.sparse_csr_tensor(
+            torch.arange(0, n * block_size + 1, block_size, dtype=index, device=A.device),
+            (
+                block_columns.unsqueeze(1) + torch.arange(block_size, dtype=index, device=A.device)
+            ).flatten(),
+            inverse.flatten(),
+            (n, n),
+            check_invariants=False,
+        )
+        identity = torch.sparse_csr_tensor(
+            torch.arange(n + 1, dtype=index, device=A.device),
+            torch.arange(n, dtype=index, device=A.device),
+            torch.ones(n, dtype=A.dtype, device=A.device),
+            (n, n),
+            check_invariants=False,
+        )
+        scaled = _ascending_columns(block_diagonal @ off_blocks + identity)
+        return PreparedBlockGaussSeidel(
+            compact_csr_indices(A),
+            inverse,
+            prepare_csr_gauss_seidel(scaled, SweepProducts.FROM_SOLVES),
+        )
 
 
 class MulticolorGaussSeidelSmoother:

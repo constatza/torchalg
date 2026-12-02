@@ -349,12 +349,13 @@ class AggregationCoarsening:
             MultigridHierarchy: The unprepared hierarchy.
         """
         candidates = self.fine_candidates(matrix)
-        matrices, transfers = [matrix], []
+        matrices, transfers, block_sizes = [matrix], [], []
         for _ in range(n_levels - 1):
+            block_sizes.append(candidates.dofs_per_node)
             coarse_matrix, transfer, candidates = self.build_level(matrices[-1], candidates)
             matrices.append(coarse_matrix)
             transfers.append(transfer)
-        return assemble_hierarchy(matrices, transfers)
+        return assemble_hierarchy(matrices, transfers, block_sizes)
 
 
 @weak_memo

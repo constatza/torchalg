@@ -572,16 +572,17 @@ def assert_hierarchy_matches_pyamg(result: AdaptiveHierarchy, reference: Multile
 
 
 POINTWISE_GAUSS_SEIDEL = ("gauss_seidel", {"sweep": "symmetric", "iterations": 1})
-"""PyAMG's symmetric Gauss-Seidel V(1,1) smoother on a CSR level."""
+"""PyAMG's pointwise symmetric Gauss-Seidel V(1,1) smoother (on CSR and BSR levels)."""
 
 
 def with_pointwise_gauss_seidel(solver: MultilevelSolver) -> MultilevelSolver:
-    """Store every level of ``solver`` as CSR and smooth with pointwise symmetric Gauss-Seidel.
+    """Smooth every level of ``solver`` with pointwise symmetric Gauss-Seidel V(1,1).
 
-    A multi-candidate level keeps ``A`` as BSR with one block per node, and PyAMG's
-    ``gauss_seidel`` then relaxes block by block, solving with each diagonal block;
-    torchalg's ``GaussSeidelSmoother`` relaxes point by point. On CSR levels PyAMG relaxes
-    point by point too, so the two cycles on the same hierarchy differ only by rounding.
+    PyAMG's SA default is ``block_gauss_seidel``, one block per node of a multi-candidate
+    level's BSR storage (torchalg's ``BlockGaussSeidelSmoother``). ``gauss_seidel``
+    relaxes point by point on BSR and CSR levels alike, as torchalg's
+    ``GaussSeidelSmoother`` does, so the two cycles on the same hierarchy differ only by
+    rounding.
 
     Args:
         solver (MultilevelSolver): PyAMG solver, modified in place.
@@ -589,8 +590,6 @@ def with_pointwise_gauss_seidel(solver: MultilevelSolver) -> MultilevelSolver:
     Returns:
         MultilevelSolver: ``solver``.
     """
-    for level in solver.levels:
-        level.A = level.A.tocsr()
     change_smoothers(solver, POINTWISE_GAUSS_SEIDEL, POINTWISE_GAUSS_SEIDEL)
     return solver
 

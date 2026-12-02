@@ -38,6 +38,7 @@ Public API:
         - SmootherBase: ABC for fixed-step error dampers.
         - JacobiSmoother: Weighted Jacobi smoother (SmootherBase).
         - GaussSeidelSmoother: Symmetric Gauss-Seidel smoother (SmootherBase).
+        - BlockGaussSeidelSmoother: Symmetric block Gauss-Seidel, one block per node.
         - MulticolorGaussSeidelSmoother: Multicolour symmetric Gauss-Seidel smoother.
 
     Cycles:
@@ -86,6 +87,7 @@ from .protocols import (
     TransferOperator,
 )
 from .smoothers import (
+    BlockGaussSeidelSmoother,
     GaussSeidelSmoother,
     JacobiSmoother,
     MulticolorGaussSeidelSmoother,
@@ -116,6 +118,7 @@ __all__ = [
     "SmootherBase",
     "JacobiSmoother",
     "GaussSeidelSmoother",
+    "BlockGaussSeidelSmoother",
     "MulticolorGaussSeidelSmoother",
     # Cycles
     "VCycle",

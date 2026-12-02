@@ -30,7 +30,13 @@ from torchalg.multigrid.hierarchy import (
     build_hierarchy,
     prepare_hierarchy,
 )
-from torchalg.preconditioners.implementations.amg import AggregationCoarsening, JacobiSmoother
+from torchalg.multigrid.protocols import PreparedSmoother
+from torchalg.preconditioners.implementations.amg import (
+    AggregationCoarsening,
+    GaussSeidelSmoother,
+    JacobiSmoother,
+)
+from torchalg.preconditioners.implementations.amg.adaptive import adaptive_sa_hierarchy
 
 
 @pytest.fixture
@@ -75,6 +81,72 @@ class TestBuildHierarchy:
         actual = build_hierarchy(poisson_matrix, coarsening, 3)
         for ours, theirs in zip(actual.levels, expected.levels, strict=True):
             torch.testing.assert_close(ours.matrix, theirs.matrix)
+
+
+MULTI_CANDIDATES = 2
+"""Candidates of the block-size fixtures: coarse levels carry two dofs per node."""
+
+
+@pytest.fixture
+def multi_candidate_coarsening(poisson_matrix: torch.Tensor) -> AggregationCoarsening:
+    """SA coarsening with candidates ``[1, x]``, so every coarse level has 2x2 node blocks."""
+    n = poisson_matrix.shape[0]
+    grid = torch.linspace(0.0, 1.0, n, dtype=poisson_matrix.dtype)
+    return AggregationCoarsening(candidates=torch.stack([torch.ones_like(grid), grid], dim=1))
+
+
+class _RecordingBlockSmoother:
+    """Pointwise Gauss-Seidel that records the block size each level is prepared with."""
+
+    placement = GaussSeidelSmoother.placement
+
+    def __init__(self) -> None:
+        self.block_sizes: list[int] = []
+
+    def prepare(self, A: torch.Tensor) -> PreparedSmoother:
+        return self.prepare_blocks(A, 1)
+
+    def prepare_blocks(self, A: torch.Tensor, block_size: int) -> PreparedSmoother:
+        self.block_sizes.append(block_size)
+        return GaussSeidelSmoother().prepare(A)
+
+
+class TestLevelBlockSizes:
+    """Each fine level carries its dofs per node; a block smoother is prepared with it."""
+
+    def test_aggregation_levels_carry_candidate_counts(
+        self, poisson_matrix: torch.Tensor, multi_candidate_coarsening: AggregationCoarsening
+    ) -> None:
+        hierarchy = multi_candidate_coarsening.build_hierarchy(poisson_matrix, 3)
+        assert [level.block_size for level in hierarchy.fine] == [1, MULTI_CANDIDATES]
+
+    def test_adaptive_levels_carry_candidate_counts(self, poisson_matrix: torch.Tensor) -> None:
+        result = adaptive_sa_hierarchy(
+            poisson_matrix, num_candidates=MULTI_CANDIDATES, max_coarse=4
+        )
+        hierarchy = result.hierarchy
+        assert len(hierarchy.fine) > 1
+        assert [level.block_size for level in hierarchy.fine] == [1] + [MULTI_CANDIDATES] * (
+            len(hierarchy.fine) - 1
+        )
+
+    def test_prepare_hands_block_size_to_block_smoother(
+        self, poisson_matrix: torch.Tensor, multi_candidate_coarsening: AggregationCoarsening
+    ) -> None:
+        smoother = _RecordingBlockSmoother()
+        prepare_hierarchy(
+            multi_candidate_coarsening.build_hierarchy(poisson_matrix, 3),
+            smoother,
+            lu_coarse_solver,
+        )
+        assert smoother.block_sizes == [1, MULTI_CANDIDATES]
+
+    def test_block_size_must_divide_level_dimension(
+        self, poisson_matrix: torch.Tensor, coarsening: AggregationCoarsening
+    ) -> None:
+        level = coarsening.build_hierarchy(poisson_matrix, 2).fine[0]
+        with pytest.raises(ValueError, match="block_size"):
+            MultigridFineLevel(level.matrix, level.transfer, block_size=5)
 
 
 class TestPreparedHierarchyTypes:

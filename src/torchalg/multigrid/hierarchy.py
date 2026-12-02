@@ -23,7 +23,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from .protocols import BuildsHierarchy
+from .protocols import BuildsHierarchy, MultigridBlockSmoother
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -51,10 +51,25 @@ class MultigridFineLevel:
         matrix (torch.Tensor): System matrix on this grid level (n_k x n_k).
         transfer (TransferOperator): Operator that moves vectors to the next
             coarser level.
+        block_size (int): Dofs per node, rows node-major (PyAMG's BSR blocks): the
+            fine level's ``dofs_per_node``, an aggregation-coarsened level's candidate
+            count. A ``MultigridBlockSmoother`` relaxes one such block at a time.
+
+    Raises:
+        ValueError: If ``block_size`` is below 1 or does not divide ``n_k``.
     """
 
     matrix: torch.Tensor
     transfer: TransferOperator
+    block_size: int = 1
+
+    def __post_init__(self) -> None:
+        """Validate ``block_size`` against the level dimension once."""
+        if self.block_size < 1 or self.matrix.shape[0] % self.block_size:
+            raise ValueError(
+                f"block_size={self.block_size} must be at least 1 and divide "
+                f"{self.matrix.shape[0]} rows"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,7 +249,9 @@ def build_hierarchy(
 
 
 def assemble_hierarchy(
-    matrices: Sequence[torch.Tensor], transfers: Sequence[TransferOperator]
+    matrices: Sequence[torch.Tensor],
+    transfers: Sequence[TransferOperator],
+    block_sizes: Sequence[int] | None = None,
 ) -> MultigridHierarchy:
     """Hierarchy over level matrices and the transfers between consecutive levels.
 
@@ -242,12 +259,15 @@ def assemble_hierarchy(
         matrices (Sequence[torch.Tensor]): Level matrices, finest first, at least one.
         transfers (Sequence[TransferOperator]): One transfer per level except the
             coarsest, finest first.
+        block_sizes (Sequence[int] | None): Dofs per node of each level except the
+            coarsest, finest first; ``None`` is one dof per node everywhere.
 
     Returns:
         MultigridHierarchy: Hierarchy sharing the given tensors.
 
     Raises:
-        ValueError: If ``transfers`` is not exactly one shorter than ``matrices``.
+        ValueError: If ``transfers`` or ``block_sizes`` is not exactly one shorter
+            than ``matrices``.
     """
     *fine_matrices, coarsest = matrices
     if len(transfers) != len(fine_matrices):
@@ -255,10 +275,16 @@ def assemble_hierarchy(
             f"{len(matrices)} level matrices need {len(fine_matrices)} transfers, "
             f"got {len(transfers)}"
         )
+    sizes = [1] * len(fine_matrices) if block_sizes is None else block_sizes
+    if len(sizes) != len(fine_matrices):
+        raise ValueError(
+            f"{len(matrices)} level matrices need {len(fine_matrices)} block sizes, "
+            f"got {len(sizes)}"
+        )
     return MultigridHierarchy(
         fine=tuple(
-            MultigridFineLevel(matrix, transfer)
-            for matrix, transfer in zip(fine_matrices, transfers, strict=True)
+            MultigridFineLevel(matrix, transfer, size)
+            for matrix, transfer, size in zip(fine_matrices, transfers, sizes, strict=True)
         ),
         coarsest=MultigridCoarsestLevel(coarsest),
     )
@@ -271,7 +297,8 @@ def prepare_hierarchy(
 ) -> PreparedHierarchy:
     """Bind smoothers to the non-coarsest levels and factorize the coarsest, once.
 
-    Idempotent: an already prepared hierarchy is returned as is, so repeated
+    A ``MultigridBlockSmoother`` is prepared with each level's ``block_size``; any other
+    smoother with the matrix alone. Idempotent: an already prepared hierarchy is returned as is, so repeated
     preparation never redoes factorizations or spectral-radius estimates.
 
     Args:
@@ -289,10 +316,17 @@ def prepare_hierarchy(
         case MultigridHierarchy(fine=fine, coarsest=coarsest):
             return PreparedHierarchy(
                 fine=tuple(
-                    PreparedFineLevel(level.matrix, level.transfer, smoother.prepare(level.matrix))
+                    PreparedFineLevel(level.matrix, level.transfer, _prepared(smoother, level))
                     for level in fine
                 ),
                 coarsest=PreparedCoarsestLevel(
                     coarsest.matrix, coarse_solver_factory(coarsest.matrix)
                 ),
             )
+
+
+def _prepared(smoother: MultigridSmoother, level: MultigridFineLevel) -> PreparedSmoother:
+    """``smoother`` bound to ``level``, with its node blocks when the smoother uses them."""
+    if isinstance(smoother, MultigridBlockSmoother):
+        return smoother.prepare_blocks(level.matrix, level.block_size)
+    return smoother.prepare(level.matrix)

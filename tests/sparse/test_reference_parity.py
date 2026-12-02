@@ -32,6 +32,7 @@ from pyamg.aggregation.smooth import jacobi_prolongation_smoother as pyamg_jacob
 from pyamg.classical.cr import CR as pyamg_cr
 from pyamg.classical.cr import _CRsweep as pyamg_cr_sweep
 from pyamg.multilevel import MultilevelSolver
+from pyamg.relaxation.relaxation import block_gauss_seidel as pyamg_block_gauss_seidel
 from pyamg.relaxation.relaxation import gauss_seidel as pyamg_gauss_seidel
 from pyamg.relaxation.relaxation import jacobi as pyamg_jacobi
 from pyamg.relaxation.smoothing import change_smoothers
@@ -88,7 +89,11 @@ from torchalg.sparse.preconditioners.amg.aggregation import (
     sparse_strong_aggregation,
 )
 from torchalg.sparse.preconditioners.amg.coarsening import AggregationCoarsening
-from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelSmoother, JacobiSmoother
+from torchalg.sparse.preconditioners.amg.smoothers import (
+    BlockGaussSeidelSmoother,
+    GaussSeidelSmoother,
+    JacobiSmoother,
+)
 from torchalg.sparse.preconditioners.jacobi import JacobiPreconditioner
 from torchalg.utils.spectral import approximate_spectral_radius
 from torchalg.utils.tentative import NearNullSpace, ScalarTentative, fit_candidates_csr
@@ -324,6 +329,29 @@ class TestRelaxation:
         ours = prepare_csr_gauss_seidel(reference_csr, products).smooth(b, x, iterations)
         np.testing.assert_allclose(ours.numpy(), expected, atol=ATOL)
 
+    @pytest.mark.parametrize("iterations", [1, 3])
+    def test_block_gauss_seidel_matches_pyamg(
+        self,
+        block_smoothing_matrix: torch.Tensor,
+        block_reference_iterate_pair: tuple[torch.Tensor, torch.Tensor],
+        iterations: int,
+    ) -> None:
+        """PyAMG's SA default smoother, ``block_gauss_seidel`` on one block per node."""
+        x, b = (column[:, 0] for column in block_reference_iterate_pair)
+        expected = x.numpy().copy()
+        pyamg_block_gauss_seidel(
+            to_csr(block_smoothing_matrix),
+            expected,
+            b.numpy(),
+            iterations=iterations,
+            sweep="symmetric",
+            blocksize=BLOCK_NODE_DOFS,
+        )
+        prepared = BlockGaussSeidelSmoother().prepare_blocks(
+            block_smoothing_matrix.to_sparse_csr(), BLOCK_NODE_DOFS
+        )
+        np.testing.assert_allclose(prepared.smooth(b, x, iterations).numpy(), expected, atol=ATOL)
+
     def test_weighted_jacobi_matches_pyamg(
         self,
         reference_csr: torch.Tensor,
@@ -446,8 +474,7 @@ class TestAdaptiveSmoothedAggregation:
     ) -> None:
         """Our V(1,1) symmetric Gauss-Seidel cycle and PyAMG's take as many PCG steps.
 
-        PyAMG smooths pointwise here (``with_pointwise_gauss_seidel``); its default block
-        Gauss-Seidel on the multi-candidate BSR levels is a different smoother.
+        PyAMG's aSA default smoother, ``gauss_seidel``, is pointwise on its BSR levels too.
         """
         matrix = scipy_to_torch_csr(parity_problem.matrix)
         result = adaptive_sa_hierarchy(
@@ -462,6 +489,28 @@ def _gauss_seidel_cycle(hierarchy: MultigridHierarchy) -> Callable[[torch.Tensor
     cycle = prebuilt_cycle(GaussSeidelSmoother())
     prepared = cycle.prepare(hierarchy)
     return lambda residual: cycle.apply(prepared, residual)
+
+
+def _assert_block_cycle_matches_pyamg(
+    hierarchy: MultigridHierarchy, reference: MultilevelSolver, rhs: torch.Tensor
+) -> None:
+    """PyAMG's default SA cycle (symmetric block Gauss-Seidel V(1,1)) and ours, same hierarchy.
+
+    One cycle agrees within rounding and the PCG counts are equal. Must run before
+    ``with_pointwise_gauss_seidel`` changes ``reference``'s smoothers.
+    """
+    cycle = prebuilt_cycle(BlockGaussSeidelSmoother())
+    prepared = cycle.prepare(hierarchy)
+    conditions = hierarchy_conditions([level.A.toarray() for level in reference.levels])
+    assert_within_rounding(
+        cycle.apply(prepared, rhs).numpy(),
+        _pyamg_cycle(reference)(rhs).numpy(),
+        n=rhs.shape[0],
+        cond=max(conditions),
+    )
+    matrix = hierarchy.levels[0].matrix
+    ours = _pcg_iterations(matrix, rhs, lambda residual: cycle.apply(prepared, residual))
+    assert ours == _pcg_iterations(matrix, rhs, _pyamg_cycle(reference))
 
 
 def _pyamg_cycle(reference: MultilevelSolver) -> Callable[[torch.Tensor], torch.Tensor]:
@@ -517,6 +566,7 @@ class TestSmoothedAggregationHierarchy:
         dofs_per_level = [1] + [parity_problem.candidates.shape[1]] * (len(reference.levels) - 1)
         _assert_sa_decisions_match(hierarchy, reference, dofs_per_level)
         assert_sa_hierarchy_matches_pyamg(hierarchy, reference, coarsening.fine_candidates(matrix))
+        _assert_block_cycle_matches_pyamg(hierarchy, reference, parity_rhs)
         ours = _pcg_iterations(matrix, parity_rhs, _gauss_seidel_cycle(hierarchy))
         pointwise = _pyamg_cycle(with_pointwise_gauss_seidel(reference))
         assert ours == _pcg_iterations(matrix, parity_rhs, pointwise)

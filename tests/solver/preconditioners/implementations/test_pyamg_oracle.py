@@ -30,9 +30,11 @@ from tests.support.pyamg_reference import (
     replay_draw,
     to_csr,
 )
+from tests.support.rounding import assert_within_rounding, hierarchy_conditions
 from torchalg import pcg
 from torchalg.preconditioners.implementations.amg import (
     AggregationCoarsening,
+    BlockGaussSeidelSmoother,
     GaussSeidelSmoother,
     JacobiSmoother,
     MultigridSmoother,
@@ -261,11 +263,12 @@ class TestDefaultSmoothedAggregationHierarchyAgainstPyAMG:
         hierarchy = coarsening.build_hierarchy(matrix, len(reference.levels))
         assert_sa_hierarchy_matches_pyamg(hierarchy, reference, coarsening.fine_candidates(matrix))
 
-    def test_multi_candidate_hierarchy_matches_pyamg(
+    def test_multi_candidate_hierarchy_and_cycle_match_pyamg(
         self,
         parity_problem: ParityProblem,
         sorted_pyamg_aggregation: None,
         pyamg_rho_start: None,
+        parity_rhs: torch.Tensor,
     ) -> None:
         reference = pyamg.smoothed_aggregation_solver(
             parity_problem.matrix, B=parity_problem.candidates, keep=True
@@ -276,3 +279,28 @@ class TestDefaultSmoothedAggregationHierarchyAgainstPyAMG:
         )
         hierarchy = coarsening.build_hierarchy(matrix, len(reference.levels))
         assert_sa_hierarchy_matches_pyamg(hierarchy, reference, coarsening.fine_candidates(matrix))
+
+        # PyAMG's default SA cycle: symmetric block Gauss-Seidel V(1,1), one block per node.
+        cycle = VCycle(BlockGaussSeidelSmoother(), n_pre=1, n_post=1)
+        prepared = cycle.prepare(hierarchy)
+        oracle = as_torch_preconditioner(reference, "V", torch.float64)
+        conditions = hierarchy_conditions([level.A.toarray() for level in reference.levels])
+        assert_within_rounding(
+            cycle.apply(prepared, parity_rhs).numpy(),
+            oracle(parity_rhs).numpy(),
+            n=matrix.shape[0],
+            cond=max(conditions),
+        )
+        _, ours = pcg(
+            matrix,
+            parity_rhs,
+            preconditioner=lambda residual: cycle.apply(prepared, residual),
+            rtol=PCG_RTOL,
+            atol=0.0,
+            trace_mode="minimal",
+        )
+        _, expected = pcg(
+            matrix, parity_rhs, preconditioner=oracle, rtol=PCG_RTOL, atol=0.0, trace_mode="minimal"
+        )
+        assert ours.converged and expected.converged
+        assert ours.iterations == expected.iterations

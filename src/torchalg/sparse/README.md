@@ -191,8 +191,8 @@ passed to `PreparedTriangularSolve` on CPU/CUDA.
 ## Prepared smoothers
 
 Each smoother declares a `placement` (`Placement`): `JacobiSmoother` and
-`MulticolorGaussSeidelSmoother` are `SPMV_BOUND`, `GaussSeidelSmoother` and
-`GaussSeidelMemo` are `SEQUENTIAL_SWEEP`. Cycles expose the
+`MulticolorGaussSeidelSmoother` are `SPMV_BOUND`, `GaussSeidelSmoother`,
+`BlockGaussSeidelSmoother` and `GaussSeidelMemo` are `SEQUENTIAL_SWEEP`. Cycles expose the
 smoother's, and the AMG/BootCMatch preconditioners take their device placement from it, so a
 Jacobi-smoothed sparse AMG is placed like an SpMV and a Gauss-Seidel-smoothed one stays on the
 CPU.
@@ -294,6 +294,28 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   1.3 ms, paid twice per level (the smoother and the native cycle each prepare), so
   setup plus solve lost to serial Gauss-Seidel and to weighted Jacobi on lap2d
   n = 20k/40k and box3d n = 5k/27k, and bootstrap AMG took more PCG iterations with it.
+- `BlockGaussSeidelSmoother.prepare_blocks(A, b)` relaxes one node block of `b` dofs at
+  a time, PyAMG's SA default (`block_gauss_seidel`): `x_I = D_I^+ (rhs_I - sum_{J != I}
+  A_IJ x_J)`, `D_I^+` the block's pseudo-inverse at PyAMG's cutoff (`BLOCK_PINV_RTOL`,
+  `1e6 eps` in float64), so a singular block (an aggregate leaving a candidate column
+  zero) relaxes in its range. That is pointwise Gauss-Seidel on `M = D^+ A` with identity
+  diagonal blocks and right-hand side `D^+ rhs` (`multigrid.block_relaxation`), so
+  `prepare_blocks` forms `M` as one CSR product of the block diagonal of `D^+` with the
+  off-block part of `A`, plus `I`, sorts each row's columns, and prepares
+  `GaussSeidelSmoother`'s sweeps on it (native on the CPU); `residual` multiplies by
+  `A`. `prepare_hierarchy` passes each level's `block_size` (1 on a scalar fine level,
+  the candidate count on SA and aSA coarse levels); `b = 1` and `prepare(A)` are
+  `GaussSeidelSmoother`'s sweeps. A block level does not export into the native cycle.
+  It is no preset's default. Measured at 4 threads on lap2d n = 10k-100k, box3d
+  n = 27k-97k, a rotated anisotropy and a coefficient jump (n = 40k/100k), SA with
+  candidates `[1, x, y(, z)]` took as many PCG steps as pointwise Gauss-Seidel except
+  one fewer on the jump (7 against 8, 8 against 9), its solve matched the pointwise
+  torch cycle but never the native one, and `prepare_blocks` added 5-35 % to setup, so
+  setup plus solve lost on every case (jump n = 100k: 0.531 against 0.425 s). The
+  saved step could at most bring a natively exported block solve 12 ms under the
+  pointwise one there, against 100 ms more setup, so block levels are not exported.
+  As aSA's solve smoother (three candidates) it took the same steps everywhere and
+  solved 10-45 % slower.
 - `vcycle_amg`, `wcycle_amg` and the prebuilt presets' `_presets.prebuilt_cycle`
   (adaptive SA, bootstrap AMG, BootCMatch) give their cycle
   `export=_native_cycle.export_cycle`, which looks the finest matrix's device type up in `CYCLE_EXPORT_BY_DEVICE`. On the CPU,
@@ -419,12 +441,13 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   its graph first, multilevel SA, aSA and the CR splitting match PyAMG's discrete
   decisions exactly and its operators within the rounding bound on Poisson 2D 40^2 and
   3D 12^3, a rotated anisotropy and a coefficient jump (`tests/sparse/test_reference_parity.py`).
-- `GaussSeidelSmoother` relaxes point by point on every level. PyAMG's `gauss_seidel`
-  on a multi-candidate level, which it stores as BSR with one block per node, relaxes
-  node by node instead, solving with each diagonal block, so the two cycles differ there
-  (on the coefficient jump with candidates `[1, x, y]`, PyAMG's block cycle takes 7 PCG
-  steps and the pointwise one 9). On CSR levels PyAMG relaxes pointwise and the cycles
-  agree to rounding, with equal PCG iteration counts.
+- PyAMG's SA smooths with `block_gauss_seidel`, one block per node of a multi-candidate
+  level's BSR storage, solving with each diagonal block's pseudo-inverse:
+  `BlockGaussSeidelSmoother`. On the SA problems with candidates `[1, x, y(, z)]` its
+  cycle agrees with PyAMG's default cycle to rounding, with equal PCG iteration counts
+  (on the coefficient jump 7, against 9 for the pointwise cycle). PyAMG's `gauss_seidel`,
+  aSA's default, relaxes point by point on BSR levels as on CSR ones, so it agrees with
+  `GaussSeidelSmoother` to rounding.
 - The Galerkin product and prolongation smoothing run native on the CPU for float64 CSR
   operands outside autograd whose sizes fit 32-bit indices: `GALERKIN_BY_DEVICE`
   (`form_sparse_sparse`) and `SMOOTHED_PROLONGATION_BY_DEVICE`
