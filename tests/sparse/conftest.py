@@ -21,7 +21,6 @@ import torch
 from tests.conftest import PARITY_ADAPTIVE_SEED
 from tests.support.pyamg_reference import parity_problem as build_parity_problem
 from torchalg.preconditioners.base import Placement
-from torchalg.sparse.preconditioners.amg._jacobi_omega import _seeded_draw
 from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelMemo
 from torchalg.utils.spectral import approximate_spectral_radius
 
@@ -463,16 +462,3 @@ def sorted_coarse_strength(unsorted_coarse_strength: sp.csr_array) -> sp.csr_arr
 def sorted_coarse_strength_csr(sorted_coarse_strength: sp.csr_array) -> torch.Tensor:
     """``sorted_coarse_strength`` off its diagonal, boolean torch CSR."""
     return _off_diagonal_csr(sorted_coarse_strength)
-
-
-@pytest.fixture
-def pyamg_rho_start(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Start PyAMG's spectral-radius Arnoldi from torchalg's fixed vector.
-
-    PyAMG draws the start of each ``rho(D^-1 A)`` estimate from ``np.random.rand``;
-    torchalg's SA uses one seeded vector (``_jacobi_omega._seeded_draw``). The estimate
-    stops at 1 % accuracy, so the damping ``(4/3) / rho`` depends on the start.
-    """
-    monkeypatch.setattr(
-        np.random, "rand", lambda *shape: _seeded_draw(shape[0]).numpy().reshape(shape)
-    )

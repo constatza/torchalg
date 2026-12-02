@@ -80,9 +80,28 @@ constant for a scalar matrix) with `dofs_per_node` node-major rows, and relaxes 
 `improve_candidates` (default 4) symmetric Gauss-Seidel sweeps on `A x = 0`, PyAMG's
 `improve_candidates` default; on a diagonally scaled Laplacian `D A D` this cuts PCG from
 90 to 14 iterations at n = 5 041 and leaves Poisson-type counts unchanged. One scalar
-candidate scales the 0/1 tentative columns and leaves the constant as the coarse
-candidate (the fused native strength-and-aggregation path stays in use); several
-candidates (rigid-body modes for elasticity) or dofs per node go through node strength
+candidate keeps the fused native strength-and-aggregation path on every level; its
+tentative columns follow `tentative` (`utils.tentative.ScalarTentative`). The default
+`NORMALIZED` is PyAMG's `fit_candidates`, unit-norm columns `b_agg / |b_agg|` with the
+column norms as the coarse candidate, so every level's `A_l` and `P_l` agree with
+`pyamg.smoothed_aggregation_solver` within the rounding bound when both start the
+spectral-radius Arnoldi alike. `INDICATOR` keeps `b` restricted to each aggregate (0/1
+for the constant) with the constant as the coarse candidate: a diagonal rescaling of the
+same hierarchy, equal in exact arithmetic except through the Arnoldi estimate of
+`rho(D^-1 A)`. Measured on the sparse tree (theta 0, Gauss-Seidel V(1,1) PCG to 1e-8,
+4 threads, coarsest level at most 500 rows) the two take the same iterations and the
+same time within noise:
+
+| case | levels | its | setup normalized / indicator (s) | solve (s) |
+|---|---|---|---|---|
+| lap2d n = 10 000 | 3 | 7 | 0.0095 / 0.0103 | 0.0044 / 0.0043 |
+| lap2d n = 40 000 | 4 | 7 | 0.0297 / 0.0275 | 0.0152 / 0.0150 |
+| lap2d n = 99 856 | 4 | 8 | 0.0640 / 0.0614 | 0.0418 / 0.0423 |
+| box3d n = 27 000 | 3 | 5 | 0.0349 / 0.0329 | 0.0116 / 0.0116 |
+| box3d n = 64 000 | 3 | 5 | 0.0849 / 0.0870 | 0.0303 / 0.0303 |
+| box3d n = 97 336 | 3 | 5 | 0.1379 / 0.1383 | 0.0535 / 0.0523 |
+
+Several candidates (rigid-body modes for elasticity) or dofs per node go through node strength
 and `fit_candidates`, and the coarse level inherits `R` with `k` dofs per node.
 `vcycle_amg`/`wcycle_amg` pass `candidates`, `dofs_per_node` and `improve_candidates`
 through. `build_transfer` builds one level as a fine level; `TargetDimensionCoarsening`

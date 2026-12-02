@@ -25,6 +25,7 @@ from tests.support.pyamg_reference import (
     ParityProblem,
     as_torch_preconditioner,
     assert_hierarchy_matches_pyamg,
+    assert_sa_hierarchy_matches_pyamg,
     multilevel_from_hierarchy,
     replay_draw,
     to_csr,
@@ -48,6 +49,8 @@ OMEGA = 0.67
 N_PRE = 2
 N_POST = 2
 PCG_RTOL = 1e-8
+PYAMG_DEFAULT_THETA = 0.0
+"""PyAMG's SA default: ``strength="symmetric"`` with ``theta = 0``."""
 
 
 @pytest.fixture
@@ -241,3 +244,35 @@ class TestDefaultAdaptiveHierarchyAgainstPyAMG:
         )
         assert ours.converged and expected.converged
         assert ours.iterations == expected.iterations
+
+
+class TestDefaultSmoothedAggregationHierarchyAgainstPyAMG:
+    """Dense multilevel SA with PyAMG's defaults, same Arnoldi start, sorted aggregation."""
+
+    def test_constant_candidate_hierarchy_matches_pyamg(
+        self,
+        parity_problem: ParityProblem,
+        sorted_pyamg_aggregation: None,
+        pyamg_rho_start: None,
+    ) -> None:
+        reference = pyamg.smoothed_aggregation_solver(parity_problem.matrix, keep=True)
+        matrix = torch.from_numpy(parity_problem.matrix.toarray())
+        coarsening = AggregationCoarsening(theta=PYAMG_DEFAULT_THETA)
+        hierarchy = coarsening.build_hierarchy(matrix, len(reference.levels))
+        assert_sa_hierarchy_matches_pyamg(hierarchy, reference, coarsening.fine_candidates(matrix))
+
+    def test_multi_candidate_hierarchy_matches_pyamg(
+        self,
+        parity_problem: ParityProblem,
+        sorted_pyamg_aggregation: None,
+        pyamg_rho_start: None,
+    ) -> None:
+        reference = pyamg.smoothed_aggregation_solver(
+            parity_problem.matrix, B=parity_problem.candidates, keep=True
+        )
+        matrix = torch.from_numpy(parity_problem.matrix.toarray())
+        coarsening = AggregationCoarsening(
+            theta=PYAMG_DEFAULT_THETA, candidates=torch.from_numpy(parity_problem.candidates)
+        )
+        hierarchy = coarsening.build_hierarchy(matrix, len(reference.levels))
+        assert_sa_hierarchy_matches_pyamg(hierarchy, reference, coarsening.fine_candidates(matrix))

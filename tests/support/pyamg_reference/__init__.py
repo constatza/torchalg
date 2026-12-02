@@ -27,6 +27,7 @@ from torchalg.preconditioners.implementations.amg.hierarchy import (
     MultigridFineLevel,
     MultigridHierarchy,
 )
+from torchalg.utils.tentative import NearNullSpace, ScalarTentative
 
 
 def to_csr(matrix: torch.Tensor) -> sp.csr_matrix:
@@ -286,25 +287,33 @@ def pyamg_standard_aggregates(matrix: torch.Tensor, theta: float) -> np.ndarray:
     return np.where(operator.any(1), operator.argmax(1), -1)
 
 
-def sa_level_in_indicator_basis(solver: MultilevelSolver) -> tuple[np.ndarray, np.ndarray]:
-    """PyAMG's first ``P`` and second-level ``A`` rescaled to the candidate's own columns.
+def sa_level_in_basis(
+    solver: MultilevelSolver, tentative: ScalarTentative
+) -> tuple[np.ndarray, np.ndarray]:
+    """PyAMG's first ``P`` and second-level ``A`` in the tentative basis ``tentative`` builds.
 
     With one candidate ``b`` PyAMG's tentative prolongator has unit-norm columns
-    ``b / |b_agg|``, torchalg's has columns ``b`` restricted to each aggregate (0/1 for
-    the constant candidate). The smoothed ``P`` and the Galerkin ``A_c`` differ only by
-    that diagonal column scaling, ``T^T b``.
+    ``b / |b_agg|`` (``ScalarTentative.NORMALIZED``, returned as is);
+    ``ScalarTentative.INDICATOR`` has columns ``b`` restricted to each aggregate (0/1
+    for the constant candidate). The smoothed ``P`` and the Galerkin ``A_c`` differ
+    only by that diagonal column scaling, ``T^T b``.
 
     Args:
         solver (MultilevelSolver): Solver built with ``keep=True`` and one candidate.
+        tentative (ScalarTentative): The basis to express them in.
 
     Returns:
-        tuple[np.ndarray, np.ndarray]: Dense ``(P, A_c)`` in the candidate basis.
+        tuple[np.ndarray, np.ndarray]: Dense ``(P, A_c)``.
     """
-    level = solver.levels[0]
-    sizes = np.asarray(level.T.T @ level.B).ravel()
-    prolongation = solver.levels[0].P.toarray() * sizes
-    coarse = sizes[:, None] * solver.levels[1].A.toarray() * sizes
-    return prolongation, coarse
+    prolongation = solver.levels[0].P.toarray()
+    coarse = solver.levels[1].A.toarray()
+    match tentative:
+        case ScalarTentative.NORMALIZED:
+            return prolongation, coarse
+        case ScalarTentative.INDICATOR:
+            level = solver.levels[0]
+            sizes = np.asarray(level.T.T @ level.B).ravel()
+            return prolongation * sizes, sizes[:, None] * coarse * sizes
 
 
 type ParityProblemName = Literal["poisson2d_40", "poisson3d_12", "aniso_rot_40", "jump2d_40"]
@@ -584,3 +593,36 @@ def with_pointwise_gauss_seidel(solver: MultilevelSolver) -> MultilevelSolver:
         level.A = level.A.tocsr()
     change_smoothers(solver, POINTWISE_GAUSS_SEIDEL, POINTWISE_GAUSS_SEIDEL)
     return solver
+
+
+def assert_sa_hierarchy_matches_pyamg(
+    hierarchy: MultigridHierarchy, reference: MultilevelSolver, fine_candidates: NearNullSpace
+) -> None:
+    """Every ``A_l``, every ``P_l`` and the fine candidates within rounding of PyAMG's SA.
+
+    Args:
+        hierarchy (MultigridHierarchy): torchalg's SA hierarchy (either tree).
+        reference (MultilevelSolver): ``smoothed_aggregation_solver`` built with ``keep=True``.
+        fine_candidates (NearNullSpace): torchalg's improved fine-level candidates.
+    """
+    reference_matrices = [level.A.toarray() for level in reference.levels]
+    conditions = hierarchy_conditions(reference_matrices)
+    n = reference_matrices[0].shape[0]
+    for level, (ours, ref) in enumerate(zip(hierarchy.levels, reference_matrices, strict=True)):
+        assert_within_rounding(
+            dense_numpy(ours.matrix), ref, n=n, cond=conditions[level], err_msg=f"A[{level}]"
+        )
+    for level, ours in enumerate(hierarchy.levels[:-1]):
+        assert isinstance(ours, MultigridFineLevel)
+        coarse_dim = hierarchy.levels[level + 1].matrix.shape[0]
+        prolongation = ours.transfer.prolongate(torch.eye(coarse_dim, dtype=torch.float64))
+        assert_within_rounding(
+            prolongation.numpy(),
+            reference.levels[level].P.toarray(),
+            n=n,
+            cond=conditions[level],
+            err_msg=f"P[{level}]",
+        )
+    assert_within_rounding(
+        fine_candidates.vectors.numpy(), reference.levels[0].B, n=n, cond=conditions[0], err_msg="B"
+    )

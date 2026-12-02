@@ -43,11 +43,12 @@ from tests.support.pyamg_reference import (
     aggregate_vector,
     as_torch_preconditioner,
     assert_hierarchy_matches_pyamg,
+    assert_sa_hierarchy_matches_pyamg,
     pyamg_sa_two_level,
     pyamg_standard_aggregates,
     pyamg_strong_pairs,
     replay_draw,
-    sa_level_in_indicator_basis,
+    sa_level_in_basis,
     scipy_to_torch_csr,
     strong_structure,
     to_csr,
@@ -63,7 +64,6 @@ from torchalg.models import SolverResult
 from torchalg.monitoring import TraceMode
 from torchalg.multigrid.protocols import MultigridSmoother
 from torchalg.preconditioners.implementations.amg.hierarchy import (
-    MultigridFineLevel,
     MultigridHierarchy,
 )
 from torchalg.sparse.kernels.galerkin import form_sparse_sparse
@@ -91,7 +91,7 @@ from torchalg.sparse.preconditioners.amg.coarsening import AggregationCoarsening
 from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelSmoother, JacobiSmoother
 from torchalg.sparse.preconditioners.jacobi import JacobiPreconditioner
 from torchalg.utils.spectral import approximate_spectral_radius
-from torchalg.utils.tentative import NearNullSpace, fit_candidates_csr
+from torchalg.utils.tentative import NearNullSpace, ScalarTentative, fit_candidates_csr
 
 ATOL = 1e-11
 HISTORY_RTOL = 1e-8
@@ -224,6 +224,7 @@ class TestSmoothedAggregationLevel:
         reference_csr: torch.Tensor,
         reference_constant_candidate: torch.Tensor,
         theta: float,
+        tentative: ScalarTentative,
     ) -> None:
         """PyAMG's ``(4/3) / rho`` is randomly started, so its effective damping is reused."""
         reference, omega = pyamg_sa_two_level(
@@ -234,9 +235,9 @@ class TestSmoothedAggregationLevel:
             1,
             1,
         )
-        expected_prolongation, expected_coarse = sa_level_in_indicator_basis(reference)
+        expected_prolongation, expected_coarse = sa_level_in_basis(reference, tentative)
         coarse, transfer = AggregationCoarsening(
-            theta=theta, omega=omega, improve_candidates=0
+            theta=theta, omega=omega, improve_candidates=0, tentative=tentative
         ).build_transfer(reference_csr)
         prolongation = transfer.prolongate(torch.eye(coarse.shape[0], dtype=coarse.dtype))
         np.testing.assert_allclose(prolongation.numpy(), expected_prolongation, atol=ATOL)
@@ -248,6 +249,7 @@ class TestSmoothedAggregationLevel:
         reference_csr: torch.Tensor,
         reference_constant_candidate: torch.Tensor,
         theta: float,
+        tentative: ScalarTentative,
     ) -> None:
         """The default fine level relaxes the constant as PyAMG's ``improve_candidates``."""
         reference, omega = pyamg_sa_two_level(
@@ -259,10 +261,10 @@ class TestSmoothedAggregationLevel:
             1,
             improve_candidates=True,
         )
-        expected_prolongation, expected_coarse = sa_level_in_indicator_basis(reference)
-        coarse, transfer = AggregationCoarsening(theta=theta, omega=omega).build_transfer(
-            reference_csr
-        )
+        expected_prolongation, expected_coarse = sa_level_in_basis(reference, tentative)
+        coarse, transfer = AggregationCoarsening(
+            theta=theta, omega=omega, tentative=tentative
+        ).build_transfer(reference_csr)
         prolongation = transfer.prolongate(torch.eye(coarse.shape[0], dtype=coarse.dtype))
         np.testing.assert_allclose(prolongation.numpy(), expected_prolongation, atol=ATOL)
         np.testing.assert_allclose(coarse.to_dense().numpy(), expected_coarse, atol=ATOL)
@@ -514,53 +516,47 @@ class TestSmoothedAggregationHierarchy:
 
         dofs_per_level = [1] + [parity_problem.candidates.shape[1]] * (len(reference.levels) - 1)
         _assert_sa_decisions_match(hierarchy, reference, dofs_per_level)
-        reference_matrices = [level.A.toarray() for level in reference.levels]
-        conditions = hierarchy_conditions(reference_matrices)
-        n = parity_problem.matrix.shape[0]
-        for level, (ours, ref) in enumerate(zip(hierarchy.levels, reference_matrices, strict=True)):
-            assert_within_rounding(
-                ours.matrix.to_dense().numpy(),
-                ref,
-                n=n,
-                cond=conditions[level],
-                err_msg=f"A[{level}]",
-            )
-        for level, ours in enumerate(hierarchy.levels[:-1]):
-            assert isinstance(ours, MultigridFineLevel)
-            coarse_dim = hierarchy.levels[level + 1].matrix.shape[0]
-            prolongation = ours.transfer.prolongate(torch.eye(coarse_dim, dtype=torch.float64))
-            assert_within_rounding(
-                prolongation.numpy(),
-                reference.levels[level].P.toarray(),
-                n=n,
-                cond=conditions[level],
-                err_msg=f"P[{level}]",
-            )
-        assert_within_rounding(
-            coarsening.fine_candidates(matrix).vectors.numpy(),
-            reference.levels[0].B,
-            n=n,
-            cond=conditions[0],
-        )
+        assert_sa_hierarchy_matches_pyamg(hierarchy, reference, coarsening.fine_candidates(matrix))
         ours = _pcg_iterations(matrix, parity_rhs, _gauss_seidel_cycle(hierarchy))
         pointwise = _pyamg_cycle(with_pointwise_gauss_seidel(reference))
         assert ours == _pcg_iterations(matrix, parity_rhs, pointwise)
 
-    def test_constant_candidate_decisions_match_pyamg(
-        self, parity_problem: ParityProblem, sorted_pyamg_aggregation: None
+    def test_constant_candidate_hierarchy_matches_pyamg(
+        self,
+        parity_problem: ParityProblem,
+        sorted_pyamg_aggregation: None,
+        pyamg_rho_start: None,
+        parity_rhs: torch.Tensor,
     ) -> None:
-        """The default constant candidate: strength, aggregates and level sizes equal.
+        """The default constant candidate, normalised per aggregate as PyAMG's ``fit_candidates``.
 
-        torchalg keeps the tentative columns unnormalised (the indicator basis), PyAMG
-        normalises them, so each coarse ``A_l`` is a diagonal rescaling of PyAMG's. The
-        rescaled matrix has the same ``rho(D^-1 A)`` but a different Arnoldi estimate from
-        the same start, so the damping and hence the values differ beyond rounding below
-        the finest level; the decisions, which the scaling leaves alone, agree.
+        Every level's tentative columns are ``b / |b_agg|`` and the coarse candidate the
+        column norms, so with the same Arnoldi start the hierarchy agrees within rounding.
         """
         reference = pyamg.smoothed_aggregation_solver(parity_problem.matrix, keep=True)
-        hierarchy = AggregationCoarsening(theta=PYAMG_DEFAULT_THETA).build_hierarchy(
-            scipy_to_torch_csr(parity_problem.matrix), len(reference.levels)
-        )
+        matrix = scipy_to_torch_csr(parity_problem.matrix)
+        coarsening = AggregationCoarsening(theta=PYAMG_DEFAULT_THETA)
+        hierarchy = coarsening.build_hierarchy(matrix, len(reference.levels))
+
+        _assert_sa_decisions_match(hierarchy, reference, [1] * len(reference.levels))
+        assert_sa_hierarchy_matches_pyamg(hierarchy, reference, coarsening.fine_candidates(matrix))
+        ours = _pcg_iterations(matrix, parity_rhs, _gauss_seidel_cycle(hierarchy))
+        assert ours == _pcg_iterations(matrix, parity_rhs, _pyamg_cycle(reference))
+
+    def test_indicator_tentative_keeps_pyamg_decisions(
+        self, parity_problem: ParityProblem, sorted_pyamg_aggregation: None
+    ) -> None:
+        """``ScalarTentative.INDICATOR``: strength, aggregates and level sizes equal.
+
+        The indicator columns ``b`` restricted to each aggregate make each coarse ``A_l``
+        a diagonal rescaling of PyAMG's. The rescaled matrix has the same
+        ``rho(D^-1 A)`` but a different Arnoldi estimate from the same start, so the
+        values differ beyond rounding below the finest level; the decisions agree.
+        """
+        reference = pyamg.smoothed_aggregation_solver(parity_problem.matrix, keep=True)
+        hierarchy = AggregationCoarsening(
+            theta=PYAMG_DEFAULT_THETA, tentative=ScalarTentative.INDICATOR
+        ).build_hierarchy(scipy_to_torch_csr(parity_problem.matrix), len(reference.levels))
         _assert_sa_decisions_match(hierarchy, reference, [1] * len(reference.levels))
 
 

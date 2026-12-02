@@ -32,7 +32,12 @@ from torchalg.sparse.preconditioners.amg.aggregation import (
 )
 from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelSmoother
 from torchalg.sparse.preconditioners.amg.transfer import SparseTransferOperator
-from torchalg.utils.tentative import NearNullSpace, fit_candidates_csr
+from torchalg.utils.tentative import (
+    NearNullSpace,
+    ScalarTentative,
+    fit_candidates_csr,
+    require_coarse_node,
+)
 from torchalg.utils.theta_search import adaptive_theta_scan
 from torchalg.utils.weak_cache import weak_memo
 
@@ -59,7 +64,8 @@ class AggregationCoarsening:
     1. Strength-of-connection (``sparse_strength_of_connection``).
     2. Aggregation (``sparse_standard_aggregation``); on the CPU both run as one native
        call, ``sparse_strong_aggregation``.
-    3. Tentative prolongation P0 (``sparse_piecewise_constant_prolongation``).
+    3. Tentative prolongation P0 (``fit_candidates_csr``, or
+       ``sparse_piecewise_constant_prolongation`` scaled by the candidate).
     4. Smoothed prolongation (``sparse_smoothed_prolongation``).
     5. Galerkin coarse matrix (``form_sparse_sparse``).
 
@@ -67,12 +73,13 @@ class AggregationCoarsening:
     (``NearNullSpace``). The fine level starts from ``candidates`` (default: PyAMG's
     ``kron(1, I_d)``, the constant for a scalar matrix) and relaxes them with
     ``improve_candidates`` symmetric Gauss-Seidel sweeps on ``A x = 0`` (PyAMG's
-    ``improve_candidates``, fine level only). One scalar candidate ``b`` gives the
-    tentative columns ``b`` restricted to each aggregate (0/1 for the constant), so the
-    coarse candidate is the constant again and every coarse level keeps the fused
-    strength-and-aggregation path; PyAMG's unit-norm columns differ only by a diagonal
-    scaling of the coarse basis. Several candidates or dofs per node go through node
-    strength, standard aggregation and ``fit_candidates`` (PyAMG's QR per aggregate),
+    ``improve_candidates``, fine level only). One scalar candidate ``b`` keeps the fused
+    strength-and-aggregation path on every level; its tentative columns follow
+    ``tentative`` (``ScalarTentative``): by default PyAMG's unit-norm ``b_agg / |b_agg|``
+    with the column norms as the coarse candidate, or ``b`` restricted to each
+    aggregate with the constant as the coarse candidate. Several candidates or dofs per
+    node go through node strength, standard aggregation and ``fit_candidates`` (PyAMG's
+    QR per aggregate),
     and the coarse level inherits ``R`` with ``k`` dofs per node. ``build_hierarchy``
     threads the coarse candidates from level to level; ``build_transfer`` builds one
     level as a fine level.
@@ -89,6 +96,8 @@ class AggregationCoarsening:
         dofs_per_node (int): Dofs per node of the fine matrix (node-major rows).
         improve_candidates (int): Symmetric Gauss-Seidel sweeps relaxing the fine-level
             candidates on ``A x = 0``; 0 keeps them as given.
+        tentative (ScalarTentative): Tentative columns of one scalar candidate:
+            ``NORMALIZED`` (default, PyAMG's) or ``INDICATOR``.
 
     References:
         - Vanek, P., Mandel, J., & Brezina, M. (1996). Algebraic multigrid by
@@ -111,6 +120,7 @@ class AggregationCoarsening:
         candidates: torch.Tensor | None = None,
         dofs_per_node: int = 1,
         improve_candidates: int = IMPROVE_CANDIDATE_SWEEPS,
+        tentative: ScalarTentative = ScalarTentative.NORMALIZED,
     ) -> None:
         """Store the threshold, damping and fine-level near-null-space settings.
 
@@ -122,6 +132,7 @@ class AggregationCoarsening:
                 ``None`` for ``kron(1, I_d)``.
             dofs_per_node (int): Dofs per node of the fine matrix.
             improve_candidates (int): Fine-level relaxation sweeps on the candidates.
+            tentative (ScalarTentative): Tentative columns of one scalar candidate.
 
         Raises:
             ValueError: If ``dofs_per_node`` is below 1 or ``improve_candidates`` negative.
@@ -135,6 +146,7 @@ class AggregationCoarsening:
         self._candidates = candidates
         self._dofs_per_node = dofs_per_node
         self._improve_candidates = improve_candidates
+        self._tentative = tentative
 
     @property
     def theta(self) -> float:
@@ -261,9 +273,10 @@ class AggregationCoarsening:
     ) -> tuple[torch.Tensor, SparseTransferOperator, NearNullSpace]:
         """Build one coarse level of ``A`` against ``candidates``.
 
-        Cost: ``build_transfer``'s, with the tentative step either the indicator scatter
-        scaled by the candidate (one scalar candidate) or node strength, standard
-        aggregation and ``fit_candidates_csr``.
+        Cost: ``build_transfer``'s, with the tentative step ``fit_candidates_csr`` (or,
+        for one scalar candidate with ``ScalarTentative.INDICATOR``, the indicator
+        scatter scaled by the candidate), after node strength and standard aggregation
+        when there are several candidates or dofs per node.
 
         Args:
             A (torch.Tensor): Level matrix, sparse CSR ``(n, n)``.
@@ -276,17 +289,7 @@ class AggregationCoarsening:
         vectors = candidates.vectors
         if candidates.is_single_scalar:
             aggregate = sparse_strong_aggregation(A, self._theta)
-            indicator = sparse_piecewise_constant_prolongation(aggregate, dtype=A.dtype)
-            tentative = torch.sparse_csr_tensor(
-                indicator.crow_indices(),
-                indicator.col_indices(),
-                vectors[aggregate >= 0, 0],
-                size=indicator.shape,
-                check_invariants=False,
-            )
-            coarse_vectors = torch.ones(
-                indicator.shape[1], 1, dtype=vectors.dtype, device=vectors.device
-            )
+            tentative, coarse_vectors = self._scalar_tentative(aggregate, vectors)
         else:
             strength = sparse_node_strength(A, candidates.dofs_per_node, self._theta)
             aggregate = sparse_standard_aggregation(strength)
@@ -299,6 +302,39 @@ class AggregationCoarsening:
             SparseTransferOperator(prolongation),
             NearNullSpace(coarse_vectors, vectors.shape[1]),
         )
+
+    def _scalar_tentative(
+        self, aggregate: torch.Tensor, vectors: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Tentative CSR ``T`` and coarse candidate of one scalar candidate ``(n, 1)``.
+
+        Args:
+            aggregate (torch.Tensor): Each node's aggregate, ``-1`` if isolated.
+            vectors (torch.Tensor): The candidate, shape ``(n, 1)``.
+
+        Returns:
+            tuple[torch.Tensor, torch.Tensor]: ``(T, coarse_vectors)``.
+
+        Raises:
+            ValueError: If every node is isolated (no strong connection at this level).
+        """
+        match self._tentative:
+            case ScalarTentative.NORMALIZED:
+                require_coarse_node(aggregate)
+                return fit_candidates_csr(aggregate, vectors)
+            case ScalarTentative.INDICATOR:
+                indicator = sparse_piecewise_constant_prolongation(aggregate, dtype=vectors.dtype)
+                tentative = torch.sparse_csr_tensor(
+                    indicator.crow_indices(),
+                    indicator.col_indices(),
+                    vectors[aggregate >= 0, 0],
+                    size=indicator.shape,
+                    check_invariants=False,
+                )
+                coarse = torch.ones(
+                    indicator.shape[1], 1, dtype=vectors.dtype, device=vectors.device
+                )
+                return tentative, coarse
 
     def build_hierarchy(self, matrix: torch.Tensor, n_levels: int) -> MultigridHierarchy:
         """Build ``n_levels`` levels, each aggregating against its finer level's ``R``.

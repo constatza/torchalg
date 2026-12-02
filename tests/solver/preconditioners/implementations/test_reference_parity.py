@@ -20,12 +20,12 @@ from tests.conftest import BLOCK_NODE_DOFS
 from tests.support.pyamg_reference import (
     pyamg_sa_two_level,
     pyamg_strong_pairs,
-    sa_level_in_indicator_basis,
+    sa_level_in_basis,
 )
 from torchalg.analysis.spectral import condition_number, preconditioned_condition_number
 from torchalg.preconditioners.implementations.amg import AggregationCoarsening
 from torchalg.preconditioners.implementations.amg._aggregation import strength_of_connection
-from torchalg.utils.tentative import NearNullSpace
+from torchalg.utils.tentative import NearNullSpace, ScalarTentative
 
 SA_PROLONGATION_OMEGA = 4.0 / 3.0
 """PyAMG's nominal Jacobi prolongation damping, divided by ``rho(D^-1 A)``."""
@@ -44,7 +44,10 @@ def test_strength_of_connection_matches_pyamg_symmetric_strength(
 
 @pytest.mark.parametrize("theta", [0.0, 0.25])
 def test_aggregation_level_matches_pyamg_smoothed_aggregation(
-    reference_matrix: torch.Tensor, reference_constant_candidate: torch.Tensor, theta: float
+    reference_matrix: torch.Tensor,
+    reference_constant_candidate: torch.Tensor,
+    theta: float,
+    tentative: ScalarTentative,
 ) -> None:
     """Strength, standard aggregation, Jacobi-smoothed P and Galerkin ``A_c`` equal PyAMG's.
 
@@ -54,9 +57,9 @@ def test_aggregation_level_matches_pyamg_smoothed_aggregation(
     reference, omega = pyamg_sa_two_level(
         reference_matrix, reference_constant_candidate, theta, SA_PROLONGATION_OMEGA, 1, 1
     )
-    expected_prolongation, expected_coarse = sa_level_in_indicator_basis(reference)
+    expected_prolongation, expected_coarse = sa_level_in_basis(reference, tentative)
     coarse, transfer = AggregationCoarsening(
-        theta=theta, omega=omega, improve_candidates=0
+        theta=theta, omega=omega, improve_candidates=0, tentative=tentative
     ).build_transfer(reference_matrix)
     prolongation = transfer.prolongate(torch.eye(coarse.shape[0], dtype=coarse.dtype))
     np.testing.assert_allclose(prolongation.numpy(), expected_prolongation, atol=LEVEL_ATOL)
@@ -65,7 +68,10 @@ def test_aggregation_level_matches_pyamg_smoothed_aggregation(
 
 @pytest.mark.parametrize("theta", [0.0, 0.25])
 def test_improved_candidate_level_matches_pyamg_default(
-    reference_matrix: torch.Tensor, reference_constant_candidate: torch.Tensor, theta: float
+    reference_matrix: torch.Tensor,
+    reference_constant_candidate: torch.Tensor,
+    theta: float,
+    tentative: ScalarTentative,
 ) -> None:
     """The default fine level relaxes the constant as PyAMG's ``improve_candidates``."""
     reference, omega = pyamg_sa_two_level(
@@ -77,10 +83,10 @@ def test_improved_candidate_level_matches_pyamg_default(
         1,
         improve_candidates=True,
     )
-    expected_prolongation, expected_coarse = sa_level_in_indicator_basis(reference)
-    coarse, transfer = AggregationCoarsening(theta=theta, omega=omega).build_transfer(
-        reference_matrix
-    )
+    expected_prolongation, expected_coarse = sa_level_in_basis(reference, tentative)
+    coarse, transfer = AggregationCoarsening(
+        theta=theta, omega=omega, tentative=tentative
+    ).build_transfer(reference_matrix)
     prolongation = transfer.prolongate(torch.eye(coarse.shape[0], dtype=coarse.dtype))
     np.testing.assert_allclose(prolongation.numpy(), expected_prolongation, atol=LEVEL_ATOL)
     np.testing.assert_allclose(coarse.numpy(), expected_coarse, atol=LEVEL_ATOL)

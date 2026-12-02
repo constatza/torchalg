@@ -36,6 +36,8 @@ from tests.support.pyamg_reference import (
 from tests.support.pyamg_reference import (
     parity_problem as build_parity_problem,
 )
+from torchalg.sparse.preconditioners.amg._jacobi_omega import _seeded_draw
+from torchalg.utils.tentative import ScalarTentative
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -243,6 +245,18 @@ def reference_iterate_pair(
     )
 
 
+@pytest.fixture(params=list(ScalarTentative), ids=lambda basis: basis.name.lower())
+def tentative(request: pytest.FixtureRequest) -> ScalarTentative:
+    """Each single-candidate tentative basis of ``AggregationCoarsening``."""
+    return request.param
+
+
+@pytest.fixture
+def isolated_diagonal(torch_dtype: torch.dtype) -> torch.Tensor:
+    """Diagonal SPD matrix: no off-diagonal coupling, so every aggregation node is isolated."""
+    return torch.diag(torch.arange(1, 7, dtype=torch_dtype))
+
+
 @pytest.fixture
 def reference_constant_candidate(reference_matrix: torch.Tensor) -> torch.Tensor:
     """The constant near-null-space candidate ``(n, 1)`` smoothed aggregation starts from."""
@@ -358,3 +372,17 @@ def parity_rhs(parity_problem: ParityProblem) -> torch.Tensor:
     """Seeded standard-normal right-hand side for ``parity_problem``."""
     generator = torch.Generator().manual_seed(PARITY_RHS_SEED)
     return torch.randn(parity_problem.matrix.shape[0], generator=generator, dtype=torch.float64)
+
+
+@pytest.fixture
+def pyamg_rho_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start PyAMG's spectral-radius Arnoldi from torchalg's fixed vector.
+
+    PyAMG draws the start of each ``rho(D^-1 A)`` estimate from ``np.random.rand``;
+    torchalg's SA uses one seeded vector (``_jacobi_omega._seeded_draw``, the same in
+    both trees). The estimate stops at 1 % accuracy, so the damping ``(4/3) / rho``
+    depends on the start.
+    """
+    monkeypatch.setattr(
+        np.random, "rand", lambda *shape: _seeded_draw(shape[0]).numpy().reshape(shape)
+    )

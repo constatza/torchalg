@@ -27,7 +27,7 @@ from torchalg.sparse.preconditioners.amg.coarsening import (
     TargetDimensionCoarsening,
 )
 from torchalg.sparse.preconditioners.amg.transfer import SparseTransferOperator
-from torchalg.utils.tentative import NearNullSpace
+from torchalg.utils.tentative import NearNullSpace, ScalarTentative
 
 _THETA = 0.25
 _OMEGA = 0.67
@@ -187,6 +187,30 @@ class TestCandidateHierarchySparseMatchesDense:
             basis = torch.eye(coarse.matrix.shape[0], dtype=poisson_1d_large_dense.dtype)
             torch.testing.assert_close(
                 ours.transfer.prolongate(basis), expected.transfer.prolongate(basis)
+            )
+
+    def test_scalar_tentative_hierarchy_matches_dense_sibling(
+        self, poisson_1d_large_dense: torch.Tensor, tentative: ScalarTentative
+    ) -> None:
+        """Each scalar tentative basis builds the dense sibling's levels, three deep."""
+        dense = DenseAggregationCoarsening(
+            theta=_THETA, omega=_OMEGA, tentative=tentative
+        ).build_hierarchy(poisson_1d_large_dense, _LEVELS)
+        sparse = AggregationCoarsening(
+            theta=_THETA, omega=_OMEGA, tentative=tentative
+        ).build_hierarchy(poisson_1d_large_dense.to_sparse_csr(), _LEVELS)
+        for ours, expected in zip(sparse.levels, dense.levels, strict=True):
+            torch.testing.assert_close(ours.matrix.to_dense(), expected.matrix)
+
+    def test_no_strong_connection_raises_like_dense_sibling(
+        self, isolated_diagonal: torch.Tensor, tentative: ScalarTentative
+    ) -> None:
+        """Every node isolated has no coarse space in either basis or tree."""
+        with pytest.raises(ValueError, match="no strong connections"):
+            DenseAggregationCoarsening(tentative=tentative).build_transfer(isolated_diagonal)
+        with pytest.raises(ValueError, match="no strong connections"):
+            AggregationCoarsening(tentative=tentative).build_transfer(
+                isolated_diagonal.to_sparse_csr()
             )
 
     def test_hierarchy_threads_coarse_candidates(

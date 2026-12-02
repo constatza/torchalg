@@ -16,7 +16,12 @@ from typing import TYPE_CHECKING
 import torch
 
 from torchalg.multigrid import MultigridHierarchy, assemble_hierarchy
-from torchalg.utils.tentative import NearNullSpace, fit_candidates
+from torchalg.utils.tentative import (
+    NearNullSpace,
+    ScalarTentative,
+    fit_candidates,
+    require_coarse_node,
+)
 from torchalg.utils.theta_search import adaptive_theta_scan
 from torchalg.utils.weak_cache import weak_memo
 
@@ -103,10 +108,13 @@ class AggregationCoarsening:
         dofs_per_node (int): Dofs per node of the fine matrix (node-major rows).
         improve_candidates (int): Symmetric Gauss-Seidel sweeps relaxing the fine-level
             candidates on ``A x = 0``; 0 keeps them as given.
+        tentative (ScalarTentative): Tentative columns of one scalar candidate:
+            ``NORMALIZED`` (default, PyAMG's) or ``INDICATOR``.
 
     Near-null space: as the sparse sibling (its docstring has the full account). One
-    scalar candidate scales the indicator columns and leaves the constant as the coarse
-    candidate; several candidates or dofs per node use node strength and
+    scalar candidate gives unit-norm columns with the norms as the coarse candidate
+    (``NORMALIZED``) or the candidate-scaled indicator columns with the constant as the
+    coarse candidate (``INDICATOR``); several candidates or dofs per node use node strength and
     ``fit_candidates``, and ``build_hierarchy`` threads ``R`` to the next level.
 
     References:
@@ -132,6 +140,7 @@ class AggregationCoarsening:
         candidates: torch.Tensor | None = None,
         dofs_per_node: int = 1,
         improve_candidates: int = IMPROVE_CANDIDATE_SWEEPS,
+        tentative: ScalarTentative = ScalarTentative.NORMALIZED,
     ) -> None:
         """Store the threshold, damping and fine-level near-null-space settings.
 
@@ -143,6 +152,7 @@ class AggregationCoarsening:
                 ``None`` for ``kron(1, I_d)``.
             dofs_per_node (int): Dofs per node of the fine matrix.
             improve_candidates (int): Fine-level relaxation sweeps on the candidates.
+            tentative (ScalarTentative): Tentative columns of one scalar candidate.
 
         Raises:
             ValueError: If ``dofs_per_node`` is below 1 or ``improve_candidates`` negative.
@@ -156,6 +166,7 @@ class AggregationCoarsening:
         self._candidates = candidates
         self._dofs_per_node = dofs_per_node
         self._improve_candidates = improve_candidates
+        self._tentative = tentative
 
     @property
     def theta(self) -> float:
@@ -284,9 +295,10 @@ class AggregationCoarsening:
     ) -> tuple[torch.Tensor, DenseTransferOperator, NearNullSpace]:
         """Build one coarse level of ``A`` against ``candidates``.
 
-        Cost: ``build_transfer``'s, with the tentative step either the indicator matrix
-        scaled by the candidate (one scalar candidate) or node strength, standard
-        aggregation and ``fit_candidates``.
+        Cost: ``build_transfer``'s, with the tentative step ``fit_candidates`` (or, for
+        one scalar candidate with ``ScalarTentative.INDICATOR``, the indicator matrix
+        scaled by the candidate), after node strength and standard aggregation when
+        there are several candidates or dofs per node.
 
         Args:
             A (torch.Tensor): Dense level matrix ``(n, n)``.
@@ -299,10 +311,7 @@ class AggregationCoarsening:
         vectors = candidates.vectors
         if candidates.is_single_scalar:
             aggregate = standard_aggregation(strength_of_connection(A, self._theta))
-            tentative = piecewise_constant_prolongation(aggregate, dtype=A.dtype) * vectors
-            coarse_vectors = torch.ones(
-                tentative.shape[1], 1, dtype=vectors.dtype, device=vectors.device
-            )
+            tentative, coarse_vectors = self._scalar_tentative(aggregate, vectors)
         else:
             strength = node_strength(A, candidates.dofs_per_node, self._theta)
             tentative, coarse_vectors = fit_candidates(standard_aggregation(strength), vectors)
@@ -314,6 +323,34 @@ class AggregationCoarsening:
             DenseTransferOperator(prolongation),
             NearNullSpace(coarse_vectors, vectors.shape[1]),
         )
+
+    def _scalar_tentative(
+        self, aggregate: torch.Tensor, vectors: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Dense tentative ``T`` and coarse candidate of one scalar candidate ``(n, 1)``.
+
+        Args:
+            aggregate (torch.Tensor): Each node's aggregate, ``-1`` if isolated.
+            vectors (torch.Tensor): The candidate, shape ``(n, 1)``.
+
+        Returns:
+            tuple[torch.Tensor, torch.Tensor]: ``(T, coarse_vectors)``.
+
+        Raises:
+            ValueError: If every node is isolated (no strong connection at this level).
+        """
+        match self._tentative:
+            case ScalarTentative.NORMALIZED:
+                require_coarse_node(aggregate)
+                return fit_candidates(aggregate, vectors)
+            case ScalarTentative.INDICATOR:
+                tentative = (
+                    piecewise_constant_prolongation(aggregate, dtype=vectors.dtype) * vectors
+                )
+                coarse = torch.ones(
+                    tentative.shape[1], 1, dtype=vectors.dtype, device=vectors.device
+                )
+                return tentative, coarse
 
     def build_hierarchy(self, matrix: torch.Tensor, n_levels: int) -> MultigridHierarchy:
         """Build ``n_levels`` levels, each aggregating against its finer level's ``R``.

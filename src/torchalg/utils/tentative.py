@@ -30,6 +30,7 @@ References:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 
 import torch
 
@@ -95,6 +96,40 @@ class NearNullSpace:
             bool: ``True`` when ``k = 1`` and ``dofs_per_node = 1``.
         """
         return self.dofs_per_node == 1 and self.vectors.shape[1] == 1
+
+
+class ScalarTentative(Enum):
+    """The tentative columns smoothed aggregation builds from one scalar candidate ``b``.
+
+    ``NORMALIZED`` is PyAMG's ``fit_candidates``: each aggregate's column is
+    ``b_agg / |b_agg|`` and the coarse candidate holds the column norms, so every level's
+    values match PyAMG's. ``INDICATOR`` keeps ``b`` restricted to each aggregate (0/1
+    for the constant) and makes the constant the coarse candidate again. The two
+    hierarchies are diagonal rescalings of each other, the same V-cycle in exact
+    arithmetic; they differ only through the Arnoldi estimate of ``rho(D^-1 A)``, whose
+    start is not rescaled.
+    """
+
+    NORMALIZED = "normalized"
+    INDICATOR = "indicator"
+
+
+def require_coarse_node(aggregate: torch.Tensor) -> None:
+    """Reject an aggregation that left every node isolated, as the indicator build does.
+
+    ``fit_candidates`` would return one all-zero column, a singular coarse operator.
+
+    Args:
+        aggregate (torch.Tensor): Each node's aggregate, ``-1`` if isolated.
+
+    Raises:
+        ValueError: If no node is assigned to an aggregate.
+    """
+    if not bool((aggregate >= 0).any()):
+        raise ValueError(
+            "aggregation produced no coarse node: the matrix has no strong connections "
+            "at this level (lower theta)"
+        )
 
 
 def _fit_aggregates_batched(block: torch.Tensor, tol: float) -> tuple[torch.Tensor, torch.Tensor]:
