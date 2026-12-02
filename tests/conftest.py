@@ -20,8 +20,22 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
+import pyamg
+import pyamg.aggregation.adaptive
+import pyamg.aggregation.aggregation
 import pytest
 import torch
+from pyamg.multilevel import MultilevelSolver
+
+from tests.support.pyamg_reference import (
+    PARITY_PROBLEM_NAMES,
+    ParityProblem,
+    sorted_aggregation,
+    with_pointwise_gauss_seidel,
+)
+from tests.support.pyamg_reference import (
+    parity_problem as build_parity_problem,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -290,3 +304,57 @@ def symmetrically_scaled_poisson_2d(
     scaling = 10.0**exponents
     matrix = anisotropic_2d_factory(SCALED_POISSON_GRID, 1.0)
     return scaling[:, None] * matrix * scaling[None, :]
+
+
+PARITY_ADAPTIVE_SEED = 3
+"""NumPy seed of PyAMG's aSA draws, replayed into torchalg by ``replay_draw``."""
+PARITY_RHS_SEED = 17
+
+
+@pytest.fixture(scope="session", params=PARITY_PROBLEM_NAMES)
+def parity_problem(request: pytest.FixtureRequest) -> ParityProblem:
+    """Each realistic full-hierarchy parity problem in turn (n = 1600 or 1728)."""
+    return build_parity_problem(request.param)
+
+
+@pytest.fixture
+def sorted_pyamg_aggregation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make PyAMG's SA and aSA setups aggregate on sorted-index strength graphs.
+
+    PyAMG aggregates a coarse level's strength graph in SciPy's SpGEMM storage order;
+    torchalg aggregates in ascending column order (``sorted_aggregation``). Patched only
+    for the requesting test.
+    """
+    for module in (pyamg.aggregation.adaptive, pyamg.aggregation.aggregation):
+        monkeypatch.setattr(
+            module, "standard_aggregation", sorted_aggregation(module.standard_aggregation)
+        )
+
+
+@pytest.fixture(params=[1, 3], ids=["1-candidate", "3-candidates"])
+def asa_num_candidates(request: pytest.FixtureRequest) -> int:
+    """``num_candidates`` of the default-option aSA parity runs."""
+    return request.param
+
+
+@pytest.fixture
+def pyamg_asa_reference(
+    parity_problem: ParityProblem, asa_num_candidates: int, sorted_pyamg_aggregation: None
+) -> MultilevelSolver:
+    """PyAMG's ``adaptive_sa_solver`` with its defaults, sorted aggregation, seeded.
+
+    The cycle smooths with pointwise symmetric Gauss-Seidel V(1,1), torchalg's
+    ``GaussSeidelSmoother`` (``with_pointwise_gauss_seidel``).
+    """
+    np.random.seed(PARITY_ADAPTIVE_SEED)
+    solver, _ = pyamg.aggregation.adaptive_sa_solver(
+        parity_problem.matrix, num_candidates=asa_num_candidates, keep=True
+    )
+    return with_pointwise_gauss_seidel(solver)
+
+
+@pytest.fixture
+def parity_rhs(parity_problem: ParityProblem) -> torch.Tensor:
+    """Seeded standard-normal right-hand side for ``parity_problem``."""
+    generator = torch.Generator().manual_seed(PARITY_RHS_SEED)
+    return torch.randn(parity_problem.matrix.shape[0], generator=generator, dtype=torch.float64)

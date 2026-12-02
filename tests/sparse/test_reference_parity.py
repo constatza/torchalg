@@ -4,14 +4,22 @@ The other sparse tests compare each kernel with its dense sibling, which in
 turn is checked against PyAMG; this module closes that chain directly for
 every sparse algorithm with a SciPy or PyAMG counterpart (strength graphs,
 standard aggregation, prolongation smoothing, Galerkin product, Jacobi and
-Gauss-Seidel relaxation, a complete aggregation level, adaptive SA with its
-V-cycle, triangular substitution and PCG). On the CPU most of these run the
-native kernels. Inputs are a 2D anisotropic Laplacian and a seeded random
-sparse SPD matrix (``tests/conftest.py``).
+Gauss-Seidel relaxation, a complete aggregation level, multilevel SA, adaptive SA
+with its V-cycle and PCG iteration counts, the compatible-relaxation splitting,
+triangular substitution and PCG). On the CPU most of these run the native
+kernels. Inputs are a 2D anisotropic Laplacian and a seeded random sparse SPD
+matrix, and for the full hierarchies four realistic problems (Poisson 2D 40^2 and
+3D 12^3, rotated anisotropy, a coefficient jump; ``tests/conftest.py``).
+
+Discrete decisions (strength graphs, aggregates, level sizes, C/F splittings,
+iteration counts) must be identical; continuous results agree within
+``tests/support/rounding.assert_within_rounding``. PyAMG aggregates on sorted
+strength graphs here (``sorted_pyamg_aggregation``), torchalg's canonical order.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any, Literal
 
 import numpy as np
@@ -19,21 +27,33 @@ import pyamg
 import pytest
 import scipy.sparse as sp
 import torch
+from pyamg.aggregation.aggregate import standard_aggregation as pyamg_standard_aggregation
 from pyamg.aggregation.smooth import jacobi_prolongation_smoother as pyamg_jacobi_smoother
+from pyamg.classical.cr import CR as pyamg_cr
+from pyamg.classical.cr import _CRsweep as pyamg_cr_sweep
+from pyamg.multilevel import MultilevelSolver
 from pyamg.relaxation.relaxation import gauss_seidel as pyamg_gauss_seidel
 from pyamg.relaxation.relaxation import jacobi as pyamg_jacobi
 from pyamg.relaxation.smoothing import change_smoothers
 from scipy.sparse.linalg import spsolve_triangular
 
-from tests.conftest import BLOCK_NODE_DOFS
+from tests.conftest import BLOCK_NODE_DOFS, PARITY_ADAPTIVE_SEED
 from tests.support.pyamg_reference import (
+    ParityProblem,
+    aggregate_vector,
+    as_torch_preconditioner,
+    assert_hierarchy_matches_pyamg,
     pyamg_sa_two_level,
     pyamg_standard_aggregates,
     pyamg_strong_pairs,
     replay_draw,
     sa_level_in_indicator_basis,
+    scipy_to_torch_csr,
+    strong_structure,
     to_csr,
+    with_pointwise_gauss_seidel,
 )
+from tests.support.rounding import assert_within_rounding, hierarchy_conditions
 from tests.support.scipy_reference.models.result import SolverResult as SciPySolverResult
 from tests.support.scipy_reference.preconditioners import CallablePreconditioner
 from tests.support.scipy_reference.preconditioners import Identity as SciPyIdentity
@@ -42,9 +62,14 @@ from torchalg import pcg
 from torchalg.models import SolverResult
 from torchalg.monitoring import TraceMode
 from torchalg.multigrid.protocols import MultigridSmoother
+from torchalg.preconditioners.implementations.amg.hierarchy import (
+    MultigridFineLevel,
+    MultigridHierarchy,
+)
 from torchalg.sparse.kernels.galerkin import form_sparse_sparse
 from torchalg.sparse.kernels.strength import sparse_strength_of_connection
 from torchalg.sparse.kernels.triangular import PreparedTriangularSolve, prepare_triangular_solve
+from torchalg.sparse.preconditioners.amg._compatible_relaxation import _independent_set_of
 from torchalg.sparse.preconditioners.amg._gauss_seidel import (
     SweepProducts,
     prepare_csr_gauss_seidel,
@@ -69,8 +94,6 @@ from torchalg.utils.spectral import approximate_spectral_radius
 from torchalg.utils.tentative import NearNullSpace, fit_candidates_csr
 
 ATOL = 1e-11
-HIERARCHY_ATOL = 1e-9
-CYCLE_ATOL = 1e-8
 HISTORY_RTOL = 1e-8
 HISTORY_ATOL = 1e-12
 """SciPy logs the true residual, PCG its recurrence: they drift apart at roundoff level."""
@@ -85,6 +108,15 @@ ADAPTIVE_OPTIONS: dict[str, Any] = {"num_candidates": 3, "max_levels": 4, "max_c
 ADAPTIVE_THETA = 0.25
 
 THETAS = [0.0, 0.1, 0.25]
+PYAMG_DEFAULT_THETA = 0.0
+"""PyAMG's SA and aSA default: ``strength="symmetric"`` with ``theta = 0``."""
+PCG_RTOL = 1e-8
+CR_THETA = 0.7
+"""PyAMG ``CR``'s default target rate ``thetacr`` ([BF10]'s ``delta``)."""
+CR_SWEEPS = 3
+"""PyAMG ``CR``'s default minimum sweeps per stage ``nu``."""
+CR_MAX_STAGES = 20
+"""PyAMG ``CR``'s default ``maxiter``."""
 
 
 class TestStrengthAndAggregation:
@@ -108,6 +140,37 @@ class TestStrengthAndAggregation:
         ours = sparse_strong_aggregation(reference_csr, theta)
         expected = pyamg_standard_aggregates(reference_csr.to_dense(), theta)
         assert np.array_equal(ours.numpy(), expected)
+
+    def test_stored_order_aggregation_matches_pyamg_on_unsorted_galerkin_graph(
+        self, unsorted_coarse_strength: sp.csr_array, unsorted_coarse_strength_csr: torch.Tensor
+    ) -> None:
+        """``order="stored"`` walks SciPy's column order exactly as PyAMG does."""
+        ours = sparse_standard_aggregation(unsorted_coarse_strength_csr, order="stored")
+        expected = aggregate_vector(pyamg_standard_aggregation(unsorted_coarse_strength)[0])
+        assert np.array_equal(ours.numpy(), expected)
+
+    def test_stored_order_changes_the_aggregates_of_the_unsorted_graph(
+        self, unsorted_coarse_strength: sp.csr_array, sorted_coarse_strength: sp.csr_array
+    ) -> None:
+        """The stored-order case is not vacuous: sorting the graph changes PyAMG's result."""
+        assert not unsorted_coarse_strength.has_sorted_indices
+        stored = aggregate_vector(pyamg_standard_aggregation(unsorted_coarse_strength)[0])
+        canonical = aggregate_vector(pyamg_standard_aggregation(sorted_coarse_strength)[0])
+        assert not np.array_equal(stored, canonical)
+
+    def test_sorted_order_aggregation_matches_pyamg_on_the_sorted_graph(
+        self, sorted_coarse_strength: sp.csr_array, sorted_coarse_strength_csr: torch.Tensor
+    ) -> None:
+        """The default canonical order equals PyAMG on a sorted copy of the same graph."""
+        ours = sparse_standard_aggregation(sorted_coarse_strength_csr)
+        expected = aggregate_vector(pyamg_standard_aggregation(sorted_coarse_strength)[0])
+        assert np.array_equal(ours.numpy(), expected)
+
+    def test_sorted_order_rejects_an_unsorted_graph(
+        self, unsorted_coarse_strength_csr: torch.Tensor
+    ) -> None:
+        with pytest.raises(ValueError, match="ascend"):
+            sparse_standard_aggregation(unsorted_coarse_strength_csr)
 
     @pytest.mark.parametrize("theta", [0.0, 0.25])
     def test_scalar_node_strength_matches_pyamg(
@@ -333,26 +396,248 @@ class TestAdaptiveSmoothedAggregation:
             **ADAPTIVE_OPTIONS,
         )
         assert len(result.matrices) == len(reference.levels)
-        for level, (ours, ref) in enumerate(zip(result.matrices, reference.levels, strict=True)):
-            np.testing.assert_allclose(
-                ours.to_dense().numpy(), ref.A.toarray(), atol=HIERARCHY_ATOL, err_msg=f"A[{level}]"
+        reference_matrices = [level.A.toarray() for level in reference.levels]
+        conditions = hierarchy_conditions(reference_matrices)
+        n = aniso_2d_reference_matrix.shape[0]
+        for level, (ours, ref) in enumerate(zip(result.matrices, reference_matrices, strict=True)):
+            assert_within_rounding(
+                ours.to_dense().numpy(), ref, n=n, cond=conditions[level], err_msg=f"A[{level}]"
             )
         for level, ours in enumerate(result.prolongations):
-            np.testing.assert_allclose(
+            assert_within_rounding(
                 ours.to_dense().numpy(),
                 reference.levels[level].P.toarray(),
-                atol=HIERARCHY_ATOL,
+                n=n,
+                cond=conditions[level],
                 err_msg=f"P[{level}]",
             )
-        np.testing.assert_allclose(
-            result.candidates.numpy(), reference.levels[0].B, atol=HIERARCHY_ATOL
+        assert_within_rounding(
+            result.candidates.numpy(), reference.levels[0].B, n=n, cond=conditions[0]
         )
 
         change_smoothers(reference, pyamg_smoother, pyamg_smoother)
         expected = reference.aspreconditioner(cycle="V").matvec(aniso_2d_residual.numpy())
         cycle = prebuilt_cycle(smoother)
         ours = cycle.apply(cycle.prepare(result.hierarchy), aniso_2d_residual)
-        np.testing.assert_allclose(ours.numpy(), expected, atol=CYCLE_ATOL)
+        assert_within_rounding(ours.numpy(), expected, n=n, cond=max(conditions))
+
+    def test_default_hierarchy_matches_pyamg(
+        self,
+        parity_problem: ParityProblem,
+        asa_num_candidates: int,
+        pyamg_asa_reference: MultilevelSolver,
+    ) -> None:
+        """PyAMG's defaults (theta 0, max_coarse 10) on the realistic problems."""
+        result = adaptive_sa_hierarchy(
+            scipy_to_torch_csr(parity_problem.matrix),
+            num_candidates=asa_num_candidates,
+            draw=replay_draw(PARITY_ADAPTIVE_SEED),
+        )
+        assert_hierarchy_matches_pyamg(result, pyamg_asa_reference)
+
+    def test_pcg_iterations_match_pyamg_cycle(
+        self,
+        parity_problem: ParityProblem,
+        asa_num_candidates: int,
+        pyamg_asa_reference: MultilevelSolver,
+        parity_rhs: torch.Tensor,
+    ) -> None:
+        """Our V(1,1) symmetric Gauss-Seidel cycle and PyAMG's take as many PCG steps.
+
+        PyAMG smooths pointwise here (``with_pointwise_gauss_seidel``); its default block
+        Gauss-Seidel on the multi-candidate BSR levels is a different smoother.
+        """
+        matrix = scipy_to_torch_csr(parity_problem.matrix)
+        result = adaptive_sa_hierarchy(
+            matrix, num_candidates=asa_num_candidates, draw=replay_draw(PARITY_ADAPTIVE_SEED)
+        )
+        ours = _pcg_iterations(matrix, parity_rhs, _gauss_seidel_cycle(result.hierarchy))
+        assert ours == _pcg_iterations(matrix, parity_rhs, _pyamg_cycle(pyamg_asa_reference))
+
+
+def _gauss_seidel_cycle(hierarchy: MultigridHierarchy) -> Callable[[torch.Tensor], torch.Tensor]:
+    """torchalg's symmetric Gauss-Seidel V(1,1) cycle on ``hierarchy`` as ``r -> M^-1 r``."""
+    cycle = prebuilt_cycle(GaussSeidelSmoother())
+    prepared = cycle.prepare(hierarchy)
+    return lambda residual: cycle.apply(prepared, residual)
+
+
+def _pyamg_cycle(reference: MultilevelSolver) -> Callable[[torch.Tensor], torch.Tensor]:
+    """PyAMG's V-cycle on its own hierarchy as ``r -> M^-1 r``."""
+    return as_torch_preconditioner(reference, "V", torch.float64)
+
+
+def _pcg_iterations(
+    matrix: torch.Tensor, rhs: torch.Tensor, preconditioner: Callable[[torch.Tensor], torch.Tensor]
+) -> int:
+    """PCG steps to ``PCG_RTOL``; only the preconditioner differs between the two sides."""
+    _, result = pcg(
+        matrix,
+        rhs,
+        preconditioner=preconditioner,
+        rtol=PCG_RTOL,
+        atol=0.0,
+        trace_mode=TraceMode.MINIMAL,
+    )
+    assert result.converged
+    return result.iterations
+
+
+class TestSmoothedAggregationHierarchy:
+    """Multilevel SA against ``pyamg.smoothed_aggregation_solver`` with PyAMG's defaults.
+
+    Matching options: symmetric strength at theta 0, standard aggregation, Jacobi
+    prolongation smoothing at ``(4/3) / rho(D^-1 A)``, four symmetric Gauss-Seidel sweeps
+    improving the fine candidates, PyAMG's level count (``max_coarse`` 10).
+    """
+
+    def test_multi_candidate_hierarchy_matches_pyamg(
+        self,
+        parity_problem: ParityProblem,
+        sorted_pyamg_aggregation: None,
+        pyamg_rho_start: None,
+        parity_rhs: torch.Tensor,
+    ) -> None:
+        """Candidates ``[1, x, y(, z)]``: both sides fit them by QR per aggregate.
+
+        With the same Arnoldi start both estimate the same ``rho`` per level, so the
+        whole hierarchy agrees within rounding and the PCG counts are equal.
+        """
+        reference = pyamg.smoothed_aggregation_solver(
+            parity_problem.matrix, B=parity_problem.candidates, keep=True
+        )
+        matrix = scipy_to_torch_csr(parity_problem.matrix)
+        coarsening = AggregationCoarsening(
+            theta=PYAMG_DEFAULT_THETA, candidates=torch.from_numpy(parity_problem.candidates)
+        )
+        hierarchy = coarsening.build_hierarchy(matrix, len(reference.levels))
+
+        dofs_per_level = [1] + [parity_problem.candidates.shape[1]] * (len(reference.levels) - 1)
+        _assert_sa_decisions_match(hierarchy, reference, dofs_per_level)
+        reference_matrices = [level.A.toarray() for level in reference.levels]
+        conditions = hierarchy_conditions(reference_matrices)
+        n = parity_problem.matrix.shape[0]
+        for level, (ours, ref) in enumerate(zip(hierarchy.levels, reference_matrices, strict=True)):
+            assert_within_rounding(
+                ours.matrix.to_dense().numpy(),
+                ref,
+                n=n,
+                cond=conditions[level],
+                err_msg=f"A[{level}]",
+            )
+        for level, ours in enumerate(hierarchy.levels[:-1]):
+            assert isinstance(ours, MultigridFineLevel)
+            coarse_dim = hierarchy.levels[level + 1].matrix.shape[0]
+            prolongation = ours.transfer.prolongate(torch.eye(coarse_dim, dtype=torch.float64))
+            assert_within_rounding(
+                prolongation.numpy(),
+                reference.levels[level].P.toarray(),
+                n=n,
+                cond=conditions[level],
+                err_msg=f"P[{level}]",
+            )
+        assert_within_rounding(
+            coarsening.fine_candidates(matrix).vectors.numpy(),
+            reference.levels[0].B,
+            n=n,
+            cond=conditions[0],
+        )
+        ours = _pcg_iterations(matrix, parity_rhs, _gauss_seidel_cycle(hierarchy))
+        pointwise = _pyamg_cycle(with_pointwise_gauss_seidel(reference))
+        assert ours == _pcg_iterations(matrix, parity_rhs, pointwise)
+
+    def test_constant_candidate_decisions_match_pyamg(
+        self, parity_problem: ParityProblem, sorted_pyamg_aggregation: None
+    ) -> None:
+        """The default constant candidate: strength, aggregates and level sizes equal.
+
+        torchalg keeps the tentative columns unnormalised (the indicator basis), PyAMG
+        normalises them, so each coarse ``A_l`` is a diagonal rescaling of PyAMG's. The
+        rescaled matrix has the same ``rho(D^-1 A)`` but a different Arnoldi estimate from
+        the same start, so the damping and hence the values differ beyond rounding below
+        the finest level; the decisions, which the scaling leaves alone, agree.
+        """
+        reference = pyamg.smoothed_aggregation_solver(parity_problem.matrix, keep=True)
+        hierarchy = AggregationCoarsening(theta=PYAMG_DEFAULT_THETA).build_hierarchy(
+            scipy_to_torch_csr(parity_problem.matrix), len(reference.levels)
+        )
+        _assert_sa_decisions_match(hierarchy, reference, [1] * len(reference.levels))
+
+
+def _assert_sa_decisions_match(
+    hierarchy: MultigridHierarchy, reference: MultilevelSolver, dofs_per_level: list[int]
+) -> None:
+    """Level sizes, node strength graphs and aggregates of each level equal PyAMG's."""
+    assert [level.matrix.shape[0] for level in hierarchy.levels] == [
+        level.A.shape[0] for level in reference.levels
+    ]
+    for index, (ours, ref) in enumerate(
+        zip(hierarchy.levels[:-1], reference.levels[:-1], strict=True)
+    ):
+        strength = sparse_node_strength(ours.matrix, dofs_per_level[index], PYAMG_DEFAULT_THETA)
+        assert np.array_equal(strength.to_dense().numpy(), strong_structure(ref.C)), f"C[{index}]"
+        assert np.array_equal(
+            sparse_standard_aggregation(strength).numpy(), aggregate_vector(ref.AggOp)
+        ), f"AggOp[{index}]"
+
+
+class TestCompatibleRelaxationSplitting:
+    def test_every_cr_stage_selects_pyamg_cr_helper_points(
+        self, parity_problem: ParityProblem
+    ) -> None:
+        """PyAMG ``CR``'s stages ([BF10] Algorithm 3.1), our independent set at each.
+
+        PyAMG's habituated sweeps from the constant produce each stage's relaxed error
+        ``e`` and rate ``rho``; at every stage ``cr_helper`` and ``_independent_set_of``
+        pick new C-points from the same ``e``, measure ``|e| / max|e|`` and threshold
+        ``1 - rho``, over the matrix graph restricted to the current F-points. The loop
+        is PyAMG's ``CR`` verbatim, so the final splitting is ``CR(A)``'s.
+        """
+        matrix = parity_problem.matrix
+        n = matrix.shape[0]
+        graph = scipy_to_torch_csr(matrix).to(torch.bool)
+        target = np.ones((n, 1))
+        splitting = np.zeros(n, dtype=np.intc)
+        indices = np.concatenate([[n], np.arange(n)]).astype(np.intc)
+        gamma = np.zeros(n)
+        rho, error = pyamg_cr_sweep(
+            matrix, target, indices[1:], indices[:0], CR_SWEEPS, CR_THETA, "habituated"
+        )
+        for stage in range(CR_MAX_STAGES):
+            fine = splitting == 0
+            measure = np.abs(error) / np.abs(error[fine]).max()
+            threshold = 1.0 - rho
+            ours = _independent_set_of(
+                torch.from_numpy(fine & (measure > threshold)),
+                graph.to(torch.float64),
+                torch.from_numpy(measure),
+                torch.from_numpy(fine),
+                guidance_graph=graph,
+            )
+            pyamg.amg_core.cr_helper(
+                matrix.indptr,
+                matrix.indices,
+                target[:, 0],
+                error.copy(),
+                indices,
+                splitting,
+                gamma,
+                threshold,
+            )
+            assert np.array_equal(ours.numpy(), fine & (splitting == 1)), f"stage {stage}"
+            num_fine = indices[0]
+            rho, error = pyamg_cr_sweep(
+                matrix,
+                target,
+                indices[1 : num_fine + 1],
+                indices[num_fine + 1 :],
+                CR_SWEEPS,
+                CR_THETA,
+                "habituated",
+            )
+            if rho < CR_THETA:
+                break
+        assert np.array_equal(splitting, pyamg_cr(matrix))
 
 
 class TestTriangularSolve:

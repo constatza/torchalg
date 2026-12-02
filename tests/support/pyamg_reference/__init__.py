@@ -9,6 +9,8 @@ hierarchies into PyAMG objects so the two implementations can be run on
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Literal, Protocol
 
 import numpy as np
 import pyamg
@@ -20,6 +22,7 @@ from pyamg.multilevel import MultilevelSolver
 from pyamg.relaxation.smoothing import change_smoothers
 from pyamg.strength import symmetric_strength_of_connection
 
+from tests.support.rounding import assert_within_rounding, hierarchy_conditions
 from torchalg.preconditioners.implementations.amg.hierarchy import (
     MultigridFineLevel,
     MultigridHierarchy,
@@ -302,3 +305,282 @@ def sa_level_in_indicator_basis(solver: MultilevelSolver) -> tuple[np.ndarray, n
     prolongation = solver.levels[0].P.toarray() * sizes
     coarse = sizes[:, None] * solver.levels[1].A.toarray() * sizes
     return prolongation, coarse
+
+
+type ParityProblemName = Literal["poisson2d_40", "poisson3d_12", "aniso_rot_40", "jump2d_40"]
+"""The realistic full-hierarchy parity problems."""
+
+PARITY_PROBLEM_NAMES: tuple[ParityProblemName, ...] = (
+    "poisson2d_40",
+    "poisson3d_12",
+    "aniso_rot_40",
+    "jump2d_40",
+)
+
+ROTATED_ANISOTROPY_EPSILON = 0.01
+ROTATED_ANISOTROPY_ANGLE = np.pi / 8
+JUMP_COEFFICIENT = 1e3
+"""Diffusion coefficient in the centre square of ``jump2d``; 1 elsewhere."""
+JUMP_SHIFT = 1e-2
+"""Reaction term ``JUMP_SHIFT * k`` on the diagonal: a Dirichlet-like shift keeping it SPD."""
+
+
+@dataclass(frozen=True, slots=True)
+class ParityProblem:
+    """A realistic SPD operator on a structured grid, with the grid's coordinates.
+
+    Attributes:
+        name (ParityProblemName): Fixture id.
+        matrix (sp.csr_array): The operator, sorted int32 indices (PyAMG's kernels need int32).
+        coordinates (np.ndarray): Grid point coordinates in ``[0, 1]^dim``, shape ``(n, dim)``.
+    """
+
+    name: ParityProblemName
+    matrix: sp.csr_array
+    coordinates: np.ndarray
+
+    @property
+    def candidates(self) -> np.ndarray:
+        """The constant and the coordinates as SA candidates, shape ``(n, dim + 1)``.
+
+        Returns:
+            np.ndarray: ``[1, x, y(, z)]`` per grid point.
+        """
+        return np.column_stack([np.ones(self.matrix.shape[0]), self.coordinates])
+
+
+def _grid_coordinates(side: int, dim: int) -> np.ndarray:
+    axes = np.meshgrid(*[np.linspace(0.0, 1.0, side)] * dim, indexing="ij")
+    return np.column_stack([axis.ravel() for axis in axes])
+
+
+def _jump_2d(side: int) -> sp.csr_array:
+    """5-point finite-volume diffusion with harmonic-mean face coefficients."""
+    coefficient = np.ones((side, side))
+    quarter = side // 4
+    coefficient[quarter : 3 * quarter, quarter : 3 * quarter] = JUMP_COEFFICIENT
+    index = np.arange(side * side).reshape(side, side)
+    rows, cols, vals = [], [], []
+    diagonal = JUMP_SHIFT * coefficient.ravel()
+    for di, dj in ((1, 0), (0, 1)):
+        a = index[: side - di, : side - dj].ravel()
+        b = index[di:, dj:].ravel()
+        ka = coefficient[: side - di, : side - dj].ravel()
+        kb = coefficient[di:, dj:].ravel()
+        face = 2 * ka * kb / (ka + kb)
+        rows += [a, b]
+        cols += [b, a]
+        vals += [-face, -face]
+        np.add.at(diagonal, a, face)
+        np.add.at(diagonal, b, face)
+    rows.append(np.arange(side * side))
+    cols.append(np.arange(side * side))
+    vals.append(diagonal)
+    n = side * side
+    return sp.csr_array(
+        (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n, n)
+    )
+
+
+def parity_problem(name: ParityProblemName) -> ParityProblem:
+    """Build one realistic parity problem.
+
+    Args:
+        name (ParityProblemName): Which problem.
+
+    Returns:
+        ParityProblem: The operator (sorted int32 CSR) and its grid coordinates.
+    """
+    match name:
+        case "poisson2d_40":
+            matrix, side, dim = pyamg.gallery.poisson((40, 40), format="csr"), 40, 2
+        case "poisson3d_12":
+            matrix, side, dim = pyamg.gallery.poisson((12, 12, 12), format="csr"), 12, 3
+        case "aniso_rot_40":
+            stencil = pyamg.gallery.diffusion_stencil_2d(
+                epsilon=ROTATED_ANISOTROPY_EPSILON, theta=ROTATED_ANISOTROPY_ANGLE, type="FE"
+            )
+            matrix, side, dim = pyamg.gallery.stencil_grid(stencil, (40, 40), format="csr"), 40, 2
+        case "jump2d_40":
+            matrix, side, dim = _jump_2d(40), 40, 2
+    csr = sp.csr_array(matrix)
+    csr.sort_indices()
+    csr.indices = csr.indices.astype(np.int32)
+    csr.indptr = csr.indptr.astype(np.int32)
+    return ParityProblem(name, csr, _grid_coordinates(side, dim))
+
+
+def scipy_to_torch_csr(matrix: sp.csr_array | sp.csr_matrix) -> torch.Tensor:
+    """A SciPy CSR matrix as a float64 torch sparse CSR tensor, in SciPy's stored order.
+
+    Args:
+        matrix (sp.csr_array | sp.csr_matrix): Square or rectangular CSR matrix.
+
+    Returns:
+        torch.Tensor: Sparse CSR tensor with int64 indices, columns as SciPy stores them.
+    """
+    csr = sp.csr_array(matrix)
+    return torch.sparse_csr_tensor(
+        torch.from_numpy(csr.indptr.astype(np.int64)),
+        torch.from_numpy(csr.indices.astype(np.int64)),
+        torch.from_numpy(csr.data.astype(np.float64)),
+        size=csr.shape,
+        check_invariants=False,
+    )
+
+
+def sorted_aggregation(aggregate: Callable[..., tuple]) -> Callable[..., tuple]:
+    """Wrap PyAMG's ``standard_aggregation`` to aggregate a sorted-index copy of ``C``.
+
+    PyAMG aggregates the strength graph in SciPy's stored order, and a SpGEMM leaves the
+    coarse levels' columns unsorted; torchalg aggregates in ascending column order. Pass
+    two of the three-pass algorithm attaches a node to its first aggregated neighbour, so
+    the two orders give different (equally valid) aggregates. Sorting first makes PyAMG
+    the reference for torchalg's canonical order.
+
+    Args:
+        aggregate (Callable[..., tuple]): PyAMG's ``standard_aggregation``.
+
+    Returns:
+        Callable[..., tuple]: The same function on a sorted copy of its first argument.
+    """
+
+    def on_sorted(strength: sp.csr_array, **kwargs: object) -> tuple:
+        ordered = sp.csr_array(strength).copy()
+        ordered.sort_indices()
+        return aggregate(ordered, **kwargs)
+
+    return on_sorted
+
+
+def aggregate_vector(aggregation: sp.csr_array | sp.csr_matrix) -> np.ndarray:
+    """PyAMG's ``AggOp`` as an aggregate index per node, ``-1`` for an isolated node.
+
+    Args:
+        aggregation (sp.csr_array | sp.csr_matrix): 0/1 operator ``(n_nodes, n_aggregates)``.
+
+    Returns:
+        np.ndarray: int64 aggregate index per node.
+    """
+    operator = sp.csr_array(aggregation)
+    assigned = np.diff(operator.indptr) > 0
+    vector = np.full(operator.shape[0], -1, dtype=np.int64)
+    vector[assigned] = operator.indices[operator.indptr[:-1][assigned]]
+    return vector
+
+
+def strong_structure(strength: sp.csr_array | sp.csr_matrix) -> np.ndarray:
+    """Off-diagonal structure of a PyAMG strength graph as a dense boolean mask.
+
+    PyAMG's aggregation reads only the stored pattern of ``C`` (a stored zero is still a
+    neighbour), so the pattern, not the values, is compared.
+
+    Args:
+        strength (sp.csr_array | sp.csr_matrix): Strength graph ``C``.
+
+    Returns:
+        np.ndarray: Boolean ``(n, n)``, ``False`` on the diagonal.
+    """
+    csr = sp.csr_array(strength)
+    pattern = sp.csr_array(
+        (np.ones(csr.nnz, dtype=bool), csr.indices, csr.indptr), shape=csr.shape
+    ).toarray()
+    np.fill_diagonal(pattern, False)
+    return pattern
+
+
+def dense_numpy(tensor: torch.Tensor) -> np.ndarray:
+    """A strided or sparse tensor as a dense NumPy array.
+
+    Args:
+        tensor (torch.Tensor): Any-layout CPU tensor.
+
+    Returns:
+        np.ndarray: Dense copy.
+    """
+    return (tensor if tensor.layout == torch.strided else tensor.to_dense()).numpy()
+
+
+class AdaptiveHierarchy(Protocol):
+    """The fields the dense and the sparse ``AdaptiveSAResult`` share."""
+
+    @property
+    def matrices(self) -> tuple[torch.Tensor, ...]: ...
+
+    @property
+    def prolongations(self) -> tuple[torch.Tensor, ...]: ...
+
+    @property
+    def candidates(self) -> torch.Tensor: ...
+
+    @property
+    def aggregates(self) -> tuple[torch.Tensor, ...]: ...
+
+    @property
+    def strengths(self) -> tuple[torch.Tensor, ...]: ...
+
+
+def assert_hierarchy_matches_pyamg(result: AdaptiveHierarchy, reference: MultilevelSolver) -> None:
+    """Discrete decisions equal, operators within the rounding bound, level by level.
+
+    Level sizes, strength graphs and aggregates must be identical; ``A_l``, ``P_l`` and
+    the fine candidates must agree within ``assert_within_rounding`` with ``n`` the fine
+    size and ``cond`` the running maximum of the reference levels' condition numbers.
+
+    Args:
+        result (AdaptiveHierarchy): torchalg's setup (either tree).
+        reference (MultilevelSolver): PyAMG's setup built with ``keep=True``.
+    """
+    levels = reference.levels
+    assert [m.shape[0] for m in result.matrices] == [lvl.A.shape[0] for lvl in levels]
+    for level, (strength, aggregate) in enumerate(
+        zip(result.strengths, result.aggregates, strict=True)
+    ):
+        assert np.array_equal(dense_numpy(strength), strong_structure(levels[level].C)), (
+            f"C[{level}]"
+        )
+        assert np.array_equal(aggregate.numpy(), aggregate_vector(levels[level].AggOp)), (
+            f"AggOp[{level}]"
+        )
+    reference_matrices = [lvl.A.toarray() for lvl in levels]
+    conditions = hierarchy_conditions(reference_matrices)
+    n = reference_matrices[0].shape[0]
+    for level, (ours, ref) in enumerate(zip(result.matrices, reference_matrices, strict=True)):
+        assert_within_rounding(
+            dense_numpy(ours), ref, n=n, cond=conditions[level], err_msg=f"A[{level}]"
+        )
+    for level, ours in enumerate(result.prolongations):
+        assert_within_rounding(
+            dense_numpy(ours),
+            levels[level].P.toarray(),
+            n=n,
+            cond=conditions[level],
+            err_msg=f"P[{level}]",
+        )
+    assert_within_rounding(
+        result.candidates.numpy(), levels[0].B, n=n, cond=conditions[0], err_msg="B"
+    )
+
+
+POINTWISE_GAUSS_SEIDEL = ("gauss_seidel", {"sweep": "symmetric", "iterations": 1})
+"""PyAMG's symmetric Gauss-Seidel V(1,1) smoother on a CSR level."""
+
+
+def with_pointwise_gauss_seidel(solver: MultilevelSolver) -> MultilevelSolver:
+    """Store every level of ``solver`` as CSR and smooth with pointwise symmetric Gauss-Seidel.
+
+    A multi-candidate level keeps ``A`` as BSR with one block per node, and PyAMG's
+    ``gauss_seidel`` then relaxes block by block, solving with each diagonal block;
+    torchalg's ``GaussSeidelSmoother`` relaxes point by point. On CSR levels PyAMG relaxes
+    point by point too, so the two cycles on the same hierarchy differ only by rounding.
+
+    Args:
+        solver (MultilevelSolver): PyAMG solver, modified in place.
+
+    Returns:
+        MultilevelSolver: ``solver``.
+    """
+    for level in solver.levels:
+        level.A = level.A.tocsr()
+    change_smoothers(solver, POINTWISE_GAUSS_SEIDEL, POINTWISE_GAUSS_SEIDEL)
+    return solver

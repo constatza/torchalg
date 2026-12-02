@@ -10,11 +10,18 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Protocol
 
+import numpy as np
 import pyamg
+import pyamg.aggregation.adaptive
+import pyamg.aggregation.aggregation
 import pytest
+import scipy.sparse as sp
 import torch
 
+from tests.conftest import PARITY_ADAPTIVE_SEED
+from tests.support.pyamg_reference import parity_problem as build_parity_problem
 from torchalg.preconditioners.base import Placement
+from torchalg.sparse.preconditioners.amg._jacobi_omega import _seeded_draw
 from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelMemo
 from torchalg.utils.spectral import approximate_spectral_radius
 
@@ -393,4 +400,79 @@ def elasticity_2d() -> tuple[torch.Tensor, torch.Tensor]:
             check_invariants=False,
         ),
         torch.from_numpy(modes).double(),
+    )
+
+
+@pytest.fixture(scope="session")
+def unsorted_coarse_strength() -> sp.csr_array:
+    """The first unsorted strength graph PyAMG's aSA aggregates on Poisson 40^2 (defaults).
+
+    aSA's coarse operators come out of SciPy sparse products that leave each row's
+    columns in accumulation order, and the strength kernel keeps that order: PyAMG then
+    aggregates the graph as stored. Recorded from a seeded ``adaptive_sa_solver`` run.
+    """
+    seen: list[sp.csr_array] = []
+    original = pyamg.aggregation.adaptive.standard_aggregation
+
+    def recording(strength: sp.csr_array, **kwargs: object) -> tuple:
+        seen.append(sp.csr_array(strength).copy())
+        return original(strength, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        for module in (pyamg.aggregation.adaptive, pyamg.aggregation.aggregation):
+            patch.setattr(module, "standard_aggregation", recording)
+        np.random.seed(PARITY_ADAPTIVE_SEED)
+        pyamg.aggregation.adaptive_sa_solver(build_parity_problem("poisson2d_40").matrix)
+    return next(graph for graph in seen if not graph.has_sorted_indices)
+
+
+def _off_diagonal_csr(graph: sp.csr_array) -> torch.Tensor:
+    """``graph`` without its diagonal as boolean torch CSR, each row's column order kept.
+
+    PyAMG's aggregation skips the diagonal entry of ``C``; torchalg's strength graphs
+    store none.
+    """
+    n = graph.shape[0]
+    rows = np.repeat(np.arange(n), np.diff(graph.indptr))
+    off_diagonal = graph.indices != rows
+    crow = np.concatenate([[0], np.cumsum(np.bincount(rows[off_diagonal], minlength=n))])
+    return torch.sparse_csr_tensor(
+        torch.from_numpy(crow.astype(np.int64)),
+        torch.from_numpy(graph.indices[off_diagonal].astype(np.int64)),
+        torch.ones(int(off_diagonal.sum()), dtype=torch.bool),
+        size=(n, n),
+        check_invariants=False,
+    )
+
+
+@pytest.fixture(scope="session")
+def unsorted_coarse_strength_csr(unsorted_coarse_strength: sp.csr_array) -> torch.Tensor:
+    """``unsorted_coarse_strength`` off its diagonal, in PyAMG's stored order."""
+    return _off_diagonal_csr(unsorted_coarse_strength)
+
+
+@pytest.fixture(scope="session")
+def sorted_coarse_strength(unsorted_coarse_strength: sp.csr_array) -> sp.csr_array:
+    """``unsorted_coarse_strength`` with each row's columns ascending."""
+    ordered = unsorted_coarse_strength.copy()
+    ordered.sort_indices()
+    return ordered
+
+
+@pytest.fixture(scope="session")
+def sorted_coarse_strength_csr(sorted_coarse_strength: sp.csr_array) -> torch.Tensor:
+    """``sorted_coarse_strength`` off its diagonal, boolean torch CSR."""
+    return _off_diagonal_csr(sorted_coarse_strength)
+
+
+@pytest.fixture
+def pyamg_rho_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start PyAMG's spectral-radius Arnoldi from torchalg's fixed vector.
+
+    PyAMG draws the start of each ``rho(D^-1 A)`` estimate from ``np.random.rand``;
+    torchalg's SA uses one seeded vector (``_jacobi_omega._seeded_draw``). The estimate
+    stops at 1 % accuracy, so the damping ``(4/3) / rho`` depends on the start.
+    """
+    monkeypatch.setattr(
+        np.random, "rand", lambda *shape: _seeded_draw(shape[0]).numpy().reshape(shape)
     )

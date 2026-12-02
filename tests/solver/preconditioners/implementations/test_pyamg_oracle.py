@@ -3,7 +3,9 @@
 Exact comparisons only (same ``A_l``/``P_l`` fed to both implementations), so
 any disagreement is a bug in the cycle, the smoother, or the tentative
 prolongator - not algorithmic slack. The adaptive-SA kernels and the complete
-setup are checked in ``test_adaptive_sa_port.py``.
+setup are checked in ``test_adaptive_sa_port.py``; the default-option setup on the
+realistic problems (``parity_problem``) here, against PyAMG aggregating sorted graphs,
+discrete decisions exact and operators within ``tests/support/rounding``.
 """
 
 from __future__ import annotations
@@ -15,10 +17,14 @@ import numpy as np
 import pyamg
 import pytest
 import torch
+from pyamg.multilevel import MultilevelSolver
 from pyamg.relaxation.smoothing import change_smoothers
 
+from tests.conftest import PARITY_ADAPTIVE_SEED
 from tests.support.pyamg_reference import (
+    ParityProblem,
     as_torch_preconditioner,
+    assert_hierarchy_matches_pyamg,
     multilevel_from_hierarchy,
     replay_draw,
     to_csr,
@@ -34,12 +40,14 @@ from torchalg.preconditioners.implementations.amg import (
 )
 from torchalg.preconditioners.implementations.amg.adaptive import (
     AdaptiveSAPreconditioner,
+    adaptive_sa_hierarchy,
 )
 from torchalg.preconditioners.implementations.amg.hierarchy import build_hierarchy
 
 OMEGA = 0.67
 N_PRE = 2
 N_POST = 2
+PCG_RTOL = 1e-8
 
 
 @pytest.fixture
@@ -187,3 +195,49 @@ class TestAdaptiveSAResultAndStr:
         assert "alpha-SA" in text
         assert f"n_levels={len(preconditioner.result.matrices)}" in text
         assert f"num_candidates={preconditioner.result.candidates.shape[1]}" in text
+
+
+class TestDefaultAdaptiveHierarchyAgainstPyAMG:
+    """Dense aSA with PyAMG's defaults on the realistic problems, sorted PyAMG aggregation."""
+
+    def test_hierarchy_matches_pyamg(
+        self,
+        parity_problem: ParityProblem,
+        asa_num_candidates: int,
+        pyamg_asa_reference: MultilevelSolver,
+    ) -> None:
+        result = adaptive_sa_hierarchy(
+            torch.from_numpy(parity_problem.matrix.toarray()),
+            num_candidates=asa_num_candidates,
+            draw=replay_draw(PARITY_ADAPTIVE_SEED),
+        )
+        assert_hierarchy_matches_pyamg(result, pyamg_asa_reference)
+
+    def test_pcg_iterations_match_pyamg_cycle(
+        self,
+        parity_problem: ParityProblem,
+        asa_num_candidates: int,
+        pyamg_asa_reference: MultilevelSolver,
+        parity_rhs: torch.Tensor,
+    ) -> None:
+        """Our V(1,1) symmetric Gauss-Seidel cycle and PyAMG's take as many PCG steps."""
+        matrix = torch.from_numpy(parity_problem.matrix.toarray())
+        result = adaptive_sa_hierarchy(
+            matrix, num_candidates=asa_num_candidates, draw=replay_draw(PARITY_ADAPTIVE_SEED)
+        )
+        cycle = VCycle(GaussSeidelSmoother(), n_pre=1, n_post=1)
+        prepared = cycle.prepare(result.hierarchy)
+        oracle = as_torch_preconditioner(pyamg_asa_reference, "V", torch.float64)
+        _, ours = pcg(
+            matrix,
+            parity_rhs,
+            preconditioner=lambda residual: cycle.apply(prepared, residual),
+            rtol=PCG_RTOL,
+            atol=0.0,
+            trace_mode="minimal",
+        )
+        _, expected = pcg(
+            matrix, parity_rhs, preconditioner=oracle, rtol=PCG_RTOL, atol=0.0, trace_mode="minimal"
+        )
+        assert ours.converged and expected.converged
+        assert ours.iterations == expected.iterations
