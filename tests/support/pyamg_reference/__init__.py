@@ -14,9 +14,11 @@ import numpy as np
 import pyamg
 import scipy.sparse as sp
 import torch
+from pyamg.aggregation.aggregate import standard_aggregation
 from pyamg.aggregation.tentative import fit_candidates
 from pyamg.multilevel import MultilevelSolver
 from pyamg.relaxation.smoothing import change_smoothers
+from pyamg.strength import symmetric_strength_of_connection
 
 from torchalg.preconditioners.implementations.amg.hierarchy import (
     MultigridFineLevel,
@@ -225,3 +227,59 @@ def pinned_specs(
             for s in strengths
         ],
     }
+
+
+def pyamg_strong_pairs(matrix: torch.Tensor, theta: float, blocksize: int = 1) -> np.ndarray:
+    """Off-diagonal mask of PyAMG's symmetric strength graph (node graph for ``blocksize > 1``).
+
+    Args:
+        matrix (torch.Tensor): Dense symmetric matrix.
+        theta (float): Strength-of-connection threshold.
+        blocksize (int): Dofs per node; above 1 PyAMG reads the matrix as BSR.
+
+    Returns:
+        np.ndarray: Boolean ``(n_nodes, n_nodes)`` mask, ``False`` on the diagonal.
+    """
+    dense = matrix.numpy()
+    operand = (
+        sp.csr_matrix(dense)
+        if blocksize == 1
+        else sp.bsr_array(dense, blocksize=(blocksize, blocksize))
+    )
+    strong = symmetric_strength_of_connection(operand, theta).toarray() != 0
+    np.fill_diagonal(strong, False)
+    return strong
+
+
+def pyamg_standard_aggregates(matrix: torch.Tensor, theta: float) -> np.ndarray:
+    """PyAMG's standard aggregation of its symmetric strength graph, as an index vector.
+
+    Args:
+        matrix (torch.Tensor): Dense symmetric matrix.
+        theta (float): Strength-of-connection threshold.
+
+    Returns:
+        np.ndarray: Aggregate index per node, ``-1`` for an isolated node.
+    """
+    strength = symmetric_strength_of_connection(to_csr(matrix), theta)
+    operator = standard_aggregation(strength)[0].toarray()
+    return np.where(operator.any(1), operator.argmax(1), -1)
+
+
+def sa_level_in_indicator_basis(solver: MultilevelSolver) -> tuple[np.ndarray, np.ndarray]:
+    """PyAMG's first ``P`` and second-level ``A`` rescaled to 0/1 aggregate indicator columns.
+
+    With the constant candidate PyAMG's tentative prolongator has unit-norm columns
+    ``1 / sqrt(|aggregate|)``, torchalg's piecewise-constant one has 0/1 columns. The
+    smoothed ``P`` and the Galerkin ``A_c`` differ only by that diagonal column scaling.
+
+    Args:
+        solver (MultilevelSolver): Solver built with ``keep=True`` and ``B`` = ones.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: Dense ``(P, A_c)`` in the indicator basis.
+    """
+    sizes = np.sqrt(np.asarray(solver.levels[0].AggOp.sum(axis=0)).ravel())
+    prolongation = solver.levels[0].P.toarray() * sizes
+    coarse = sizes[:, None] * solver.levels[1].A.toarray() * sizes
+    return prolongation, coarse

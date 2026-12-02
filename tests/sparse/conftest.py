@@ -322,3 +322,47 @@ def gauss_seidel_block(poisson_2d_dense: torch.Tensor, test_seed: int) -> tuple[
     x = torch.randn(n, 2, generator=generator, dtype=poisson_2d_dense.dtype)
     rows = torch.tensor([0, 2, 3, 7])
     return rhs, x, rows
+
+
+BLOCK_NODE_DOFS = 3
+"""Dofs per node of ``block_reference_matrix`` (PyAMG reads it as 3x3 BSR)."""
+
+
+@pytest.fixture
+def reference_csr(reference_matrix: torch.Tensor) -> torch.Tensor:
+    """``reference_matrix`` (``tests/conftest.py``) as sparse CSR, for SciPy/PyAMG parity."""
+    return reference_matrix.to_sparse_csr()
+
+
+@pytest.fixture
+def block_reference_matrix(torch_dtype: torch.dtype, test_seed: int) -> torch.Tensor:
+    """Seeded 30x30 SPD matrix of 10 nodes x 3 dofs with thresholded, uneven block norms."""
+    generator = torch.Generator().manual_seed(test_seed)
+    raw = torch.randn(30, 30, generator=generator, dtype=torch_dtype)
+    matrix = raw @ raw.T + 30 * torch.eye(30, dtype=torch_dtype)
+    matrix[torch.abs(matrix) < 4.0] = 0.0
+    return matrix.fill_diagonal_(30.0)
+
+
+@pytest.fixture
+def blocked_aggregate(reference_matrix: torch.Tensor) -> torch.Tensor:
+    """Aggregates of four consecutive nodes over ``reference_matrix``."""
+    return torch.arange(reference_matrix.shape[0]) // 4
+
+
+@pytest.fixture
+def smoothed_prolongation_csr(
+    reference_matrix: torch.Tensor, blocked_aggregate: torch.Tensor
+) -> torch.Tensor:
+    """``P = (I - D^-1 A / 2) P0`` over ``blocked_aggregate``, sparse CSR: a Galerkin operand."""
+    tentative = torch.nn.functional.one_hot(blocked_aggregate).to(reference_matrix.dtype)
+    scaled = reference_matrix / torch.diagonal(reference_matrix).unsqueeze(1)
+    return (tentative - 0.5 * scaled @ tentative).to_sparse_csr()
+
+
+@pytest.fixture
+def aniso_2d_residual(aniso_2d_reference_matrix: torch.Tensor, test_seed: int) -> torch.Tensor:
+    """Seeded residual for one cycle on ``aniso_2d_reference_matrix``."""
+    generator = torch.Generator().manual_seed(test_seed + 2)
+    n = aniso_2d_reference_matrix.shape[0]
+    return torch.randn(n, generator=generator, dtype=aniso_2d_reference_matrix.dtype)

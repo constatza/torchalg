@@ -10,7 +10,9 @@ consume the same numpy data the scipy oracle sees. It also hosts
 ``poisson_1d_factory`` (Stage 5, AMG): not itself suite-generic, but placed
 here anyway because it is the only conftest that is an ancestor of both its
 consumers (``tests/solver/preconditioners/implementations/test_amg.py`` and
-``tests/benchmarks/preconditioners/test_amg_variants.py``).
+``tests/benchmarks/preconditioners/test_amg_variants.py``). The
+``reference_matrix`` family (SciPy/PyAMG parity inputs) lives here for the
+same reason: the dense and the sparse ``test_reference_parity.py`` share it.
 """
 
 from __future__ import annotations
@@ -168,3 +170,66 @@ def residual_block(request: pytest.FixtureRequest, torch_dtype: torch.dtype) -> 
     """
     columns = request.param
     return torch.arange(1.0, 4 * columns + 1, dtype=torch_dtype).reshape(4, columns)
+
+
+REFERENCE_RANDOM_SPD_SIZE = 80
+"""Order of the seeded random sparse SPD reference-parity matrix."""
+
+REFERENCE_RANDOM_SPD_DENSITY = 0.06
+"""Fraction of off-diagonal pairs coupled in the random reference-parity matrix."""
+
+
+@pytest.fixture
+def aniso_2d_reference_matrix(
+    anisotropic_2d_factory: Callable[[int, float], torch.Tensor],
+) -> torch.Tensor:
+    """12x12 anisotropic (eps=0.05) 2D Poisson matrix, 144 unknowns: SciPy/PyAMG parity input."""
+    return anisotropic_2d_factory(12, 0.05)
+
+
+@pytest.fixture
+def random_spd_reference_matrix(torch_dtype: torch.dtype, test_seed: int) -> torch.Tensor:
+    """Seeded random sparse SPD matrix with spread coupling magnitudes: parity input.
+
+    Negative couplings of random magnitude on a random symmetric pattern make each
+    strength threshold cut a different edge set (and leave some nodes isolated);
+    a diagonal above the absolute row sum keeps it SPD.
+    """
+    generator = torch.Generator().manual_seed(test_seed)
+    n = REFERENCE_RANDOM_SPD_SIZE
+    magnitudes = torch.rand(n, n, generator=generator, dtype=torch_dtype)
+    coupled = torch.rand(n, n, generator=generator, dtype=torch_dtype) < (
+        REFERENCE_RANDOM_SPD_DENSITY
+    )
+    upper = torch.triu(torch.where(coupled, -magnitudes, 0.0), diagonal=1)
+    off_diagonal = upper + upper.T
+    margin = 0.5 + torch.rand(n, generator=generator, dtype=torch_dtype)
+    return off_diagonal + torch.diag(off_diagonal.abs().sum(dim=1) + margin)
+
+
+@pytest.fixture(
+    params=["aniso_2d_reference_matrix", "random_spd_reference_matrix"],
+    ids=["aniso2d", "random-spd"],
+)
+def reference_matrix(request: pytest.FixtureRequest) -> torch.Tensor:
+    """Each SciPy/PyAMG parity input in turn, dense (the sparse tree converts it to CSR)."""
+    return request.getfixturevalue(request.param)
+
+
+@pytest.fixture
+def reference_iterate_pair(
+    reference_matrix: torch.Tensor, test_seed: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Seeded ``(x, b)``: a starting iterate and a right-hand side for ``reference_matrix``."""
+    generator = torch.Generator().manual_seed(test_seed + 1)
+    n = reference_matrix.shape[0]
+    return (
+        torch.randn(n, generator=generator, dtype=reference_matrix.dtype),
+        torch.randn(n, generator=generator, dtype=reference_matrix.dtype),
+    )
+
+
+@pytest.fixture
+def reference_constant_candidate(reference_matrix: torch.Tensor) -> torch.Tensor:
+    """The constant near-null-space candidate ``(n, 1)`` smoothed aggregation starts from."""
+    return torch.ones(reference_matrix.shape[0], 1, dtype=reference_matrix.dtype)
