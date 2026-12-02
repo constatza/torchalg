@@ -30,7 +30,7 @@ from benchmarks.algorithms.registry import (
     Problem,
     Tree,
     make_rhs_block,
-    make_snapshots,
+    pod_snapshots,
 )
 from benchmarks.cases import MatrixCase, MatrixFamily, box3d_case, lap2d_case
 from benchmarks.cost.recorder import OpCounts, count_ops
@@ -94,7 +94,7 @@ def make_problem(spec: PreconditionerSpec, case: MatrixCase) -> Problem:
         case=case,
         matrix=matrix,
         rhs=case.rhs(DTYPE, DEVICE),
-        snapshots=make_snapshots(case, DTYPE, DEVICE),
+        snapshots=pod_snapshots(case, DTYPE, DEVICE),
         rhs_block=make_rhs_block(case, DTYPE, DEVICE),
     )
 

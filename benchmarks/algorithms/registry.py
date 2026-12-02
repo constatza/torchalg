@@ -22,8 +22,8 @@ from enum import StrEnum
 from math import ceil, sqrt
 
 import torch
-from scipy.sparse.linalg import splu
 
+from benchmarks.algorithms.snapshots import POD_SNAPSHOTS, make_snapshots
 from benchmarks.cases import BENCHMARK_SEED, MatrixCase
 from torchalg.multigrid import AMGPreconditioner, VCycle
 from torchalg.preconditioners.base import MatrixSetupPreconditioner
@@ -82,9 +82,8 @@ BOOTCMATCH_MAX_ITERATIONS = 150
 aggregates down to ``40 n^(1/3)``) needs 11-28 iterations on lap2d and box3d up to n=40000."""
 
 POD_RANK = 16
-POD_SNAPSHOTS = 32
-"""POD-2G fit data: ``POD_SNAPSHOTS`` solves of ``A x = b`` for seeded random ``b``,
-truncated to ``POD_RANK`` modes (two grids, so a 16-dimensional coarse space)."""
+"""POD-2G fit data (``pod_snapshots``) truncated to
+``POD_RANK`` modes (two grids, so a 16-dimensional coarse space)."""
 
 SOLVE_RTOL = 1e-8
 """PCG tolerance of the ``solve`` and ``solve_k`` phases."""
@@ -116,12 +115,33 @@ class Problem:
     rhs_block: torch.Tensor
 
 
-def make_snapshots(case: MatrixCase, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-    """Solve ``A x_i = b_i`` for seeded random ``b_i``; rows are the POD snapshot ensemble."""
-    generator = torch.Generator().manual_seed(BENCHMARK_SEED + 1)
-    right_hand_sides = torch.randn(POD_SNAPSHOTS, case.n, dtype=torch.float64, generator=generator)
-    solutions = splu(case.scipy_matrix.tocsc()).solve(right_hand_sides.numpy().T).T
-    return torch.from_numpy(solutions.copy()).to(dtype=dtype, device=device)
+POD_SNAPSHOT_CACHE: dict[tuple[str, torch.dtype, torch.device], torch.Tensor] = {}
+"""``pod_snapshots`` results by (case id, dtype, device); ``MatrixCase`` holds an unhashable
+SciPy matrix, so the id keys it."""
+
+
+def pod_snapshots(case: MatrixCase, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """The single source of POD fit data for every benchmark: converged-solution rows.
+
+    Memoized per (case, dtype, device) because the ``problem`` fixture asks once per spec and
+    each miss costs a sparse LU plus ``POD_SNAPSHOTS`` solves; callers must not mutate the
+    returned tensor.
+
+    Raises:
+        RuntimeError: If any solve was dropped for a residual above the keep bound, since a
+            short snapshot block would silently shrink the POD basis.
+    """
+    key = (case.id, dtype, device)
+    cached = POD_SNAPSHOT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    solutions = make_snapshots(case, dtype, device)
+    if solutions.dropped:
+        raise RuntimeError(
+            f"{case.id}: {solutions.dropped} of {POD_SNAPSHOTS} POD snapshot solves dropped"
+        )
+    POD_SNAPSHOT_CACHE[key] = solutions.snapshots
+    return solutions.snapshots
 
 
 def make_rhs_block(case: MatrixCase, dtype: torch.dtype, device: torch.device) -> torch.Tensor:

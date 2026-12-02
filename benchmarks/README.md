@@ -192,6 +192,32 @@ the execution manifest included) and assert only correctness, never time. Matrix
 `cases.py` (seeded, file-free); timing goes through `harness.time_callable`
 (warm-up, CUDA synchronization, median).
 
+## POD snapshot recipes
+
+`algorithms/snapshots.py` holds the data side of the POD methods; `torchalg` only takes a
+snapshot block or a basis. Every recipe takes a sparse CSR matrix:
+
+- `cg_error_snapshots(A, CGErrorSource(samples, stop, seed))`: `z ~ N(0, I)`, exactly
+  `stop` CG steps from `x_0 = 0` on `A x = A z` (`BatchedPCGSolver`), rows
+  `(r_k, z - x_k)`; a probe that breaks down earlier raises `SnapshotBreakdownError`.
+- `jacobi_probe_snapshots(A, JacobiProbeSource(samples, stop, seed, omega=None,
+  distribution="gaussian"))`: Gaussian or Rademacher probes damped by `stop` sweeps of
+  torchalg's sparse `JacobiSmoother` (`omega = None` is its `1 / rho` rule), rows
+  `(A e_k, e_k)`.
+- `make_snapshots(case, dtype, device)`: the POD-SOL fit data of the algorithm
+  benchmarks, `POD_SNAPSHOTS = 32` SciPy `splu` solves for seeded random `b`. Each
+  solve's relative residual is recorded; rows above `1e-6` are dropped and counted.
+  Benchmarks never call it: `algorithms.registry.pod_snapshots(case, dtype, device)` is the
+  single source of POD fit data (memoized per case, dtype and device; do not mutate the
+  result) and raises `RuntimeError` when any row was dropped. Only the registry imports
+  `algorithms.snapshots`, enforced by `tests/benchmarks/snapshots/test_registry_provisioning.py`.
+
+Probes are drawn by `numpy.random.default_rng(seed)` as `neuralls` `draw_probes` draws
+them, and rows are scaled per pair by `||e_k||^-power` (default unit l2, as in
+`neuralls`; `NoScaling` or energy norm on request). On lap2d `n = 400`, 32 probes, seed
+7, CG `stop = 20`, Jacobi `stop = 10`, the rows match `neuralls` to `1.7e-16` (Jacobi
+bitwise).
+
 ## Exact-eigenvector ceiling
 
 `eigen_ceiling.py` computes the `c` smallest eigenvectors of a benchmark matrix, the
