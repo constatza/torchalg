@@ -37,6 +37,15 @@ class DenseTransferOperator:
         self._P = P
         self._R = P.T
 
+    @property
+    def prolongation(self) -> torch.Tensor:
+        """The dense prolongation ``P``, shape ``(n_fine, n_coarse)``; ``R`` is its transpose.
+
+        Returns:
+            torch.Tensor: The stored ``P``.
+        """
+        return self._P
+
     def prolongate(self, coarse: torch.Tensor) -> torch.Tensor:
         """Interpolate coarse-grid vector to fine grid.
 

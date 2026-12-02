@@ -324,8 +324,9 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   `cycle.prepare` copies the whole prepared hierarchy into the extension
   (`NativeCycle`, `utils.native.multigrid`) when every level exports: float64 CSR level
   matrices and transfers outside autograd whose indices fit 32 bits (`utils.native.csr_operand`
-  narrows int64), the native Gauss-Seidel
-  smoother, and the dense LU or (pseudo-)inverse coarse solve. BootCMatch exports each
+  narrows int64) or a float64 dense basis transfer (`DenseTransferOperator`, POD2G), the
+  native Gauss-Seidel or the weighted-Jacobi smoother (`PreparedJacobi`'s matrix and
+  `omega / diag`), and the dense LU or (pseudo-)inverse coarse solve. BootCMatch exports each
   hierarchy of its composite; the residual products between them stay torch, and its
   setup, which applies the composite, runs the compiled cycles too. `apply` then runs one extension call per
   float64 `(n,)` column or `(n, k)` block outside autograd; a block runs one k-wide
@@ -334,24 +335,27 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   one-column cycle of `rhs[:, j]` at any pool size (`Hierarchy::apply_block_into`).
   Autograd and float32 operands, and any hierarchy with a level that does not export,
   keep the torch cycle. The native cycle is a literal port: the Gauss-Seidel levels
-  run the very sweep core `NativeSymmetricGaussSeidel` calls, and residuals, transfers
-  (rows in storage order; torch does not sort them) and LAPACK's row swaps and LU
+  run the very sweep core `NativeSymmetricGaussSeidel` calls, a Jacobi sweep is
+  `PreparedJacobi.smooth`'s `x + scale * (rhs - A x)` (from zero first `scale * rhs`),
+  and residuals, transfers (CSR rows in storage order, torch does not sort them; a dense
+  basis row by row, `Phi^T` kept as its own row-major copy) and LAPACK's row swaps and LU
   substitutions or the inverse product keep the torch operand order, so one apply matches the torch cycle to
-  rel <= 1e-12 (measured <= 3.1e-15) with identical PCG and flexible-CG iteration counts
-  (`tests/native/test_multigrid_parity.py`). In-process against the torch cycle (3
-  levels, theta 0.02): V 1.13x and W 1.19x at lap2d n = 10 000, V 1.28x and W 1.61x at
-  box3d n = 2 744; Gauss-Seidel smoothed adaptive SA and bootstrap AMG 1.22-1.28x,
-  BootCMatch 1.25x at box3d and 1.07x at lap2d (its 970-row coarse inverse is one
-  single-threaded product). Weighted-Jacobi hierarchies, the default of every preset
-  except adaptive SA and bootstrap AMG (Gauss-Seidel by default), do not export: a Jacobi level is products only, and MKL's single-threaded CSR product
-  is about 1.5x faster than the extension's row kernel (lap2d n = 40 000: 100 against
-  150 us). Compiled on row-parallel products at torch's thread count, every preset lost
-  from n = 10 000 on (0.57-0.90x over 1-4 threads). A single-hierarchy preset whose
+  rel <= 1e-12 (measured <= 3.4e-15) with identical PCG and flexible-CG iteration counts
+  (`tests/native/test_multigrid_parity.py`, `test_jacobi_cycle_parity.py`). In-process
+  against the torch cycle (3 levels, theta 0.02): V 1.13x and W 1.19x at lap2d
+  n = 10 000, V 1.28x and W 1.61x at box3d n = 2 744; Gauss-Seidel smoothed adaptive SA
+  and bootstrap AMG 1.22-1.28x, BootCMatch 1.25x at box3d and 1.07x at lap2d (its
+  970-row coarse inverse is one single-threaded product). The weighted-Jacobi presets
+  (the default of every preset) and POD two-grid export too, so that every AMG solves
+  inside the native PCG loop like IC(0): a Jacobi level is products only, the
+  extension's CSR row kernel is about 1.5x slower than MKL's, and the gain is the torch
+  cycle's launches and the torch PCG loop's 45-60 us per iteration. A single-hierarchy preset whose
   cycle compiled also runs inside the native PCG loop: `AMGPreconditioner.compiled_cycle`
   hands the `NativeCycle` to `_native_pcg.preconditioner_export`, which takes its
   `native_pcg_preconditioner()` (`utils.native.PcgMultigrid`), so a whole PCG solve is
-  one extension call. BootCMatch's composite does not. POD two-grid keeps the torch cycle too (dense
-  basis transfer, Jacobi levels). A move (`.to`) drops the
+  one extension call. BootCMatch's composite does not. POD two-grid compiles when its
+  `VCycle` gets `export=_native_cycle.export_cycle` (the `VCycle` default,
+  `keep_torch_cycle`, compiles nothing). A move (`.to`) drops the
   compiled cycle (`NativeCycle.moved_to`), and so does pickling (it pickles as `None`): a
   loaded preconditioner applies the torch cycle until its next `setup`; and a cycle applies a compiled cycle only of
   its own gamma and smoothing steps (`CycleShape`).

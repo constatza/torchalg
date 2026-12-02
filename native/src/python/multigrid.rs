@@ -4,34 +4,81 @@ use super::{CsrArg, NarrowParts, frozen_self_copy, slice};
 use crate::csr::check;
 use crate::error::NativeError;
 use crate::gauss_seidel::SymmetricGaussSeidel;
-use crate::multigrid::{Coarse, FineLevel, Gamma, Hierarchy, Inverse, Lu};
+use crate::multigrid::{
+    Coarse, DenseTransfer, FineLevel, Gamma, Hierarchy, Inverse, Jacobi, Lu, Smoother, Transfer,
+};
 use ndarray::Array2;
 use numpy::{IntoPyArray, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::{exceptions::PyValueError, prelude::*};
 
-/// `(A, zero_pivot_tol, P, R, order)` of one non-coarsest level; `A`'s rows ascend and
-/// `order` names its sweep order (`"natural"` or `"multicolor"`).
+/// A level's smoother. Jacobi is tried first: a one-entry scale array would also
+/// convert to a float.
 #[derive(FromPyObject)]
-struct LevelArg<'py>(CsrArg<'py>, f64, CsrArg<'py>, CsrArg<'py>, String);
+enum SmootherArg<'py> {
+    /// `(A, omega / diag(A))`: weighted Jacobi.
+    Jacobi(CsrArg<'py>, PyReadonlyArray1<'py, f64>),
+    /// `(A, zero_pivot_tol, order)`: symmetric Gauss-Seidel; `A`'s rows ascend and `order`
+    /// names its sweep order (`"natural"` or `"multicolor"`).
+    GaussSeidel(CsrArg<'py>, f64, String),
+}
+
+impl SmootherArg<'_> {
+    fn owned(&self) -> PyResult<Smoother> {
+        Ok(match self {
+            SmootherArg::Jacobi(matrix, scale) => {
+                Smoother::Jacobi(Jacobi::new(matrix.owned()?, slice("scale", scale)?)?)
+            }
+            SmootherArg::GaussSeidel(matrix, zero_pivot_tol, order) => {
+                let NarrowParts {
+                    crow,
+                    col,
+                    values,
+                    shape: (n_rows, n_cols),
+                } = matrix.narrow_parts()?;
+                check("matrix columns", n_rows, n_cols)?;
+                let order = super::gauss_seidel::sweep_order(order)?;
+                Smoother::GaussSeidel(SymmetricGaussSeidel::with_order(
+                    n_rows,
+                    crow,
+                    col,
+                    values,
+                    *zero_pivot_tol,
+                    order,
+                )?)
+            }
+        })
+    }
+}
+
+/// A level's transfers: CSR `(P, R)` or one dense `(n, c)` basis `Phi` with `R = Phi^T`.
+#[derive(FromPyObject)]
+enum TransferArg<'py> {
+    Sparse(CsrArg<'py>, CsrArg<'py>),
+    Dense(PyReadonlyArray2<'py, f64>),
+}
+
+impl TransferArg<'_> {
+    fn owned(&self) -> PyResult<Transfer> {
+        Ok(match self {
+            TransferArg::Sparse(p, r) => Transfer::Sparse {
+                p: p.owned()?,
+                r: r.owned()?,
+            },
+            TransferArg::Dense(phi) => {
+                let (n, c) = (phi.shape()[0], phi.shape()[1]);
+                Transfer::Dense(DenseTransfer::new(n, c, &row_major(phi))?)
+            }
+        })
+    }
+}
+
+/// `(smoother, transfer)` of one non-coarsest level.
+#[derive(FromPyObject)]
+struct LevelArg<'py>(SmootherArg<'py>, TransferArg<'py>);
 
 impl LevelArg<'_> {
     fn owned(&self) -> PyResult<FineLevel> {
-        let LevelArg(matrix, zero_pivot_tol, prolongation, restriction, order) = self;
-        let NarrowParts {
-            crow,
-            col,
-            values,
-            shape: (n_rows, n_cols),
-        } = matrix.narrow_parts()?;
-        check("matrix columns", n_rows, n_cols)?;
-        let order = super::gauss_seidel::sweep_order(order)?;
-        let smoother =
-            SymmetricGaussSeidel::with_order(n_rows, crow, col, values, *zero_pivot_tol, order)?;
-        Ok(FineLevel::new(
-            smoother,
-            prolongation.owned()?,
-            restriction.owned()?,
-        ))
+        Ok(FineLevel::new(self.0.owned()?, self.1.owned()?))
     }
 }
 
@@ -96,7 +143,8 @@ enum CoarseArg<'py> {
     Inverse(PyReadonlyArray2<'py, f64>),
 }
 
-/// Row-major copy: LAPACK leaves the LU factors column-major, so read in logical order.
+/// Row-major copy in logical order: LAPACK leaves the LU factors column-major, and a
+/// basis may arrive in either order.
 fn row_major(matrix: &PyReadonlyArray2<'_, f64>) -> Vec<f64> {
     matrix.as_array().iter().copied().collect()
 }
@@ -116,8 +164,8 @@ impl CoarseArg<'_> {
     }
 }
 
-/// Builds a symmetric Gauss-Seidel smoothed hierarchy from `(A, zero_pivot_tol, P, R,
-/// order)` levels, finest first, and the coarsest solve.
+/// Builds a hierarchy from `(smoother, transfer)` levels, finest first, and the coarsest
+/// solve.
 ///
 /// `gamma` is 1 (V-cycle) or 2 (W-cycle). Raises `ValueError` on a CSR violation or
 /// levels whose dimensions do not chain.

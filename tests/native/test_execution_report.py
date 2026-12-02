@@ -30,6 +30,7 @@ from torchalg.models.execution import (
     TorchReason,
 )
 from torchalg.preconditioners.base import Preconditioner
+from torchalg.preconditioners.implementations.callable import CallablePreconditioner
 from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelSmoother
 from torchalg.sparse.preconditioners.amg.variants import vcycle_amg
 from torchalg.sparse.preconditioners.ic0 import IC0Preconditioner
@@ -50,6 +51,7 @@ _NATIVE_KINDS: dict[str, tuple[Build, NativeApply]] = {
         lambda a: vcycle_amg(n_levels=2, theta=_THETA, smoother=GaussSeidelSmoother()).setup(a),
         NativeApply.CYCLE,
     ),
+    "jacobi-amg": (lambda a: vcycle_amg(n_levels=2, theta=_THETA).setup(a), NativeApply.CYCLE),
 }
 
 
@@ -60,9 +62,9 @@ def native_kind(request: pytest.FixtureRequest) -> tuple[Build, NativeApply]:
 
 
 @pytest.fixture
-def jacobi_amg(grid_csr: torch.Tensor) -> Preconditioner:
-    """A Jacobi-smoothed V-cycle: it has no native export."""
-    return vcycle_amg(n_levels=2, theta=_THETA).setup(grid_csr)
+def unexported() -> Preconditioner:
+    """A plain function preconditioner: it has no native export."""
+    return CallablePreconditioner(lambda residual: residual.clone())
 
 
 @pytest.fixture
@@ -86,19 +88,19 @@ def test_reports_the_native_apply(
     assert result.execution.placement.device == torch.device("cpu")
 
 
-def test_jacobi_smoothed_amg_has_no_export(
-    grid_csr: torch.Tensor, spd_rhs: torch.Tensor, jacobi_amg: Preconditioner
+def test_an_unexported_preconditioner_runs_the_torch_loop(
+    grid_csr: torch.Tensor, spd_rhs: torch.Tensor, unexported: Preconditioner
 ) -> None:
-    _, result = pcg(grid_csr, spd_rhs, preconditioner=jacobi_amg, rtol=_RTOL)
+    _, result = pcg(grid_csr, spd_rhs, preconditioner=unexported, rtol=_RTOL)
 
     assert result.execution.loop == TorchLoop(TorchReason.NO_EXPORT)
 
 
 def test_native_policy_raises_with_the_refusal(
-    grid_csr: torch.Tensor, spd_rhs: torch.Tensor, jacobi_amg: Preconditioner
+    grid_csr: torch.Tensor, spd_rhs: torch.Tensor, unexported: Preconditioner
 ) -> None:
     with pytest.raises(NativeLoopUnavailable) as raised:
-        pcg(grid_csr, spd_rhs, preconditioner=jacobi_amg, loop=LoopPolicy.NATIVE)
+        pcg(grid_csr, spd_rhs, preconditioner=unexported, loop=LoopPolicy.NATIVE)
 
     assert raised.value.reason is TorchReason.NO_EXPORT
 

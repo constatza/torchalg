@@ -5,20 +5,24 @@
 BootCMatch presets through ``_presets.prebuilt_cycle``). It looks the finest matrix's
 device type up in ``CYCLE_EXPORT_BY_DEVICE``; on the CPU, ``export_native_cycle`` copies
 a hierarchy into the extension when every level exports: float64 CSR matrices and
-transfers whose indices fit 32 bits (``native.csr_operand``) outside autograd, the native symmetric Gauss-Seidel
-smoother (``NativeSymmetricGaussSeidel``), and the dense LU or (pseudo-)inverse coarse
-solve. One level that does not export keeps the torch cycle for the whole hierarchy.
-BootCMatch exports each hierarchy of its composite; the products between them stay torch.
+transfers whose indices fit 32 bits (``native.csr_operand``) or a float64 dense basis
+(``DenseTransferOperator``, POD2G) outside autograd, the native symmetric Gauss-Seidel
+smoother (``NativeSymmetricGaussSeidel``) or weighted Jacobi (``PreparedJacobi``), and the
+dense LU or (pseudo-)inverse coarse solve. One level that does not export keeps the torch
+cycle for the whole hierarchy. BootCMatch exports each hierarchy of its composite; the
+products between them stay torch.
 
-Weighted-Jacobi levels do not export. Their sweeps are products, which torch runs in
-MKL, whose single-threaded CSR product is about 1.5x faster than the extension's (2-d
-Laplacian n = 40 000: 100 against 150 us); compiling the cycle saves only launches. Even
-with the products row-parallel at torch's thread count, measured in-process against the
-torch cycle over 1-4 threads, every preset loses from n = 10 000 on (0.57-0.90x at the
-27-point box n = 27 000 and the 2-d Laplacian n = 40 000; BootCMatch 0.72-0.79x at
-n = 10 000) and wins only at the box n = 2744 on one or two threads. The Gauss-Seidel levels, a sequential recurrence on either
-path, gain the launches the torch cycle spends around them: 1.09-1.19x aggregation,
-1.22-1.28x adaptive SA and bootstrap AMG, 1.07-1.25x BootCMatch.
+Weighted-Jacobi levels export so that every AMG runs inside the native PCG loop like
+IC(0). Their sweeps are products, and MKL's single-threaded CSR product is about 1.5x
+faster than the extension's, so the gain is the torch cycle's launches and the torch PCG
+loop's 45-60 us per iteration. The 3-D 7-point Laplacian at 4 threads (contended
+machine): ms per PCG iteration 1.8-3.1x faster at n = 900 for aggregation, POD2G,
+adaptive SA and bootstrap AMG, 0.96-1.8x at n = 2940; at n = 10 648 POD2G 1.7-2.0x,
+adaptive SA and bootstrap AMG 0.83-1.16x, two-level aggregation 0.64-0.80x (its 1309-row
+coarse LU substitution is slower natively, 349 against 242 us). No size threshold: no
+method lost by more than 1.3x on the median. The Gauss-Seidel levels, a sequential
+recurrence on either path, gain the launches the torch cycle spends around them:
+1.09-1.19x aggregation, 1.22-1.28x adaptive SA and bootstrap AMG, 1.07-1.25x BootCMatch.
 """
 
 from __future__ import annotations
@@ -34,8 +38,10 @@ from torchalg.execution import FallbackReason, dispatch, emit
 from torchalg.multigrid.coarse_solve import LUCoarseSolve, PseudoInverseCoarseSolve
 from torchalg.sparse.kernels.triangular import ZERO_PIVOT_TOL
 from torchalg.utils import native
+from torchalg.utils.dense_transfer import DenseTransferOperator
 
 from ._gauss_seidel import NativeSymmetricGaussSeidel
+from .smoothers import PreparedJacobi
 from .transfer import SparseTransferOperator
 
 if TYPE_CHECKING:
@@ -49,7 +55,8 @@ class NativeCycle:
 
     Equal to the torch cycle to rounding: the same sweeps in each level's order
     (``NativeSymmetricGaussSeidel.order``, natural or multicolour; the very core
-    ``NativeSymmetricGaussSeidel`` calls, bitwise), then residuals, transfers and the
+    ``NativeSymmetricGaussSeidel`` calls, bitwise; ``PreparedJacobi``'s expressions), then
+    residuals, transfers and the
     coarse LU substitutions or inverse product in the same order, with the products
     summed in another order. An ``(n, k)`` block runs one k-wide cycle: every level
     matrix, sweep, transfer and coarse factor is read once for all ``k`` columns, and
@@ -135,20 +142,44 @@ def _exportable_dense(values: torch.Tensor) -> bool:
     return native.eligible(values) and not values.requires_grad
 
 
+def _native_smoother(smoother: object) -> native.LevelGaussSeidel | native.LevelJacobi | None:
+    match smoother:
+        case NativeSymmetricGaussSeidel():
+            matrix = _exportable_csr(smoother.matrix)
+            # The tolerance ``_prepare_native`` gave the standalone sweeps.
+            return (
+                None
+                if matrix is None
+                else native.LevelGaussSeidel(matrix, ZERO_PIVOT_TOL, smoother.order)
+            )
+        case PreparedJacobi(matrix=matrix, diag_inv=scale) if _exportable_dense(scale):
+            exported = _exportable_csr(matrix)
+            return None if exported is None else native.LevelJacobi(exported, scale)
+        case _:
+            return None
+
+
+def _native_transfer(
+    transfer: object,
+) -> native.LevelSparseTransfer | native.LevelDenseTransfer | None:
+    match transfer:
+        case SparseTransferOperator(prolongation=prolongation, restriction=restriction):
+            p, r = _exportable_csr(prolongation), _exportable_csr(restriction)
+            return None if p is None or r is None else native.LevelSparseTransfer(p, r)
+        case DenseTransferOperator(prolongation=basis) if (
+            basis.layout == torch.strided and _exportable_dense(basis)
+        ):
+            return native.LevelDenseTransfer(basis)
+        case _:
+            return None
+
+
 def _native_level(level: PreparedFineLevel) -> native.MultigridLevel | None:
-    transfer = level.transfer
-    if not isinstance(transfer, SparseTransferOperator):
+    smoother = _native_smoother(level.smoother)
+    transfer = _native_transfer(level.transfer)
+    if smoother is None or transfer is None:
         return None
-    smoother = level.smoother
-    if not isinstance(smoother, NativeSymmetricGaussSeidel):
-        return None
-    matrix = _exportable_csr(smoother.matrix)
-    prolongation = _exportable_csr(transfer.prolongation)
-    restriction = _exportable_csr(transfer.restriction)
-    if matrix is None or prolongation is None or restriction is None:
-        return None
-    # The tolerance ``_prepare_native`` gave the standalone sweeps.
-    return native.MultigridLevel(matrix, ZERO_PIVOT_TOL, prolongation, restriction, smoother.order)
+    return native.MultigridLevel(smoother, transfer)
 
 
 def _native_coarse(coarse: object) -> native.CoarseLu | native.CoarseInverse | None:
@@ -189,8 +220,8 @@ def export_native_cycle(hierarchy: PreparedHierarchy, shape: CycleShape) -> Nati
 CYCLE_EXPORT_BY_DEVICE: Mapping[str, CycleExport] = MappingProxyType({"cpu": export_native_cycle})
 """The one place that maps a device type to its whole-cycle export.
 
-Unlisted device types keep the torch cycle. ``"cpu"`` compiles a Gauss-Seidel smoothed
-hierarchy into ``NativeCycle``: one extension call per apply instead of the torch cycle's
+Unlisted device types keep the torch cycle. ``"cpu"`` compiles a Gauss-Seidel or
+weighted-Jacobi smoothed hierarchy into ``NativeCycle``: one extension call per apply instead of the torch cycle's
 launches around every sweep. Callers never branch on the device; the sparse presets pass
 ``export_cycle`` to their cycle."""
 

@@ -6,8 +6,9 @@ CG must take the same number of iterations. That holds for the aggregation prese
 coarse solve) and for the prebuilt-hierarchy presets (adaptive SA, bootstrap AMG and
 BootCMatch, pseudo-inverse coarse solve). An ``(n, k)`` block runs the k-wide native cycle,
 whose column ``j`` equals the one-column native cycle on column ``j`` bitwise. Operands the
-extension does not take (autograd, float32) and hierarchies it does not export (Jacobi smoothing, moved
-hierarchies) keep the torch cycle.
+extension does not take (autograd, float32) and hierarchies it does not export (moved
+hierarchies) keep the torch cycle. ``test_jacobi_cycle_parity`` covers the weighted-Jacobi
+and POD2G hierarchies.
 """
 
 from __future__ import annotations
@@ -30,7 +31,6 @@ from torchalg.sparse.preconditioners.amg.bootcmatch import BootCMatchPreconditio
 from torchalg.sparse.preconditioners.amg.bootstrap import BootstrapAMGPreconditioner
 from torchalg.sparse.preconditioners.amg.smoothers import (
     GaussSeidelSmoother,
-    JacobiSmoother,
     MulticolorGaussSeidelSmoother,
 )
 from torchalg.sparse.preconditioners.amg.variants import vcycle_amg, wcycle_amg
@@ -218,13 +218,6 @@ class TestTorchCycleOperands:
         assert _hierarchy(preconditioner).compiled is None
         preconditioner.apply(rhs.to(torch.float32))
 
-    def test_jacobi_hierarchy_does_not_export(
-        self, preset: Preset, matrix: torch.Tensor, rhs: torch.Tensor
-    ) -> None:
-        preconditioner = preset(n_levels=_N_LEVELS, theta=_THETA).setup(matrix)
-        assert _hierarchy(preconditioner).compiled is None
-        preconditioner.apply(rhs)
-
     def test_move_drops_the_compiled_cycle(
         self, native_amg: AMGPreconditioner, rhs: torch.Tensor
     ) -> None:
@@ -327,14 +320,16 @@ def test_prebuilt_solver_iterations_identical(
     assert iterations(native_prebuilt) == iterations(torch_prebuilt)
 
 
-@pytest.mark.usefixtures("forbid_native_apply")
-def test_jacobi_prebuilt_does_not_export(
-    prebuilt: Prebuilt, matrix: torch.Tensor, rhs: torch.Tensor
+def test_jacobi_prebuilt_apply_matches_the_torch_cycle(
+    prebuilt: Prebuilt, matrix: torch.Tensor, rhs: torch.Tensor, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Weighted-Jacobi levels measured slower in the extension; they stay torch."""
-    preconditioner = prebuilt(smoother=JacobiSmoother()).setup(matrix)
-    assert all(h.compiled is None for h in _prebuilt_hierarchies(preconditioner))
-    preconditioner.apply(rhs)
+    """The default weighted-Jacobi levels export too, BootCMatch's composite included."""
+    native_jacobi = prebuilt().setup(matrix)
+    assert all(isinstance(h.compiled, NativeCycle) for h in _prebuilt_hierarchies(native_jacobi))
+    with monkeypatch.context() as patch:
+        patch.setattr(native_cycle_module, "CYCLE_EXPORT_BY_DEVICE", {})
+        torch_jacobi = prebuilt().setup(matrix)
+    assert _relative(native_jacobi.apply(rhs), torch_jacobi.apply(rhs)) <= _REL_TOL
 
 
 def _round_trip[T: MatrixSetupPreconditioner](preconditioner: T) -> T:

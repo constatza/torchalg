@@ -254,11 +254,11 @@ def test_multigrid_matches_bitwise_across_index_widths(
         _rust.multigrid(
             [
                 (
-                    (*_as_index(laplacian_csr, dtype), 4, 4),
-                    1e-14,
-                    (*_as_index(prolongation, dtype), 4, 2),
-                    (*_as_index(restriction, dtype), 2, 4),
-                    "natural",
+                    ((*_as_index(laplacian_csr, dtype), 4, 4), 1e-14, "natural"),
+                    (
+                        (*_as_index(prolongation, dtype), 4, 2),
+                        (*_as_index(restriction, dtype), 2, 4),
+                    ),
                 )
             ],
             inverse,

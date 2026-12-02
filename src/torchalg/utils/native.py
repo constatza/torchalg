@@ -55,21 +55,55 @@ Multigrid = _rust.Multigrid
 
 
 @dataclass(frozen=True, slots=True)
-class MultigridLevel:
-    """One Gauss-Seidel smoothed level of a native hierarchy; float64 CSR.
+class LevelGaussSeidel:
+    """Symmetric Gauss-Seidel on a float64 CSR ``matrix`` whose columns ascend per row.
 
-    Each CSR has int32 or int64 indices (a mixed pair is widened to int64); int64 is
-    narrowed to 32 bits and raises ``ValueError`` when a dimension or the stored count
-    does not fit. ``matrix`` stores its columns ascending per row; the transfers may store theirs in any
-    order. ``zero_pivot_tol`` freezes the rows whose diagonal is at most it in magnitude;
+    ``zero_pivot_tol`` freezes the rows whose diagonal is at most it in magnitude;
     ``order`` is the sweep order of the level's smoother.
     """
 
     matrix: torch.Tensor
     zero_pivot_tol: float
+    order: SweepOrder
+
+
+@dataclass(frozen=True, slots=True)
+class LevelJacobi:
+    """Weighted Jacobi on a float64 CSR ``matrix``: ``x + scale * (rhs - A x)``.
+
+    ``scale`` is the float64 ``(n,)`` ``omega / diag(A)``, 0 where the diagonal is near zero.
+    """
+
+    matrix: torch.Tensor
+    scale: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class LevelSparseTransfer:
+    """float64 CSR prolongation ``(n, c)`` and restriction ``(c, n)``, columns in any order."""
+
     prolongation: torch.Tensor
     restriction: torch.Tensor
-    order: SweepOrder
+
+
+@dataclass(frozen=True, slots=True)
+class LevelDenseTransfer:
+    """A strided float64 ``(n, c)`` basis ``Phi``: prolongation ``Phi e``, restriction ``Phi^T r``."""
+
+    basis: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class MultigridLevel:
+    """One non-coarsest level of a native hierarchy: its smoother and transfers.
+
+    Each CSR has int32 or int64 indices (a mixed pair is widened to int64); int64 is
+    narrowed to 32 bits and raises ``ValueError`` when a dimension or the stored count
+    does not fit.
+    """
+
+    smoother: LevelGaussSeidel | LevelJacobi
+    transfer: LevelSparseTransfer | LevelDenseTransfer
 
 
 @dataclass(frozen=True, slots=True)
@@ -655,7 +689,11 @@ def gauss_seidel_smooth(
     return torch.from_numpy(handle.smooth(_view(rhs), start, steps, mask, torch.get_num_threads()))
 
 
-def _csr(matrix: torch.Tensor) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], int, int]:
+type _CsrArg = tuple[NDArray[Any], NDArray[Any], NDArray[Any], int, int]
+"""``(crow, col, values, n_rows, n_cols)`` as the extension takes a CSR matrix."""
+
+
+def _csr(matrix: torch.Tensor) -> _CsrArg:
     rows, cols = matrix.shape
     return (
         *_indices(matrix.crow_indices(), matrix.col_indices()),
@@ -750,6 +788,27 @@ def _coarse_arg(
             return inverse.detach().numpy()
 
 
+def _smoother_arg(
+    smoother: LevelGaussSeidel | LevelJacobi,
+) -> tuple[_CsrArg, NDArray[Any]] | tuple[_CsrArg, float, SweepOrder]:
+    match smoother:
+        case LevelJacobi(matrix=matrix, scale=scale):
+            return _csr(matrix), _view(scale)
+        case LevelGaussSeidel(matrix=matrix, zero_pivot_tol=zero_pivot_tol, order=order):
+            return _csr(matrix), zero_pivot_tol, order
+
+
+def _transfer_arg(
+    transfer: LevelSparseTransfer | LevelDenseTransfer,
+) -> tuple[_CsrArg, _CsrArg] | NDArray[Any]:
+    match transfer:
+        case LevelSparseTransfer(prolongation=prolongation, restriction=restriction):
+            return _csr(prolongation), _csr(restriction)
+        case LevelDenseTransfer(basis=basis):
+            # Strided as it is: the extension reads the basis in logical order.
+            return basis.detach().numpy()
+
+
 def multigrid(
     levels: Sequence[MultigridLevel],
     coarse: CoarseLu | CoarseInverse,
@@ -757,7 +816,7 @@ def multigrid(
     n_pre: int,
     n_post: int,
 ) -> Multigrid:
-    """Native copy of a Gauss-Seidel smoothed hierarchy and the cycle that applies it.
+    """Native copy of a hierarchy and the cycle that applies it.
 
     Args:
         levels: Non-coarsest levels, finest first.
@@ -773,16 +832,7 @@ def multigrid(
         ValueError: If a CSR is invalid or the level dimensions do not chain.
     """
     return _rust.multigrid(
-        [
-            (
-                _csr(level.matrix),
-                level.zero_pivot_tol,
-                _csr(level.prolongation),
-                _csr(level.restriction),
-                level.order,
-            )
-            for level in levels
-        ],
+        [(_smoother_arg(level.smoother), _transfer_arg(level.transfer)) for level in levels],
         _coarse_arg(coarse),
         gamma,
         n_pre,

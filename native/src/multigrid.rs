@@ -8,10 +8,11 @@
 //! the summation order of the products. A cycle writes into a [`Workspace`] allocated once
 //! per hierarchy user (a PCG solve, one Python apply), not into fresh vectors per level.
 //!
-//! Every level smooths with symmetric Gauss-Seidel in its prepared order: natural (a
-//! sequential recurrence on either path) or multicolour (each colour class one parallel
-//! step, see `gauss_seidel`). Weighted Jacobi is four products per level, which here run on one thread against
-//! torch's several, and measured slower than the torch cycle; it stays there.
+//! A level smooths with symmetric Gauss-Seidel ([`Smoother::GaussSeidel`]) in its prepared
+//! order, natural (a sequential recurrence on either path) or multicolour (each colour class
+//! one parallel step, see `gauss_seidel`), or with weighted Jacobi ([`Smoother::Jacobi`]).
+//! It transfers through CSR `P` and `R` ([`Transfer::Sparse`]) or one dense basis `Phi`
+//! ([`Transfer::Dense`], POD2G).
 //!
 //! # References
 //!
@@ -24,48 +25,268 @@
 use crate::csr::{Csr, CsrRef, check};
 use crate::error::NativeError;
 use crate::gauss_seidel::{Start, SymmetricGaussSeidel};
-use crate::par::{DOT_CHUNK, dense_dot, dot_group, entries, groups, with_width};
+use crate::par::{DOT_CHUNK, block_row_min, dense_dot, dot_group, entries, groups, with_width};
 use rayon::prelude::*;
 
-/// A non-coarsest level: its Gauss-Seidel smoother and transfers to the next level.
-///
-/// The smoother owns the level matrix, so the residual products read the very copy the
-/// sweeps do. It is the same symmetric Gauss-Seidel core the standalone smoother runs, so
-/// the cycle's sweeps equal the torch cycle's bitwise.
+/// Weighted Jacobi on one level, a literal port of `PreparedJacobi`: a sweep is
+/// `x + scale * (rhs - A x)` with `scale = omega / diag(A)` (0 on a near-zero diagonal),
+/// and from the zero guess the first sweep is `scale * rhs`.
+pub struct Jacobi {
+    a: Csr,
+    scale: Vec<f64>,
+}
+
+impl Jacobi {
+    /// Validates that `a` is square and `scale` has one entry per row.
+    ///
+    /// # Errors
+    /// [`NativeError::Length`] on either mismatch.
+    pub fn new(a: Csr, scale: &[f64]) -> Result<Self, NativeError> {
+        let (n, n_cols) = (a.as_ref().n_rows(), a.as_ref().n_cols());
+        check("jacobi matrix columns", n, n_cols)?;
+        check("jacobi scale", n, scale.len())?;
+        Ok(Self {
+            a,
+            scale: scale.to_vec(),
+        })
+    }
+
+    /// `steps` sweeps in place on the row-major `k`-column block `x` from `start`;
+    /// `residual` is scratch of `n * k` entries. Column `j` is bitwise the `k = 1`
+    /// smoothing of column `j`.
+    fn smooth(
+        &self,
+        rhs: &[f64],
+        x: &mut [f64],
+        k: usize,
+        start: Start,
+        steps: usize,
+        residual: &mut [f64],
+    ) {
+        let sweeps = match start {
+            Start::Current => steps,
+            Start::Zero => {
+                let Some(rest) = steps.checked_sub(1) else {
+                    x.fill(0.0);
+                    return;
+                };
+                self.update(x, rhs, k, |_, s, b| s * b);
+                rest
+            }
+        };
+        let a = self.a.as_ref();
+        for _ in 0..sweeps {
+            if k == 1 {
+                a.residual_into(rhs, x, residual);
+            } else {
+                a.residual_block_into(rhs, x, k, residual);
+            }
+            self.update(x, residual, k, |x, s, r| x + s * r);
+        }
+    }
+
+    /// `x[i, j] = step(x[i, j], scale[i], by[i, j])`, rows split over the current pool.
+    fn update(
+        &self,
+        x: &mut [f64],
+        by: &[f64],
+        k: usize,
+        step: impl Fn(f64, f64, f64) -> f64 + Sync,
+    ) {
+        x.par_chunks_mut(k)
+            .zip(by.par_chunks(k))
+            .zip(&self.scale)
+            .with_min_len(block_row_min(k))
+            .for_each(|((x, by), &s)| {
+                for (x, &b) in x.iter_mut().zip(by) {
+                    *x = step(*x, s, b);
+                }
+            });
+    }
+}
+
+/// How a non-coarsest level smooths. The smoother owns the level matrix, so the residual
+/// products read the very copy the sweeps do.
+pub enum Smoother {
+    /// Symmetric Gauss-Seidel: the core the standalone smoother runs, so the cycle's
+    /// sweeps equal the torch cycle's bitwise.
+    GaussSeidel(SymmetricGaussSeidel<u32>),
+    /// Weighted Jacobi.
+    Jacobi(Jacobi),
+}
+
+/// A row-major dense matrix whose product rows are each one [`dense_dot`].
+struct RowMajor {
+    rows: usize,
+    cols: usize,
+    values: Vec<f64>,
+}
+
+impl RowMajor {
+    fn new(
+        what: &'static str,
+        rows: usize,
+        cols: usize,
+        values: Vec<f64>,
+    ) -> Result<Self, NativeError> {
+        check(what, rows.saturating_mul(cols), values.len())?;
+        Ok(Self { rows, cols, values })
+    }
+
+    fn row(&self, i: usize) -> &[f64] {
+        &self.values[i * self.cols..(i + 1) * self.cols]
+    }
+
+    /// `combine(out_i, row_i . x)` per row; each task takes at least [`DOT_CHUNK`]
+    /// entries' worth of rows.
+    fn product(&self, x: &[f64], out: &mut [f64], combine: impl Fn(&mut f64, f64) + Sync) {
+        out.par_iter_mut()
+            .enumerate()
+            .with_min_len((DOT_CHUNK / self.cols.max(1)).max(1))
+            .for_each(|(i, o)| combine(o, dense_dot(self.row(i), x)));
+    }
+
+    /// [`Self::product`] on a row-major `k`-column block, each column bitwise its own
+    /// product: each row is read once for all columns.
+    fn product_block(
+        &self,
+        x: &[f64],
+        out: &mut [f64],
+        k: usize,
+        combine: impl Fn(&mut f64, f64) + Sync,
+    ) {
+        out.par_chunks_mut(k)
+            .enumerate()
+            .with_min_len((DOT_CHUNK / self.cols.saturating_mul(k).max(1)).max(1))
+            .for_each(|(i, o)| {
+                let row = self.row(i);
+                for (s, w) in groups(k) {
+                    with_width!(w, W => {
+                        let dots = dot_group::<W>(row, |m| entries(x, m * k + s));
+                        for j in 0..W {
+                            combine(&mut o[s + j], dots[j]);
+                        }
+                    });
+                }
+            });
+    }
+}
+
+/// A dense `n x c` basis `Phi`: prolongation `Phi e` and restriction `Phi^T r`, as
+/// `DenseTransferOperator` applies them. `Phi^T` is kept as its own row-major copy, so
+/// both products read contiguous rows.
+pub struct DenseTransfer {
+    phi: RowMajor,
+    phi_t: RowMajor,
+}
+
+impl DenseTransfer {
+    /// Copies the row-major `n x c` basis and its transpose.
+    ///
+    /// # Errors
+    /// [`NativeError::Length`] when `phi` is not `n * c` long.
+    pub fn new(n: usize, c: usize, phi: &[f64]) -> Result<Self, NativeError> {
+        let phi = RowMajor::new("dense prolongation", n, c, phi.to_vec())?;
+        let transposed = (0..c)
+            .flat_map(|j| (0..n).map(move |i| (i, j)))
+            .map(|(i, j)| phi.values[i * c + j])
+            .collect();
+        let phi_t = RowMajor::new("dense restriction", c, n, transposed)?;
+        Ok(Self { phi, phi_t })
+    }
+}
+
+/// The transfers between a level and the next.
+pub enum Transfer {
+    /// CSR prolongation `P` (`n x n_next`) and restriction `R` (`n_next x n`).
+    Sparse {
+        /// The prolongation.
+        p: Csr,
+        /// The restriction.
+        r: Csr,
+    },
+    /// One dense basis, `P = Phi` and `R = Phi^T`.
+    Dense(DenseTransfer),
+}
+
+impl Transfer {
+    /// Checks the transfer against a level of `n` rows; returns the next level's size.
+    fn chain(&self, n: usize) -> Result<usize, NativeError> {
+        match self {
+            Transfer::Sparse { p, r } => {
+                let (p, r) = (p.as_ref(), r.as_ref());
+                check("prolongation rows", n, p.n_rows())?;
+                check("restriction columns", n, r.n_cols())?;
+                check("restriction rows", p.n_cols(), r.n_rows())?;
+                Ok(p.n_cols())
+            }
+            Transfer::Dense(dense) => {
+                check("prolongation rows", n, dense.phi.rows)?;
+                Ok(dense.phi.cols)
+            }
+        }
+    }
+
+    /// Rows of the next level.
+    fn coarse_n(&self) -> usize {
+        match self {
+            Transfer::Sparse { p, .. } => p.as_ref().n_cols(),
+            Transfer::Dense(dense) => dense.phi.cols,
+        }
+    }
+
+    /// `out = R residual` on a row-major `k`-column block.
+    fn restrict(&self, residual: &[f64], out: &mut [f64], k: usize) {
+        match (self, k) {
+            (Transfer::Sparse { r, .. }, 1) => r.as_ref().mul_into(residual, out),
+            (Transfer::Sparse { r, .. }, _) => r.as_ref().mul_rows_block_into(0, residual, k, out),
+            (Transfer::Dense(dense), 1) => dense.phi_t.product(residual, out, |o, v| *o = v),
+            (Transfer::Dense(dense), _) => {
+                dense.phi_t.product_block(residual, out, k, |o, v| *o = v);
+            }
+        }
+    }
+
+    /// `x = x + P e` on a row-major `k`-column block, each row's product added as soon as
+    /// it is summed.
+    fn prolongate_add(&self, e: &[f64], x: &mut [f64], k: usize) {
+        match (self, k) {
+            (Transfer::Sparse { p, .. }, 1) => p.as_ref().mul_add_into(e, x),
+            (Transfer::Sparse { p, .. }, _) => p.as_ref().mul_add_block_into(e, k, x),
+            (Transfer::Dense(dense), 1) => dense.phi.product(e, x, |o, v| *o += v),
+            (Transfer::Dense(dense), _) => dense.phi.product_block(e, x, k, |o, v| *o += v),
+        }
+    }
+}
+
+/// A non-coarsest level: its smoother and transfers to the next level.
 pub struct FineLevel {
-    smoother: SymmetricGaussSeidel<u32>,
-    p: Csr,
-    r: Csr,
+    smoother: Smoother,
+    transfer: Transfer,
 }
 
 impl FineLevel {
     /// Bundles one level; dimensions are checked by [`Hierarchy::new`].
     #[must_use]
-    pub fn new(smoother: SymmetricGaussSeidel<u32>, p: Csr, r: Csr) -> Self {
-        Self { smoother, p, r }
+    pub fn new(smoother: Smoother, transfer: Transfer) -> Self {
+        Self { smoother, transfer }
     }
 
     /// The level matrix.
     fn a(&self) -> CsrRef<'_> {
-        self.smoother.matrix()
+        match &self.smoother {
+            Smoother::GaussSeidel(gs) => gs.matrix(),
+            Smoother::Jacobi(jacobi) => jacobi.a.as_ref(),
+        }
     }
 
     fn n(&self) -> usize {
-        self.smoother.n()
+        self.a().n_rows()
     }
 
-    /// The prolongation to this level from the next.
-    fn p(&self) -> CsrRef<'_> {
-        self.p.as_ref()
-    }
-
-    /// The restriction from this level to the next.
-    fn r(&self) -> CsrRef<'_> {
-        self.r.as_ref()
-    }
-
-    /// [`Self::smooth`] on a row-major `k`-column block.
-    fn smooth_block(
+    /// `steps` iterations in place on the row-major `k`-column block `x` from `start`;
+    /// `carried` is the smoother's scratch of `n * k` entries.
+    fn smooth(
         &self,
         rhs: &[f64],
         x: &mut [f64],
@@ -74,18 +295,19 @@ impl FineLevel {
         steps: usize,
         carried: &mut [f64],
     ) {
-        self.smoother
-            .smooth_block_into(rhs, x, k, start, steps, carried)
-            .expect("level and workspace lengths are checked before a cycle");
-    }
-
-    /// `steps` symmetric iterations in place on `x` from `start`.
-    fn smooth(&self, rhs: &[f64], x: &mut [f64], start: Start, steps: usize, carried: &mut [f64]) {
         // `Hierarchy::new` chains the level sizes and `apply_into` checks `rhs`, `out` and
         // the workspace against them, so every length matches here.
-        self.smoother
-            .smooth_into(rhs, x, start, steps, None, carried)
-            .expect("level and workspace lengths are checked before a cycle");
+        let done = match (&self.smoother, k) {
+            (Smoother::GaussSeidel(gs), 1) => gs.smooth_into(rhs, x, start, steps, None, carried),
+            (Smoother::GaussSeidel(gs), _) => {
+                gs.smooth_block_into(rhs, x, k, start, steps, carried)
+            }
+            (Smoother::Jacobi(jacobi), _) => {
+                jacobi.smooth(rhs, x, k, start, steps, carried);
+                Ok(())
+            }
+        };
+        done.expect("level and workspace lengths are checked before a cycle");
     }
 }
 
@@ -176,10 +398,7 @@ impl Lu {
 }
 
 /// `inverse @ rhs` with a row-major `n x n` (pseudo-)inverse of the coarsest matrix.
-pub struct Inverse {
-    n: usize,
-    values: Vec<f64>,
-}
+pub struct Inverse(RowMajor);
 
 impl Inverse {
     /// Validates the shape.
@@ -187,36 +406,22 @@ impl Inverse {
     /// # Errors
     /// [`NativeError::Length`] when `values` is not `n * n` long.
     pub fn new(n: usize, values: &[f64]) -> Result<Self, NativeError> {
-        check("coarse inverse", n.saturating_mul(n), values.len())?;
-        Ok(Self {
+        Ok(Self(RowMajor::new(
+            "coarse inverse",
             n,
-            values: values.to_vec(),
-        })
+            n,
+            values.to_vec(),
+        )?))
     }
 
     fn solve_into(&self, rhs: &[f64], out: &mut [f64]) {
-        // Each task takes at least DOT_CHUNK entries' worth of rows.
-        out.par_iter_mut()
-            .enumerate()
-            .with_min_len((DOT_CHUNK / self.n.max(1)).max(1))
-            .for_each(|(i, o)| *o = dense_dot(&self.values[i * self.n..(i + 1) * self.n], rhs));
+        self.0.product(rhs, out, |o, v| *o = v);
     }
 
     /// [`Self::solve_into`] on a row-major `k`-column block, each column bitwise its own
-    /// product: each inverse row is read once for all columns.
+    /// product.
     fn solve_block_into(&self, rhs: &[f64], out: &mut [f64], k: usize) {
-        let n = self.n;
-        out.par_chunks_mut(k)
-            .enumerate()
-            .with_min_len((DOT_CHUNK / n.saturating_mul(k).max(1)).max(1))
-            .for_each(|(i, o)| {
-                let row = &self.values[i * n..(i + 1) * n];
-                for (s, w) in groups(k) {
-                    with_width!(w, W => {
-                        o[s..s + W].copy_from_slice(&dot_group::<W>(row, |m| entries(rhs, m * k + s)));
-                    });
-                }
-            });
+        self.0.product_block(rhs, out, k, |o, v| *o = v);
     }
 }
 
@@ -232,7 +437,7 @@ impl Coarse {
     fn n(&self) -> usize {
         match self {
             Coarse::Lu(lu) => lu.n,
-            Coarse::Inverse(inverse) => inverse.n,
+            Coarse::Inverse(inverse) => inverse.0.rows,
         }
     }
 
@@ -315,11 +520,7 @@ impl Hierarchy {
             if let Some(expected) = next {
                 check("level matrix", expected, n)?;
             }
-            let (p, r) = (level.p(), level.r());
-            check("prolongation rows", n, p.n_rows())?;
-            check("restriction columns", n, r.n_cols())?;
-            check("restriction rows", p.n_cols(), r.n_rows())?;
-            next = Some(p.n_cols());
+            next = Some(level.transfer.chain(n)?);
         }
         if let Some(expected) = next {
             check("coarsest matrix", expected, coarsest.n())?;
@@ -354,7 +555,7 @@ impl Hierarchy {
             .fine
             .iter()
             .map(|level| {
-                let (n, next) = (level.n() * k, level.p().n_cols() * k);
+                let (n, next) = (level.n() * k, level.transfer.coarse_n() * k);
                 LevelWork {
                     carried: vec![0.0; n],
                     residual: vec![0.0; n],
@@ -389,7 +590,7 @@ impl Hierarchy {
         out: &mut [f64],
     ) -> Result<(), NativeError> {
         self.check_block(work, rhs, out, 1)?;
-        self.cycle(&self.fine, &mut work.levels, rhs, out);
+        self.cycle(&self.fine, &mut work.levels, rhs, out, 1);
         Ok(())
     }
 
@@ -409,10 +610,8 @@ impl Hierarchy {
         k: usize,
     ) -> Result<(), NativeError> {
         self.check_block(work, rhs, out, k)?;
-        match k {
-            0 => {}
-            1 => self.cycle(&self.fine, &mut work.levels, rhs, out),
-            _ => self.cycle_block(&self.fine, &mut work.levels, rhs, out, k),
+        if k > 0 {
+            self.cycle(&self.fine, &mut work.levels, rhs, out, k);
         }
         Ok(())
     }
@@ -444,33 +643,16 @@ impl Hierarchy {
             check("workspace rows", level.n() * k, scratch.carried.len())?;
             check(
                 "workspace coarse rows",
-                level.p().n_cols() * k,
+                level.transfer.coarse_n() * k,
                 scratch.coarse_x.len(),
             )?;
         }
         Ok(())
     }
 
-    /// The cycle from `levels[0]` down, written into `x`; `work` pairs with `levels`.
-    fn cycle(&self, levels: &[FineLevel], work: &mut [LevelWork], rhs: &[f64], x: &mut [f64]) {
-        let (Some((level, coarser)), Some((here, deeper))) =
-            (levels.split_first(), work.split_first_mut())
-        else {
-            self.coarsest.solve_into(rhs, x);
-            return;
-        };
-        level.smooth(rhs, x, Start::Zero, self.n_pre, &mut here.carried);
-        for _ in 0..self.gamma.corrections() {
-            level.a().residual_into(rhs, x, &mut here.residual);
-            level.r().mul_into(&here.residual, &mut here.coarse_rhs);
-            self.cycle(coarser, deeper, &here.coarse_rhs, &mut here.coarse_x);
-            level.p().mul_add_into(&here.coarse_x, x);
-        }
-        level.smooth(rhs, x, Start::Current, self.n_post, &mut here.carried);
-    }
-
-    /// [`Self::cycle`] on a row-major `k`-column block.
-    fn cycle_block(
+    /// The cycle from `levels[0]` down on a row-major `k`-column block, written into `x`;
+    /// `work` pairs with `levels`.
+    fn cycle(
         &self,
         levels: &[FineLevel],
         work: &mut [LevelWork],
@@ -481,19 +663,27 @@ impl Hierarchy {
         let (Some((level, coarser)), Some((here, deeper))) =
             (levels.split_first(), work.split_first_mut())
         else {
-            self.coarsest.solve_block_into(rhs, x, k);
+            if k == 1 {
+                self.coarsest.solve_into(rhs, x);
+            } else {
+                self.coarsest.solve_block_into(rhs, x, k);
+            }
             return;
         };
-        level.smooth_block(rhs, x, k, Start::Zero, self.n_pre, &mut here.carried);
+        level.smooth(rhs, x, k, Start::Zero, self.n_pre, &mut here.carried);
         for _ in 0..self.gamma.corrections() {
-            level.a().residual_block_into(rhs, x, k, &mut here.residual);
+            if k == 1 {
+                level.a().residual_into(rhs, x, &mut here.residual);
+            } else {
+                level.a().residual_block_into(rhs, x, k, &mut here.residual);
+            }
             level
-                .r()
-                .mul_rows_block_into(0, &here.residual, k, &mut here.coarse_rhs);
-            self.cycle_block(coarser, deeper, &here.coarse_rhs, &mut here.coarse_x, k);
-            level.p().mul_add_block_into(&here.coarse_x, k, x);
+                .transfer
+                .restrict(&here.residual, &mut here.coarse_rhs, k);
+            self.cycle(coarser, deeper, &here.coarse_rhs, &mut here.coarse_x, k);
+            level.transfer.prolongate_add(&here.coarse_x, x, k);
         }
-        level.smooth_block(rhs, x, k, Start::Current, self.n_post, &mut here.carried);
+        level.smooth(rhs, x, k, Start::Current, self.n_post, &mut here.carried);
     }
 }
 
@@ -511,6 +701,11 @@ pub(crate) mod testing {
         SymmetricGaussSeidel::new(n, crow, col, &values, 1e-14).unwrap()
     }
 
+    /// Weighted Jacobi with `omega = 2 / 3` on `tridiag(-1, 2, -1)` of size `n`.
+    pub(crate) fn jacobi(n: usize) -> Jacobi {
+        Jacobi::new(crate::testing::laplacian(n), &vec![1.0 / 3.0; n]).unwrap()
+    }
+
     /// Prolongation and restriction aggregating runs of 8 rows.
     fn transfers(n: usize) -> (Csr, Csr) {
         let coarse = n.div_ceil(8);
@@ -522,6 +717,50 @@ pub(crate) mod testing {
         let r_col: Vec<u32> = (0..n).map(index).collect();
         let r = Csr::new((coarse, n), &r_crow, &r_col, &vec![0.125; n], Order::Any).unwrap();
         (p, r)
+    }
+
+    /// A dense `n x ceil(n / 8)` basis: the runs-of-8 aggregates plus a small fill.
+    pub(crate) fn basis(n: usize) -> (usize, Vec<f64>) {
+        let c = n.div_ceil(8);
+        let phi = (0..n * c)
+            .map(|at| {
+                let (i, j) = (at / c, at % c);
+                f64::from(u8::from(i / 8 == j)) + 0.01 * ((i + 3 * j) % 7) as f64
+            })
+            .collect();
+        (c, phi)
+    }
+
+    /// The smoother and transfer kind of one fine level.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Kind {
+        /// Gauss-Seidel with the sparse runs-of-8 transfers.
+        GaussSeidelSparse,
+        /// Weighted Jacobi with the sparse runs-of-8 transfers.
+        JacobiSparse,
+        /// Gauss-Seidel with the dense [`basis`].
+        GaussSeidelDense,
+        /// Weighted Jacobi with the dense [`basis`].
+        JacobiDense,
+    }
+
+    /// One fine level of `n` rows of `kind`.
+    pub(crate) fn level(n: usize, kind: Kind) -> FineLevel {
+        let sparse = || {
+            let (p, r) = transfers(n);
+            Transfer::Sparse { p, r }
+        };
+        let dense = || {
+            let (c, phi) = basis(n);
+            Transfer::Dense(DenseTransfer::new(n, c, &phi).unwrap())
+        };
+        let (smoother, transfer) = match kind {
+            Kind::GaussSeidelSparse => (Smoother::GaussSeidel(laplacian(n)), sparse()),
+            Kind::JacobiSparse => (Smoother::Jacobi(jacobi(n)), sparse()),
+            Kind::GaussSeidelDense => (Smoother::GaussSeidel(laplacian(n)), dense()),
+            Kind::JacobiDense => (Smoother::Jacobi(jacobi(n)), dense()),
+        };
+        FineLevel::new(smoother, transfer)
     }
 
     /// The dense coarsest solve of [`three_level`].
@@ -536,6 +775,16 @@ pub(crate) mod testing {
     /// Two Gauss-Seidel levels of `n` and `ceil(n / 8)` rows over a dense coarsest level
     /// of `ceil(n / 64)`, solved as `dense` says.
     pub(crate) fn three_level(n: usize, gamma: Gamma, dense_solve: Dense) -> Hierarchy {
+        three_level_of(n, gamma, dense_solve, [Kind::GaussSeidelSparse; 2])
+    }
+
+    /// [`three_level`] with the two fine levels of `kinds`.
+    pub(crate) fn three_level_of(
+        n: usize,
+        gamma: Gamma,
+        dense_solve: Dense,
+        kinds: [Kind; 2],
+    ) -> Hierarchy {
         let mid = n.div_ceil(8);
         let nc = mid.div_ceil(8);
         let dense: Vec<f64> = (0..nc * nc)
@@ -557,10 +806,8 @@ pub(crate) mod testing {
         };
         let levels = [n, mid]
             .into_iter()
-            .map(|size| {
-                let (p, r) = transfers(size);
-                FineLevel::new(laplacian(size), p, r)
-            })
+            .zip(kinds)
+            .map(|(size, kind)| level(size, kind))
             .collect();
         Hierarchy::new(levels, coarsest, gamma, 1, 2).unwrap()
     }
@@ -568,7 +815,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::cast_precision_loss)]
+    #![allow(clippy::cast_precision_loss, clippy::many_single_char_names)]
 
     use super::*;
     use crate::csr::Order;
@@ -596,11 +843,18 @@ mod tests {
         )
     }
 
+    fn gauss_seidel_level(p: Csr, r: Csr) -> FineLevel {
+        FineLevel::new(
+            Smoother::GaussSeidel(gauss_seidel()),
+            Transfer::Sparse { p, r },
+        )
+    }
+
     fn two_level(gamma: Gamma, n_pre: usize, n_post: usize) -> Hierarchy {
         let (p, r) = transfers();
         // R A P = [[2, -1], [-1, 2]]; getrf: no swap, L21 = -1/2, U = [[2, -1], [0, 3/2]].
         let lu = Lu::new(2, &[2.0, -1.0, -0.5, 1.5], &[1, 2]).unwrap();
-        let level = FineLevel::new(gauss_seidel(), p, r);
+        let level = gauss_seidel_level(p, r);
         Hierarchy::new(vec![level], Coarse::Lu(lu), gamma, n_pre, n_post).unwrap()
     }
 
@@ -640,21 +894,174 @@ mod tests {
     fn smoothed_cycle_matches_the_hand_assembled_one() {
         let hierarchy = two_level(Gamma::V, 1, 2);
         let rhs = [1.0, -2.0, 0.5, 3.0];
-        let level = &hierarchy.fine[0];
-        let x = gauss_seidel().smooth(&rhs, None, 1, None).unwrap();
-        let ax = level.a().mul(&x);
-        let r: Vec<f64> = rhs.iter().zip(&ax).map(|(b, a)| b - a).collect();
+        let (gs, (p, r)) = (gauss_seidel(), transfers());
+        let x = gs.smooth(&rhs, None, 1, None).unwrap();
+        let ax = gs.matrix().mul(&x);
+        let residual: Vec<f64> = rhs.iter().zip(&ax).map(|(b, a)| b - a).collect();
         let mut correction = vec![0.0; 2];
         hierarchy
             .coarsest
-            .solve_into(&level.r().mul(&r), &mut correction);
+            .solve_into(&r.as_ref().mul(&residual), &mut correction);
         let x: Vec<f64> = x
             .iter()
-            .zip(level.p().mul(&correction))
+            .zip(p.as_ref().mul(&correction))
             .map(|(x, p)| x + p)
             .collect();
-        let want = gauss_seidel().smooth(&rhs, Some(&x), 2, None).unwrap();
+        let want = gs.smooth(&rhs, Some(&x), 2, None).unwrap();
         assert_eq!(hierarchy.apply(&rhs).unwrap(), want);
+    }
+
+    /// `PreparedJacobi.smooth_from_zero` (`x` `None`) or `.smooth`, in torch's operation
+    /// order: `x + scale * (rhs - A x)`, from zero first `scale * rhs`.
+    fn torch_jacobi(level: &Jacobi, rhs: &[f64], x: Option<&[f64]>, steps: usize) -> Vec<f64> {
+        let (mut x, sweeps) = match (x, steps) {
+            (Some(x), _) => (x.to_vec(), steps),
+            (None, 0) => return vec![0.0; rhs.len()],
+            (None, _) => (
+                level.scale.iter().zip(rhs).map(|(s, b)| s * b).collect(),
+                steps - 1,
+            ),
+        };
+        for _ in 0..sweeps {
+            let ax = level.a.as_ref().mul(&x);
+            let scaled: Vec<f64> = rhs
+                .iter()
+                .zip(&ax)
+                .zip(&level.scale)
+                .map(|((b, a), s)| s * (b - a))
+                .collect();
+            x = x.iter().zip(&scaled).map(|(x, s)| x + s).collect();
+        }
+        x
+    }
+
+    #[test]
+    fn jacobi_smoothing_is_the_torch_sweep() {
+        let jacobi = testing::jacobi(5);
+        let rhs = [1.0, -2.0, 0.5, 3.0, 0.25];
+        let start = [0.5, 0.0, -1.0, 2.0, 1.0];
+        let mut residual = vec![f64::NAN; 5];
+        for steps in 0..4 {
+            let mut x = vec![f64::NAN; 5];
+            jacobi.smooth(&rhs, &mut x, 1, Start::Zero, steps, &mut residual);
+            assert_eq!(
+                x,
+                torch_jacobi(&jacobi, &rhs, None, steps),
+                "{steps} from zero"
+            );
+            let mut x = start.to_vec();
+            jacobi.smooth(&rhs, &mut x, 1, Start::Current, steps, &mut residual);
+            assert_eq!(
+                x,
+                torch_jacobi(&jacobi, &rhs, Some(&start), steps),
+                "{steps}"
+            );
+        }
+    }
+
+    #[test]
+    fn dense_transfer_applies_the_basis_and_its_transpose() {
+        let (n, k) = (19, 1);
+        let (c, phi) = testing::basis(n);
+        let transfer = Transfer::Dense(DenseTransfer::new(n, c, &phi).unwrap());
+        assert_eq!(transfer.chain(n), Ok(c));
+        let r = crate::testing::seeded(n, 3);
+        let mut coarse = vec![f64::NAN; c];
+        transfer.restrict(&r, &mut coarse, k);
+        for (j, got) in coarse.iter().enumerate() {
+            let want: f64 = (0..n).map(|i| phi[i * c + j] * r[i]).sum();
+            assert!((got - want).abs() < TOL, "restrict row {j}");
+        }
+        let start = crate::testing::seeded(n, 4);
+        let mut x = start.clone();
+        transfer.prolongate_add(&coarse, &mut x, k);
+        for (i, got) in x.iter().enumerate() {
+            let pe: f64 = (0..c).map(|j| phi[i * c + j] * coarse[j]).sum();
+            assert!((got - (start[i] + pe)).abs() < TOL, "prolongate row {i}");
+        }
+    }
+
+    #[test]
+    fn jacobi_dense_cycle_matches_the_hand_assembled_one() {
+        // tridiag(-1, 2, -1) on 16 rows, dense basis to 2 rows, coarse solve by inverse.
+        let (n, c) = (16, 2);
+        let (_, phi) = testing::basis(n);
+        let a = crate::testing::laplacian(n);
+        let ap: Vec<f64> = (0..c)
+            .flat_map(|j| {
+                a.as_ref()
+                    .mul(&(0..n).map(|i| phi[i * c + j]).collect::<Vec<_>>())
+            })
+            .collect();
+        // Phi^T A Phi, then its 2 x 2 inverse.
+        let g = |i: usize, j: usize| (0..n).map(|m| phi[m * c + i] * ap[j * n + m]).sum::<f64>();
+        let det = g(0, 0) * g(1, 1) - g(0, 1) * g(1, 0);
+        let inverse = [g(1, 1) / det, -g(0, 1) / det, -g(1, 0) / det, g(0, 0) / det];
+        let level = testing::level(n, testing::Kind::JacobiDense);
+        let h = Hierarchy::new(
+            vec![level],
+            Coarse::Inverse(Inverse::new(c, &inverse).unwrap()),
+            Gamma::V,
+            2,
+            2,
+        )
+        .unwrap();
+        let jacobi = testing::jacobi(n);
+        let rhs = crate::testing::seeded(n, 5);
+        let x = torch_jacobi(&jacobi, &rhs, None, 2);
+        let residual = a.as_ref().residual(&rhs, &x);
+        let restricted: Vec<f64> = (0..c)
+            .map(|j| (0..n).map(|i| phi[i * c + j] * residual[i]).sum())
+            .collect();
+        let e: Vec<f64> = (0..c)
+            .map(|i| (0..c).map(|j| inverse[i * c + j] * restricted[j]).sum())
+            .collect();
+        let x: Vec<f64> = (0..n)
+            .map(|i| x[i] + (0..c).map(|j| phi[i * c + j] * e[j]).sum::<f64>())
+            .collect();
+        let want = torch_jacobi(&jacobi, &rhs, Some(&x), 2);
+        let got = h.apply(&rhs).unwrap();
+        assert!(got.iter().zip(&want).all(|(g, w)| (g - w).abs() < TOL));
+    }
+
+    #[test]
+    fn rejects_jacobi_and_dense_transfer_shapes() {
+        let rectangular = csr((2, 4), &[0, 2, 4], &[0, 1, 2, 3], &[1.0; 4]);
+        assert!(matches!(
+            Jacobi::new(rectangular, &[1.0; 2]),
+            Err(NativeError::Length {
+                what: "jacobi matrix columns",
+                ..
+            })
+        ));
+        assert!(matches!(
+            Jacobi::new(crate::testing::laplacian(4), &[1.0; 3]),
+            Err(NativeError::Length {
+                what: "jacobi scale",
+                ..
+            })
+        ));
+        assert!(matches!(
+            DenseTransfer::new(4, 2, &[1.0; 7]),
+            Err(NativeError::Length {
+                what: "dense prolongation",
+                ..
+            })
+        ));
+        let (_, phi) = testing::basis(8);
+        let level = FineLevel::new(
+            Smoother::Jacobi(testing::jacobi(4)),
+            Transfer::Dense(DenseTransfer::new(8, 1, &phi).unwrap()),
+        );
+        let lu = Lu::new(1, &[1.0], &[1]).unwrap();
+        assert_eq!(
+            Hierarchy::new(vec![level], Coarse::Lu(lu), Gamma::V, 1, 1).err(),
+            Some(NativeError::Length {
+                what: "prolongation rows",
+                expected: 4,
+                got: 8
+            })
+        );
     }
 
     #[test]
@@ -664,7 +1071,7 @@ mod tests {
         let inverse = Inverse::new(2, &[2.0 * third, third, third, 2.0 * third]).unwrap();
         let two_level_lu = two_level(Gamma::V, 1, 2);
         let (p, r) = transfers();
-        let level = FineLevel::new(gauss_seidel(), p, r);
+        let level = gauss_seidel_level(p, r);
         let with_inverse =
             Hierarchy::new(vec![level], Coarse::Inverse(inverse), Gamma::V, 1, 2).unwrap();
         let rhs = [1.0, -2.0, 0.5, 3.0];
@@ -680,7 +1087,7 @@ mod tests {
         let p = csr((4, 1), &[0, 1, 2, 3, 4], &[0; 4], &[1.0; 4]);
         let r = csr((1, 4), &[0, 4], &[0, 1, 2, 3], &[1.0; 4]);
         let lu = Lu::new(2, &[1.0, 0.0, 0.0, 1.0], &[1, 2]).unwrap();
-        let level = FineLevel::new(gauss_seidel(), p, r);
+        let level = gauss_seidel_level(p, r);
         assert_eq!(
             Hierarchy::new(vec![level], Coarse::Lu(lu), Gamma::V, 1, 1).err(),
             Some(NativeError::Length {
@@ -725,31 +1132,67 @@ mod tests {
                     lu.solve_into(rhs, &mut b);
                     b
                 }
-                Coarse::Inverse(inverse) => (0..inverse.n)
-                    .map(|i| dense_dot(&inverse.values[i * inverse.n..(i + 1) * inverse.n], rhs))
+                Coarse::Inverse(inverse) => (0..inverse.0.rows)
+                    .map(|i| dense_dot(inverse.0.row(i), rhs))
                     .collect(),
             };
         };
-        let mut x = level.smoother.smooth(rhs, None, h.n_pre, None).unwrap();
+        let smooth = |x: Option<&[f64]>, steps| match &level.smoother {
+            Smoother::GaussSeidel(gs) => gs.smooth(rhs, x, steps, None).unwrap(),
+            Smoother::Jacobi(jacobi) => torch_jacobi(jacobi, rhs, x, steps),
+        };
+        let mut x = smooth(None, h.n_pre);
         for _ in 0..h.gamma.corrections() {
             let residual = level.a().residual(rhs, &x);
-            let coarse = reference_cycle(h, depth + 1, &level.r().mul(&residual));
-            for (xi, pe) in x.iter_mut().zip(level.p().mul(&coarse)) {
+            let coarse = match &level.transfer {
+                Transfer::Sparse { p, r } => {
+                    let coarse = reference_cycle(h, depth + 1, &r.as_ref().mul(&residual));
+                    p.as_ref().mul(&coarse)
+                }
+                Transfer::Dense(dense) => {
+                    let restricted: Vec<f64> = (0..dense.phi_t.rows)
+                        .map(|j| dense_dot(dense.phi_t.row(j), &residual))
+                        .collect();
+                    let coarse = reference_cycle(h, depth + 1, &restricted);
+                    (0..dense.phi.rows)
+                        .map(|i| dense_dot(dense.phi.row(i), &coarse))
+                        .collect()
+                }
+            };
+            for (xi, pe) in x.iter_mut().zip(coarse) {
                 *xi += pe;
             }
         }
-        level
-            .smoother
-            .smooth(rhs, Some(&x), h.n_post, None)
-            .unwrap()
+        smooth(Some(&x), h.n_post)
     }
+
+    /// Every combination of smoother and transfer, on hierarchies whose dense basis sits
+    /// on the middle level (a finest dense basis of `3 * DOT_CHUNK` rows is 150 MB).
+    const CASES: [(Gamma, Dense, [testing::Kind; 2]); 4] = [
+        (Gamma::V, Dense::Lu, [testing::Kind::GaussSeidelSparse; 2]),
+        (
+            Gamma::W,
+            Dense::Inverse,
+            [testing::Kind::GaussSeidelSparse; 2],
+        ),
+        (
+            Gamma::W,
+            Dense::Inverse,
+            [testing::Kind::JacobiSparse, testing::Kind::JacobiDense],
+        ),
+        (
+            Gamma::V,
+            Dense::Lu,
+            [testing::Kind::JacobiSparse, testing::Kind::GaussSeidelDense],
+        ),
+    ];
 
     #[test]
     fn workspace_cycles_equal_the_allocating_cycle_bitwise() {
         let n = 3 * DOT_CHUNK + 5;
         let rhs: Vec<f64> = (0..n).map(|i| ((i * 7919) % 101) as f64 - 50.0).collect();
-        for (gamma, dense) in [(Gamma::V, Dense::Lu), (Gamma::W, Dense::Inverse)] {
-            let h = testing::three_level(n, gamma, dense);
+        for (gamma, dense, kinds) in CASES {
+            let h = testing::three_level_of(n, gamma, dense, kinds);
             let want = bits(&reference_cycle(&h, 0, &rhs));
             let mut work = h.workspace();
             for threads in [1, 3, 7] {
@@ -760,7 +1203,7 @@ mod tests {
                     h.apply_into(&mut work, &rhs, &mut out).unwrap();
                     out
                 });
-                assert_eq!(bits(&got), want, "{gamma:?}, {threads} threads");
+                assert_eq!(bits(&got), want, "{gamma:?}, {kinds:?}, {threads} threads");
             }
             assert_eq!(bits(&h.apply(&rhs).unwrap()), want);
         }
@@ -769,8 +1212,8 @@ mod tests {
     #[test]
     fn block_cycle_columns_equal_one_column_cycles_bitwise() {
         let n = 3 * DOT_CHUNK + 5;
-        for (gamma, dense) in [(Gamma::V, Dense::Lu), (Gamma::W, Dense::Inverse)] {
-            let h = testing::three_level(n, gamma, dense);
+        for (gamma, dense, kinds) in CASES {
+            let h = testing::three_level_of(n, gamma, dense, kinds);
             for k in [1, 2, 8, 9, 16] {
                 let rhs = crate::testing::seeded(n * k, 11);
                 let want: Vec<Vec<u64>> = (0..k)
@@ -793,7 +1236,7 @@ mod tests {
                         assert_eq!(
                             &bits(&column),
                             want,
-                            "{gamma:?}, k {k}, column {j}, {threads} threads"
+                            "{gamma:?}, {kinds:?}, k {k}, column {j}, {threads} threads"
                         );
                     }
                 }

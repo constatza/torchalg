@@ -203,8 +203,16 @@ type CsrArg = tuple[IndexArray, IndexArray, NDArray[np.float64], int, int]
 dtype. int64 indices are narrowed to 32 bits and raise ``ValueError`` when a dimension or
 the stored count does not fit."""
 
-type MultigridLevel = tuple[CsrArg, float, CsrArg, CsrArg, Literal["natural", "multicolor"]]
-"""``(A, zero_pivot_tol, P, R, order)`` of one symmetric Gauss-Seidel smoothed level."""
+type MultigridSmoother = (
+    tuple[CsrArg, NDArray[np.float64]] | tuple[CsrArg, float, Literal["natural", "multicolor"]]
+)
+"""Weighted Jacobi ``(A, omega / diag(A))`` or symmetric Gauss-Seidel ``(A, zero_pivot_tol, order)``."""
+
+type MultigridTransfer = tuple[CsrArg, CsrArg] | NDArray[np.float64]
+"""CSR ``(P, R)`` or a dense ``(n, c)`` basis ``Phi`` with ``R = Phi^T``."""
+
+type MultigridLevel = tuple[MultigridSmoother, MultigridTransfer]
+"""``(smoother, transfer)`` of one non-coarsest level."""
 
 type CoarseArrays = tuple[NDArray[np.float64], NDArray[np.int32]] | NDArray[np.float64]
 """The coarsest solve: ``getrf``'s ``(lu, 1-based pivots)`` or a dense (pseudo-)inverse."""
@@ -224,7 +232,7 @@ def multigrid(
     n_pre: int,
     n_post: int,
 ) -> Multigrid:
-    """Return a Gauss-Seidel smoothed V- (``gamma`` 1) or W-cycle (``gamma`` 2), finest first."""
+    """Return a V- (``gamma`` 1) or W-cycle (``gamma`` 2) over ``levels``, finest first."""
 
 type PcgPreconditionerArg = (
     NDArray[np.float64] | tuple[TriangularSolver, TriangularSolver] | Multigrid | None

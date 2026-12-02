@@ -22,6 +22,7 @@ import torch
 from torchalg import _native_pcg, flexible_cg, pcg
 from torchalg.models.result import SolverResult
 from torchalg.preconditioners.base import Identity, Preconditioner
+from torchalg.sparse.preconditioners.amg import _native_cycle as native_cycle_module
 from torchalg.sparse.preconditioners.amg.variants import vcycle_amg
 from torchalg.sparse.preconditioners.ic0 import IC0Preconditioner, sparse_ic0
 from torchalg.sparse.preconditioners.icholesky import ICholeskyPreconditioner
@@ -61,6 +62,14 @@ def matrix(grid_csr: torch.Tensor) -> torch.Tensor:
 def rhs(matrix: torch.Tensor) -> torch.Tensor:
     generator = torch.Generator().manual_seed(11)
     return torch.rand(matrix.shape[0], generator=generator, dtype=torch.float64)
+
+
+@pytest.fixture
+def uncompiled_amg(matrix: torch.Tensor, monkeypatch: pytest.MonkeyPatch) -> Preconditioner:
+    """An AMG preconditioner set up with no whole-cycle export: it has no native form."""
+    with monkeypatch.context() as patch:
+        patch.setattr(native_cycle_module, "CYCLE_EXPORT_BY_DEVICE", {})
+        return vcycle_amg(n_levels=2, theta=_THETA).setup(matrix)
 
 
 @pytest.fixture
@@ -321,9 +330,10 @@ class TestTorchLoopFallbacks:
         solution, _ = pcg(matrix, tracked, rtol=_SOLVE_RTOL, differentiable=True)
         assert solution.requires_grad
 
-    def test_preconditioner_without_export(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
-        amg = vcycle_amg(n_levels=2, theta=_THETA).setup(matrix)
-        assert pcg(matrix, rhs, preconditioner=amg, rtol=_SOLVE_RTOL)[1].converged
+    def test_preconditioner_without_export(
+        self, matrix: torch.Tensor, rhs: torch.Tensor, uncompiled_amg: Preconditioner
+    ) -> None:
+        assert pcg(matrix, rhs, preconditioner=uncompiled_amg, rtol=_SOLVE_RTOL)[1].converged
 
     def test_callable_preconditioner(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
         assert pcg(matrix, rhs, preconditioner=lambda r: r.clone(), rtol=_SOLVE_RTOL)[1].converged
@@ -347,9 +357,8 @@ class TestTorchLoopFallbacks:
         assert pcg(matrix, rhs, rtol=_SOLVE_RTOL, device=cuda)[1].converged
 
 
-def test_plan_is_none_for_unsupported_preconditioner(matrix: torch.Tensor) -> None:
-    amg = vcycle_amg(n_levels=2, theta=_THETA).setup(matrix)
-    assert _native_pcg.preconditioner_export(amg) is None
+def test_plan_is_none_for_unsupported_preconditioner(uncompiled_amg: Preconditioner) -> None:
+    assert _native_pcg.preconditioner_export(uncompiled_amg) is None
 
 
 def test_plan_exports_jacobi_and_pairs(matrix: torch.Tensor) -> None:
