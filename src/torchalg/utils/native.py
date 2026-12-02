@@ -24,6 +24,7 @@ import torch
 from numpy.typing import NDArray
 
 from torchalg import _rust
+from torchalg.execution import FallbackReason, emit
 from torchalg.utils.csr_index import compact_csr_indices
 from torchalg.utils.grad_mode import tracks_autograd
 
@@ -215,6 +216,12 @@ def unless_eligible[**P, R](
             values = operand.values() if operand.layout == torch.sparse_csr else operand
             if eligible(values):
                 return kernel(operand, *args, **kwargs)
+            emit(
+                dispatch.__qualname__,
+                FallbackReason.NOT_FLOAT64
+                if values.dtype != torch.float64
+                else FallbackReason.AUTOGRAD,
+            )
             return fallback(operand, *args, **kwargs)
 
         return dispatch

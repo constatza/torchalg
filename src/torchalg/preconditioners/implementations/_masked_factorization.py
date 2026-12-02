@@ -24,6 +24,7 @@ from types import MappingProxyType
 
 import torch
 
+from torchalg.execution import dispatch
 from torchalg.utils import native
 
 type DenseFactorization = Callable[[torch.Tensor], torch.Tensor]
@@ -263,7 +264,7 @@ def dense_ic0(matrix: torch.Tensor) -> torch.Tensor:
     Raises:
         ValueError: On a non-positive pivot (IC(0) breakdown).
     """
-    return DENSE_IC0_BY_DEVICE.get(matrix.device.type, _torch_ic0)(matrix)
+    return dispatch(DENSE_IC0_BY_DEVICE, matrix.device, "dense_ic0", _torch_ic0)(matrix)
 
 
 def dense_ilu0(matrix: torch.Tensor) -> torch.Tensor:
@@ -278,4 +279,4 @@ def dense_ilu0(matrix: torch.Tensor) -> torch.Tensor:
     Returns:
         torch.Tensor: Combined ``L``/``U`` factor tensor, shape ``(n, n)``.
     """
-    return DENSE_ILU0_BY_DEVICE.get(matrix.device.type, _torch_ilu0)(matrix)
+    return dispatch(DENSE_ILU0_BY_DEVICE, matrix.device, "dense_ilu0", _torch_ilu0)(matrix)

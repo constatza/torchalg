@@ -53,6 +53,7 @@ from types import MappingProxyType
 
 import torch
 
+from torchalg.execution import dispatch
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.sparse.kernels.triangular import (
     ZERO_PIVOT_TOL,
@@ -847,7 +848,7 @@ def prepare_csr_gauss_seidel(
         ValueError: If ``matrix`` is not sparse CSR.
     """
     _require_csr(matrix, "prepare_csr_gauss_seidel")
-    factory = GAUSS_SEIDEL_BY_DEVICE.get(matrix.device.type, _prepare_torch)
+    factory = dispatch(GAUSS_SEIDEL_BY_DEVICE, matrix.device, "gauss_seidel", _prepare_torch)
     return factory(matrix, products, order)
 
 

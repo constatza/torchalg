@@ -246,3 +246,22 @@ def with_threads() -> Iterator[Callable[[int], AbstractContextManager[None]]]:
 
     yield threads
     torch.set_num_threads(saved)
+
+
+@pytest.fixture
+def spd_rhs(grid_csr: torch.Tensor) -> torch.Tensor:
+    """Seeded float64 right-hand side of ``grid_csr``."""
+    generator = torch.Generator().manual_seed(21)
+    return torch.rand(grid_csr.shape[0], generator=generator, dtype=torch.float64)
+
+
+@pytest.fixture
+def float32_csr(grid_csr: torch.Tensor) -> torch.Tensor:
+    """``grid_csr`` with float32 values."""
+    return torch.sparse_csr_tensor(
+        grid_csr.crow_indices(),
+        grid_csr.col_indices(),
+        grid_csr.values().float(),
+        grid_csr.shape,
+        check_invariants=False,
+    )

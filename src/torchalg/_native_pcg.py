@@ -55,6 +55,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 import torch
 
 from torchalg.deflation import DeflatedOperator, Deflation
+from torchalg.models.execution import NativeApply, TorchReason
 from torchalg.monitoring import TraceMode
 from torchalg.preconditioners.base import Identity, Preconditioner
 from torchalg.strategies.convergence import CombinedToleranceCriterion, IConvergenceCriterion
@@ -185,45 +186,56 @@ def _native_vector(tensor: torch.Tensor | None, b: torch.Tensor) -> bool:
     return _native_operand(tensor, b.device)
 
 
-def _loop_unsupported(
+def _loop_refusal(
     direction_strategy: DirectionStrategy,
     criterion: CombinedToleranceCriterion,
     trace_mode: TraceMode,
-) -> str | None:
+) -> TorchReason | None:
     """Why the native loop cannot run this iteration and stopping test, or ``None``."""
     if type(direction_strategy) is not TwoTermRecurrenceStrategy:
-        return "the direction strategy is not the Fletcher-Reeves two-term recurrence"
+        return TorchReason.DIRECTION_STRATEGY
     if criterion.norm is not euclidean_norm:
-        return "the stopping test does not use the Euclidean norm"
+        return TorchReason.CRITERION_NORM
     if trace_mode not in (TraceMode.DISABLED, TraceMode.MINIMAL):
-        return "FULL tracing returns vectors per iteration"
+        return TorchReason.FULL_TRACE
     return None
 
 
-def _operands_unsupported(
+def _operands_refusal(
     matrix: torch.Tensor,
     b: torch.Tensor,
     x0: torch.Tensor | None,
     x_exact: torch.Tensor | None,
-) -> str | None:
+) -> TorchReason | None:
     """Why the native loop cannot take these operands, or ``None``."""
     if matrix.device.type not in NATIVE_PCG_BY_DEVICE:
-        return f"no native loop is registered for {matrix.device.type}"
-    if not _native_operand(b, matrix.device):
-        return "b is not float64 outside autograd on the matrix's device"
-    if not _native_vector(x0, b):
-        return "x0 is not native and shaped as b"
-    if not _native_vector(x_exact, b):
-        return "x_exact is not native and shaped as b"
+        return TorchReason.DEVICE
+    if not (
+        _native_operand(b, matrix.device) and _native_vector(x0, b) and _native_vector(x_exact, b)
+    ):
+        return TorchReason.OPERANDS
     return None
 
 
-def _deflation_unsupported(deflation: Deflation, b: torch.Tensor) -> str | None:
+def _deflation_refusal(deflation: Deflation, b: torch.Tensor) -> TorchReason | None:
     """Why the native loop cannot project with ``deflation``, or ``None``."""
     operands = (deflation.operator_basis, deflation.basis, deflation.coarse_factor)
     if not all(_native_operand(t, b.device) for t in operands):
-        return "the deflation is not float64 outside autograd on b's device"
+        return TorchReason.DEFLATION
     return None
+
+
+def native_apply(export: native.PcgPreconditioner) -> NativeApply:
+    """The apply the native loop runs for ``export``."""
+    match export:
+        case native.PcgIdentity():
+            return NativeApply.NONE
+        case native.PcgJacobi():
+            return NativeApply.JACOBI
+        case native.PcgTriangularPair():
+            return NativeApply.TRIANGULAR
+        case native.PcgMultigrid():
+            return NativeApply.CYCLE
 
 
 def pcg_plan(
@@ -236,8 +248,8 @@ def pcg_plan(
     matrix: object,
     b: torch.Tensor,
     x0: torch.Tensor | None,
-) -> PcgPlan | None:
-    """The native loop's plan for this solve, or ``None`` to run the torch loop.
+) -> PcgPlan | TorchReason:
+    """The native loop's plan for this solve, or the reason to run the torch loop.
 
     Args:
         direction_strategy (DirectionStrategy): The solver's direction strategy.
@@ -252,27 +264,29 @@ def pcg_plan(
         x0 (torch.Tensor | None): The placed initial guess.
 
     Returns:
-        PcgPlan | None: The plan when every condition of the module docstring holds.
+        PcgPlan | TorchReason: The plan when every condition of the module docstring holds,
+            else the first condition that fails.
     """
     deflation = None
     if isinstance(matrix, DeflatedOperator):
         deflation, matrix = matrix.deflation, matrix.matrix
-    if not isinstance(criterion, CombinedToleranceCriterion) or not isinstance(
-        matrix, torch.Tensor
-    ):
-        return None
-    if _loop_unsupported(direction_strategy, criterion, trace_mode) is not None:
-        return None
-    if _operands_unsupported(matrix, b, x0, x_exact) is not None:
-        return None
-    if deflation is not None and _deflation_unsupported(deflation, b) is not None:
-        return None
+    if not isinstance(criterion, CombinedToleranceCriterion):
+        return TorchReason.CRITERION_NOT_COMBINED
+    if not isinstance(matrix, torch.Tensor):
+        return TorchReason.CALLABLE_OPERATOR
+    refusal = _loop_refusal(direction_strategy, criterion, trace_mode) or _operands_refusal(
+        matrix, b, x0, x_exact
+    )
+    if refusal is not None:
+        return refusal
+    if deflation is not None and (refusal := _deflation_refusal(deflation, b)) is not None:
+        return refusal
     narrowed = native.csr_operand(matrix)
     if narrowed is None:
-        return None
+        return TorchReason.CSR_OPERAND
     export = preconditioner_export(preconditioner)
     if export is None:
-        return None
+        return TorchReason.NO_EXPORT
     return PcgPlan(narrowed, b, x0, export, criterion.rtol, criterion.atol, x_exact, deflation)
 
 

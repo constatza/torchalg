@@ -9,17 +9,44 @@ from .comparison import (
     run_cg_comparison,
     summarize_best_combinations,
 )
+from .execution import FallbackEvent, FallbackLog, FallbackReason, record
 from .factories import flexible_cg, pcg
+from .models.execution import (
+    ExecutionReport,
+    LoopPolicy,
+    LoopReport,
+    NativeApply,
+    NativeLoop,
+    NativeLoopUnavailable,
+    PlacementDecision,
+    PlacementSource,
+    TorchLoop,
+    TorchReason,
+)
 
 __all__ = [
     "BatchedPCGSolver",
     "BatchedTrace",
     "CGComparisonResult",
     "ComparisonRecommendations",
+    "ExecutionReport",
+    "FallbackEvent",
+    "FallbackLog",
+    "FallbackReason",
+    "LoopPolicy",
+    "LoopReport",
+    "NativeApply",
+    "NativeLoop",
+    "NativeLoopUnavailable",
+    "PlacementDecision",
+    "PlacementSource",
     "RankedRecommendation",
+    "TorchLoop",
+    "TorchReason",
     "flexible_cg",
     "format_results_summary",
     "pcg",
+    "record",
     "run_cg_comparison",
     "summarize_best_combinations",
 ]

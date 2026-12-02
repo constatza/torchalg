@@ -25,6 +25,7 @@ from typing import Literal, Self
 import torch
 from torch import nn
 
+from torchalg.execution import dispatch
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.utils import native
 
@@ -210,7 +211,9 @@ def level_schedule(
 
     dep_row = row_index[is_strict_dependency]
     dep_col = col[is_strict_dependency]
-    scheduler = LEVEL_SCHEDULER_BY_DEVICE.get(matrix.device.type, _wavefront_schedule)
+    scheduler = dispatch(
+        LEVEL_SCHEDULER_BY_DEVICE, matrix.device, "level_scheduler", _wavefront_schedule
+    )
     return scheduler(dep_row, dep_col, n, direction)
 
 
@@ -751,5 +754,7 @@ def prepare_triangular_solve(
         TriangularSolver: An object with ``solve(target)``.
     """
     _require_csr(matrix, "prepare_triangular_solve")
-    factory = TRIANGULAR_SOLVER_BY_DEVICE.get(matrix.device.type, _level_scheduled)
+    factory = dispatch(
+        TRIANGULAR_SOLVER_BY_DEVICE, matrix.device, "triangular_solver", _level_scheduled
+    )
     return factory(matrix, direction, diagonal_tol)

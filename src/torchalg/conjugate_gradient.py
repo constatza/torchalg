@@ -26,9 +26,18 @@ from dataclasses import dataclass, replace
 
 import torch
 
-from torchalg._native_pcg import pcg_plan, run_pcg_plan
-from torchalg.base import DEFAULT_ATOL, DEFAULT_RTOL, IterativeSolverBase, LinearSystemOperator
+from torchalg._native_pcg import native_apply, pcg_plan, run_pcg_plan
+from torchalg.base import (
+    DEFAULT_ATOL,
+    DEFAULT_RTOL,
+    IterativeSolverBase,
+    LinearSystemOperator,
+    NativeAttempt,
+    NativeFinal,
+)
+from torchalg.execution import FallbackReason, emit
 from torchalg.models.diagnostics import TerminationDiagnostics
+from torchalg.models.execution import ExecutionReport, LoopPolicy, TorchLoop, TorchReason
 from torchalg.models.history import DirectionHistory
 from torchalg.models.result import SolverResult
 from torchalg.models.state import CGState, SolverState
@@ -123,6 +132,7 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
         convergence_criterion: IConvergenceCriterion | None = None,
         iteration_history: IterationHistory | None = None,
         trace_mode: TraceMode = TraceMode.MINIMAL,
+        loop: LoopPolicy = LoopPolicy.AUTO,
     ) -> None:
         """Initialize CG solver."""
         self.direction_strategy = direction_strategy
@@ -131,7 +141,7 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
             rtol=DEFAULT_RTOL,
             atol=DEFAULT_ATOL,
         )
-        super().__init__(iteration_history=iteration_history, trace_mode=trace_mode)
+        super().__init__(iteration_history=iteration_history, trace_mode=trace_mode, loop=loop)
 
     def _initialize_state(
         self,
@@ -186,15 +196,16 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
         b: torch.Tensor,
         x0: torch.Tensor | None,
         maxiter: int,
-    ) -> CGState | None:
+    ) -> NativeAttempt[CGState]:
         """Run the whole loop in the extension when ``pcg_plan`` accepts the solve.
 
         The extension returns the final vectors and every iteration's residual norm,
         energy decrement and, given ``x_exact``, A-norm error; they are logged as the torch
         loop logs them, and the state they form goes through the same ``_build_result``. A
         loop that met a non-finite ``(r, w)`` or ``(d, q)``, or a non-finite error, returns
-        ``None`` before logging anything, so the solve reruns in torch, which recomputes
-        such a value with rescaled dots.
+        ``TorchLoop(NATIVE_NON_FINITE)`` before logging anything, so the solve reruns in
+        torch, which recomputes such a value with rescaled dots; the rerun is emitted as a
+        ``FallbackReason.NATIVE_RERUN`` event.
         """
         plan = pcg_plan(
             direction_strategy=self.direction_strategy,
@@ -206,12 +217,13 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
             b=b,
             x0=x0,
         )
-        if plan is None:
-            return None
+        if isinstance(plan, TorchReason):
+            return TorchLoop(plan)
         rhs_norm = self.convergence_criterion.norm(b)
         run = run_pcg_plan(plan, float(rhs_norm), maxiter)
         if run.needs_torch_rerun:
-            return None
+            emit("native_pcg", FallbackReason.NATIVE_RERUN)
+            return TorchLoop(TorchReason.NATIVE_NON_FINITE)
         norms = run.residual_norms.tolist()
         energies: list[float | None] = [None, *run.energy_decrements.tolist()]
         errors: list[float | None] = run.error_norms.tolist() or [None] * len(norms)
@@ -223,7 +235,7 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
                 energy_decrement=energy_decrement,
                 error_norm=error_norm,
             )
-        return CGState(
+        state = CGState(
             iteration=run.iterations,
             converged=run.status is native.PcgStatus.CONVERGED,
             breakdown=False,
@@ -241,6 +253,7 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
             rw_prev=torch.tensor(run.rw, dtype=b.dtype),
             energy_decrement=run.energy_decrements[-1] if run.iterations else None,
         )
+        return NativeFinal(state, native_apply(plan.preconditioner))
 
     def _iterate_step(
         self,
@@ -435,6 +448,8 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
         rtol: float,
         atol: float,
         maxiter: int | None = None,
+        *,
+        execution: ExecutionReport,
     ) -> SolverResult:
         """Build immutable solver result from final state and telemetry."""
         solution_valid = check_solution_validity(state.u)
@@ -466,6 +481,7 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
             residual_abs=residual_norm_float,
             rhs_norm=rhs_norm_float,
             breakdown=breakdown,
+            execution=execution,
             info=self._info_code(converged, breakdown, state, maxiter),
             residual_history_rel=residual_rel_hist,
             residual_history_abs=residual_abs_hist,
@@ -603,6 +619,7 @@ class PCGSolver(ConjugateGradientSolver):
         beta_formula: str = "fletcher_reeves",
         iteration_history: IterationHistory | None = None,
         trace_mode: TraceMode = TraceMode.MINIMAL,
+        loop: LoopPolicy = LoopPolicy.AUTO,
     ) -> None:
         """Initialize PCG solver."""
         self.reorthogonalization = reorthogonalization
@@ -618,6 +635,7 @@ class PCGSolver(ConjugateGradientSolver):
             convergence_criterion=convergence_criterion,
             iteration_history=iteration_history,
             trace_mode=trace_mode,
+            loop=loop,
         )
 
 
@@ -641,6 +659,7 @@ class FCGSolver(ConjugateGradientSolver):
         convergence_criterion: IConvergenceCriterion | None = None,
         iteration_history: IterationHistory | None = None,
         trace_mode: TraceMode = TraceMode.MINIMAL,
+        loop: LoopPolicy = LoopPolicy.AUTO,
     ) -> None:
         """Initialize FCG solver."""
         self.orthogonalization = orthogonalization
@@ -650,4 +669,5 @@ class FCGSolver(ConjugateGradientSolver):
             convergence_criterion=convergence_criterion,
             iteration_history=iteration_history,
             trace_mode=trace_mode,
+            loop=loop,
         )

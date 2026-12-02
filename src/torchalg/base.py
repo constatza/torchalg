@@ -4,10 +4,23 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import cast
 
 import torch
 
+from torchalg.models.execution import (
+    ExecutionReport,
+    LoopPolicy,
+    LoopReport,
+    NativeApply,
+    NativeLoop,
+    NativeLoopUnavailable,
+    PlacementDecision,
+    PlacementSource,
+    TorchLoop,
+    TorchReason,
+)
 from torchalg.models.protocols import HasEnergyDecrement, HasVectors
 from torchalg.models.result import SolverResult
 from torchalg.models.state import SolverState
@@ -26,6 +39,18 @@ DEFAULT_ATOL = 1e-14
 type LinearSystemOperator = Callable[[torch.Tensor], torch.Tensor] | torch.Tensor
 
 
+@dataclass(frozen=True, slots=True)
+class NativeFinal[S]:
+    """A loop that ran whole in the extension: its final state and the apply it ran."""
+
+    state: S
+    apply: NativeApply
+
+
+type NativeAttempt[S] = NativeFinal[S] | TorchLoop
+"""What ``_native_final_state`` returns: the finished native run, or why torch must run."""
+
+
 class IterativeSolverBase[S: SolverState](ABC):
     """Abstract base class for iterative solvers using template method."""
 
@@ -34,6 +59,7 @@ class IterativeSolverBase[S: SolverState](ABC):
         *,
         iteration_history: IterationHistory | None = None,
         trace_mode: TraceMode = TraceMode.MINIMAL,
+        loop: LoopPolicy = LoopPolicy.AUTO,
     ) -> None:
         """Initialize common solver monitoring configuration.
 
@@ -49,6 +75,7 @@ class IterativeSolverBase[S: SolverState](ABC):
             else IterationHistory(mode=TraceMode.DISABLED)
         )
         self.trace_mode = trace_mode
+        self.loop = loop
 
     def solve(
         self,
@@ -61,6 +88,7 @@ class IterativeSolverBase[S: SolverState](ABC):
         maxiter: int | None = None,
         differentiable: bool = False,
         device: torch.device | None = None,
+        loop: LoopPolicy | None = None,
     ) -> tuple[torch.Tensor, SolverResult]:
         """Solve ``A x = b`` using the concrete iterative method.
 
@@ -98,19 +126,34 @@ class IterativeSolverBase[S: SolverState](ABC):
                 iteration, which forces a blocking device sync, so a GPU only
                 pays for large enough systems; the cost policy already keeps
                 small and sweep-bound CPU-resident solves on the CPU.
+            loop: Which loop may run; ``None`` uses the solver's own policy
+                (``AUTO`` unless constructed otherwise). ``NATIVE`` raises
+                :class:`~torchalg.models.execution.NativeLoopUnavailable` when the native
+                loop cannot take the solve, ``TORCH`` skips the native plan.
+                ``SolverResult.execution`` reports what ran.
+
+        Raises:
+            NativeLoopUnavailable: ``loop`` is ``NATIVE`` and the native plan refused.
         """
+        policy = self.loop if loop is None else loop
         with inference_unless_differentiable(differentiable):
             self._validate_system(A, b, x0)
-            A, b, x0 = self._place_on_device(A, b, x0, device=device)
+            placement = self._decide_placement(A, b, device)
+            A, b, x0 = self._place_on_device(A, b, x0, device=placement.device)
 
             rtol_eff = DEFAULT_RTOL if rtol is None else rtol
             atol_eff = DEFAULT_ATOL if atol is None else atol
             maxiter_eff = 10 * b.numel() if maxiter is None else maxiter
             linear_op = self._prepare_operator(A)
 
-            state = self._native_final_state(A, b, x0, maxiter_eff)
-            if state is None:
+            attempt = self._attempt_native(A, b, x0, maxiter_eff, policy)
+            loop_report: LoopReport
+            if isinstance(attempt, NativeFinal):
+                state = attempt.state
+                loop_report = NativeLoop(attempt.apply)
+            else:
                 state = self._torch_final_state(linear_op, b, x0, rtol_eff, atol_eff, maxiter_eff)
+                loop_report = attempt
 
             if not isinstance(state, HasVectors):
                 # Internal invariant check, not caller input validation - the loop
@@ -118,7 +161,11 @@ class IterativeSolverBase[S: SolverState](ABC):
                 # is correct here, not TypeError (TRY004 doesn't distinguish the two).
                 raise RuntimeError("Final solution not found in state")  # noqa: TRY004
 
-            return state.u, self._build_result(state, rtol_eff, atol_eff, maxiter=maxiter_eff)
+            execution = ExecutionReport(placement=placement, loop=loop_report)
+            result = self._build_result(
+                state, rtol_eff, atol_eff, maxiter=maxiter_eff, execution=execution
+            )
+            return state.u, result
 
     def check_convergence(
         self,
@@ -229,8 +276,7 @@ class IterativeSolverBase[S: SolverState](ABC):
                 ``A``, ``b``, ``x0`` moved onto the resolved device.
         """
         preconditioner = getattr(self, "preconditioner", None)
-        if device is None:
-            device = self._resolve_device(A, b, preconditioner)
+        device = self._decide_placement(A, b, device).device
         if isinstance(A, torch.Tensor):
             # Narrowed before the move, so a host-to-device copy carries half the index bytes.
             A = (A if A.requires_grad else compact_csr_indices(A)).to(device)
@@ -241,21 +287,30 @@ class IterativeSolverBase[S: SolverState](ABC):
             preconditioner.to(device)
         return A, b, x0
 
+    def _decide_placement(
+        self, A: LinearSystemOperator, b: torch.Tensor, device: torch.device | None
+    ) -> PlacementDecision:
+        """The device of a solve and who chose it: the caller's ``device`` or the policy."""
+        if device is not None:
+            return PlacementDecision(device, PlacementSource.CALLER)
+        return self._resolve_device(A, b, getattr(self, "preconditioner", None))
+
     @staticmethod
     def _resolve_device(
         A: LinearSystemOperator, b: torch.Tensor, preconditioner: object
-    ) -> torch.device:
-        """Device of a solve called without an explicit ``device``.
+    ) -> PlacementDecision:
+        """Placement of a solve called without an explicit ``device``.
 
         A matvec callable keeps ``b``'s device. A system matrix already on an
         accelerator keeps its device: moving it to the CPU would copy it back
         on every solve. Only a CPU-resident matrix goes to the cost policy.
         """
         if not isinstance(A, torch.Tensor):
-            return b.device
+            return PlacementDecision(b.device, PlacementSource.RESIDENT)
         if A.device.type != "cpu":
-            return A.device
-        return choose_device(placement_problem(A, preconditioner))
+            return PlacementDecision(A.device, PlacementSource.RESIDENT)
+        device = choose_device(placement_problem(A, preconditioner))
+        return PlacementDecision(device, PlacementSource.POLICY)
 
     def _prepare_operator(self, A: LinearSystemOperator) -> Callable[[torch.Tensor], torch.Tensor]:
         """Wrap dense tensors and callables behind a matvec callable.
@@ -298,20 +353,46 @@ class IterativeSolverBase[S: SolverState](ABC):
             self._log_state(state)
         return state
 
+    def _attempt_native(
+        self,
+        A: LinearSystemOperator,
+        b: torch.Tensor,
+        x0: torch.Tensor | None,
+        maxiter: int,
+        policy: LoopPolicy,
+    ) -> NativeAttempt[S]:
+        """Apply the loop policy around ``_native_final_state``.
+
+        Raises:
+            NativeLoopUnavailable: ``policy`` is ``NATIVE`` and the plan refused the solve.
+                A native run that met a non-finite value and reruns in torch is not a
+                refusal: the native loop did run.
+        """
+        if policy is LoopPolicy.TORCH:
+            return TorchLoop(TorchReason.FORCED)
+        attempt = self._native_final_state(A, b, x0, maxiter)
+        if (
+            policy is LoopPolicy.NATIVE
+            and isinstance(attempt, TorchLoop)
+            and attempt.reason is not TorchReason.NATIVE_NON_FINITE
+        ):
+            raise NativeLoopUnavailable(attempt.reason)
+        return attempt
+
     def _native_final_state(
         self,
         A: LinearSystemOperator,
         b: torch.Tensor,
         x0: torch.Tensor | None,
         maxiter: int,
-    ) -> S | None:
-        """The final state of a loop run whole in the extension, or ``None`` to run torch.
+    ) -> NativeAttempt[S]:
+        """The final state of a loop run whole in the extension, or why torch must run.
 
         Called after placement with the placed operands. An override that returns a
-        state has logged every iteration itself.
+        ``NativeFinal`` has logged every iteration itself.
         """
         del A, b, x0, maxiter
-        return None
+        return TorchLoop(TorchReason.NO_NATIVE_LOOP)
 
     @abstractmethod
     def _initialize_state(
@@ -348,6 +429,8 @@ class IterativeSolverBase[S: SolverState](ABC):
         rtol: float,
         atol: float,
         maxiter: int | None = None,
+        *,
+        execution: ExecutionReport,
     ) -> SolverResult:
         """Build the final solver result."""
 

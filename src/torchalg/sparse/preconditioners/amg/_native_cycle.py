@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from torchalg.execution import FallbackReason, dispatch, emit
 from torchalg.multigrid.coarse_solve import LUCoarseSolve, PseudoInverseCoarseSolve
 from torchalg.sparse.kernels.triangular import ZERO_PIVOT_TOL
 from torchalg.utils import native
@@ -111,6 +112,7 @@ class NativeCycle:
             dtype (torch.dtype): Target floating dtype.
         """
         del device, dtype
+        emit("native_cycle", FallbackReason.NATIVE_CYCLE_DROPPED_ON_MOVE)
 
     def __reduce__(self) -> tuple[type[None], tuple[()]]:
         """Pickle as ``None``: the extension's copy does not pickle and cannot be rebuilt here.
@@ -203,5 +205,7 @@ def export_cycle(hierarchy: PreparedHierarchy, shape: CycleShape) -> CompiledCyc
     Returns:
         CompiledCycle | None: The compiled cycle, or ``None`` to keep the torch cycle.
     """
-    export = CYCLE_EXPORT_BY_DEVICE.get(hierarchy.levels[0].matrix.device.type)
+    export = dispatch(
+        CYCLE_EXPORT_BY_DEVICE, hierarchy.levels[0].matrix.device, "cycle_export", None
+    )
     return None if export is None else export(hierarchy, shape)

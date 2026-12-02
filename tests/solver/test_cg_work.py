@@ -22,6 +22,7 @@ from tests.support.dispatch_counter import DispatchCounter
 from torchalg import _native_pcg, flexible_cg, pcg
 from torchalg.base import DEFAULT_RTOL
 from torchalg.conjugate_gradient import FCGSolver, PCGSolver
+from torchalg.models.execution import ExecutionReport
 from torchalg.models.history import DirectionWindow
 from torchalg.strategies.orthogonalization import (
     DEFAULT_M_MAX,
@@ -510,7 +511,7 @@ class TestStructuralCost:
         assert (long.launches - short.launches) <= launches_bound * MARGINAL_ITERATIONS
 
     def test_result_reads_both_norms_in_one_transfer(
-        self, spd_matrix: torch.Tensor, rhs: torch.Tensor
+        self, spd_matrix: torch.Tensor, rhs: torch.Tensor, execution_report: ExecutionReport
     ) -> None:
         """Only the validity and convergence tests read one flag each.
 
@@ -525,7 +526,13 @@ class TestStructuralCost:
             )
             counter = DispatchCounter()
             with counter:
-                result = solver._build_result(state, DEFAULT_RTOL, NO_TOLERANCE, maxiter=ITERATIONS)
+                result = solver._build_result(
+                    state,
+                    DEFAULT_RTOL,
+                    NO_TOLERANCE,
+                    maxiter=ITERATIONS,
+                    execution=execution_report,
+                )
 
         assert counter.syncs == RESULT_FLAG_READS
         assert result.rhs_norm == float(torch.linalg.norm(rhs))

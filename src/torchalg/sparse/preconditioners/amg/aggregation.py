@@ -24,6 +24,7 @@ from types import MappingProxyType
 
 import torch
 
+from torchalg.execution import dispatch
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.sparse.kernels.rowscale import sparse_row_scale
 from torchalg.sparse.kernels.strength import sparse_strength_of_connection
@@ -140,9 +141,9 @@ def sparse_strong_aggregation(matrix: torch.Tensor, theta: float) -> torch.Tenso
         torch.Tensor: Long tensor of length n, the aggregate index of each node, or
             ``-1`` for an isolated node.
     """
-    return STRONG_AGGREGATION_BY_DEVICE.get(matrix.device.type, _torch_strong_aggregation)(
-        matrix, theta
-    )
+    return dispatch(
+        STRONG_AGGREGATION_BY_DEVICE, matrix.device, "strong_aggregation", _torch_strong_aggregation
+    )(matrix, theta)
 
 
 def _torch_smoothed_prolongation(
@@ -220,6 +221,9 @@ def sparse_smoothed_prolongation(
         torch.Tensor: Sparse CSR smoothed prolongation matrix ``P``, shape
             ``(n, n_coarse)``.
     """
-    return SMOOTHED_PROLONGATION_BY_DEVICE.get(matrix.device.type, _torch_smoothed_prolongation)(
-        matrix, tentative, omega
-    )
+    return dispatch(
+        SMOOTHED_PROLONGATION_BY_DEVICE,
+        matrix.device,
+        "smoothed_prolongation",
+        _torch_smoothed_prolongation,
+    )(matrix, tentative, omega)

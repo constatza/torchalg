@@ -25,6 +25,7 @@ import torch
 from torchalg.base import DEFAULT_ATOL, DEFAULT_RTOL, LinearSystemOperator
 from torchalg.conjugate_gradient import FCGSolver, PCGSolver
 from torchalg.deflation import DeflatedOperator, Deflation
+from torchalg.models.execution import LoopPolicy
 from torchalg.models.result import SolverResult
 from torchalg.monitoring import IterationHistory, TraceMode, coerce_trace_mode
 from torchalg.preconditioners.base import BindableInputs, Preconditioner
@@ -57,6 +58,7 @@ def flexible_cg(
     x_exact: torch.Tensor | None = None,
     differentiable: bool = False,
     device: torch.device | None = None,
+    loop: LoopPolicy = LoopPolicy.AUTO,
 ) -> tuple[torch.Tensor, SolverResult]:
     """Solve ``A x = b`` with Flexible Conjugate Gradient (Notay 2000).
 
@@ -124,6 +126,9 @@ def flexible_cg(
             train a preconditioner by unrolling the iteration.
         device (torch.device | None): Overrides automatic CUDA/CPU
             resolution when given. See ``IterativeSolverBase.solve``.
+        loop (LoopPolicy): ``AUTO`` runs the native loop when it can take the solve,
+            ``NATIVE`` raises ``NativeLoopUnavailable`` when it cannot, ``TORCH`` forces
+            the torch loop. ``SolverResult.execution`` reports what ran.
 
     Returns:
         tuple[torch.Tensor, SolverResult]: Final solution and diagnostics.
@@ -147,6 +152,7 @@ def flexible_cg(
         maxiter=maxiter,
         differentiable=differentiable,
         device=device,
+        loop=loop,
     )
 
 
@@ -167,6 +173,7 @@ def pcg(
     x_exact: torch.Tensor | None = None,
     differentiable: bool = False,
     device: torch.device | None = None,
+    loop: LoopPolicy = LoopPolicy.AUTO,
 ) -> tuple[torch.Tensor, SolverResult]:
     """Solve ``A x = b`` with Preconditioned Conjugate Gradient.
 
@@ -238,6 +245,9 @@ def pcg(
             train a preconditioner by unrolling the iteration.
         device (torch.device | None): Overrides automatic CUDA/CPU
             resolution when given. See ``IterativeSolverBase.solve``.
+        loop (LoopPolicy): ``AUTO`` runs the native loop when it can take the solve,
+            ``NATIVE`` raises ``NativeLoopUnavailable`` when it cannot, ``TORCH`` forces
+            the torch loop. ``SolverResult.execution`` reports what ran.
 
     Returns:
         tuple[torch.Tensor, SolverResult]: Final solution and diagnostics.
@@ -267,6 +277,7 @@ def pcg(
         maxiter=maxiter,
         differentiable=differentiable,
         device=device,
+        loop=loop,
     )
 
 
@@ -281,6 +292,7 @@ def deflated_pcg(
     atol: float = DEFAULT_ATOL,
     maxiter: int | None = None,
     trace_mode: TraceMode | str = TraceMode.MINIMAL,
+    loop: LoopPolicy = LoopPolicy.AUTO,
 ) -> tuple[torch.Tensor, SolverResult]:
     """Solve ``A x = b`` with deflated PCG (DEF1 of Tang, Nabben, Vuik & Erlangga 2009).
 
@@ -317,6 +329,9 @@ def deflated_pcg(
         atol (float): Absolute tolerance on ``||b - A x||``.
         maxiter (int | None): Maximum iterations; defaults to ``10 * n``.
         trace_mode (TraceMode | str): Iteration-history verbosity.
+        loop (LoopPolicy): As in ``pcg``. ``SolverResult.execution`` reports the native
+            loop, or the ``TorchReason`` a dense, float32 or callable operand (or a
+            deflation that is not float64) kept the torch loop.
 
     Returns:
         tuple[torch.Tensor, SolverResult]: ``x`` and the diagnostics of the deflated
@@ -342,6 +357,7 @@ def deflated_pcg(
         atol=max(rtol * rhs_norm, atol),
         maxiter=maxiter,
         trace_mode=trace_mode,
+        loop=loop,
     )
     # Report against the caller's system: its tolerances, residuals relative to its ||b||
     # (absolute for b = 0, as pcg reports them).

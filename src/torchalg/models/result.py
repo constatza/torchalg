@@ -44,6 +44,7 @@ from dataclasses import dataclass, field
 import torch
 
 from .diagnostics import TerminationDiagnostics
+from .execution import ExecutionReport
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +66,8 @@ class SolverResult:
             termination.
         rhs_norm (float): Right-hand side norm ``||b||``.
         breakdown (bool): Whether numerical breakdown occurred.
+        execution (ExecutionReport): The loop, apply path and device that ran
+            (see ``torchalg.models.execution``).
         info (int): Status code (0=success, >0=warning, <0=error).
         residual_history_rel (tuple[float, ...] | None): Relative residual
             norms across iterations.
@@ -92,6 +95,7 @@ class SolverResult:
         ...     residual_abs=1e-8,
         ...     rhs_norm=1.0,
         ...     breakdown=False,
+        ...     execution=execution,
         ... )
         >>> result.converged
         True
@@ -114,6 +118,9 @@ class SolverResult:
 
     breakdown: bool
     """Whether numerical breakdown occurred (NaN/Inf). Terminal condition."""
+
+    execution: ExecutionReport
+    """Which loop, preconditioner apply and device ran this solve."""
 
     info: int = 0
     """Status code: 0=success, >0=warning (max iter), <0=error (breakdown)."""

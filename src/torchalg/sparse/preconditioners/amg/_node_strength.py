@@ -40,6 +40,7 @@ from types import MappingProxyType
 
 import torch
 
+from torchalg.execution import dispatch
 from torchalg.sparse.kernels.triangular import _expand_row_index, _require_csr
 from torchalg.utils import native
 
@@ -155,6 +156,6 @@ def sparse_node_strength(matrix: torch.Tensor, dofs_per_node: int, theta: float)
     _require_csr(matrix, "sparse_node_strength")
     if theta < 0:
         raise ValueError("expected a positive theta")
-    return NODE_STRENGTH_BY_DEVICE.get(matrix.device.type, _torch_node_strength)(
+    return dispatch(NODE_STRENGTH_BY_DEVICE, matrix.device, "node_strength", _torch_node_strength)(
         matrix, dofs_per_node, theta
     )

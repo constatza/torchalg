@@ -46,6 +46,13 @@ from tests.support.scipy_reference.preconditioners import (
     Preconditioner,
 )
 from tests.support.scipy_reference.scipy_wrapper import SciPyCGSolver
+from torchalg.models.execution import (
+    ExecutionReport,
+    PlacementDecision,
+    PlacementSource,
+    TorchLoop,
+    TorchReason,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -69,6 +76,16 @@ CONVERGENCE_RTOL = 1e-12  # Convergence test relative tolerance
 CONVERGENCE_ATOL = 1e-14  # Convergence test absolute tolerance
 
 DEFAULT_MAX_ITER = 1000
+
+
+@pytest.fixture
+def execution_report() -> ExecutionReport:
+    """A CPU solve placed by the caller that ran the torch loop."""
+    device = torch.device("cpu")
+    return ExecutionReport(
+        placement=PlacementDecision(device, PlacementSource.CALLER),
+        loop=TorchLoop(TorchReason.FORCED),
+    )
 
 
 # =============================================================================

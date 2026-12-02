@@ -329,7 +329,7 @@ BootCMatch estimate each distinct level matrix once. Adaptive SA also estimates
 inside its prolongator smoothing from the shared `draw` stream, so repeated
 estimates of one matrix start from different vectors and differ at the 1e-5
 level; they are not merged (merging changes the hierarchy). The Krylov loop
-of each Arnoldi pass is chosen per device (`utils.spectral.KRYLOV_BY_DEVICE`).
+of each Arnoldi pass is chosen per device (`utils.spectral.KRYLOV_BY_DEVICE`; a device type it lacks emits `NO_DEVICE_ENTRY`).
 On the CPU a float64 CSR matrix outside autograd whose indices fit 32 bits
 (`utils.native.csr_operand`, which narrows int64) runs the
 whole loop in the Rust extension, one call per pass instead of about 530 ATen
@@ -343,7 +343,7 @@ kernel; `eig`'s complex dtype otherwise promoted the operator to complex and sen
 to the torch loop. The estimates differ from the complex restart at rounding level (up to
 2e-9 relative on adaptive SA, lap2d n = 10 000), with identical hierarchy sizes and
 iteration counts. `"cuda"` runs the torch loop with
-classical Gram-Schmidt and one reorthogonalization (`ORTHOGONALIZER_BY_DEVICE`:
+classical Gram-Schmidt and one reorthogonalization (`ORTHOGONALIZER_BY_DEVICE`, whose `"cpu"` entry is modified Gram-Schmidt:
 four block products per step, O(m) launches per pass).
 For `rho ~= 2` the rules give about 0.5 (`1 / rho`) and 0.67 (`(4/3) / rho`); unlike a fixed 0.67 they keep
 the smoother convergent when `rho > 3` (`omega` must stay below `2 / rho`).

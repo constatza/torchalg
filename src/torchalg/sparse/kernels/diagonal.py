@@ -12,6 +12,7 @@ from types import MappingProxyType
 
 import torch
 
+from torchalg.execution import dispatch
 from torchalg.utils import native
 
 
@@ -93,4 +94,4 @@ def sparse_diagonal(matrix: torch.Tensor) -> torch.Tensor:
             f"sparse_diagonal requires a sparse CSR tensor, got layout {matrix.layout}"
         )
 
-    return DIAGONAL_BY_DEVICE.get(matrix.device.type, _torch_diagonal)(matrix)
+    return dispatch(DIAGONAL_BY_DEVICE, matrix.device, "diagonal", _torch_diagonal)(matrix)

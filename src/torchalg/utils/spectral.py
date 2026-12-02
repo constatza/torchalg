@@ -21,6 +21,7 @@ from types import MappingProxyType
 
 import torch
 
+from torchalg.execution import FallbackReason, dispatch, emit
 from torchalg.utils import native
 from torchalg.utils.csr_index import compact_csr_indices
 
@@ -83,11 +84,11 @@ def _classical_gram_schmidt(
 # UNMEASURED ON A GPU: the "cuda" entry is registered on trust (fewer launches). Remove it if
 # the block variant is not faster there.
 ORTHOGONALIZER_BY_DEVICE: Mapping[str, Orthogonalizer] = MappingProxyType(
-    {"cuda": _classical_gram_schmidt}
+    {"cpu": _modified_gram_schmidt, "cuda": _classical_gram_schmidt}
 )
-"""The one place that maps a device type to its Gram-Schmidt variant; unlisted types
-(the CPU) get ``_modified_gram_schmidt``, which keeps the estimate bit-identical to
-PyAMG's. The ``"cuda"`` entry is registered because a launch-bound device pays per
+"""The one place that maps a device type to its Gram-Schmidt variant; the ``"cpu"``
+entry is ``_modified_gram_schmidt``, which keeps the estimate bit-identical to
+PyAMG's, and it is also what an unlisted type runs. The ``"cuda"`` entry is registered because a launch-bound device pays per
 kernel and the block form issues a constant number of them (2 249 against 879 ATen
 dispatches per estimate on a CPU count); it is unmeasured on a GPU and must be
 removed if it is not faster there. On a CPU it was no faster and shifted the estimate
@@ -119,7 +120,9 @@ def _torch_krylov(
 def _default_torch_krylov(
     matrix: torch.Tensor, first: torch.Tensor, steps: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    orthogonalize = ORTHOGONALIZER_BY_DEVICE.get(matrix.device.type, _modified_gram_schmidt)
+    orthogonalize = dispatch(
+        ORTHOGONALIZER_BY_DEVICE, matrix.device, "orthogonalizer", _modified_gram_schmidt
+    )
     return _torch_krylov(matrix, first, steps, orthogonalize)
 
 
@@ -128,6 +131,7 @@ def _native_krylov(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     narrowed = native.csr_operand(matrix)
     if narrowed is None:
+        emit("native_krylov", FallbackReason.CSR_OPERAND_REFUSED)
         return _default_torch_krylov(matrix, first, steps)
     return native.arnoldi(narrowed, first, steps)
 
@@ -143,6 +147,11 @@ int32 indices outside autograd: one extension call per pass in place of about 53
 dispatches. It keeps modified Gram-Schmidt's sequential projections, so it differs from the
 torch loop only in the summation order of the products and dots (rounding). Other CPU
 matrices run the torch loop, whose modified Gram-Schmidt stays bit-identical to PyAMG's."""
+
+
+def _krylov_loop(device: torch.device) -> KrylovLoop:
+    """The Arnoldi loop registered for ``device``'s type, else the torch loop (event on a miss)."""
+    return dispatch(KRYLOV_BY_DEVICE, device, "krylov", _default_torch_krylov)
 
 
 def _arnoldi(
@@ -195,7 +204,7 @@ def _arnoldi(
     if orthogonalize is not None:
         basis, hessenberg = _torch_krylov(matrix, first, steps, orthogonalize)
     else:
-        loop = KRYLOV_BY_DEVICE.get(matrix.device.type, _default_torch_krylov)
+        loop = _krylov_loop(matrix.device)
         basis, hessenberg = loop(matrix, first, steps)
     hessenberg = hessenberg.cpu()
     threshold = _breakdown_tolerance(dtype)

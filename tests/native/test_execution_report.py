@@ -1,0 +1,280 @@
+"""``SolverResult.execution``, the loop policy and the fallback recorder."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import replace
+from typing import Any
+
+import pytest
+import torch
+
+from torchalg import (
+    FallbackEvent,
+    FallbackReason,
+    LoopPolicy,
+    _native_pcg,
+    flexible_cg,
+    pcg,
+    record,
+)
+from torchalg.deflation import Deflation
+from torchalg.execution import dispatch
+from torchalg.factories import deflated_pcg
+from torchalg.models.execution import (
+    NativeApply,
+    NativeLoop,
+    NativeLoopUnavailable,
+    PlacementSource,
+    TorchLoop,
+    TorchReason,
+)
+from torchalg.preconditioners.base import Preconditioner
+from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelSmoother
+from torchalg.sparse.preconditioners.amg.variants import vcycle_amg
+from torchalg.sparse.preconditioners.ic0 import IC0Preconditioner
+from torchalg.sparse.preconditioners.jacobi import JacobiPreconditioner
+from torchalg.utils import native
+
+_RTOL = 1e-8
+_THETA = 0.02
+_DEFLATION_MODES = 4
+
+type Build = Callable[[torch.Tensor], Preconditioner | None]
+
+_NATIVE_KINDS: dict[str, tuple[Build, NativeApply]] = {
+    "identity": (lambda _a: None, NativeApply.NONE),
+    "jacobi": (lambda a: JacobiPreconditioner().setup(a), NativeApply.JACOBI),
+    "ic0": (lambda a: IC0Preconditioner().setup(a), NativeApply.TRIANGULAR),
+    "gs-amg": (
+        lambda a: vcycle_amg(n_levels=2, theta=_THETA, smoother=GaussSeidelSmoother()).setup(a),
+        NativeApply.CYCLE,
+    ),
+}
+
+
+@pytest.fixture(params=list(_NATIVE_KINDS))
+def native_kind(request: pytest.FixtureRequest) -> tuple[Build, NativeApply]:
+    """A preconditioner builder and the apply the native loop runs for it."""
+    return _NATIVE_KINDS[request.param]
+
+
+@pytest.fixture
+def jacobi_amg(grid_csr: torch.Tensor) -> Preconditioner:
+    """A Jacobi-smoothed V-cycle: it has no native export."""
+    return vcycle_amg(n_levels=2, theta=_THETA).setup(grid_csr)
+
+
+@pytest.fixture
+def deflation(grid_csr: torch.Tensor) -> Deflation:
+    """A deflation over a seeded orthonormal basis of ``grid_csr``."""
+    generator = torch.Generator().manual_seed(5)
+    random = torch.rand(
+        grid_csr.shape[0], _DEFLATION_MODES, generator=generator, dtype=torch.float64
+    )
+    return Deflation.build(grid_csr, torch.linalg.qr(random).Q.contiguous())
+
+
+def test_reports_the_native_apply(
+    native_kind: tuple[Build, NativeApply], grid_csr: torch.Tensor, spd_rhs: torch.Tensor
+) -> None:
+    build, apply = native_kind
+
+    _, result = pcg(grid_csr, spd_rhs, preconditioner=build(grid_csr), rtol=_RTOL)
+
+    assert result.execution.loop == NativeLoop(apply)
+    assert result.execution.placement.device == torch.device("cpu")
+
+
+def test_jacobi_smoothed_amg_has_no_export(
+    grid_csr: torch.Tensor, spd_rhs: torch.Tensor, jacobi_amg: Preconditioner
+) -> None:
+    _, result = pcg(grid_csr, spd_rhs, preconditioner=jacobi_amg, rtol=_RTOL)
+
+    assert result.execution.loop == TorchLoop(TorchReason.NO_EXPORT)
+
+
+def test_native_policy_raises_with_the_refusal(
+    grid_csr: torch.Tensor, spd_rhs: torch.Tensor, jacobi_amg: Preconditioner
+) -> None:
+    with pytest.raises(NativeLoopUnavailable) as raised:
+        pcg(grid_csr, spd_rhs, preconditioner=jacobi_amg, loop=LoopPolicy.NATIVE)
+
+    assert raised.value.reason is TorchReason.NO_EXPORT
+
+
+def test_native_policy_runs_native_when_it_can(
+    grid_csr: torch.Tensor, spd_rhs: torch.Tensor
+) -> None:
+    _, result = pcg(grid_csr, spd_rhs, loop=LoopPolicy.NATIVE)
+
+    assert result.execution.loop == NativeLoop(NativeApply.NONE)
+
+
+def test_torch_policy_forces_the_torch_loop(
+    native_kind: tuple[Build, NativeApply], grid_csr: torch.Tensor, spd_rhs: torch.Tensor
+) -> None:
+    build, _ = native_kind
+
+    _, result = pcg(
+        grid_csr,
+        spd_rhs,
+        preconditioner=build(grid_csr),
+        rtol=_RTOL,
+        loop=LoopPolicy.TORCH,
+    )
+
+    assert result.execution.loop == TorchLoop(TorchReason.FORCED)
+    assert result.converged
+
+
+def test_flexible_cg_reports_its_direction_strategy(
+    grid_csr: torch.Tensor, spd_rhs: torch.Tensor
+) -> None:
+    _, result = flexible_cg(grid_csr, spd_rhs)
+
+    assert result.execution.loop == TorchLoop(TorchReason.DIRECTION_STRATEGY)
+
+
+def test_callable_operator_reports_resident_placement(
+    grid_csr: torch.Tensor, spd_rhs: torch.Tensor
+) -> None:
+    _, result = pcg(lambda v: grid_csr @ v, spd_rhs, rtol=_RTOL)
+
+    assert result.execution.loop == TorchLoop(TorchReason.CALLABLE_OPERATOR)
+    assert result.execution.placement.source is PlacementSource.RESIDENT
+
+
+def test_placement_source_follows_the_call_style(
+    grid_csr: torch.Tensor, spd_rhs: torch.Tensor
+) -> None:
+    cpu = torch.device("cpu")
+
+    _, caller = pcg(grid_csr, spd_rhs, device=cpu)
+    _, policy = pcg(grid_csr, spd_rhs)
+
+    assert caller.execution.placement.source is PlacementSource.CALLER
+    assert policy.execution.placement.source is PlacementSource.POLICY
+    assert policy.execution.placement.device == cpu
+
+
+def test_float32_operands_emit_not_float64_events(
+    float32_csr: torch.Tensor, spd_rhs: torch.Tensor
+) -> None:
+    preconditioner = IC0Preconditioner()
+
+    with record() as log:
+        preconditioner.setup(float32_csr)
+        _, result = pcg(float32_csr, spd_rhs.float(), preconditioner=preconditioner, rtol=1e-4)
+
+    assert result.execution.loop == TorchLoop(TorchReason.OPERANDS)
+    assert FallbackReason.NOT_FLOAT64 in {event.reason for event in log.events}
+
+
+def test_no_events_without_record(float32_csr: torch.Tensor, spd_rhs: torch.Tensor) -> None:
+    with record() as log:
+        pass
+
+    IC0Preconditioner().setup(float32_csr)
+
+    assert log.events == ()
+
+
+def test_dispatch_miss_emits_and_returns_the_default() -> None:
+    registry = {"cpu": "native"}
+
+    with record() as log:
+        hit = dispatch(registry, torch.device("cpu"), "kernel", "torch")
+        miss = dispatch(registry, torch.device("meta"), "kernel", "torch")
+
+    assert (hit, miss) == ("native", "torch")
+    assert log.events == (FallbackEvent("kernel", FallbackReason.NO_DEVICE_ENTRY),)
+
+
+def test_native_rerun_is_an_event_and_reports_the_torch_loop(
+    monkeypatch: pytest.MonkeyPatch, grid_csr: torch.Tensor, spd_rhs: torch.Tensor
+) -> None:
+    real = _native_pcg.run_pcg_plan
+
+    def non_finite(*args: Any) -> native.PcgRun:
+        return replace(real(*args), status=native.PcgStatus.NON_FINITE)
+
+    monkeypatch.setattr("torchalg.conjugate_gradient.run_pcg_plan", non_finite)
+
+    with record() as log:
+        _, result = pcg(grid_csr, spd_rhs, rtol=_RTOL, loop=LoopPolicy.NATIVE)
+
+    assert result.execution.loop == TorchLoop(TorchReason.NATIVE_NON_FINITE)
+    assert FallbackEvent("native_pcg", FallbackReason.NATIVE_RERUN) in log.events
+
+
+def test_moving_a_native_cycle_emits_its_drop(grid_csr: torch.Tensor) -> None:
+    amg = vcycle_amg(n_levels=2, theta=_THETA, smoother=GaussSeidelSmoother()).setup(grid_csr)
+    compiled = amg.compiled_cycle()
+    assert compiled is not None
+
+    with record() as log:
+        compiled.moved_to(torch.device("cpu"), torch.float64)
+
+    assert log.events == (
+        FallbackEvent("native_cycle", FallbackReason.NATIVE_CYCLE_DROPPED_ON_MOVE),
+    )
+
+
+def test_deflated_pcg_reports_the_native_loop(
+    grid_csr: torch.Tensor, spd_rhs: torch.Tensor, deflation: Deflation
+) -> None:
+    _, result = deflated_pcg(grid_csr, spd_rhs, deflation=deflation, rtol=_RTOL)
+
+    assert result.execution.loop == NativeLoop(NativeApply.NONE)
+
+
+def test_deflated_pcg_native_policy_runs_native(
+    grid_csr: torch.Tensor, spd_rhs: torch.Tensor, deflation: Deflation
+) -> None:
+    _, result = deflated_pcg(
+        grid_csr, spd_rhs, deflation=deflation, rtol=_RTOL, loop=LoopPolicy.NATIVE
+    )
+
+    assert isinstance(result.execution.loop, NativeLoop)
+
+
+def test_deflated_pcg_dense_operand_keeps_the_torch_loop(
+    grid_csr: torch.Tensor, spd_rhs: torch.Tensor, deflation: Deflation
+) -> None:
+    _, result = deflated_pcg(grid_csr.to_dense(), spd_rhs, deflation=deflation, rtol=_RTOL)
+
+    assert result.execution.loop == TorchLoop(TorchReason.CSR_OPERAND)
+
+
+def test_float32_deflation_is_refused_by_the_plan(
+    spd_rhs: torch.Tensor, deflation: Deflation
+) -> None:
+    single = replace(deflation, basis=deflation.basis.float())
+
+    assert _native_pcg._deflation_refusal(single, spd_rhs) is TorchReason.DEFLATION
+    assert _native_pcg._deflation_refusal(deflation, spd_rhs) is None
+
+
+def test_deflated_pcg_native_policy_raises_on_a_dense_operand(
+    grid_csr: torch.Tensor, spd_rhs: torch.Tensor, deflation: Deflation
+) -> None:
+    with pytest.raises(NativeLoopUnavailable) as raised:
+        deflated_pcg(grid_csr.to_dense(), spd_rhs, deflation=deflation, loop=LoopPolicy.NATIVE)
+
+    assert raised.value.reason is TorchReason.CSR_OPERAND
+
+
+def test_krylov_lookup_miss_emits_no_device_entry() -> None:
+    from torchalg.utils.spectral import _krylov_loop
+
+    with record() as log:
+        _krylov_loop(torch.device("meta"))
+
+    assert log.events == (FallbackEvent("krylov", FallbackReason.NO_DEVICE_ENTRY),)
+
+
+def test_cpu_orthogonalizer_is_a_registered_entry_not_a_miss() -> None:
+    from torchalg.utils.spectral import ORTHOGONALIZER_BY_DEVICE
+
+    assert "cpu" in ORTHOGONALIZER_BY_DEVICE

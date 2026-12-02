@@ -16,6 +16,11 @@ Execution outputs live in `result.py`; iteration-time inputs live separately
 in `context.py`. Keeping the two records apart prevents result reporting from
 coupling to adaptive iteration collaborators.
 
+`execution.py` holds the `ExecutionReport` that `SolverResult.execution` carries: the
+device, the `PlacementDecision` and the loop as a `NativeLoop | TorchLoop` sum type,
+with the `LoopPolicy` that constrains it and the `NativeLoopUnavailable` a forced native
+loop raises. It is pure data with no dependency on the solvers that fill it.
+
 `DirectionHistory` (`history.py`) is the one deliberately mutable record: an
 append-only accumulator, owned by a single solve, holding FCG's last `m`
 `(d_j, q_j)` pairs and their curvatures `(d_j, q_j)` in preallocated

@@ -39,6 +39,7 @@ from typing import Self
 import torch
 from torch import nn
 
+from torchalg.execution import dispatch
 from torchalg.preconditioners.base import (
     MatrixSetupPreconditioner,
     Placement,
@@ -192,7 +193,9 @@ otherwise; an accelerator keeps the level-scheduled torch loop, whose batches su
 
 
 def _factors(matrix: torch.Tensor, held: ILU0Pattern | None) -> ILU0Factors:
-    return ILU0_FACTORS_BY_DEVICE.get(matrix.device.type, _torch_factors)(matrix, held)
+    return dispatch(ILU0_FACTORS_BY_DEVICE, matrix.device, "ilu0_factors", _torch_factors)(
+        matrix, held
+    )
 
 
 def sparse_ilu0(matrix: torch.Tensor, pattern: ILU0Pattern | None = None) -> torch.Tensor:

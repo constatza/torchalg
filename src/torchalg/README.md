@@ -122,6 +122,22 @@ operands on `b`'s device. The cost of each building block is documented in its d
 `Cost:` section placed before `Args:`: flops `W`, bytes moved `Q`, depth `D`, kernel
 launches `L` and host synchronisations `S`, as formulas, never measured times.
 
+Execution report and fallbacks: `SolverResult.execution` is an `ExecutionReport`
+(`models/execution.py`): a `PlacementDecision` (the solve's `device`; `PlacementSource.CALLER` for
+`device=`, `RESIDENT` for an accelerator-resident matrix or a matvec callable, `POLICY` for
+`choose_device`) and the loop as `NativeLoop(apply)` (`NativeApply` NONE, JACOBI,
+TRIANGULAR, CYCLE) or `TorchLoop(reason)` (`TorchReason`, one member per refusal in
+`pcg_plan` (`DEFLATION`: a non-float64 deflation operand), plus `FORCED`, `NO_NATIVE_LOOP` and `NATIVE_NON_FINITE` for the torch rerun).
+`loop=` of `solve()`, `pcg()`, `flexible_cg()` and the solver constructors takes a
+`LoopPolicy`: `AUTO` (native when the plan accepts), `NATIVE` (raises
+`NativeLoopUnavailable(reason)` when the plan refuses; a native run that reruns in torch
+is not a refusal) or `TORCH` (skips the plan). `execution.py` collects every other
+fallback: inside `with record() as log`, `log.events` lists the `FallbackEvent(kernel,
+reason)` of each native kernel that declined an operand (`native.unless_eligible`), each
+`*_BY_DEVICE` lookup that missed the device (the shared `execution.dispatch`), the native
+PCG rerun, the Krylov loop's CSR refusal and a `NativeCycle` dropped by a move. Outside
+`record()` an emission is one `ContextVar` read and builds nothing.
+
 System validation accepts dense and PyTorch sparse tensors. For sparse
 matrices it validates stored values, since implicit entries are finite zeros
 and PyTorch does not implement `torch.isfinite` directly for CSR tensors.
@@ -157,9 +173,10 @@ multiply-add, so results agree with the unfused formulation to a few ulp
 rather than bit for bit.
 
 Native PCG loop (`_native_pcg.py`): after placement, `IterativeSolverBase.solve`
-asks `_native_final_state` for the final state before running the torch loop.
-`ConjugateGradientSolver` answers when the pure capability check `pcg_plan` returns a
-plan: Fletcher-Reeves PCG without reorthogonalization, `CombinedToleranceCriterion`
+asks `_native_final_state` for a `NativeFinal` (final state and `NativeApply`) before
+running the torch loop; the other answer is a `TorchLoop(reason)`.
+`ConjugateGradientSolver` answers with a native run when the pure capability check
+`pcg_plan` returns a plan (it returns a `TorchReason` for the first condition that fails): Fletcher-Reeves PCG without reorthogonalization, `CombinedToleranceCriterion`
 on the Euclidean norm, `TraceMode` DISABLED or MINIMAL, an `x_exact` (if any) shaped
 as `b` in float64 on its device, a float64 CSR matrix outside autograd whose indices
 fit 32 bits on a device in `NATIVE_PCG_BY_DEVICE` (`"cpu"`), and a preconditioner that
@@ -188,7 +205,7 @@ one partial vector per chunk added in chunk order, the forward and backward solv
 the Cholesky factor, `q -= (A Z) c`, and only then `(d, q)`) and `r = b - P (A x0)` for a
 given `x0`; without a deflation the fused product is bitwise unchanged, and with one the
 result is bitwise the same on any pool size. Any other callable matrix, a dense `A` or a
-float32 deflation keeps the torch loop. `tests/native/test_deflated_pcg_parity.py` takes
+float32 deflation keeps the torch loop, reported as `TorchLoop(CSR_OPERAND | CALLABLE_OPERATOR | DEFLATION)`; `deflated_pcg(loop=...)` takes the same `LoopPolicy` as `pcg` (`tests/native/test_execution_report.py` covers both paths). `tests/native/test_deflated_pcg_parity.py` takes
 the torch loop as oracle (equal iteration counts, solution rel 1e-10, histories 1e-12
 normwise) for the Identity, Jacobi, IC(0) and Gauss-Seidel AMG preconditioners, an exact
 eigenvector basis and a POD basis, with and without `x0`.

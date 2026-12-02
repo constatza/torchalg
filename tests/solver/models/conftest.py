@@ -11,6 +11,7 @@ import torch
 
 from torchalg.models.context import IterationContext
 from torchalg.models.diagnostics import TerminationDiagnostics
+from torchalg.models.execution import ExecutionReport
 from torchalg.models.history import DirectionHistory, ResidualHistory
 from torchalg.models.result import SolverResult
 from torchalg.models.state import CGState, KrylovState, SolverState
@@ -165,7 +166,7 @@ def direction_vector_sequence(
 
 
 @pytest.fixture
-def minimal_solver_result() -> SolverResult:
+def minimal_solver_result(execution_report: ExecutionReport) -> SolverResult:
     """A ``SolverResult`` built with only the required fields.
 
     Returns:
@@ -180,6 +181,7 @@ def minimal_solver_result() -> SolverResult:
         residual_abs=1e-8,
         rhs_norm=1.0,
         breakdown=False,
+        execution=execution_report,
     )
 
 
