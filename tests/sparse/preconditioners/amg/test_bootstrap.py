@@ -376,6 +376,19 @@ class TestBootstrapAMGPreconditioner:
         assert dense_info.converged and sparse_info.converged
         torch.testing.assert_close(sparse_solution, dense_solution, rtol=1e-5, atol=1e-6)
 
+    def test_defaults_follow_status14(self) -> None:
+        """Gauss-Seidel V(1,1) solve ([STATUS14] Table 6) after a V^1 setup (Sec. 4, m = 1)."""
+        from torchalg.sparse.preconditioners.amg.bootstrap import BootstrapAMGPreconditioner
+        from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelSmoother
+
+        preconditioner = BootstrapAMGPreconditioner()
+
+        assert isinstance(
+            preconditioner._cycle._smoother,  # ty: ignore[unresolved-attribute]
+            GaussSeidelSmoother,
+        )
+        assert preconditioner._new_bootstrap_setup().n_bootstrap_cycles == 1
+
     def test_raises_on_single_level(self, poisson_1d_csr: torch.Tensor) -> None:
         from torchalg.sparse.preconditioners.amg.bootstrap import BootstrapAMGPreconditioner
 

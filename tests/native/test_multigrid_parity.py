@@ -28,7 +28,7 @@ from torchalg.sparse.preconditioners.amg._native_cycle import NativeCycle
 from torchalg.sparse.preconditioners.amg.adaptive import AdaptiveSAPreconditioner
 from torchalg.sparse.preconditioners.amg.bootcmatch import BootCMatchPreconditioner
 from torchalg.sparse.preconditioners.amg.bootstrap import BootstrapAMGPreconditioner
-from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelSmoother
+from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelSmoother, JacobiSmoother
 from torchalg.sparse.preconditioners.amg.variants import vcycle_amg, wcycle_amg
 from torchalg.utils import native
 from torchalg.utils.device import moved_to
@@ -306,8 +306,8 @@ def test_prebuilt_solver_iterations_identical(
 def test_jacobi_prebuilt_does_not_export(
     prebuilt: Prebuilt, matrix: torch.Tensor, rhs: torch.Tensor
 ) -> None:
-    """The default weighted-Jacobi levels measured slower in the extension; they stay torch."""
-    preconditioner = prebuilt().setup(matrix)
+    """Weighted-Jacobi levels measured slower in the extension; they stay torch."""
+    preconditioner = prebuilt(smoother=JacobiSmoother()).setup(matrix)
     assert all(h.compiled is None for h in _prebuilt_hierarchies(preconditioner))
     preconditioner.apply(rhs)
 

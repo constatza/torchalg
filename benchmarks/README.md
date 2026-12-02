@@ -23,8 +23,8 @@ Two permanent tiers, so a regression or win can be attributed to either level:
   convergence, so it doubles as an end-to-end correctness check. `solve_k` is one fresh
   setup plus PCG on `k` distinct right-hand sides, the amortized cost of a shared
   matrix. `amg_gs` is aggregation AMG with a symmetric Gauss-Seidel smoother; the CSR-only
-  `adaptive_sa_gs`, `bootstrap_gs` and `bootcmatch_gs` swap the same smoother into their
-  Jacobi siblings. These are the cells tracking solve-time Gauss-Seidel and the native
+  `adaptive_sa_gs` and `bootcmatch_gs` swap the same smoother into their Jacobi siblings
+  (`bootstrap` already smooths with Gauss-Seidel by default). These are the cells tracking solve-time Gauss-Seidel and the native
   Gauss-Seidel cycle export. Besides the default ladder, the CSR tree runs
   the large cases of `cases.large_csr_cases` (box3d n = 27 000, lap2d n = 40 000); they
   are marked `slow`, so `-m "benchmark and not slow"` skips them.

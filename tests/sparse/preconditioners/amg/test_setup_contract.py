@@ -203,8 +203,17 @@ class TestSetupStagesPrepareEachMatrixOnce:
         built_matrices: list[torch.Tensor],
         built_operators: list[torch.Tensor],
     ) -> None:
+        # Jacobi solve cycle: only the setup stages prepare Gauss-Seidel here.
         BootstrapAMGPreconditioner(
-            k_r=6, eta=2, n_bootstrap_cycles=2, nu=3, caliber=3, max_levels=3, max_coarse=4, seed=5
+            k_r=6,
+            eta=2,
+            n_bootstrap_cycles=2,
+            nu=3,
+            caliber=3,
+            max_levels=3,
+            max_coarse=4,
+            seed=5,
+            smoother=JacobiSmoother(),
         ).setup(poisson_1d_large_csr)
         assert built_matrices
         assert len({id(matrix) for matrix in built_matrices}) == len(built_matrices)
@@ -218,8 +227,17 @@ class TestSetupStagesPrepareEachMatrixOnce:
         adaptive_sa_hierarchy(
             poisson_1d_large_csr, num_candidates=3, candidate_iters=2, max_levels=3, max_coarse=4
         )
+        # Jacobi solve cycle: only the setup stages prepare Gauss-Seidel here.
         BootstrapAMGPreconditioner(
-            k_r=6, eta=2, n_bootstrap_cycles=2, nu=3, caliber=3, max_levels=3, max_coarse=4, seed=5
+            k_r=6,
+            eta=2,
+            n_bootstrap_cycles=2,
+            nu=3,
+            caliber=3,
+            max_levels=3,
+            max_coarse=4,
+            seed=5,
+            smoother=JacobiSmoother(),
         ).setup(poisson_1d_large_csr)
         assert built_products
         assert set(built_products) == {SweepProducts.EXPLICIT}
@@ -230,8 +248,17 @@ class TestSetupStagesPrepareEachMatrixOnce:
         built_matrices: list[torch.Tensor],
     ) -> None:
         """The finest matrix is prepared once per ``setup()``, never cached across runs."""
+        # Jacobi solve cycle: only the setup stages prepare Gauss-Seidel here.
         preconditioner = BootstrapAMGPreconditioner(
-            k_r=4, eta=1, n_bootstrap_cycles=1, nu=3, caliber=3, max_levels=3, max_coarse=4, seed=5
+            k_r=4,
+            eta=1,
+            n_bootstrap_cycles=1,
+            nu=3,
+            caliber=3,
+            max_levels=3,
+            max_coarse=4,
+            seed=5,
+            smoother=JacobiSmoother(),
         )
         preconditioner.setup(poisson_1d_large_csr)
         first_run = sum(matrix is poisson_1d_large_csr for matrix in built_matrices)

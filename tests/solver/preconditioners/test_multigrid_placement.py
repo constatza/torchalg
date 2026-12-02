@@ -74,10 +74,10 @@ _PRESET_FACTORIES: dict[str, Callable[..., Preconditioner]] = {
 
 @pytest.mark.parametrize("factory", _PRESET_FACTORIES.values(), ids=list(_PRESET_FACTORIES))
 class TestPresetPlacement:
-    def test_default_jacobi_is_spmv_bound(
+    def test_jacobi_is_spmv_bound(
         self, factory: Callable[..., Preconditioner], snapshots: torch.Tensor
     ) -> None:
-        assert factory(None, snapshots).placement is Placement.SPMV_BOUND
+        assert factory(JacobiSmoother(), snapshots).placement is Placement.SPMV_BOUND
 
     def test_gauss_seidel_is_sequential(
         self, factory: Callable[..., Preconditioner], snapshots: torch.Tensor
@@ -89,6 +89,25 @@ class TestPresetPlacement:
         self, factory: Callable[..., Preconditioner], snapshots: torch.Tensor
     ) -> None:
         sequential = factory(GaussSeidelSmoother(), snapshots)
-        jacobi = factory(None, snapshots)
+        jacobi = factory(JacobiSmoother(), snapshots)
         assert sequential.placement is Placement.SEQUENTIAL_SWEEP
         assert jacobi.placement is Placement.SPMV_BOUND
+
+
+@pytest.mark.parametrize(
+    ("factory", "expected"),
+    [
+        (_PRESET_FACTORIES["vcycle_amg"], Placement.SPMV_BOUND),
+        (_PRESET_FACTORIES["wcycle_amg"], Placement.SPMV_BOUND),
+        (_PRESET_FACTORIES["pod2g"], Placement.SPMV_BOUND),
+        (_PRESET_FACTORIES["adaptive_sa"], Placement.SPMV_BOUND),
+        (_PRESET_FACTORIES["bootstrap"], Placement.SEQUENTIAL_SWEEP),
+        (_PRESET_FACTORIES["bootcmatch"], Placement.SPMV_BOUND),
+    ],
+    ids=list(_PRESET_FACTORIES),
+)
+def test_default_placement_follows_the_default_smoother(
+    factory: Callable[..., Preconditioner], expected: Placement, snapshots: torch.Tensor
+) -> None:
+    """Jacobi by default, except bootstrap AMG's Gauss-Seidel ([STATUS14] Table 6)."""
+    assert factory(None, snapshots).placement is expected

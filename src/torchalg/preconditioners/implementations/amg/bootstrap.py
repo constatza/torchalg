@@ -18,6 +18,10 @@ References:
     - Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2015). Bootstrap
       algebraic multigrid: status report, open problems, and outlook. Numer.
       Math. Theor. Meth. Appl. 8(1). arXiv:1406.1819. Cited as [STATUS14].
+    - Brannick, J. J., & Falgout, R. D. (2010). Compatible relaxation and
+      coarsening in algebraic multigrid. SIAM J. Sci. Comput. 32(3),
+      1393-1416. Cited as [BF10]: Algorithm 3.1 (the compatible-relaxation
+      independent set).
 
 Scope decisions (v1). Each is tagged against what [BAMG11]/[STATUS14] themselves say:
 **mandatory** means the paper describes no sanctioned variant without it, so
@@ -237,7 +241,7 @@ from ._mge import multigrid_eigensolver
 from ._presets import GS_SETUP_CYCLE, PrebuiltCoarsening, prebuilt_cycle, seeded_draw
 from .amg import AMGPreconditioner
 from .hierarchy import MultigridHierarchy
-from .smoothers import GaussSeidelSmoother, resolve_jacobi_default
+from .smoothers import GaussSeidelSmoother
 from .transfer import DenseTransferOperator
 
 if TYPE_CHECKING:
@@ -715,7 +719,7 @@ class BootstrapAMGPreconditioner(AMGPreconditioner):
     one to prefer for sparse/large-scale use.
 
     Runs ``BootstrapSetup.run`` in ``setup()``, then applies one
-    V(1,1)-cycle with weighted-Jacobi smoothing by default and a
+    V(1,1)-cycle with symmetric Gauss-Seidel smoothing by default and a
     pseudo-inverse coarse solve - a fixed symmetric linear operator, so plain
     PCG is valid (same reasoning as ``AdaptiveSAPreconditioner``). Setup cost
     is several multiples of a classical-AMG setup, so it pays off
@@ -735,26 +739,30 @@ class BootstrapAMGPreconditioner(AMGPreconditioner):
         dense Gauss-Seidel iterations of the ``k_r`` test vectors per level per build
         (``W = eta (6n_l^2 + 2n_l) k_r``, ``D = eta (2n_l + O(log n_l))``) and
         ``n_bootstrap_cycles`` improvement passes of GS V(1,1) cycles on the
-        sub-hierarchies; then the solve-time cycle's preparation (a Jacobi
-        ``prepare`` per level, ``W_rho,l`` under the spectral default, and the coarse
-        inverse, ``~ c^3`` SPD or ``~ 24c^3`` ``pinv``):
-        ``W = W_run + sum_l W_rho,l + 24c^3`` at most, ``D = D_run + sum_l D_rho,l + O(c)``,
-        ``L = L_run + sum_l L_rho,l + O(N)`` and ``S = S_run + sum_l P_l + 1``. The
+        sub-hierarchies; then the solve-time cycle's preparation (a Gauss-Seidel
+        ``prepare`` per level, ``W = 0``, ``D = 3``, ``L = 8``, ``S = 2``, and the
+        coarse inverse, ``~ c^3`` SPD or ``~ 24c^3`` ``pinv``):
+        ``W = W_run + 24c^3`` at most, ``D = D_run + 3N + O(c)``,
+        ``L = L_run + 8N + O(N)`` and ``S = S_run + 2N + 1``. The
         host-sequential compatible relaxation makes it the largest term of the
         method's total cost.
-        Apply, one dense V(``n_pre``, ``n_post``) cycle with weighted Jacobi,
-        ``nu = n_pre + n_post``, the pseudo-inverse coarse product:
-        ``W = sum_l [2 nu n_l^2 + 4n_l n_{l+1} + 3 nu n_l] + 2c^2``,
-        ``Q = V(sum_l [nu n_l^2 + 2n_l n_{l+1} + O(nu n_l)] + c^2 + 2c)``,
-        ``D = sum_l (nu + 3)(ceil(log2 n_l) + 4) + ceil(log2 c) + 1`` approximately,
-        ``L = sum_l (4 nu + 2) + 1`` and ``S = 0``. The hierarchy is deeper than
-        aggregation's (coarsening is slower), so launches, not depth, dominate.
+        Apply, one dense V(``n_pre``, ``n_post``) cycle with symmetric Gauss-Seidel,
+        ``nu = n_pre + n_post``, the pseudo-inverse coarse product; each step is
+        ``GaussSeidelSmoother``'s Apply (``6n_l^2 + 2n_l`` flops, depth
+        ``2(n_l + ceil(log2 n_l) + 2)``, 6 launches):
+        ``W = sum_l [6 nu n_l^2 + 4n_l n_{l+1} + 2 nu n_l] + 2c^2``,
+        ``Q = V(sum_l [3 nu n_l^2 + 2n_l n_{l+1} + O(nu n_l)] + c^2 + 2c)``,
+        ``D = sum_l [2 nu (n_l + ceil(log2 n_l) + 2) + 3(ceil(log2 n_l) + 4)]
+        + ceil(log2 c) + 1`` approximately, ``L = sum_l (6 nu + 2) + 1`` and ``S = 0``.
+        The sweeps' row recurrence makes the depth linear in ``n_l``, unlike a
+        Jacobi cycle's logarithmic depth.
 
     Args:
         matrix (torch.Tensor): SPD system matrix A (n x n).
         k_r (int): Number of relaxation-derived test vectors.
         eta (int): Relaxation sweeps per test vector per level.
-        n_bootstrap_cycles (int): Number of bootstrap-cycle passes.
+        n_bootstrap_cycles (int): Number of bootstrap-cycle passes, the ``m``
+            of [STATUS14] Sec. 4's ``V^m`` setup. Default 1 (see References).
         nu (int): CR sweeps per stage.
         delta (float): CR stopping tolerance.
         theta_ad (float): Algebraic-distance strength threshold.
@@ -773,12 +781,9 @@ class BootstrapAMGPreconditioner(AMGPreconditioner):
         seed_vectors (torch.Tensor | None): Known near-null vectors, shape
             ``(n, k_seed)``, seeded alongside the ``k_r`` random draws
             ([STATUS14] Table 3); ``None`` for no seeding.
-        smoother_omega (float | None): Damping for the default
-            weighted-Jacobi solve smoother; ``None`` selects
-            ``1 / rho(D^-1 A)`` per level.
         smoother (MultigridSmoother | None): Explicit solve-time smoother.
-            ``None`` selects weighted Jacobi. When supplied,
-            ``smoother_omega`` must remain ``None``.
+            ``None`` selects symmetric Gauss-Seidel, the [STATUS14] Table 6
+            V(1,1) solve cycle.
         n_pre (int): Solve-time pre-smoothing sweeps.
         n_post (int): Solve-time post-smoothing sweeps.
 
@@ -786,14 +791,23 @@ class BootstrapAMGPreconditioner(AMGPreconditioner):
         Preset/factory leaf class, same pattern as ``AdaptiveSAPreconditioner``.
 
     References:
-        - Brandt, Brannick, Kahl, Livshits (2011), SIAM J. Sci. Comput. 33(2).
+        - [STATUS14] Brandt, Brannick, Kahl, Livshits (2015), Numer. Math. Theor.
+          Meth. Appl. 8(1), 112-135, arXiv:1406.1819: Sec. 4 (the ``V^m`` bootstrap
+          setup) and Table 6 (Gauss-Seidel V(1,1) solve cycle), the defaults here.
+          Deviation: the tables run ``m = 2`` setup cycles; the default is
+          ``m = 1``, which with the Gauss-Seidel solve cycle measured fewer PCG
+          iterations and less setup time than ``m = 2`` on lap2d and box3d.
+        - [AD11] Brandt, Brannick, Kahl, Livshits (2011), arXiv:1106.5990: the
+          compatible-relaxation coarsening and least-squares interpolation.
+        - [BAMG11] Brandt, Brannick, Kahl, Livshits (2011), SIAM J. Sci. Comput.
+          33(2), 612-632: the bootstrap framework.
     """
 
     def __init__(
         self,
         k_r: int = 8,
         eta: int = 4,
-        n_bootstrap_cycles: int = 2,
+        n_bootstrap_cycles: int = 1,
         nu: int = 5,
         delta: float = 0.7,
         theta_ad: float = 0.5,
@@ -807,7 +821,6 @@ class BootstrapAMGPreconditioner(AMGPreconditioner):
         draw: Callable[[int], torch.Tensor] | None = None,
         seed_vectors: torch.Tensor | None = None,
         test_vector_draw: Callable[[int], torch.Tensor] | None = None,
-        smoother_omega: float | None = None,
         smoother: MultigridSmoother | None = None,
         n_pre: int = 1,
         n_post: int = 1,
@@ -841,11 +854,8 @@ class BootstrapAMGPreconditioner(AMGPreconditioner):
                 ``BootstrapSetup.run``'s docstring for why the two must not
                 be conflated); ``None`` reuses ``draw``/``seed`` for this
                 too, the historical behavior.
-            smoother_omega (float | None): Damping for the default
-                weighted-Jacobi solve smoother; ``None`` selects the
-                per-level spectral rule.
             smoother (MultigridSmoother | None): Explicit solve-time
-                smoother, or ``None`` for weighted Jacobi.
+                smoother, or ``None`` for symmetric Gauss-Seidel.
             n_pre (int): Solve-time pre-smoothing sweeps.
             n_post (int): Solve-time post-smoothing sweeps.
         """
@@ -886,7 +896,9 @@ class BootstrapAMGPreconditioner(AMGPreconditioner):
         super().__init__(
             coarsening=PrebuiltCoarsening("bootstrap AMG"),
             cycle=prebuilt_cycle(
-                resolve_jacobi_default(smoother, smoother_omega), n_pre=n_pre, n_post=n_post
+                smoother if smoother is not None else GaussSeidelSmoother(),
+                n_pre=n_pre,
+                n_post=n_post,
             ),
             n_levels=2,
             linear=True,

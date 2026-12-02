@@ -24,10 +24,7 @@ from torchalg.preconditioners.implementations.amg.bootstrap import (
     BootstrapAMGPreconditioner,
 )
 from torchalg.preconditioners.implementations.amg.protocols import MultigridSmoother
-from torchalg.preconditioners.implementations.amg.smoothers import (
-    GaussSeidelSmoother,
-    JacobiSmoother,
-)
+from torchalg.preconditioners.implementations.amg.smoothers import GaussSeidelSmoother
 from torchalg.preconditioners.implementations.amg.transfer import DenseTransferOperator
 
 
@@ -624,14 +621,20 @@ def test_bootstrap_amg_preconditioner_is_linear_and_does_not_require_flexible_cg
     assert bootstrap_amg_preconditioner_64.requires_flexible_cg is False
 
 
-def test_bootstrap_amg_preconditioner_defaults_to_jacobi_at_solve_time(
+def test_bootstrap_amg_preconditioner_defaults_to_gauss_seidel_at_solve_time(
     bootstrap_amg_preconditioner_64: BootstrapAMGPreconditioner,
 ) -> None:
-    """The quick solve path defaults to Jacobi without changing GS-based CR/setup."""
+    """[STATUS14] Table 6 solves with a Gauss-Seidel V(1,1) cycle; the default follows it."""
     assert isinstance(
         bootstrap_amg_preconditioner_64._cycle._smoother,  # ty: ignore[unresolved-attribute]
-        JacobiSmoother,
+        GaussSeidelSmoother,
     )
+
+
+def test_bootstrap_amg_preconditioner_defaults_to_one_bootstrap_cycle() -> None:
+    """[STATUS14] Sec. 4's V^m setup with m = 1 is the default."""
+    preconditioner = BootstrapAMGPreconditioner()
+    assert preconditioner._new_bootstrap_setup().n_bootstrap_cycles == 1
 
 
 def test_bootstrap_amg_preconditioner_defaults_to_v11_solve_cycle(

@@ -309,15 +309,17 @@ level just refitted and shares the other levels and the coarsest inverse), and
 `MultigridSmoother`, not a callable.
 
 All preset solve cycles accept a `smoother` strategy. `vcycle_amg`,
-`wcycle_amg`, `AdaptiveSAPreconditioner`, `BootstrapAMGPreconditioner`, and
-`pod2g_preconditioner` all default to weighted Jacobi for solve-time
-performance; supplying both a custom smoother and `smoother_omega` is
-rejected because the damping belongs only to the Jacobi default. In both
+`wcycle_amg`, `AdaptiveSAPreconditioner`, and `pod2g_preconditioner` default
+to weighted Jacobi for solve-time performance; supplying both a custom
+smoother and `smoother_omega` is rejected because the damping belongs only to
+the Jacobi default. `BootstrapAMGPreconditioner` instead defaults to
+symmetric Gauss-Seidel, the solve cycle of [STATUS14] Table 6, and has no
+`smoother_omega`. In both
 adaptive SA and BAMG, this solve-time choice is deliberately isolated from
 the setup relaxation used to construct or improve test vectors: BAMG's
 compatible-relaxation coarsening keeps symmetric Gauss-Seidel
 unconditionally, since CR's relaxation *is* the coarsening criterion
-([BAMG11] Sec. 2.1) rather than a smoothing style - passing `smoother`
+([AD11] Sec. 3.2, eq. 3.3-3.4) rather than a smoothing style - passing `smoother`
 changes only the applied V-cycle, never which nodes CR marks coarse.
 Preset instances still declare themselves linear; a custom smoother therefore
 must be a fixed linear map. Plain PCG additionally requires a symmetric
@@ -379,16 +381,19 @@ the constant vector `1` — [STATUS14] Table 3), then for `n_bootstrap_cycles`
 improve *every* level's test vectors via that level's own sub-hierarchy
 cycle on `A_l x_l = 0` (`BootstrapSetup._improve_levels`) — no longer
 finest-only, since neither paper sanctions a finest-only variant — and
-optionally enrich them with `k_e` multigrid-eigensolver (MGE, [BAMG11]
-Algorithm 1, `_mge.py`) eigenvector approximations before rebuilding the
+optionally enrich them with `k_e` multigrid-eigensolver (MGE, [STATUS14]
+Sec. 4, `_mge.py`) eigenvector approximations before rebuilding the
 whole hierarchy from the combined set. `BootstrapAMGPreconditioner` is the
 `AdaptiveSAPreconditioner`-shaped preset around it — both presets share
 `amg/_presets.py`'s GS-only `GS_SETUP_CYCLE`, solve-cycle factory
 (`prebuilt_cycle`, sweep counts `n_pre`/`n_post` configurable on both
 presets, V(1,1) by default), `seeded_draw`, and `PrebuiltCoarsening` (a
 placeholder `CoarseningStrategy` that always raises, since the hierarchy comes
-from the setup algorithm, never from the strategy). BAMG's solve-time cycle defaults to weighted Jacobi like the
-rest of the preset family; CR's own relaxation (`BootstrapSetup.run`'s
+from the setup algorithm, never from the strategy). BAMG's solve-time cycle defaults to symmetric
+Gauss-Seidel V(1,1) ([STATUS14] Table 6) after a `V^1` setup (`n_bootstrap_cycles=1`, the
+`m = 1` case of [STATUS14] Sec. 4's `V^m`; the tables run `m = 2`, but `m = 1` with the
+Gauss-Seidel cycle measured fewer PCG iterations at lower setup cost on lap2d and box3d,
+see `docs/implementations/amg-bamg.md`). CR's own relaxation (`BootstrapSetup.run`'s
 `relaxation`) stays symmetric GS unconditionally, since it defines the
 coarsening rather than merely smoothing it. Every deviation from
 [BAMG11]/[STATUS14] was classified mandatory-vs-optional against what the
@@ -488,23 +493,24 @@ either of them into. PyAMG therefore has no complete, assembled
 Bootstrap-AMG pipeline to validate the whole algorithm against. Correctness
 instead rests on the property tests above plus a `benchmark`-marked paper-table reproduction
 (`tests/benchmarks/preconditioners/test_bootstrap_amg.py`) checked against
-[BAMG11]'s Tables 4.2/4.3 convergence-factor trends on this codebase's own
+the two-grid convergence-factor trends of [STATUS14] Tables 1-2 (results it
+reproduces from [BAMG11]) on this codebase's own
 Poisson fixtures. That benchmark deliberately exercises the *defaults*
 (no `seed_vectors`, `k_e=0`), so it still records the same real, known
 accuracy gap versus the paper's own seeded/MGE-enriched numbers, stated
 plainly rather than swept under the rug: with no near-null vector seeded and
 no MGE enrichment, the measured `ρ ≈ 0.40–0.73` on 1D Poisson at N=31…511
 (averaged over 8 setup seeds; see that file's own docstring for the current
-per-size table) sits well short of [BAMG11] Sec. 6's near-optimal seeded
-range `ρ ≈ 0.04–0.15`. Both `seed_vectors` and `k_e` are now implemented and
+per-size table) sits well short of the near-optimal seeded
+range `ρ ≈ 0.04–0.15` of [STATUS14] Table 3. Both `seed_vectors` and `k_e` are now implemented and
 available to close this gap for callers who opt in (`_mge.py`'s module
 docstring measures MGE's effect directly: e.g. `k_e=8` roughly halves `ρ` at
 N=127…511 on the same benchmark's fixtures) - the benchmark's own numbers
-just don't exercise them, since [BAMG11] Tables 4.2/4.3 (what it targets)
+just don't exercise them, since [STATUS14] Tables 1-2 (what it targets)
 are themselves the unseeded, MGE-free baseline.
 
 It does **not** explain the LS-vs-LSR comparison. Averaged over 8 setup
-seeds, LSR's advantage over LS is size-dependent, exactly as Sec. 6 reports:
+seeds, LSR's advantage over LS is size-dependent, as [STATUS14] Table 2 reports:
 indistinguishable at the small sizes (1D N=31: 0.470 LS vs 0.480 LSR, LSR
 winning 3/8 seeds; 16×16 2D: 0.460 vs 0.472, 3/8), emerging at N=63 (0.692
 vs 0.640) and N=127 (0.656 vs 0.577), and unambiguous at N=511 (0.716 vs
@@ -517,3 +523,27 @@ values, so the bootstrap cycles' own shrinking of the test vectors stalled
 interpolatory-set growth and left most F-rows of `P` entirely zero — 14 of
 15 at N=31, `ρ ≈ 0.88`). The full per-size table lives in the benchmark
 module's docstring.
+
+The test vectors are drawn uniform on `[0, 1)` (the `draw` source), whereas
+[STATUS14] draws them from `N(0, 1)` (Sec. 3, before Table 1). This is a
+known deviation, kept as it is.
+
+## References
+
+- [AD11] Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2011). An
+  algebraic distances measure of AMG strength of connection. arXiv:1106.5990.
+  Compatible-relaxation coarsening (Algorithm 1, Sec. 3.2), algebraic
+  distance (eq. 4.3-4.4) and LS interpolation (Sec. 4.3).
+- [BF10] Brannick, J. J., & Falgout, R. D. (2010). Compatible relaxation and
+  coarsening in algebraic multigrid. SIAM J. Sci. Comput. 32(3), 1393-1416.
+  Algorithm 3.1, the compatible-relaxation independent set.
+- [STATUS14] Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2015).
+  Bootstrap algebraic multigrid: status report, open problems, and outlook.
+  Numer. Math. Theor. Meth. Appl. 8(1), 112-135. arXiv:1406.1819. The
+  bootstrap setup (Sec. 4), LSR (Sec. 3) and Tables 1-6.
+  `BootstrapAMGPreconditioner` implements its [AD11]-based variant.
+- [BAMG11] Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2011).
+  Bootstrap AMG. SIAM J. Sci. Comput. 33(2), 612-632. The bootstrap
+  framework. Its text was not available here, so this module cites its
+  results only through [STATUS14], whose Tables 1-2 reproduce them: full
+  geometric coarsening and Gauss-Seidel V(2,2) two-grid cycles.

@@ -295,8 +295,8 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   levels, theta 0.02): V 1.13x and W 1.19x at lap2d n = 10 000, V 1.28x and W 1.61x at
   box3d n = 2 744; Gauss-Seidel smoothed adaptive SA and bootstrap AMG 1.22-1.28x,
   BootCMatch 1.25x at box3d and 1.07x at lap2d (its 970-row coarse inverse is one
-  single-threaded product). Weighted-Jacobi hierarchies, the default of every preset,
-  do not export: a Jacobi level is products only, and MKL's single-threaded CSR product
+  single-threaded product). Weighted-Jacobi hierarchies, the default of every preset
+  except bootstrap AMG (Gauss-Seidel by default), do not export: a Jacobi level is products only, and MKL's single-threaded CSR product
   is about 1.5x faster than the extension's row kernel (lap2d n = 40 000: 100 against
   150 us). Compiled on row-parallel products at torch's thread count, every preset lost
   from n = 10 000 on (0.57-0.90x over 1-4 threads). A single-hierarchy preset whose
@@ -318,7 +318,7 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   setups runs each inside `utils.weak_cache.fresh_memos()`, which clears every
   live `weak_memo`/`tensor_memo` (this one, the cached aggregation build) on entry
   and exit while keeping sharing within the block. Nothing estimates in `apply`.
-  Bootstrap and BootCMatch estimate
+  BootCMatch (and bootstrap AMG given a Jacobi smoother) estimates
   each distinct level matrix once (a later BootCMatch hierarchy on the same fine
   matrix object reuses the finest estimate). Adaptive setup calls
   `approximate_spectral_radius` itself, outside the memo, with the start vector
@@ -415,3 +415,29 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   sequential graph work, so it runs in the Rust extension (a weight heap) on every device
   after a host copy of the adjacency, measure and masks. Every CR stage restarts from the
   same initial vector ([AD11] Algorithm 1, "with constant u0").
+- `BootstrapAMGPreconditioner` implements the [STATUS14]/[AD11] variant of bootstrap
+  AMG (compatible relaxation, algebraic distances, LS/LSR interpolation) without the
+  multigrid eigensolver (MGE) of [STATUS14] Sec. 4: the dense tree's MGE gave no
+  iteration gain at 1.6-1.8x the setup cost, so the sparse tree has no `k_e`. Its
+  defaults are a Gauss-Seidel V(1,1) solve cycle ([STATUS14] Table 6) and one
+  bootstrap setup cycle (`n_bootstrap_cycles=1`, the `m = 1` case of [STATUS14]
+  Sec. 4's `V^m` setup). The tables run `m = 2`; `m = 1` with the Gauss-Seidel cycle
+  measured fewer PCG iterations at lower setup cost on lap2d n = 5 000-40 000 and
+  box3d n = 5 000-27 000. The test vectors are drawn uniform on `[0, 1)`, whereas
+  [STATUS14] draws them from `N(0, 1)`; this deviation is kept as it is.
+
+## References
+
+- [AD11] Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2011). An algebraic
+  distances measure of AMG strength of connection. arXiv:1106.5990. Compatible-relaxation
+  coarsening (Algorithm 1), algebraic distance (eq. 4.3-4.4), LS interpolation (Sec. 4.3).
+- [BF10] Brannick, J. J., & Falgout, R. D. (2010). Compatible relaxation and coarsening
+  in algebraic multigrid. SIAM J. Sci. Comput. 32(3), 1393-1416. Algorithm 3.1, the
+  compatible-relaxation independent set.
+- [STATUS14] Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2015). Bootstrap
+  algebraic multigrid: status report, open problems, and outlook. Numer. Math. Theor.
+  Meth. Appl. 8(1), 112-135. arXiv:1406.1819. The bootstrap setup (Sec. 4), LSR
+  (Sec. 3) and Tables 1-6.
+- [BAMG11] Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2011). Bootstrap AMG.
+  SIAM J. Sci. Comput. 33(2), 612-632. The bootstrap framework, cited through
+  [STATUS14].
