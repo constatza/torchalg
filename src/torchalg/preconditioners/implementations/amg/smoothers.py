@@ -265,7 +265,7 @@ class MulticolorGaussSeidelSmoother(SmootherBase):
 
     Cost:
         Setup, ``prepare`` on a dense ``(n, n)`` matrix: ``prepare_multicolor_gauss_seidel``,
-        ``W = O(n^2)``, ``L = O(c)`` and ``S = c + 1`` for ``c`` colours.
+        ``W = O(n^2)``, ``D = O(nnz)``, ``L = O(c)`` and ``S = c + 1`` for ``c`` colours.
         Apply, one symmetric iteration, ``k`` columns: ``PreparedMulticolorGaussSeidel``'s,
         ``W = 4n^2 k + O(nk)``, ``D = 2c(ceil(log2 n) + 3)``, ``L = 12c`` and ``S = 0``.
 

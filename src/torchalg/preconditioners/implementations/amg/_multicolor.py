@@ -152,7 +152,8 @@ def prepare_multicolor_gauss_seidel(A: torch.Tensor) -> PreparedMulticolorGaussS
     Cost:
         Once per matrix, ``c`` colours: one sparse copy of the pattern for the greedy
         colouring (``W = O(n^2)``, an ``O(nnz)`` host pass), then per class two masked
-        row copies, ``W = O(n^2)`` in all, ``L = O(c)`` and ``S = c + 1``.
+        row copies, ``W = O(n^2)`` in all, ``D = O(nnz)`` (the serial
+        colouring pass), ``L = O(c)`` and ``S = c + 1``.
 
     Args:
         A (torch.Tensor): Dense square matrix.
