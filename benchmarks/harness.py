@@ -17,6 +17,7 @@ from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from time import perf_counter
+from types import MappingProxyType
 
 import torch
 
@@ -131,7 +132,8 @@ class ResultSink:
     def add(self, measurement: Measurement) -> None:
         self.measurements.append(measurement)
 
-    def write(self, path: Path) -> None:
+    def write(self, path: Path, manifest: Mapping[str, object] = MappingProxyType({})) -> None:
+        """Write the measurements; ``manifest`` (the execution record) joins the environment."""
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "environment": {
@@ -140,6 +142,7 @@ class ResultSink:
                 "cpu": platform.processor() or platform.machine(),
                 "threads": torch.get_num_threads(),
                 "cuda": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+                **manifest,
             },
             "measurements": [asdict(m) for m in self.measurements],
         }

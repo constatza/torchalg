@@ -43,11 +43,49 @@ lands in `src/`, its benchmark moves into `primitives/` or `algorithms/` and the
 script is deleted.
 
 ```sh
+export TORCHALG_BENCH_THREADS=4 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4
 uv run pytest benchmarks -m benchmark                 # whole suite
 uv run pytest benchmarks/primitives -m benchmark      # one tier
 TORCHALG_BENCH_OUT=before.json uv run pytest benchmarks -m benchmark
 python -m benchmarks.compare before.json after.json   # speed-up table
 ```
+
+### Execution control
+
+Every benchmark session runs under an execution profile (`execution.py`): a thread count
+`p` (`TORCHALG_BENCH_THREADS`, required, never detected) and an optional cpu list
+(`TORCHALG_BENCH_CPUS`, Linux list syntax `0-3,8`). `ab.py` sets both, plus
+`OMP_NUM_THREADS`, `MKL_NUM_THREADS` and `OPENBLAS_NUM_THREADS`, for every child it
+launches; a hand-run session should export the three library variables too, since each
+runtime reads them once at load. The session fixture then applies `torch` inter-op 1 and
+intra-op `p` (the native rayon pools follow `torch.get_num_threads()`), imports numpy,
+scipy and pyamg, and caps every loaded BLAS/OpenMP copy with `threadpoolctl`.
+
+The cap holds or the run fails with `ExecutionMismatch`; a wrong number is never recorded:
+
+- every `threadpool_info()` pool at most `p`, torch intra-op `p` and inter-op 1, checked at
+  start and again at the end of the session;
+- each timed call's process CPU time over wall time at most `p + 0.5` (windows under
+  0.25 s are recorded, not gated). OS thread counts cannot gate this: a capped child keeps
+  one idle pool per runtime (about `5p` threads) yet never runs more than `p` at once, so
+  the count is only recorded as `os_threads_peak`;
+- placement: a cpu list is applied to every thread (`sched_setaffinity` on Linux,
+  `psutil` `cpu_affinity` on Windows) and must read back exactly. macOS has no affinity
+  API, so the run records `Unpinned("no affinity API")` and continues. On a hybrid CPU
+  (Linux `/sys/devices/cpu_core/cpus`, Windows `GetSystemCpuSetInformation`
+  `EfficiencyClass`) a pinned efficiency core is refused; elsewhere `core_kinds` is
+  `unknown` (macOS reports only a performance-core count).
+
+The session's result file adds a manifest to `environment` (`machine.py` reads the
+platform facts, `None` where unreadable): `requested_p`, the requested and applied
+`placement`, `affinity` read back, `core_kinds`, `threadpool_info`, `torch_threads`,
+`os_threads_peak`, `parallelism_peak`, `platform`, `cpu_model`, `governor`, `turbo`,
+1-minute `load_before`/`load_after` with `contended` (load above `p + 1`), the timed
+`torchalg_commit` and `torchalg_dirty` (tracked changes only), `native_build` and
+library `versions`.
+
+`bench_batched_k.py` sweeps `threads` in {4, 6}; a session runs only the cells matching its
+own `p` and skips the rest.
 
 `compare` also prints, per file, each cell's break-even count against Jacobi: the
 smallest `k` for which `setup + k * solve` is no more than Jacobi's on the same matrix,
@@ -91,11 +129,14 @@ uv run python -m benchmarks.cost.report --case lap2d-n10000
 `ab.py` decides whether a change improves the code:
 
 ```sh
-uv run python -m benchmarks.ab BASE HEAD [-k EXPR] [-m MARKERS] [--rounds 3] \
-    [--confirm-rounds 6] [--chunk 1] [--threshold 0.05] [--min-time 1e-3] [--no-fail] \
-    [--count]
-uv run python -m benchmarks.ab main HEAD -k "csr and not slow" --count
+uv run python -m benchmarks.ab BASE HEAD --threads P [--cpus LIST] [-k EXPR] [-m MARKERS] \
+    [--rounds 3] [--confirm-rounds 6] [--chunk 1] [--threshold 0.05] [--min-time 1e-3] \
+    [--no-fail] [--count]
+uv run python -m benchmarks.ab main HEAD --threads 4 --cpus 0-3 -k "csr and not slow" --count
 ```
+
+`--threads` is required and `--cpus` optional; together they are the execution profile
+every child runs under (see Execution control).
 
 The model is *the current suite times each ref's source*. Each ref is checked out with
 `git worktree add --detach` into a temporary directory (removed afterwards), and the
@@ -112,7 +153,8 @@ refs of a cell are measured seconds to minutes apart. Whole-suite runs of identi
 drifted 7-15 % apart on a shared, loaded machine; interleaving per run cannot cancel that,
 per cell it does. Each pytest process (about 2 s of start-up) writes a result file and log
 under `artifacts/benchmarks/ab/<base>-<head>/<stage>/chunks/`; they are merged into
-`<stage>/<side>-r<round>.json`, readable by `compare`. A cell's time is the median over its
+`<stage>/<side>-r<round>.json`, readable by `compare`, whose `environments` list keeps every
+chunk's manifest (each chunk is its own process, with its own load and thread peaks). A cell's time is the median over its
 rounds.
 
 The gate runs in two stages. The `screen` stage times every chunk `--rounds` times per ref.
@@ -146,7 +188,7 @@ head run (either stage), unless `--no-fail`.
 
 The default `uv run pytest` excludes these (`-m "not benchmark"`). Suites record
 timings to `artifacts/benchmarks/<timestamp>.json` (device, torch version and
-threads included) and assert only correctness, never time. Matrix cases come from
+the execution manifest included) and assert only correctness, never time. Matrix cases come from
 `cases.py` (seeded, file-free); timing goes through `harness.time_callable`
 (warm-up, CUDA synchronization, median).
 
