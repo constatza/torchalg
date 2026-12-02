@@ -72,6 +72,7 @@ PHASED_COST_DOCUMENTED = [
     (f"{_DENSE_AMG}.smoothers", "GaussSeidelSmoother", SETUP_AND_APPLY),
     (f"{_DENSE_AMG}.smoothers", "BlockGaussSeidelSmoother", SETUP_AND_APPLY),
     (f"{_DENSE_AMG}.smoothers", "MulticolorGaussSeidelSmoother", SETUP_AND_APPLY),
+    (f"{_DENSE_AMG}.smoothers", "ForwardBackwardGaussSeidelSmoother", SETUP_AND_APPLY),
     (f"{_DENSE_AMG}._multicolor", "PreparedMulticolorGaussSeidel", APPLY_ONLY),
     (f"{_DENSE_AMG}._multicolor", "prepare_multicolor_gauss_seidel", WHOLE_SECTION),
     (f"{_DENSE_AMG}._relaxation", "PreparedSymmetricGaussSeidel", APPLY_ONLY),
@@ -92,6 +93,7 @@ PHASED_COST_DOCUMENTED = [
     ("torchalg.multigrid.amg", "AMGPreconditioner", SETUP_AND_APPLY),
     ("torchalg.multigrid.cycle", "VCycle", SETUP_AND_APPLY),
     ("torchalg.multigrid.cycle", "WCycle", SETUP_AND_APPLY),
+    ("torchalg.multigrid.cycle", "KCycle", SETUP_AND_APPLY),
     ("torchalg.multigrid.bootstrap_setup", "BootstrapSetup.run", WHOLE_SECTION),
     ("torchalg.multigrid.bootcmatch_setup", "BootCMatchSetup.run", WHOLE_SECTION),
     # Sparse preconditioners.
@@ -105,6 +107,7 @@ PHASED_COST_DOCUMENTED = [
     (f"{_AMG}.smoothers", "GaussSeidelSmoother", SETUP_AND_APPLY),
     (f"{_AMG}.smoothers", "BlockGaussSeidelSmoother", SETUP_AND_APPLY),
     (f"{_AMG}.smoothers", "MulticolorGaussSeidelSmoother", SETUP_AND_APPLY),
+    (f"{_AMG}.smoothers", "ForwardBackwardGaussSeidelSmoother", SETUP_AND_APPLY),
     (f"{_AMG}._gauss_seidel", "PreparedSymmetricGaussSeidel", APPLY_ONLY),
     (f"{_AMG}._gauss_seidel", "NativeSymmetricGaussSeidel", APPLY_ONLY),
     (f"{_AMG}._gauss_seidel", "prepare_csr_gauss_seidel", WHOLE_SECTION),

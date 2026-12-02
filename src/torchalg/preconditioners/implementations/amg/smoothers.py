@@ -24,7 +24,11 @@ from torchalg.preconditioners.base import Placement
 
 from ._jacobi_omega import RELAXATION_NOMINAL, jacobi_omega
 from ._multicolor import PreparedMulticolorGaussSeidel, prepare_multicolor_gauss_seidel
-from ._relaxation import PreparedSymmetricGaussSeidel, prepare_symmetric_gauss_seidel
+from ._relaxation import (
+    PreparedForwardBackwardGaussSeidel,
+    PreparedSymmetricGaussSeidel,
+    prepare_symmetric_gauss_seidel,
+)
 
 if TYPE_CHECKING:
     from .protocols import MultigridSmoother, PreparedSmoother
@@ -267,6 +271,39 @@ class GaussSeidelSmoother(SmootherBase):
             PreparedSymmetricGaussSeidel: Gauss-Seidel sweeps bound to ``A``.
         """
         return prepare_symmetric_gauss_seidel(A)
+
+
+class ForwardBackwardGaussSeidelSmoother(SmootherBase):
+    """Forward Gauss-Seidel pre-smoothing, backward post-smoothing (TOMS 2018 Section 7).
+
+    The BootCMatch paper's smoother: "one sweep of forward/backward Gauss-Seidel
+    relaxation was applied as pre/post-smoother"; with ``n_pre = n_post`` the cycle is
+    symmetric. See ``PreparedForwardBackwardGaussSeidel`` for how the direction follows
+    the cycle's pre/post role.
+
+    Cost:
+        Setup, ``prepare`` on a dense ``(n, n)`` matrix: ``prepare_symmetric_gauss_seidel``,
+        ``W = 0``, ``Q = 4Vn^2``, ``D = 3``, ``L = 8`` and ``S = 2``.
+        Apply, one sweep, ``k`` columns: ``PreparedForwardBackwardGaussSeidel``'s,
+        ``W = 3n^2 k + nk``, ``D = n + ceil(log2 n) + 2``, ``L = 3`` and ``S = 0``.
+
+    Attributes:
+        placement (Placement): ``SEQUENTIAL_SWEEP``; each sweep is a chain of dependent
+            triangular solves.
+    """
+
+    placement = Placement.SEQUENTIAL_SWEEP
+
+    def prepare(self, A: torch.Tensor) -> PreparedForwardBackwardGaussSeidel:
+        """Build the forward and backward triangular systems of ``A`` once.
+
+        Args:
+            A (torch.Tensor): System matrix (n x n), dense.
+
+        Returns:
+            PreparedForwardBackwardGaussSeidel: Directional sweeps bound to ``A``.
+        """
+        return PreparedForwardBackwardGaussSeidel(prepare_symmetric_gauss_seidel(A))
 
 
 class BlockGaussSeidelSmoother(SmootherBase):

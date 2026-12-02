@@ -849,3 +849,110 @@ def prepare_csr_gauss_seidel(
     _require_csr(matrix, "prepare_csr_gauss_seidel")
     factory = GAUSS_SEIDEL_BY_DEVICE.get(matrix.device.type, _prepare_torch)
     return factory(matrix, products, order)
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedForwardBackwardGaussSeidel:
+    """Forward sweeps before the coarse correction, backward sweeps after it.
+
+    TOMS 2018 Section 7's smoother (reference ``relax_type = 1``): one forward
+    Gauss-Seidel sweep pre-smooths, one backward sweep post-smooths, so a cycle with
+    equal step counts is symmetric at half the sweeps of symmetric Gauss-Seidel on both
+    sides. A cycle pre-smooths from the zero iterate (``smooth_from_zero``) and
+    post-smooths from the corrected one (``smooth``); this class binds the direction to
+    that role. The torch triangular solves run on every device (the extension's sweeps
+    are symmetric only).
+
+    Cost:
+        Apply, one sweep, ``k`` columns, ``z = nnz``, ``V = 8`` bytes per ``float64``,
+        ``w`` the index width, ``lv`` the dependency levels of the solved triangle: one
+        strict-triangle product, a subtraction and one triangular solve,
+        ``W = (2z + 2n)k``, ``Q = (z + n)(V + w)`` plus ``O(Vnk)``, ``D = lv +
+        ceil(log2 m) + 2``, ``L = 3`` and ``S = 0``; the first forward sweep from zero
+        skips the product (``W = (z + n)k``, ``L = 1``).
+
+    Attributes:
+        matrix (torch.Tensor): The sparse CSR matrix ``A`` with int32 indices where it
+            fits, for ``residual``.
+        lower (torch.Tensor): Strict lower triangle ``L``, sparse CSR.
+        upper (torch.Tensor): Strict upper triangle ``U``, sparse CSR.
+        forward (TriangularSolver): ``(D + L)`` substitution.
+        backward (TriangularSolver): ``(D + U)`` substitution.
+    """
+
+    matrix: torch.Tensor
+    lower: torch.Tensor
+    upper: torch.Tensor
+    forward: TriangularSolver
+    backward: TriangularSolver
+
+    def residual(self, rhs: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        """Return ``rhs - A x`` with the bound level matrix.
+
+        Args:
+            rhs (torch.Tensor): Right-hand side, shape ``(n,)`` or ``(n, k)``.
+            x (torch.Tensor): Current iterate, same shape as ``rhs``.
+
+        Returns:
+            torch.Tensor: Residual, same shape as ``rhs``.
+        """
+        return rhs - self.matrix @ x
+
+    def smooth_from_zero(self, rhs: torch.Tensor, steps: int) -> torch.Tensor:
+        """Pre-smooth: ``steps`` forward sweeps from the zero iterate.
+
+        Args:
+            rhs (torch.Tensor): Right-hand side, shape ``(n,)`` or ``(n, k)``.
+            steps (int): Number of forward sweeps.
+
+        Returns:
+            torch.Tensor: Iterate after the sweeps, same shape as ``rhs``.
+        """
+        if steps == 0:
+            return torch.zeros_like(rhs)
+        x = self.forward.solve(rhs)
+        for _ in range(steps - 1):
+            x = self.forward.solve(rhs - self.upper @ x)
+        return x
+
+    def smooth(self, rhs: torch.Tensor, x: torch.Tensor, steps: int) -> torch.Tensor:
+        """Post-smooth: ``steps`` backward sweeps from ``x``.
+
+        Args:
+            rhs (torch.Tensor): Right-hand side, shape ``(n,)`` or ``(n, k)``.
+            x (torch.Tensor): Current iterate, same shape; not modified.
+            steps (int): Number of backward sweeps.
+
+        Returns:
+            torch.Tensor: Updated iterate, same shape as ``x``.
+        """
+        for _ in range(steps):
+            x = self.backward.solve(rhs - self.lower @ x)
+        return x
+
+
+def prepare_forward_backward_gauss_seidel(
+    matrix: torch.Tensor,
+) -> PreparedForwardBackwardGaussSeidel:
+    """Split ``matrix`` into its strict triangles and prepare both substitutions.
+
+    Args:
+        matrix (torch.Tensor): Sparse CSR matrix ``A`` with a nonzero diagonal.
+
+    Returns:
+        PreparedForwardBackwardGaussSeidel: Directional sweeps over ``matrix``.
+
+    Raises:
+        ValueError: If ``matrix`` is not sparse CSR.
+    """
+    _require_csr(matrix, "prepare_forward_backward_gauss_seidel")
+    compact = compact_csr_indices(matrix)
+    row_index = _expand_row_index(matrix)
+    col = matrix.col_indices()
+    return PreparedForwardBackwardGaussSeidel(
+        matrix=compact,
+        lower=_strict_triangle(row_index, matrix, col < row_index),
+        upper=_strict_triangle(row_index, matrix, col > row_index),
+        forward=prepare_triangular_solve(compact, "forward"),
+        backward=prepare_triangular_solve(compact, "backward"),
+    )

@@ -25,7 +25,7 @@ from .coarse_solve import (
     lu_coarse_solver,
     pseudo_inverse_coarse_solver,
 )
-from .cycle import CycleExport, VCycle, WCycle, keep_torch_cycle
+from .cycle import CycleExport, KCycle, VCycle, WCycle, keep_torch_cycle
 from .hierarchy import (
     CycleShape,
     MultigridCoarsestLevel,
@@ -54,6 +54,7 @@ from .protocols import (
 __all__ = [
     "AMGPreconditioner",
     "BuildsHierarchy",
+    "KCycle",
     "VCycle",
     "WCycle",
     "CycleExport",

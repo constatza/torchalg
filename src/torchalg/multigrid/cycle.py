@@ -391,3 +391,139 @@ class WCycle:
 
         # Post-smooth.
         return smoother.smooth(rhs, x, self._n_post)
+
+
+K_CYCLE_THRESHOLD = 0.25
+"""Notay's ``t``: the inner Krylov stops after one step once the residual fell below this
+fraction (Notay 2010 Algorithm 3.2; the BootCMatch reference's ``rtol = 0.25``)."""
+
+
+class KCycle:
+    """Notay's K-cycle: two inner flexible-CG steps around each intermediate coarse solve.
+
+    At every level a K-cycle pre-smooths, restricts the residual, approximately solves
+    the coarse system and post-smooths, like a V-cycle; the coarse solve below an
+    intermediate level is at most two flexible-CG steps preconditioned by the K-cycle of
+    the next level (Notay 2010, Algorithm 3.2), stopping after one step once the
+    residual drops below ``threshold`` times its start. The level just above the coarsest
+    calls the direct solve. A two-level hierarchy is therefore a V-cycle. The cycle
+    depends on its input nonlinearly, so the outer Krylov method must be flexible CG.
+
+    BootCMatch TOMS 2018 Section 7 runs its single-component AMG this way (reference
+    ``bcm_GAMGCycle`` with ``cycle_type = 3``, ``bcm_inneritkcycle``).
+
+    Cost:
+        Notation as ``VCycle``.
+        Setup (``prepare``, once per hierarchy): ``prepare_hierarchy``, as ``VCycle``
+        (``W = sum_l W_sm_prep,l + W_c_prep``, ``D = max(max_l D_sm_prep,l, D_c_prep)``,
+        ``L = sum_l L_sm_prep,l + L_c_prep``, ``S`` likewise); no compiled export.
+        Apply: level ``l`` runs ``a + b`` sweeps, a residual and the two transfers, and
+        below it up to two recursive cycles of level ``l + 1`` plus one product with
+        ``A_{l+1}`` each and five inner products, so the cycles of level ``l`` multiply
+        by at most 2 per intermediate level, so at most ``W = sum_l 2^l W_V,l + 2^{N-2} 2c^2 k``
+        (``W_V,l`` the V-cycle's per-level work). With coarsening ratio ``r >= 4`` the
+        sum stays within ``r / (r - 2)`` of the finest level's term.
+        ``D = sum_l 2^l D_V,l + 2^{N-2} D_c`` and ``L = sum_l 2^l (L_V,l + 12)`` at most (the
+        inner step's product, five inner products and updates), and ``S`` one host
+        read per inner step (the early-stop test), up to ``2^{N-2} - 1`` per apply.
+        Roofline and work-depth: memory-bound like the V-cycle; the host reads make it
+        latency-bound on an accelerator.
+
+    Args:
+        smoother (MultigridSmoother): Smoother applied before and after each coarse
+            correction.
+        n_pre (int): Pre-smoothing steps.
+        n_post (int): Post-smoothing steps.
+        coarse_solver_factory (CoarseSolverFactory): Builds the coarsest-level solve once
+            per hierarchy.
+        threshold (float): Residual-reduction fraction that ends an inner solve after
+            one step.
+
+    References:
+        - Notay, Y. (2010). An aggregation-based algebraic multigrid method. ETNA 37,
+          123-146. Algorithm 3.2.
+        - D'Ambra, Filippone, Vassilevski (2018). BootCMatch. ACM TOMS 44(4), Section 7.
+    """
+
+    def __init__(
+        self,
+        smoother: MultigridSmoother,
+        n_pre: int = 1,
+        n_post: int = 1,
+        coarse_solver_factory: CoarseSolverFactory = lu_coarse_solver,
+        threshold: float = K_CYCLE_THRESHOLD,
+    ) -> None:
+        """Store the smoother, the smoothing steps, the coarse solver and the threshold.
+
+        Args:
+            smoother (MultigridSmoother): Smoother applied around each coarse correction.
+            n_pre (int): Pre-smoothing steps.
+            n_post (int): Post-smoothing steps.
+            coarse_solver_factory (CoarseSolverFactory): Builds the coarsest-level solve.
+            threshold (float): Residual-reduction fraction that ends an inner solve early.
+        """
+        self._smoother = smoother
+        self.placement: Placement = smoother.placement
+        self._n_pre = n_pre
+        self._n_post = n_post
+        self._coarse_solver_factory = coarse_solver_factory
+        self._threshold = threshold
+
+    def prepare(self, hierarchy: MultigridHierarchy | PreparedHierarchy) -> PreparedHierarchy:
+        """Prepare every level once (smoothers, coarsest factorization). Idempotent.
+
+        Args:
+            hierarchy (MultigridHierarchy | PreparedHierarchy): Hierarchy to prepare; an
+                already prepared one is returned as is.
+
+        Returns:
+            PreparedHierarchy: Hierarchy that ``apply`` accepts.
+        """
+        return prepare_hierarchy(hierarchy, self._smoother, self._coarse_solver_factory)
+
+    def apply(self, hierarchy: PreparedHierarchy, rhs: torch.Tensor) -> torch.Tensor:
+        """Compute one K-cycle from the zero guess on the finest level.
+
+        Args:
+            hierarchy (PreparedHierarchy): Hierarchy returned by ``prepare``.
+            rhs (torch.Tensor): Right-hand side vector on the finest grid.
+
+        Returns:
+            torch.Tensor: Approximate solution after one K-cycle.
+        """
+        return self._cycle(_require_prepared(hierarchy), rhs, 0)
+
+    def _cycle(
+        self, hierarchy: PreparedHierarchy, rhs: torch.Tensor, level_idx: int
+    ) -> torch.Tensor:
+        if level_idx == len(hierarchy.fine):
+            return hierarchy.coarsest.coarse_solve(rhs)
+        level = hierarchy.fine[level_idx]
+        transfer, smoother = level.transfer, level.smoother
+        x = smoother.smooth_from_zero(rhs, self._n_pre)
+        r_coarse = transfer.restrict(smoother.residual(rhs, x))
+        if level_idx + 1 == len(hierarchy.fine):
+            e_coarse = hierarchy.coarsest.coarse_solve(r_coarse)
+        else:
+            e_coarse = self._inner_krylov(hierarchy, r_coarse, level_idx + 1)
+        return smoother.smooth(rhs, x + transfer.prolongate(e_coarse), self._n_post)
+
+    def _inner_krylov(
+        self, hierarchy: PreparedHierarchy, rhs: torch.Tensor, level_idx: int
+    ) -> torch.Tensor:
+        """At most two flexible-CG steps on level ``level_idx`` from zero (Notay Alg. 3.2)."""
+        matrix = hierarchy.fine[level_idx].matrix
+        c = self._cycle(hierarchy, rhs, level_idx)
+        v = matrix @ c
+        rho1 = torch.dot(c, v)
+        alpha1 = torch.dot(c, rhs)
+        rhs_tilde = rhs - (alpha1 / rho1) * v
+        if torch.linalg.vector_norm(rhs_tilde) <= self._threshold * torch.linalg.vector_norm(rhs):
+            return (alpha1 / rho1) * c
+        d = self._cycle(hierarchy, rhs_tilde, level_idx)
+        w = matrix @ d
+        gamma = torch.dot(d, v)
+        beta = torch.dot(d, w)
+        alpha2 = torch.dot(d, rhs_tilde)
+        rho2 = beta - gamma * gamma / rho1
+        return (alpha1 / rho1 - gamma * alpha2 / (rho1 * rho2)) * c + (alpha2 / rho2) * d

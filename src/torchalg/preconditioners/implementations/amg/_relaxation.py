@@ -247,3 +247,73 @@ def prepare_symmetric_gauss_seidel(
         forward=_prepare_sweep(matrix, forward=True, active=active),
         backward=_prepare_sweep(matrix, forward=False, active=active),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedForwardBackwardGaussSeidel:
+    """Forward sweeps before the coarse correction, backward sweeps after it.
+
+    TOMS 2018 Section 7's smoother (reference ``relax_type = 1``): a cycle pre-smooths
+    from the zero iterate (``smooth_from_zero``, forward sweeps) and post-smooths from
+    the corrected one (``smooth``, backward sweeps), so equal step counts give a
+    symmetric cycle at half the sweeps of symmetric Gauss-Seidel on both sides.
+
+    Cost:
+        Apply, one sweep of a dense ``(n, n)`` matrix, ``k`` columns: one strict-triangle
+        product (``2n^2 k``), a subtraction and one triangular solve (``n^2 k``),
+        ``W = 3n^2 k + nk``, ``Q = V(2n^2 + 4nk)``, ``D = n + ceil(log2 n) + 2``,
+        ``L = 3`` and ``S = 0``; the first forward sweep from zero skips the product.
+
+    Attributes:
+        sweeps (PreparedSymmetricGaussSeidel): The matrix's two prepared directions.
+    """
+
+    sweeps: PreparedSymmetricGaussSeidel
+
+    def residual(self, rhs: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        """Return ``rhs - A x`` with the bound level matrix.
+
+        Args:
+            rhs (torch.Tensor): Right-hand side, shape ``(n,)`` or ``(n, k)``.
+            x (torch.Tensor): Current iterate, same shape as ``rhs``.
+
+        Returns:
+            torch.Tensor: Residual, same shape as ``rhs``.
+        """
+        return self.sweeps.residual(rhs, x)
+
+    def smooth_from_zero(self, rhs: torch.Tensor, steps: int) -> torch.Tensor:
+        """Pre-smooth: ``steps`` forward sweeps from the zero iterate.
+
+        Args:
+            rhs (torch.Tensor): Right-hand side, shape ``(n,)`` or ``(n, k)``.
+            steps (int): Number of forward sweeps.
+
+        Returns:
+            torch.Tensor: Iterate after the sweeps, same shape as ``rhs``.
+        """
+        if steps == 0:
+            return torch.zeros_like(rhs)
+        target = _as_columns(rhs)
+        current = _apply_first_sweep_from_zero(self.sweeps.forward, target)
+        for _ in range(steps - 1):
+            current = _apply_sweep(self.sweeps.forward, current, target)
+        return current.reshape(rhs.shape)
+
+    def smooth(self, rhs: torch.Tensor, x: torch.Tensor, steps: int) -> torch.Tensor:
+        """Post-smooth: ``steps`` backward sweeps from ``x``.
+
+        Args:
+            rhs (torch.Tensor): Right-hand side, shape ``(n,)`` or ``(n, k)``.
+            x (torch.Tensor): Current iterate (not modified), same shape as ``rhs``.
+            steps (int): Number of backward sweeps.
+
+        Returns:
+            torch.Tensor: Updated iterate, same shape as ``x``.
+        """
+        if steps == 0:
+            return x
+        current, target = _as_columns(x), _as_columns(rhs)
+        for _ in range(steps):
+            current = _apply_sweep(self.sweeps.backward, current, target)
+        return current.reshape(x.shape)

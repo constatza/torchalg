@@ -22,7 +22,13 @@ from torchalg.preconditioners.base import Placement
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.utils.csr_index import compact_csr_indices
 
-from ._gauss_seidel import SweepProducts, SymmetricGaussSeidel, prepare_csr_gauss_seidel
+from ._gauss_seidel import (
+    PreparedForwardBackwardGaussSeidel,
+    SweepProducts,
+    SymmetricGaussSeidel,
+    prepare_csr_gauss_seidel,
+    prepare_forward_backward_gauss_seidel,
+)
 from ._jacobi_omega import RELAXATION_NOMINAL, jacobi_omega
 
 if TYPE_CHECKING:
@@ -226,6 +232,42 @@ class GaussSeidelSmoother:
             SymmetricGaussSeidel: Symmetric Gauss-Seidel bound to ``A``.
         """
         return prepare_csr_gauss_seidel(A, SweepProducts.FROM_SOLVES)
+
+
+class ForwardBackwardGaussSeidelSmoother:
+    """Forward Gauss-Seidel pre-smoothing, backward post-smoothing (TOMS 2018 Section 7).
+
+    Sparse-CSR sibling of the dense ``smoothers.ForwardBackwardGaussSeidelSmoother``.
+    The BootCMatch paper's smoother: "one sweep of forward/backward Gauss-Seidel
+    relaxation was applied as pre/post-smoother"; with ``n_pre = n_post`` the cycle is
+    symmetric. See ``PreparedForwardBackwardGaussSeidel`` for how the direction follows
+    the cycle's pre/post role.
+
+    Cost:
+        Setup (``prepare``, once per matrix): two strict-triangle extractions and two
+        ``prepare_triangular_solve`` calls, ``W = O(z)``, ``Q = O(z(V + w))``,
+        ``D = O(log z)``, ``L = O(1)`` and ``S = O(1)`` (the masked selects' sizes and
+        the pivot tests, as ``prepare_csr_gauss_seidel``'s torch path).
+        Apply, one sweep: ``PreparedForwardBackwardGaussSeidel``'s, ``W = (2z + 2n)k``,
+        ``D = lv + ceil(log2 m) + 2``, ``L = 3`` and ``S = 0``.
+
+    Attributes:
+        placement (Placement): ``SEQUENTIAL_SWEEP``; each sweep is a chain of dependent
+            triangular solves.
+    """
+
+    placement = Placement.SEQUENTIAL_SWEEP
+
+    def prepare(self, A: torch.Tensor) -> PreparedForwardBackwardGaussSeidel:
+        """Prepare the forward and backward sweeps on ``A``.
+
+        Args:
+            A (torch.Tensor): System matrix (n x n), sparse CSR.
+
+        Returns:
+            PreparedForwardBackwardGaussSeidel: Directional sweeps bound to ``A``.
+        """
+        return prepare_forward_backward_gauss_seidel(A)
 
 
 def _ascending_columns(matrix: torch.Tensor) -> torch.Tensor:
