@@ -94,6 +94,10 @@ PHASED_COST_DOCUMENTED = [
     ("torchalg.multigrid.cycle", "VCycle", SETUP_AND_APPLY),
     ("torchalg.multigrid.cycle", "WCycle", SETUP_AND_APPLY),
     ("torchalg.multigrid.cycle", "KCycle", SETUP_AND_APPLY),
+    ("torchalg.multigrid.relaxation", "RelaxationPreconditioner", SETUP_AND_APPLY),
+    # Deflation (format-free: the matrix enters only through A @ Z).
+    ("torchalg.deflation", "Deflation", SETUP_AND_APPLY),
+    ("torchalg.factories", "deflated_pcg", APPLY_ONLY),
     ("torchalg.multigrid.bootstrap_setup", "BootstrapSetup.run", WHOLE_SECTION),
     ("torchalg.multigrid.bootcmatch_setup", "BootCMatchSetup.run", WHOLE_SECTION),
     # Sparse preconditioners.

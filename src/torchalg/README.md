@@ -35,8 +35,39 @@ The solver layer is split into explicit dependency boundaries:
   and ranking policy. Its runner uses the factory default for the baseline,
   so it does not import concrete preconditioners directly.
 
-Public solver entry points are `pcg()`, `flexible_cg()`,
+Public solver entry points are `pcg()`, `flexible_cg()`, `deflated_pcg()`,
 `BatchedPCGSolver`, and `run_cg_comparison()`.
+
+`deflated_pcg()` is DEF1 of Tang, Nabben, Vuik & Erlangga (2009): PCG on
+`P A x_hat = P b` with `P = I - A Z E^-1 Z^T`, `E = Z^T A Z`, then
+`x = Q b + P^T x_hat` with `Q = Z E^-1 Z^T`. `deflation.Deflation.build(A, Z)` forms
+`A Z` and the Cholesky factor of `E` once per matrix and basis; the matrix enters only
+through `A @ Z`, so it is strided or CSR alike. `build` rejects a nonsymmetric `E` with
+`ValueError` and a rank-deficient or non-SPD `E` with `LinAlgError`, because Cholesky reads
+only the lower triangle. Since `b - A x = P (b - A x_hat)`, the
+residual the loop tracks is the true residual, and the stopping test is
+`||b - A x|| <= max(rtol ||b||, atol)` as in `pcg()` (passed to the inner `pcg` as an
+absolute bound, since its own right-hand side is `P b`); the returned `SolverResult`
+reports the caller's `rtol`/`atol` and residuals relative to `||b||`. The one-level operator
+`M` is any preconditioner; `multigrid.relaxation.RelaxationPreconditioner(smoother,
+sweeps)` is `s` smoother sweeps from zero. With weighted Jacobi, `s = 1` is DPCG-1 and
+`s = 2 nu` is DPCG-2nu: `M_{2 nu}` is the symmetrised smoother of a pod2g `V(nu, nu)`
+cycle with the same sweep, so pod2g has the spectrum of BNN with `M_{2 nu}` and
+`kappa_DEF(M_{2 nu}) <= kappa(pod2g)` (Tang, MacLachlan, Nabben & Vuik 2010, Thm 6.1,
+Cor 6.2). `tests/pod/test_deflation.py` reproduces their check on `n = 60` (1-D
+Laplacian plus a random diagonal, random `Z`, `k = 5`, damping `1 / rho` exactly):
+
+| `nu` | `kappa(pod2g V(nu,nu))` | `kappa_DEF(M_{2 nu})` |
+|------|-------------------------|-----------------------|
+| 1    | 9.562                   | 9.560                 |
+| 2    | 5.069                   | 5.069                 |
+
+torchalg holds no snapshot generator: every POD entry point (`compute_pod_basis`,
+`compute_ritz_basis`, `pod2g_preconditioner`) takes a snapshot block `S`, and
+`Deflation` and `PODCoarseningStrategy` take a basis `Z`. Which matrix, right-hand
+sides or probes the data come from is the caller's choice; the benchmark recipes (CG
+errors, Jacobi probes, converged solutions, sparse CSR only) live in
+`benchmarks/algorithms/snapshots.py`.
 
 `BatchedPCGSolver` (`batched_cg.py`) runs PCG on the `k` columns of a
 right-hand-side block `B` of shape `(n, k)` against one matrix: one
