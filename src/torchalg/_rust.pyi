@@ -174,10 +174,12 @@ class GaussSeidel:
         x: NDArray[np.float64] | None,
         steps: int,
         active: NDArray[np.bool_] | None = None,
+        threads: int = 1,
     ) -> NDArray[np.float64]:
         """Return the iterate after ``steps`` symmetric iterations from ``x`` (``None``: zero).
 
-        Rows outside ``active`` keep their starting value.
+        Rows outside ``active`` keep their starting value. ``threads`` above one runs on the
+        shared pool of that size; the result does not depend on it.
         """
     def __deepcopy__(self, memo: object) -> Self: ...
     def __copy__(self) -> Self: ...
@@ -188,16 +190,20 @@ def gauss_seidel(
     values: NDArray[np.float64],
     n: int,
     zero_pivot_tol: float,
+    order: Literal["natural", "multicolor"] = "natural",
 ) -> GaussSeidel:
-    """Return symmetric Gauss-Seidel on a square CSR matrix; small pivots freeze their row."""
+    """Return symmetric Gauss-Seidel on a square CSR matrix swept in ``order``; small pivots freeze their row."""
+
+def greedy_coloring(crow: IndexArray, col: IndexArray, n: int) -> NDArray[np.int64]:
+    """Return the greedy colour of each row of a square CSR pattern, symmetrized."""
 
 type CsrArg = tuple[IndexArray, IndexArray, NDArray[np.float64], int, int]
 """``(crow, col, values, n_rows, n_cols)`` of a CSR matrix; ``crow`` and ``col`` share one
 dtype. int64 indices are narrowed to 32 bits and raise ``ValueError`` when a dimension or
 the stored count does not fit."""
 
-type MultigridLevel = tuple[CsrArg, float, CsrArg, CsrArg]
-"""``(A, zero_pivot_tol, P, R)`` of one symmetric Gauss-Seidel smoothed level."""
+type MultigridLevel = tuple[CsrArg, float, CsrArg, CsrArg, Literal["natural", "multicolor"]]
+"""``(A, zero_pivot_tol, P, R, order)`` of one symmetric Gauss-Seidel smoothed level."""
 
 type CoarseArrays = tuple[NDArray[np.float64], NDArray[np.int32]] | NDArray[np.float64]
 """The coarsest solve: ``getrf``'s ``(lu, 1-based pivots)`` or a dense (pseudo-)inverse."""

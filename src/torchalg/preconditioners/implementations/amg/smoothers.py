@@ -22,6 +22,7 @@ import torch
 from torchalg.preconditioners.base import Placement
 
 from ._jacobi_omega import RELAXATION_NOMINAL, jacobi_omega
+from ._multicolor import PreparedMulticolorGaussSeidel, prepare_multicolor_gauss_seidel
 from ._relaxation import PreparedSymmetricGaussSeidel, prepare_symmetric_gauss_seidel
 
 if TYPE_CHECKING:
@@ -251,6 +252,40 @@ class GaussSeidelSmoother(SmootherBase):
             PreparedSymmetricGaussSeidel: Gauss-Seidel sweeps bound to ``A``.
         """
         return prepare_symmetric_gauss_seidel(A)
+
+
+class MulticolorGaussSeidelSmoother(SmootherBase):
+    """Multicolour symmetric Gauss-Seidel smoother: colour classes forward, then backward.
+
+    Dense sibling of the sparse
+    ``torchalg.sparse.preconditioners.amg.smoothers.MulticolorGaussSeidelSmoother``, with
+    the same greedy colouring and update order (``_multicolor``); every row of one class
+    updates at once. A different smoother from ``GaussSeidelSmoother`` (red-black on a
+    5-point grid), so its cycles and iteration counts differ.
+
+    Cost:
+        Setup, ``prepare`` on a dense ``(n, n)`` matrix: ``prepare_multicolor_gauss_seidel``,
+        ``W = O(n^2)``, ``L = O(c)`` and ``S = c + 1`` for ``c`` colours.
+        Apply, one symmetric iteration, ``k`` columns: ``PreparedMulticolorGaussSeidel``'s,
+        ``W = 4n^2 k + O(nk)``, ``D = 2c(ceil(log2 n) + 3)``, ``L = 12c`` and ``S = 0``.
+
+    Attributes:
+        placement (Placement): ``SPMV_BOUND``; each colour step is a product over the
+            class's rows, ``2c`` steps per iteration.
+    """
+
+    placement = Placement.SPMV_BOUND
+
+    def prepare(self, A: torch.Tensor) -> PreparedMulticolorGaussSeidel:
+        """Colour ``A`` and split each class's rows once.
+
+        Args:
+            A (torch.Tensor): System matrix (n x n), dense.
+
+        Returns:
+            PreparedMulticolorGaussSeidel: Multicolour sweeps bound to ``A``.
+        """
+        return prepare_multicolor_gauss_seidel(A)
 
 
 def resolve_jacobi_default(

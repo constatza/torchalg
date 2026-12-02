@@ -39,6 +39,11 @@ TriangularSolver = _rust.TriangularSolver
 GaussSeidel = _rust.GaussSeidel
 """A validated, immutable native copy of a CSR matrix for symmetric Gauss-Seidel."""
 
+type SweepOrder = Literal["natural", "multicolor"]
+"""The row order of a symmetric Gauss-Seidel iteration: ascending then descending
+(``"natural"``), or by greedy colour class, each class's rows updated in parallel
+(``"multicolor"``, ``greedy_coloring``)."""
+
 Multigrid = _rust.Multigrid
 """A validated, immutable native multigrid hierarchy; ``deepcopy`` shares it."""
 
@@ -50,13 +55,15 @@ class MultigridLevel:
     Each CSR has int32 or int64 indices (a mixed pair is widened to int64); int64 is
     narrowed to 32 bits and raises ``ValueError`` when a dimension or the stored count
     does not fit. ``matrix`` stores its columns ascending per row; the transfers may store theirs in any
-    order. ``zero_pivot_tol`` freezes the rows whose diagonal is at most it in magnitude.
+    order. ``zero_pivot_tol`` freezes the rows whose diagonal is at most it in magnitude;
+    ``order`` is the sweep order of the level's smoother.
     """
 
     matrix: torch.Tensor
     zero_pivot_tol: float
     prolongation: torch.Tensor
     restriction: torch.Tensor
+    order: SweepOrder
 
 
 @dataclass(frozen=True, slots=True)
@@ -554,13 +561,16 @@ def triangular_solve(solver: TriangularSolver, rhs: torch.Tensor) -> torch.Tenso
     return torch.from_numpy(solver.solve(_view(rhs)))
 
 
-def gauss_seidel(matrix: torch.Tensor, zero_pivot_tol: float) -> GaussSeidel:
+def gauss_seidel(
+    matrix: torch.Tensor, zero_pivot_tol: float, order: SweepOrder = "natural"
+) -> GaussSeidel:
     """Native copy of a square CSR matrix for symmetric Gauss-Seidel sweeps.
 
     Args:
         matrix: float64 sparse CSR matrix on the CPU, columns strictly ascending per row.
         zero_pivot_tol: A row whose diagonal is missing or at most this in magnitude
             freezes to its target.
+        order: The row order of each symmetric iteration.
 
     Returns:
         GaussSeidel: A handle owning its own copy of the structure and values.
@@ -573,7 +583,28 @@ def gauss_seidel(matrix: torch.Tensor, zero_pivot_tol: float) -> GaussSeidel:
         _view(matrix.values()),
         matrix.shape[0],
         zero_pivot_tol,
+        order,
     )
+
+
+def greedy_coloring(matrix: torch.Tensor) -> torch.Tensor:
+    """The greedy colour of each row of a square sparse CSR pattern, on any device.
+
+    Rows ``i`` and ``j`` share no colour when ``a_ij`` or ``a_ji`` is stored; each row in
+    ascending order takes the smallest colour its coloured neighbours leave free. Only the
+    indices cross, copied to the host when ``matrix`` lives elsewhere.
+
+    Args:
+        matrix: Square sparse CSR matrix.
+
+    Returns:
+        torch.Tensor: int64 colours, shape ``(n,)``, on the host.
+
+    Raises:
+        ValueError: If the CSR is invalid.
+    """
+    crow, col = _indices(matrix.crow_indices().cpu(), matrix.col_indices().cpu())
+    return torch.from_numpy(_rust.greedy_coloring(crow, col, matrix.shape[0]))
 
 
 def gauss_seidel_smooth(
@@ -583,7 +614,11 @@ def gauss_seidel_smooth(
     steps: int,
     active: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """``steps`` symmetric Gauss-Seidel iterations from ``x``, or from zero for ``None``.
+    """``steps`` symmetric Gauss-Seidel iterations from ``x`` on ``torch.get_num_threads()`` threads.
+
+    ``x`` of ``None`` starts from zero. The rows of one colour class (``"multicolor"``),
+    or of one wide dependency level, update in parallel; the result does not depend on
+    the thread count.
 
     Args:
         handle: Handle from ``gauss_seidel``.
@@ -598,7 +633,7 @@ def gauss_seidel_smooth(
     """
     start = None if x is None else _view(x)
     mask = None if active is None else _view(active)
-    return torch.from_numpy(handle.smooth(_view(rhs), start, steps, mask))
+    return torch.from_numpy(handle.smooth(_view(rhs), start, steps, mask, torch.get_num_threads()))
 
 
 def _csr(matrix: torch.Tensor) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], int, int]:
@@ -725,6 +760,7 @@ def multigrid(
                 level.zero_pivot_tol,
                 _csr(level.prolongation),
                 _csr(level.restriction),
+                level.order,
             )
             for level in levels
         ],

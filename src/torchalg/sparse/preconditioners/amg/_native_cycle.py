@@ -145,7 +145,7 @@ def _native_level(level: PreparedFineLevel) -> native.MultigridLevel | None:
     if matrix is None or prolongation is None or restriction is None:
         return None
     # The tolerance ``_prepare_native`` gave the standalone sweeps.
-    return native.MultigridLevel(matrix, ZERO_PIVOT_TOL, prolongation, restriction)
+    return native.MultigridLevel(matrix, ZERO_PIVOT_TOL, prolongation, restriction, smoother.order)
 
 
 def _native_coarse(coarse: object) -> native.CoarseLu | native.CoarseInverse | None:

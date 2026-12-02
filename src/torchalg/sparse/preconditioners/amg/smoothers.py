@@ -218,6 +218,58 @@ class GaussSeidelSmoother:
         return prepare_csr_gauss_seidel(A, SweepProducts.FROM_SOLVES)
 
 
+class MulticolorGaussSeidelSmoother:
+    """Multicolour symmetric Gauss-Seidel smoother for sparse CSR matrices.
+
+    Sparse-CSR sibling of the dense
+    ``preconditioners.implementations.amg.smoothers.MulticolorGaussSeidelSmoother``, same
+    colouring and order. ``prepare`` colours the matrix greedily
+    (``native.greedy_coloring``: rows in ascending order, each the smallest colour its
+    neighbours in ``A + A^T`` leave free); one symmetric iteration then sweeps the
+    colour classes in ascending then descending colour, every row of a class at once.
+    On the CPU a float64 matrix gets the extension's sweeps, each class's rows split
+    over ``torch.get_num_threads()`` threads (``NativeSymmetricGaussSeidel`` with
+    ``order="multicolor"``); other operands get ``PreparedMulticolorGaussSeidel``. The
+    update order differs from ``GaussSeidelSmoother``'s, so the cycle and the iteration
+    counts differ too (red-black on a 5-point grid).
+
+    References:
+        - Adams, M. F. (2001). A distributed memory unstructured Gauss-Seidel algorithm
+          for multigrid smoothers. In *Proceedings of the 2001 ACM/IEEE Conference on
+          Supercomputing (SC '01)*. doi:10.1145/582034.582038.
+        - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.). SIAM.
+          §3.3.3 Algorithm 3.6 (greedy multicolouring), §12.4 (multicolour orderings).
+
+    Cost:
+        Setup (``prepare``, once per matrix), ``z = nnz``, ``c`` colours: the greedy
+        colouring, ``W = O(z)`` host work over the indices (``D = O(z)``), plus the
+        native copy that sorts each row's entries by colour, ``W = O(z log(z/n))``,
+        ``L = 4``, ``S = 0``; the torch path builds two row slices per class instead,
+        ``W = O(cz)``, ``L = O(c)``, ``S = O(c)``.
+        Apply, one symmetric iteration, ``k`` columns: ``W = (2(z - n) + 4n)k`` native
+        (each off-diagonal entry once, ``z - n`` more once per ``smooth`` call),
+        ``D = 2c`` parallel steps of one row each, ``L = 1`` per call and ``S = 0``;
+        the torch path ``W = (2z + 6n)k``, ``D = 2c(log2(z/n) + 3)``, ``L = 12c``.
+
+    Attributes:
+        placement (Placement): ``SPMV_BOUND``; each colour step is a product over the
+            class's rows, ``2c`` steps per iteration.
+    """
+
+    placement = Placement.SPMV_BOUND
+
+    def prepare(self, A: torch.Tensor) -> SymmetricGaussSeidel:
+        """Colour ``A`` and prepare its multicolour sweeps.
+
+        Args:
+            A (torch.Tensor): System matrix (n x n), sparse CSR.
+
+        Returns:
+            SymmetricGaussSeidel: Multicolour symmetric Gauss-Seidel bound to ``A``.
+        """
+        return prepare_csr_gauss_seidel(A, SweepProducts.EXPLICIT, "multicolor")
+
+
 class GaussSeidelMemo:
     """Identity memo of the prepared Gauss-Seidel of each distinct matrix, for one setup stage.
 

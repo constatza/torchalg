@@ -6,6 +6,7 @@
 
 pub mod aggregation;
 pub mod arnoldi;
+pub mod coloring;
 pub mod csr;
 pub mod csr_diagonal;
 pub mod dense_ic0;

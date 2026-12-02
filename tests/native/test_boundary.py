@@ -256,6 +256,7 @@ def test_multigrid_matches_bitwise_across_index_widths(
                     1e-14,
                     (*_as_index(prolongation, dtype), 4, 2),
                     (*_as_index(restriction, dtype), 2, 4),
+                    "natural",
                 )
             ],
             inverse,

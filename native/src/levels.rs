@@ -35,6 +35,29 @@ impl Schedule {
         (self.row_order, self.level_sizes)
     }
 
+    /// A schedule from rows already grouped by level and the size of each group; the
+    /// sizes sum to the row count, and no row may depend on another of its group.
+    #[must_use]
+    pub fn from_parts(row_order: Vec<usize>, level_sizes: Vec<usize>) -> Self {
+        debug_assert_eq!(level_sizes.iter().sum::<usize>(), row_order.len());
+        Self {
+            row_order,
+            level_sizes,
+        }
+    }
+
+    /// Whether [`Self::for_each_row`] runs any level in parallel.
+    #[must_use]
+    pub fn splits(&self) -> bool {
+        self.level_sizes.iter().any(|&size| splits(size))
+    }
+
+    /// The rows in schedule order.
+    #[must_use]
+    pub fn rows(&self) -> &[usize] {
+        &self.row_order
+    }
+
     /// The schedule of the strict `triangle` entries of `a`, kept only when its mean level
     /// width (rows over levels) reaches `min_width`.
     ///
@@ -72,17 +95,23 @@ impl Schedule {
         for &size in &self.level_sizes {
             let rows = &self.row_order[start..start + size];
             start += size;
-            if size <= 2 * GRAIN {
-                for &row in rows {
-                    visit(row);
-                }
-            } else {
+            if splits(size) {
                 rows.par_iter()
                     .with_min_len(GRAIN)
                     .for_each(|&row| visit(row));
+            } else {
+                for &row in rows {
+                    visit(row);
+                }
             }
         }
     }
+}
+
+/// Whether a level of `size` rows is worth splitting over threads: one thread's share
+/// must reach [`GRAIN`] rows on two threads.
+fn splits(size: usize) -> bool {
+    size > 2 * GRAIN
 }
 
 /// A lower bound on the level count: one more than the longest run of consecutive rows
