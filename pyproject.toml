@@ -32,7 +32,15 @@ dev = [
     "tach>=0.29.0",
     "ty>=0.0.22",
 ]
-benchmark = ["matplotlib>=3.10.0"]
+benchmark = [
+    "matplotlib>=3.10.0",
+    "polars>=2.2.0",
+    "psutil>=7.2.2",
+    "pyamg>=5.3.0",
+    "scipy>=1.18.1",
+    "ssgetpy>=1.0rc2",
+    "threadpoolctl>=3.8.0",
+]
 
 [tool.ruff]
 line-length = 100
