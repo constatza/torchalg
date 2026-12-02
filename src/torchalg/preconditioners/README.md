@@ -377,7 +377,9 @@ caliber-bounded interpolatory-set selection) are pure per-kernel modules;
 one level of the paper's setup algorithm, `BootstrapSetup.run` is the outer
 Sec. 4.1/5 loop: build the initial hierarchy from relaxed random test
 vectors (optionally concatenated with known near-null `seed_vectors`, e.g.
-the constant vector `1` — [STATUS14] Table 3), then for `n_bootstrap_cycles`
+the constant vector `1` — [STATUS14] Table 3; each coarser level starts from the
+canonical restriction `V_C` of the finer level's vectors to its coarse points, [STATUS14]
+Sec. 3-4, not `P^T V`), then for `n_bootstrap_cycles`
 improve *every* level's test vectors via that level's own sub-hierarchy
 cycle on `A_l x_l = 0` (`BootstrapSetup._improve_levels`) — no longer
 finest-only, since neither paper sanctions a finest-only variant — and

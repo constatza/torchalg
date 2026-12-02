@@ -276,8 +276,8 @@ class BAMGCoarsening:
     identifies the level, so a dimension-keyed dict suffices). ``BootstrapSetup`` relaxes/improves
     the stored vectors between levels and bootstrap cycles via
     ``set_test_vectors``; ``build_transfer`` reads them, coarsens, and
-    stores the restricted vectors under the coarse dimension for the next
-    level.
+    stores their canonical restriction ``V_C`` (the coarse-point rows) under
+    the coarse dimension for the next level.
 
     One ``build_transfer(A)`` call implements CR-coarsening ([AD11]
     Algorithm 1, guided by the [AD11] Sec. 4 algebraic-distance strength graph - see the
@@ -433,8 +433,8 @@ class BAMGCoarsening:
             the LSR correction one ``2n^2 k`` product; the interpolatory-set selection
             ``W`` about ``(8 caliber - 1) m w k`` and the row fits ``O(m caliber^2 k)``
             on the host (``batched_select_interpolatory_set``); the Galerkin product
-            ``2cn^2 + 2c^2 n``, the restriction ``P^T V`` (``2nck``) and the composite
-            prolongator product.
+            ``2cn^2 + 2c^2 n``, the test-vector restriction ``V_C`` (a ``ck`` gather)
+            and the composite prolongator product.
             In total ``W = 2(2d)n^3 + W_CR + 2cn^2 + 2c^2 n + O(n^2 k) + O(mwk caliber)``
             (the neighborhood GEMMs dominate when not memoized),
             ``Q`` about ``V(2d + 10)n^2`` plus the CR bytes, ``D = D_CR + O(d log n)``
@@ -464,7 +464,9 @@ class BAMGCoarsening:
         prolongation = self._prolongation(A, test_vectors, coarse_mask, distance, weights)
         coarse_matrix = prolongation.T @ A @ prolongation
         self._last_prolongation = prolongation
-        self._vectors[coarse_matrix.shape[0]] = prolongation.T @ test_vectors
+        # [STATUS14] Sec. 4 restricts the TVs to the coarse grid; Sec. 3's restriction
+        # to a set is the canonical one, V_C (P is the identity on C).
+        self._vectors[coarse_matrix.shape[0]] = test_vectors[coarse_mask]
         self._composite = (
             prolongation if self._composite is None else self._composite @ prolongation
         )

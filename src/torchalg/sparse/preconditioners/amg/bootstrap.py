@@ -40,8 +40,7 @@ Every change from the dense class follows directly from storage format, not
 a different algorithm:
 
 - **Transpose-needing sparse-sparse/sparse-dense products** (``T_l = P_l^T
-  P_l``, composite prolongation chaining ``P_0 P_1``, ``P^T @
-  test_vectors``) route through COO for the transpose step, mirroring
+  P_l``, composite prolongation chaining ``P_0 P_1``) route through COO for the transpose step, mirroring
   ``kernels.galerkin.form_sparse_sparse``'s own documented
   CSR-transpose-yields-CSC workaround.
 - **``T_l`` is never formed.** The only use of ``T_l = C^T C`` is the
@@ -386,9 +385,9 @@ class BAMGCoarsening:
             not the global maximum) and the row fits ``O(m caliber^2 k)``
             (``batched_select_interpolatory_set``); the
             Galerkin product ``W = 2 sum nnz(P_k:) + 2 sum nnz((AP)_i:)``
-            (``form_sparse_sparse``) and the restriction ``P^T V``, ``W = 2 nnz(P) k``.
-            Totals: ``W = O(zk) + (s + 1)(nu W_sweep + O(n)) + 2zk + W_sel + W_gal
-            + 2 nnz(P) k``, ``D = (s + 1) nu D_sweep + s n + O(caliber log z)``,
+            (``form_sparse_sparse``) and the test-vector restriction ``V_C``, a ``ck``
+            gather.
+            Totals: ``W = O(zk) + (s + 1)(nu W_sweep + O(n)) + 2zk + W_sel + W_gal``, ``D = (s + 1) nu D_sweep + s n + O(caliber log z)``,
             ``L = L_CR + L_nb + L_rest`` with the compatible relaxation's
             ``L_CR = (s + 1)(nu L_sweep + 15) + 9s + 1`` (GS ``L_sweep = 6``), the
             depth ``d + 2`` neighborhood ``L_nb = 33`` on a memo miss (0 on a hit) and
@@ -431,14 +430,16 @@ class BAMGCoarsening:
         coarse_matrix = form_sparse_sparse(prolongation, A)
         self._last_prolongation = prolongation
 
-        p_coo = prolongation.to_sparse_coo()
-        restricted_vectors = torch.sparse.mm(p_coo.t(), test_vectors)
-        self._vectors[coarse_matrix.shape[0]] = restricted_vectors
+        # [STATUS14] Sec. 4 restricts the TVs to the coarse grid; Sec. 3's restriction
+        # to a set is the canonical one, V_C (P is the identity on C).
+        self._vectors[coarse_matrix.shape[0]] = test_vectors[coarse_mask]
 
         if self._composite is None:
             self._composite = prolongation
         else:
-            composed = torch.sparse.mm(self._composite.to_sparse_coo(), p_coo)
+            composed = torch.sparse.mm(
+                self._composite.to_sparse_coo(), prolongation.to_sparse_coo()
+            )
             self._composite = composed.to_sparse_csr()
         return coarse_matrix, self._transfer_operator(prolongation)
 

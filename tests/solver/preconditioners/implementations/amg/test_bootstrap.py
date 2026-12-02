@@ -230,13 +230,20 @@ def test_bamg_coarsening_stores_restricted_test_vectors_for_next_level(
     poisson_16: torch.Tensor,
     bamg_coarsening: BAMGCoarsening,
     seeded_test_vectors_16_3: torch.Tensor,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """After ``build_transfer``, the coarse-dimension test vectors are ``P^T @ V`` (dimension-keyed dict)."""
-    coarse_matrix, transfer = bamg_coarsening.build_transfer(poisson_16)
+    """The coarse test vectors are the canonical restriction ``V_C`` ([STATUS14] Sec. 3-4)."""
+    masks: list[torch.Tensor] = []
+    coarse_mask_of = bamg_coarsening._coarse_mask
+    monkeypatch.setattr(
+        bamg_coarsening,
+        "_coarse_mask",
+        lambda *args: masks.append(coarse_mask_of(*args)) or masks[-1],
+    )
+    coarse_matrix, _ = bamg_coarsening.build_transfer(poisson_16)
 
     stored = bamg_coarsening.test_vectors_for(coarse_matrix)
-    expected = transfer.restrict(seeded_test_vectors_16_3)
-    assert torch.allclose(stored, expected)
+    assert torch.equal(stored, seeded_test_vectors_16_3[masks[0]])
 
 
 def test_bamg_coarsening_composite_interpolation_is_the_first_prolongation_after_one_level(

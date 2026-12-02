@@ -421,7 +421,8 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   iteration gain at 1.6-1.8x the setup cost, so the sparse tree has no `k_e`. Its
   defaults are a Gauss-Seidel V(1,1) solve cycle ([STATUS14] Table 6) and one
   bootstrap setup cycle (`n_bootstrap_cycles=1`, the `m = 1` case of [STATUS14]
-  Sec. 4's `V^m` setup). The tables run `m = 2`; `m = 1` with the Gauss-Seidel cycle
+  Sec. 4's `V^m` setup), and each coarser level's test vectors start from the canonical
+  restriction `V_C` of the finer ones (Sec. 3-4). The tables run `m = 2`; `m = 1` with the Gauss-Seidel cycle
   measured fewer PCG iterations at lower setup cost on lap2d n = 5 000-40 000 and
   box3d n = 5 000-27 000. The test vectors are drawn uniform on `[0, 1)`, whereas
   [STATUS14] draws them from `N(0, 1)`; this deviation is kept as it is.
