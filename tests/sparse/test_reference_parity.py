@@ -116,6 +116,17 @@ THETAS = [0.0, 0.1, 0.25]
 PYAMG_DEFAULT_THETA = 0.0
 """PyAMG's SA and aSA default: ``strength="symmetric"`` with ``theta = 0``."""
 PCG_RTOL = 1e-8
+SPECTRAL_ESTIMATE_ROUNDING_FACTOR = 1000.0
+"""``c`` for the prolongations and the candidates of hierarchies whose Jacobi omega comes from
+the restarted-Arnoldi estimate.
+
+A restart starts from a nearly converged Ritz vector, so its Krylov basis is nearly dependent
+and amplifies the ulp-level difference between the native real-dtype pass and PyAMG's complex
+pass; per-level omegas differ by up to 5e-7 relative. Measured on both smoother cases (jacobi
+and symmetric Gauss-Seidel), the largest factor the assertions need is 196 for ``P[1]`` and 464
+for the candidates, against the default ``ROUNDING_FACTOR = 100``. ``c = 1000`` keeps a margin
+of 2.1x on the candidates. The coarse operators ``A[l]`` need at most 44 and the cycle at most
+0.34, so they keep the default."""
 CR_THETA = 0.7
 """PyAMG ``CR``'s default target rate ``thetacr`` ([BF10]'s ``delta``)."""
 CR_SWEEPS = 3
@@ -431,7 +442,11 @@ class TestAdaptiveSmoothedAggregation:
         n = aniso_2d_reference_matrix.shape[0]
         for level, (ours, ref) in enumerate(zip(result.matrices, reference_matrices, strict=True)):
             assert_within_rounding(
-                ours.to_dense().numpy(), ref, n=n, cond=conditions[level], err_msg=f"A[{level}]"
+                ours.to_dense().numpy(),
+                ref,
+                n=n,
+                cond=conditions[level],
+                err_msg=f"A[{level}]",
             )
         for level, ours in enumerate(result.prolongations):
             assert_within_rounding(
@@ -439,10 +454,15 @@ class TestAdaptiveSmoothedAggregation:
                 reference.levels[level].P.toarray(),
                 n=n,
                 cond=conditions[level],
+                c=SPECTRAL_ESTIMATE_ROUNDING_FACTOR,
                 err_msg=f"P[{level}]",
             )
         assert_within_rounding(
-            result.candidates.numpy(), reference.levels[0].B, n=n, cond=conditions[0]
+            result.candidates.numpy(),
+            reference.levels[0].B,
+            n=n,
+            cond=conditions[0],
+            c=SPECTRAL_ESTIMATE_ROUNDING_FACTOR,
         )
 
         change_smoothers(reference, pyamg_smoother, pyamg_smoother)

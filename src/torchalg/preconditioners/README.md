@@ -337,7 +337,12 @@ dispatches. It keeps PyAMG's modified Gram-Schmidt order (one dot, then one
 update, per basis vector) and differs from the torch loop only in summation
 order. Hierarchy sizes and iteration counts are identical on every benchmark
 case up to lap2d n = 40 000. Other CPU matrices run the torch modified
-Gram-Schmidt loop, bit-identical to PyAMG's. `"cuda"` runs the torch loop with
+Gram-Schmidt loop, bit-identical to PyAMG's. A restart whose Ritz pair is exactly real (imaginary parts all zero, as for SPD
+matrices) continues from a start vector in the matrix's real dtype, so every pass takes this
+kernel; `eig`'s complex dtype otherwise promoted the operator to complex and sent later passes
+to the torch loop. The estimates differ from the complex restart at rounding level (up to
+2e-9 relative on adaptive SA, lap2d n = 10 000), with identical hierarchy sizes and
+iteration counts. `"cuda"` runs the torch loop with
 classical Gram-Schmidt and one reorthogonalization (`ORTHOGONALIZER_BY_DEVICE`:
 four block products per step, O(m) launches per pass).
 For `rho ~= 2` the rules give about 0.5 (`1 / rho`) and 0.67 (`(4/3) / rho`); unlike a fixed 0.67 they keep

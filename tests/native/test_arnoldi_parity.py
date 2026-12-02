@@ -102,6 +102,29 @@ def test_float64_csr_goes_native(
     assert len(native_calls) == 1
 
 
+def test_restarts_stay_native_in_real_dtype(
+    spd_csr: torch.Tensor, test_seed: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real Ritz pair restarts from a float64 vector, so no pass falls back to torch."""
+    starts: list[torch.Tensor] = []
+    real_arnoldi = spectral._arnoldi
+
+    def spy_arnoldi(matrix: torch.Tensor, start: torch.Tensor, maxiter: int, *args):
+        starts.append(start)
+        return real_arnoldi(matrix, start, maxiter, *args)
+
+    def forbidden(*args: object) -> None:
+        raise AssertionError("torch Krylov fallback ran")
+
+    monkeypatch.setattr(spectral, "_arnoldi", spy_arnoldi)
+    monkeypatch.setattr(spectral, "_default_torch_krylov", forbidden)
+
+    approximate_spectral_radius(spd_csr, _seeded_draw(test_seed), maxiter=3, tol=1e-14, restart=2)
+
+    assert len(starts) >= 2
+    assert {start.dtype for start in starts} == {torch.float64}
+
+
 @pytest.mark.parametrize(
     "variant",
     [
