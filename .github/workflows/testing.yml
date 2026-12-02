@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v10.3.3
         with:
           enable-cache: true
           version: latest
@@ -65,7 +65,12 @@ jobs:
       - name: Run tach
         run: uv run tach check
 
+      # Scalar ATen kernels: GitHub's mixed runner CPUs otherwise pick vectorized kernels
+      # per run, changing summation order, so ulp-sensitive results flip between runs.
+      # Windows keeps the native dispatch, so both orders stay covered.
       - name: Run pytest fast smoke
+        env:
+          ATEN_CPU_CAPABILITY: default
         run: uv run pytest tests -m "not slow" --maxfail=1 --disable-warnings -q
 
   test-windows:
@@ -78,7 +83,7 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v10.3.3
         with:
           enable-cache: true
           version: latest
