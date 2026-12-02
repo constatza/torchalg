@@ -30,6 +30,16 @@
 //! widened to `k` columns. Each product and preconditioner apply reads its matrices once
 //! for the block, and every dot is taken per column in the same chunk order, so column `j`
 //! is bitwise [`pcg`] on that column with [`Stop::Never`].
+//!
+//! # References
+//!
+//! - Hestenes, M. R., and Stiefel, E. (1952). Methods of conjugate gradients for solving
+//!   linear systems. *Journal of Research of the National Bureau of Standards*, 49(6),
+//!   409-436.
+//! - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.). SIAM.
+//!   §9.2.1, Algorithm 9.1 (preconditioned conjugate gradient).
+//! - Fletcher, R., and Reeves, C. M. (1964). Function minimization by conjugate
+//!   gradients. *The Computer Journal*, 7(2), 149-154. The `beta = rw / rw_prev` formula.
 #![forbid(unsafe_code)]
 
 use crate::csr::{CsrRef, check};

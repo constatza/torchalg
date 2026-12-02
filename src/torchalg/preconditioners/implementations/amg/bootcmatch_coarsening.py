@@ -22,6 +22,11 @@ coarse-identity-row scatter step) - this class never writes a new
 materialization kernel. The Galerkin coarse operator reuses a plain
 ``P.T @ A @ P`` matmul chain, exactly as the dense ``BAMGCoarsening``
 already does for its own Galerkin product.
+
+References:
+    - D'Ambra, P., Filippone, S., & Vassilevski, P. S. (2018). BootCMatch: A
+      Software Package for Bootstrap AMG Based on Graph Weighted Matching.
+      ACM Transactions on Mathematical Software, 44(4), 1-25.
 """
 
 from __future__ import annotations

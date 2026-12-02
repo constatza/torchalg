@@ -16,8 +16,8 @@ rather than compatible relaxation) whose coarse-point selection is a fixed
 number of fully-batched rounds instead of one Python iteration per node,
 and it is the preconditioner to reach for once a sparse system is large
 enough that setup time matters (measured ~100x+ faster setup at N=15,876 in
-this codebase's own benchmark). See ``bootcmatch.py``'s module docstring for
-the paper references.
+this codebase's own benchmark). The papers behind this class are listed under
+References below; ``bootcmatch.py`` cites the BootCMatch paper.
 
 Sparse-CSR counterpart of
 ``preconditioners.implementations.amg.bootstrap.BAMGCoarsening`` (dense;
@@ -98,6 +98,18 @@ reproducible dense/sparse parity (e.g. this module's own tests) should keep
 ``caliber < k``; production use is unaffected either way, since any
 candidate the greedy search picks at this noise floor is, by construction,
 an equally valid (near-zero-residual) interpolation point.
+
+References:
+    - Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2011). Bootstrap
+      AMG. SIAM J. Sci. Comput. 33(2), 612-632. Cited as [BAMG11].
+    - Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2011). An algebraic
+      distances measure of AMG strength of connection. arXiv:1106.5990.
+      Cited as [AD11]: eq. 4.3 (the algebraic distance ``r_ij``), Sec. 4.3
+      (interpolation via algebraic distances, the caliber-growth rule).
+    - Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2015). Bootstrap
+      algebraic multigrid: status report, open problems, and outlook. Numer.
+      Math. Theor. Meth. Appl. 8(1), 112-135. arXiv:1406.1819. Cited as
+      [STATUS14].
 """
 
 from __future__ import annotations

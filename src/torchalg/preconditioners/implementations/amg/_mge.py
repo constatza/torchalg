@@ -96,6 +96,10 @@ References:
       so whether it actually uses that section/equation numbering, or a
       formal "Algorithm 1" label [STATUS14] does not use, is not verified
       against the primary source.
+    - Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2011). An algebraic
+      distances measure of AMG strength of connection. arXiv:1106.5990.
+      Cited as [AD11] (only for the test-vector weights ``omega_kappa``
+      discussed above).
 """
 
 from __future__ import annotations

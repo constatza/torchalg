@@ -1,4 +1,10 @@
 //! Greedy three-pass aggregation of Vanek, Mandel and Brezina (1996).
+//!
+//! # References
+//!
+//! - Vaněk, P., Mandel, J., and Brezina, M. (1996). Algebraic multigrid by smoothed
+//!   aggregation for second and fourth order elliptic problems. *Computing*, 56(3),
+//!   179-196. The three-pass aggregation.
 #![forbid(unsafe_code)]
 
 use crate::csr::{self, Order};

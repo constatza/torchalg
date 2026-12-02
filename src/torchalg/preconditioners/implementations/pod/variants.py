@@ -26,7 +26,7 @@ def pod2g_preconditioner(
     n_post: int = 2,
     smoother: MultigridSmoother | None = None,
 ) -> AMGPreconditioner:
-    """Build a POD-2G preconditioner (Nikolopoulos et al. 2022, §3.3-3.4).
+    """Build a POD-2G preconditioner (Nikolopoulos et al. 2024, §3.3-3.4).
 
     Bundles a V-cycle, weighted-Jacobi relaxation, and POD coarsening into a
     single, parametrizable ``AMGPreconditioner`` - the AMG-inspired two-grid
@@ -36,21 +36,19 @@ def pod2g_preconditioner(
     configuration suffices; for custom coarsening/cycle combinations, use
     ``AMGPreconditioner`` directly with a ``PODCoarseningStrategy``.
 
-    Two deliberate deviations from Nikolopoulos et al. (2022) worth
-    disclosing explicitly, since the module-level citation otherwise implies
-    a straight implementation of their §3.3-3.4 two-grid algorithm:
+    Two choices the paper leaves open or makes differently, worth disclosing
+    explicitly, since the module-level citation otherwise implies a straight
+    implementation of their §3.3-3.4 two-grid algorithm:
 
-    - **Relaxation**: the paper's Algorithm 2 uses undamped Gauss-Seidel
-      pre/post smoothing (``K = L + V``, ``u_{m+1} = L^{-1} r_m``), which
-      has no damping parameter. This function uses weighted Jacobi instead
-      (``smoother_omega`` below), reusing the same smoother as this codebase's
-      algebraic ``vcycle_amg``/``wcycle_amg`` for a uniform, more easily
-      parallelized ``SmootherBase`` across all AMG-family presets. The
-      default damping ``1 / rho(D^-1 A)`` (PyAMG's relaxation rule, see
-      ``JacobiSmoother``) is not derived from - or needed by - the
-      Nikolopoulos et al. paper.
-      Pass ``smoother=GaussSeidelSmoother()`` if matching the paper's exact
-      relaxer matters for a given comparison.
+    - **Relaxation**: the paper's Algorithm 2 takes a generic relaxation scheme
+      with ``r1`` pre- and ``r2`` post-relaxation steps; forward Gauss-Seidel
+      (``K = L + V``) appears only to illustrate its convergence, and the
+      experiments state no smoother, sweep count or damping. This function uses
+      weighted Jacobi (``smoother_omega`` below), the same smoother as this
+      codebase's algebraic ``vcycle_amg``/``wcycle_amg``, which keeps the cycle
+      symmetric for PCG. The default damping ``1 / rho(D^-1 A)`` (PyAMG's
+      relaxation rule, see ``JacobiSmoother``) is not taken from the paper.
+      Pass ``smoother=GaussSeidelSmoother()`` for symmetric Gauss-Seidel.
     - **Snapshot source**: the paper collects snapshots as fully converged
       FEM solutions for sampled parameter values (§3.2). The ``snapshots``
       passed in here may instead be CG solve trajectories (intermediate
@@ -122,9 +120,11 @@ def pod2g_preconditioner(
         ``"AMG(n_levels=2, POD-2G(rank=10))"``), not a POD-specific override.
 
     References:
-        - Nikolopoulos, S., Kalogeris, I., Stavroulakis, G., & Papadopoulos,
-          V. (2022). AI-enhanced iterative solvers for accelerating the
-          solution of large-scale parametrized systems. arXiv:2207.02543.
+        - Nikolopoulos, S., Kalogeris, I., Papadopoulos, V., & Stavroulakis, G.
+          (2024). AI-enhanced iterative solvers for accelerating the solution of
+          large-scale parametrized systems. International Journal for Numerical
+          Methods in Engineering, 125(2), e7372. doi:10.1002/nme.7372 (preprint
+          arXiv:2207.02543, 2022).
     """
     return AMGPreconditioner(
         coarsening=PODCoarseningStrategy(compute_pod_basis(snapshots, rank)),

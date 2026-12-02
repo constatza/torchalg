@@ -17,6 +17,12 @@ Consumed by the sparse Bootstrap-AMG algebraic-distance kernel
 (``kernels.algebraic_distance``) for both the depth-``d`` neighborhood
 ``V_i`` ([AD11] eq. 4.2) and the LS-ring candidate neighborhood (depth
 ``d + 2``, [AD11] eq. 4.5).
+
+References:
+    - Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2011). An algebraic
+      distances measure of AMG strength of connection. arXiv:1106.5990.
+      Cited as [AD11]: eq. 4.2 (``V_i := {j : (A^d)_ij != 0}``, the pattern
+      of the boolean matrix power), eq. 4.5 (the LS-ring candidate set).
 """
 
 from __future__ import annotations

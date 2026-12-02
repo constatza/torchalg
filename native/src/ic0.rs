@@ -1,4 +1,10 @@
 //! Zero-fill incomplete Cholesky, analysis and numeric factorization in one pass.
+//!
+//! # References
+//!
+//! - Meijerink, J. A., and van der Vorst, H. A. (1977). An iterative solution method for
+//!   linear systems of which the coefficient matrix is a symmetric M-matrix. *Mathematics
+//!   of Computation*, 31(137), 148-162. Incomplete Cholesky on the pattern of `A`.
 #![forbid(unsafe_code)]
 
 use crate::csr;

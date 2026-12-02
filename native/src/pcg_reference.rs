@@ -1,5 +1,13 @@
 //! The PCG loop as it was before fusion: six passes per iteration, each reduction through
 //! [`crate::par::dot`]. The oracle the fused [`super::pcg`] must reproduce bitwise.
+//!
+//! # References
+//!
+//! - Hestenes, M. R., and Stiefel, E. (1952). Methods of conjugate gradients for solving
+//!   linear systems. *Journal of Research of the National Bureau of Standards*, 49(6),
+//!   409-436.
+//! - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.). SIAM.
+//!   §9.2.1, Algorithm 9.1 (preconditioned conjugate gradient).
 
 use super::{Preconditioner, Run, Status, Stop};
 use crate::csr::CsrRef;

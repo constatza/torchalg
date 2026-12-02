@@ -11,6 +11,15 @@ anything. They live here once instead of being copied per preset.
 
 No hierarchy-construction formula lives here, only wiring shared by both
 presets.
+
+References:
+    - Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2011). Bootstrap
+      AMG. SIAM J. Sci. Comput. 33(2), 612-632. Cited as [BAMG11].
+    - Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2015). Bootstrap
+      algebraic multigrid: status report, open problems, and outlook. Numer.
+      Math. Theor. Meth. Appl. 8(1), 112-135. arXiv:1406.1819. Cited as
+      [STATUS14]: Table 1 (two-grid results with two pre- and two
+      post-smoothing steps).
 """
 
 from __future__ import annotations
@@ -44,9 +53,10 @@ def prebuilt_cycle(smoother: MultigridSmoother, n_pre: int = 1, n_post: int = 1)
     """Build the solve-time cycle for a prebuilt hierarchy preset, V(1,1) by default.
 
     [STATUS14] treats pre/post sweep counts as experiment-specific rather
-    than mandated (its Table 1 sweeps eta = 2, 4, 6, 8; V(2,2) is a reported
-    configuration, not a required setting) - callers may override the
-    historical V(1,1) default.
+    than mandated (its Table 1 reports two-grid methods with two pre- and
+    two post-smoothing steps while it varies the test-vector relaxation
+    count eta = 2, 4, 6, 8; V(2,2) is a reported configuration, not a
+    required setting) - callers may override the historical V(1,1) default.
 
     Args:
         smoother (MultigridSmoother): Solve-time smoothing strategy.

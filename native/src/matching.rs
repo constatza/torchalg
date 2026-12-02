@@ -1,4 +1,14 @@
 //! `BootCMatch` locally-dominant-edge matching: the torch round loop, sequentially.
+//!
+//! # References
+//!
+//! - Halappanavar, M. (2009). *Algorithms for Vertex-Weighted Matching in Graphs*.
+//!   Doctoral thesis, Old Dominion University. Algorithms 20-22: the pointer-based
+//!   locally dominant edge matching, ties going to the lowest-numbered heaviest end point
+//!   (Algorithm 20).
+//! - D'Ambra, P., Filippone, S., and Vassilevski, P. S. (2018). `BootCMatch`: a software
+//!   package for bootstrap AMG based on graph weighted matching. *ACM Transactions on
+//!   Mathematical Software*, 44(4), Article 39.
 #![forbid(unsafe_code)]
 
 use crate::csr::{CsrRef, Order};

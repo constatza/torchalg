@@ -7,6 +7,14 @@
 //! The sequential projection order is what makes it modified Gram-Schmidt, so it is kept;
 //! only the summation order of the products and dots differs from torch. The caller keeps
 //! the start draw, the breakdown scan, the small eigenproblem and the restarts.
+//!
+//! # References
+//!
+//! - Bai, Z., Demmel, J., Dongarra, J., Ruhe, A., and van der Vorst, H. (Eds.) (2000).
+//!   *Templates for the Solution of Algebraic Eigenvalue Problems: A Practical Guide*.
+//!   SIAM.
+//! - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.). SIAM.
+//!   §6.3.2, Algorithm 6.2 (Arnoldi with modified Gram-Schmidt).
 #![forbid(unsafe_code)]
 
 use crate::csr::{CsrRef, check};

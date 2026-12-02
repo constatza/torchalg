@@ -1,4 +1,4 @@
-"""POD-based coarsening strategy (POD-2G, Nikolopoulos et al. 2022)."""
+"""POD-based coarsening strategy (POD-2G, Nikolopoulos et al. 2024)."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ class PODCoarseningStrategy(nn.Module):
     auto-registered as a submodule and moves with its owning preconditioner.
 
     One class serves both matrix layouts. The basis, the Galerkin coarse matrix
-    ``K_r = Phi_r^T K Phi_r`` (Nikolopoulos et al. 2022, eq. 28) and the transfer
+    ``K_r = Phi_r^T K Phi_r`` (Nikolopoulos et al. 2024, eq. 28) and the transfer
     operator are dense whatever the layout of ``A``; only the product ``A @ Phi_r``
     sees ``A``, and ``torch`` forms it for a strided or a sparse-CSR ``A`` alike (an
     SpMM for CSR). That is why POD has no sparse sibling, unlike aggregation, whose
@@ -37,9 +37,11 @@ class PODCoarseningStrategy(nn.Module):
         ValueError: If ``basis`` is not a strided 2-D tensor with at least one column.
 
     References:
-        - Nikolopoulos, S., Kalogeris, I., Stavroulakis, G., & Papadopoulos, V. (2022).
-          AI-enhanced iterative solvers for accelerating the solution of large-scale
-          parametrized systems. arXiv:2207.02543.
+        - Nikolopoulos, S., Kalogeris, I., Papadopoulos, V., & Stavroulakis, G.
+          (2024). AI-enhanced iterative solvers for accelerating the solution of
+          large-scale parametrized systems. International Journal for Numerical
+          Methods in Engineering, 125(2), e7372. doi:10.1002/nme.7372 (preprint
+          arXiv:2207.02543, 2022).
 
     Cost:
         Per application (``prolongate`` or ``restrict``, one right-hand side),

@@ -1,4 +1,11 @@
-"""Orthogonalization strategies for CG-family Krylov solvers."""
+"""Orthogonalization strategies for CG-family Krylov solvers.
+
+References:
+    - Notay, Y. (2000). Flexible conjugate gradients. SIAM J. Sci. Comput.
+      22(4), 1444-1460 (FCG(m) with periodic restart).
+    - Björck, Å. (1994). Numerics of Gram-Schmidt orthogonalization. Linear
+      Algebra Appl. 197-198, 297-316 (modified Gram-Schmidt).
+"""
 
 from __future__ import annotations
 

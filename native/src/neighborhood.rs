@@ -1,4 +1,12 @@
 //! Depth-`d` graph reach: the off-diagonal pattern of the boolean matrix power.
+//!
+//! # References
+//!
+//! - Brandt, A., Brannick, J., Kahl, K., and Livshits, I. (2011). An algebraic distances
+//!   measure of AMG strength of connection. arXiv:1106.5990. Eq. (4.2): the neighborhood
+//!   `V_i` from the graph of `A^d`, which Remark 4.3 builds from the graph of `A` without
+//!   forming `A^d`; eq. (4.5): the least-squares interpolation candidates
+//!   `C ∩ V_{d_LS, i}` that [`ls_candidates`] returns.
 #![forbid(unsafe_code)]
 
 use crate::csr::{self, Order, Pattern, Structure};

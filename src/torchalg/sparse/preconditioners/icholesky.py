@@ -12,6 +12,14 @@ sparse CSR lower triangular factor ``L`` directly (e.g. from
 setup-prepared forward/backward solve state ``IC0Preconditioner`` already
 uses - the plan's own framing for this class: "mostly reuse, not new numerical
 code."
+
+References:
+    - Meijerink, J. A., & van der Vorst, H. A. (1977). An iterative solution
+      method for linear systems of which the coefficient matrix is a
+      symmetric M-matrix. Math. Comp. 31(137), 148-162.
+    - Anderson, E., & Saad, Y. (1989). Solving sparse triangular linear
+      systems on parallel computers. Int. J. High Speed Comput. 1(1), 73-95
+      (level-scheduled triangular solves).
 """
 
 from __future__ import annotations

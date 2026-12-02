@@ -26,7 +26,7 @@ def _resolve_rank(singular_values: torch.Tensor, rank: float, max_rank: int) -> 
             ``torch.linalg.svd``, or the square roots of the Gram eigenvalues).
         rank (int | float): Fixed mode count (int) or minimum cumulative
             captured energy (float in (0, 1], e.g. 0.9999 - matches
-            Nikolopoulos et al. 2022, §4.1: "r=8 ... over 99.99% of the
+            Nikolopoulos et al. 2024, §4.1: "r=8 ... over 99.99% of the
             variance").
         max_rank (int): Upper bound (``min(n_samples, n_dofs)``).
 
@@ -134,7 +134,7 @@ def compute_pod_basis(
 ) -> torch.Tensor:
     """Build a truncated POD basis from a snapshot ensemble (snapshot method).
 
-    Implements the reduced-basis construction of Nikolopoulos et al. (2022),
+    Implements the reduced-basis construction of Nikolopoulos et al. (2024),
     §3.3, eq. 26-27. The unweighted basis eigendecomposes the smaller of the two
     Gram matrices, for every shape: ``S S^T`` (``n_samples x n_samples``, the
     snapshot method, eigenvectors projected back through ``S``) when
@@ -240,9 +240,11 @@ def compute_pod_basis(
             the snapshot span.
 
     References:
-        - Nikolopoulos, S., Kalogeris, I., Stavroulakis, G., & Papadopoulos,
-          V. (2022). AI-enhanced iterative solvers for accelerating the
-          solution of large-scale parametrized systems. arXiv:2207.02543.
+        - Nikolopoulos, S., Kalogeris, I., Papadopoulos, V., & Stavroulakis, G.
+          (2024). AI-enhanced iterative solvers for accelerating the solution of
+          large-scale parametrized systems. International Journal for Numerical
+          Methods in Engineering, 125(2), e7372. doi:10.1002/nme.7372 (preprint
+          arXiv:2207.02543, 2022).
     """
     n_samples, n_dofs = snapshots.shape
     max_rank = min(n_samples, n_dofs)

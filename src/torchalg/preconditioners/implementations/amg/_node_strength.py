@@ -7,6 +7,10 @@ i.e. non-zero, entries only). For a matrix with several dofs per node
 With ``theta = 0`` every non-zero coupling is strong - PyAMG's default.
 
 References:
+    - Vanek, P., Mandel, J., & Brezina, M. (1996). Algebraic multigrid by
+      smoothed aggregation for second and fourth order elliptic problems.
+      Computing, 56(3), 179-196 (the strong-coupling neighborhood
+      ``|a_ij| >= theta sqrt(a_ii a_jj)`` this test squares).
     - PyAMG 5.3.0, ``pyamg/strength.py`` and
       ``pyamg/amg_core/smoothed_aggregation.h``
       (``symmetric_strength_of_connection``).

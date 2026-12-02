@@ -1,4 +1,14 @@
 //! Greedy independent set of the compatible-relaxation coarsening.
+//!
+//! # References
+//!
+//! - Brandt, A., Brannick, J., Kahl, K., and Livshits, I. (2011). An algebraic distances
+//!   measure of AMG strength of connection. arXiv:1106.5990. Algorithm 1: each stage adds
+//!   an independent set of the slow-to-converge candidates to the coarse set.
+//! - Brandt, A., Brannick, J., Kahl, K., and Livshits, I. (2015). Bootstrap algebraic
+//!   multigrid: status report, open problems, and outlook. *Numerical Mathematics: Theory,
+//!   Methods and Applications*, 8(1), 112-135. arXiv:1406.1819. Algorithm 2.1, the same
+//!   compatible-relaxation coarsening loop.
 #![forbid(unsafe_code)]
 
 use crate::csr::{self, Order};

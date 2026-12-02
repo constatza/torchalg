@@ -19,6 +19,14 @@ row's *entire* L-side count (``idx_diag``), which differs row-to-row - so
 U-side batches are padded to the batch's max L-count at that step and the
 padding is masked out of the sum, rather than forcing one unified,
 non-uniform-batch formula.
+
+References:
+    - Saad, Y. (2003). Iterative Methods for Sparse Linear Systems, 2nd ed.
+      SIAM. Sec. 10.3.2, Algorithm 10.4 (ILU(0)).
+    - Anderson, E., & Saad, Y. (1989). Solving sparse triangular linear
+      systems on parallel computers. Int. J. High Speed Comput. 1(1), 73-95
+      (level scheduling of the factorization rows and of the triangular
+      solves).
 """
 
 from __future__ import annotations

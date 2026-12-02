@@ -16,6 +16,15 @@ cycle's ``coarse_solver_factory`` is ``dense_lu_coarse_solver`` (``coarse_solve.
 instead of the bare ``torch.linalg.solve`` default, since the coarsest-level
 matrix in a sparse hierarchy is still sparse CSR and ``torch.linalg.solve``
 has no sparse-CSR direct-solve path.
+
+References:
+    - Vanek, P., Mandel, J., & Brezina, M. (1996). Algebraic multigrid by
+      smoothed aggregation for second and fourth order elliptic problems.
+      Computing, 56(3), 179-196.
+    - Briggs, W. L., Henson, V. E., & McCormick, S. F. (2000).
+      A Multigrid Tutorial (2nd ed.). SIAM.
+    - Stuben, K. (2001). A review of algebraic multigrid.
+      J. Comput. Appl. Math., 128(1-2), 281-309.
 """
 
 from __future__ import annotations

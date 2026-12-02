@@ -4,6 +4,12 @@ A leaf primitive - no standalone breakdown/convergence story of its own,
 consumed by the SA-AMG algorithm in
 ``torchalg.sparse.preconditioners.amg.aggregation``. Sparse-native like
 strength of connection and aggregation, so the fine-grid matrix is never densified.
+
+References:
+    - Vanek, P., Mandel, J., & Brezina, M. (1996). Algebraic multigrid by
+      smoothed aggregation for second and fourth order elliptic problems.
+      Computing, 56(3), 179-196 (the tentative prolongator built from the
+      aggregates).
 """
 
 from __future__ import annotations

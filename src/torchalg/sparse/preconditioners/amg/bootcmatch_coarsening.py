@@ -27,6 +27,11 @@ directly from storage format, not a different algorithm:
   transpose step, mirroring every other sparse-CSR transpose-needing
   product in this package (``BAMGCoarsening``'s own composite-prolongation
   chaining and restricted-vectors code).
+
+References:
+    - D'Ambra, P., Filippone, S., & Vassilevski, P. S. (2018). BootCMatch: A
+      Software Package for Bootstrap AMG Based on Graph Weighted Matching.
+      ACM Transactions on Mathematical Software, 44(4), 1-25.
 """
 
 from __future__ import annotations

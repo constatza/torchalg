@@ -1,4 +1,13 @@
 //! Triangular level schedule: the CPU dependency-level recurrence.
+//!
+//! # References
+//!
+//! - Anderson, E., and Saad, Y. (1989). Solving sparse triangular linear systems on
+//!   parallel computers. *International Journal of High Speed Computing*, 1(1), 73-95.
+//!   Level scheduling.
+//! - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.). SIAM.
+//!   §11.6.3: the depth recurrence `depth(i) = 1 + max depth(j)` over the row's
+//!   dependencies.
 #![forbid(unsafe_code)]
 
 use crate::csr::{Structure, accumulate, check};

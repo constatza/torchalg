@@ -12,6 +12,14 @@ zero ("any non-zero is pattern"), the same mask the dense IC(0) uses with its
 default zero drop tolerance. The mask is part of the reuse key
 (``IC0Pattern.matches``): an entry turning zero or non-zero changes the
 factorization's structure, so it must not silently reuse a stale pattern.
+
+References:
+    - Meijerink, J. A., & van der Vorst, H. A. (1977). An iterative solution
+      method for linear systems of which the coefficient matrix is a
+      symmetric M-matrix. Math. Comp. 31(137), 148-162.
+    - Anderson, E., & Saad, Y. (1989). Solving sparse triangular linear
+      systems on parallel computers. Int. J. High Speed Comput. 1(1), 73-95
+      (the level schedule planned here).
 """
 
 from __future__ import annotations

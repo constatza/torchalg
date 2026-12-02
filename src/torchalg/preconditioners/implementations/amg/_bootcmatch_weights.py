@@ -25,8 +25,8 @@ Edge existence follows this file's own dense AMG convention, matching
 References:
     - D'Ambra, P., Filippone, S., & Vassilevski, P. S. (2018). BootCMatch: A
       Software Package for Bootstrap AMG Based on Graph Weighted Matching.
-      ACM Transactions on Mathematical Software, 44(4), eq. 10 (edge
-      weight), and its own stated degeneracy guards (TOL = machine epsilon):
+      ACM Transactions on Mathematical Software, 44(4), 1-25. Cited as
+      [BootCMatch18]: eq. 10 (edge weight), and its own stated degeneracy guards (TOL = machine epsilon):
       a degenerate edge ``sqrt(w_i**2/a_ii + w_j**2/a_jj) < TOL`` is excluded
       from matching entirely, and a vertex with ``|w_i| < TOL`` is a
       "fine-only" vertex never offered as a matching candidate.

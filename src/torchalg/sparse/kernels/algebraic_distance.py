@@ -22,6 +22,18 @@ in the same directional, unsymmetrized form the dense function returns
 the pruned boolean strength graph happens one step downstream of this
 function, not here - this function's job is an exact parity port of
 ``algebraic_distance`` alone).
+
+References:
+    - Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2011). An algebraic
+      distances measure of AMG strength of connection. arXiv:1106.5990.
+      Cited as [AD11]: eq. 4.2 (the depth-``d`` neighborhood ``V_i`` the
+      distance is evaluated on), eq. 4.3 (the one-sided LS distance
+      ``r_ij`` this module computes).
+    - Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2015). Bootstrap
+      algebraic multigrid: status report, open problems, and outlook. Numer.
+      Math. Theor. Meth. Appl. 8(1), 112-135. arXiv:1406.1819. Cited as
+      [STATUS14]: eq. 3.2 (the residual correction applied to row ``i``'s
+      test vector before the fit).
 """
 
 from __future__ import annotations
