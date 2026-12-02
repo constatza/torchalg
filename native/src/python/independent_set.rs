@@ -1,29 +1,26 @@
 //! Bindings for the compatible-relaxation independent set.
 
-use super::index::unsigned;
 use super::{IndexPair, Indices, slice, with_pair};
-use crate::error::NativeError;
 use crate::independent_set as core;
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
 use pyo3::prelude::*;
 
-/// Boolean mask of the greedy independent set visited in `order` (int64 node ids).
+/// Boolean mask of the compatible-relaxation independent set (see `core::independent_set`).
 #[pyfunction]
 fn independent_set<'py>(
     py: Python<'py>,
-    order: PyReadonlyArray1<'py, i64>,
+    measure: PyReadonlyArray1<'py, f64>,
     eligible: PyReadonlyArray1<'py, bool>,
+    fine: PyReadonlyArray1<'py, bool>,
     crow: Indices<'py>,
     col: Indices<'py>,
 ) -> PyResult<Bound<'py, PyArray1<bool>>> {
-    let order = unsigned("order", slice("order", &order)?)?
-        .iter()
-        .map(|&i| usize::try_from(i).map_err(|_| NativeError::IndexOverflow))
-        .collect::<Result<Vec<_>, _>>()?;
+    let measure = slice("measure", &measure)?;
     let eligible = slice("eligible", &eligible)?;
+    let fine = slice("fine", &fine)?;
     let n = eligible.len();
     let out = with_pair!(IndexPair::csr(&crow, &col)?, |r, c| py
-        .detach(|| core::independent_set(n, &order, eligible, r, c))?);
+        .detach(|| core::independent_set(n, measure, eligible, fine, r, c))?);
     Ok(out.into_pyarray(py))
 }
 

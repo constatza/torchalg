@@ -141,21 +141,39 @@ def torch_standard_aggregation(strength: torch.Tensor) -> torch.Tensor:
 
 
 def torch_independent_set(
-    candidates: torch.Tensor, adjacency: torch.Tensor, priority: torch.Tensor
+    candidates: torch.Tensor, adjacency: torch.Tensor, measure: torch.Tensor, fine: torch.Tensor
 ) -> torch.Tensor:
-    """Greedy independent set over ``candidates`` (the former Python loop of the CR kernel)."""
+    """Compatible-relaxation independent set by a literal scan (the native kernel's oracle).
+
+    Brannick and Falgout's step 3.1f as PyAMG's ``amg_core.cr_helper`` runs it, on the graph
+    restricted to the fine points: weight ``|N_i & F| + measure_i`` per candidate, the
+    heaviest remaining candidate joins ``C`` (lowest index on ties), its fine neighbours
+    leave the candidate set, and every open candidate next to one of those neighbours gains
+    one. A full scan per pick replaces the native kernel's heap.
+    """
     n = adjacency.shape[0]
     adjacency_cpu = adjacency.cpu()
     crow = adjacency_cpu.crow_indices().tolist()
     col = adjacency_cpu.col_indices().tolist()
-    order = torch.argsort(priority, descending=True).cpu().tolist()
-    eligible = candidates.cpu().tolist()
+    is_fine = fine.cpu().tolist()
+    values = measure.cpu().tolist()
+    weight = [0.0] * n
+    for i, eligible in enumerate(candidates.cpu().tolist()):
+        if eligible:
+            row = col[crow[i] : crow[i + 1]]
+            weight[i] = sum(1 for j in row if is_fine[j]) + values[i]
     selected = [False] * n
-    for i in order:
-        if not eligible[i]:
-            continue
-        selected[i] = True
-        eligible[i] = False
-        for neighbor in col[crow[i] : crow[i + 1]]:
-            eligible[neighbor] = False
+    while True:
+        best = max(range(n), key=lambda i: (weight[i], -i))
+        if weight[best] <= 0.0:
+            break
+        selected[best] = True
+        weight[best] = 0.0
+        removed = [j for j in col[crow[best] : crow[best + 1]] if is_fine[j]]
+        for j in removed:
+            weight[j] = 0.0
+        for j in removed:
+            for k in col[crow[j] : crow[j + 1]]:
+                if is_fine[k] and weight[k] != 0.0:
+                    weight[k] += 1.0
     return torch.tensor(selected, dtype=torch.bool, device=adjacency.device)

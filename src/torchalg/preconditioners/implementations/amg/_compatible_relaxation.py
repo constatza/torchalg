@@ -17,10 +17,15 @@ References:
     - Brandt, Brannick, Kahl, Livshits (2014). Bootstrap Algebraic
       Multigrid: status report, open problems, and outlook. arXiv:1406.1819.
       Cited as [STATUS14]: Algorithm 2.1, verbatim with [AD11] Algorithm 1.
+    - Brannick, J. J., & Falgout, R. D. (2010). Compatible relaxation and
+      coarsening in algebraic multigrid. SIAM J. Sci. Comput. 32(3),
+      1393-1416. Cited as [BF10]: Algorithm 3.1, steps 3.1d-3.1f (the
+      candidate weighting of the independent set).
 """
 
 from __future__ import annotations
 
+import heapq
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
@@ -138,84 +143,90 @@ def cr_rate(
 def _independent_set_of(
     candidates: torch.Tensor,
     matrix: torch.Tensor,
-    priority: torch.Tensor,
+    measure: torch.Tensor,
+    fine: torch.Tensor,
     guidance_graph: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Greedy independent set over ``candidates``, ordered by descending ``priority``.
+    """Independent set of the candidates ``Z``, chosen as in a classical AMG first pass.
 
-    Visits nodes in descending ``priority`` order; a still-eligible node is
-    added to the set and its graph neighbors are removed from further
-    consideration. The adjacency guiding that removal is ``guidance_graph``
-    when given (e.g. the algebraic-distance-guided strength graph ``M_d``,
-    [AD11] eq. 4.4, which ``BAMGCoarsening`` wires in), else ``matrix``'s own
-    nonzero off-diagonal pattern - the plain-matrix-graph default this
-    function has always used, taken from
-    ``_algebraic_distance.depth_neighborhood(matrix, 1)``, which is exactly
-    that pattern ([AD11] eq. 4.2 at depth 1).
+    [AD11] Sec. 4.2 passes the strength graph ``M_d`` "to a coloring algorithm, as in the
+    classical AMG approach ... where coarse points are selected based on their number of
+    strongly connected neighbors", and defers the details to [BF10] Algorithm 3.1, steps
+    3.1d-3.1f: each candidate weighs ``|N_i & F| + sigma_i``; the heaviest open candidate
+    joins ``C`` (lowest index on ties), its neighbours leave ``Z``, and every open candidate
+    next to one of those neighbours gains one. The graph is restricted to the current fine
+    points ``F`` ([AD11] eq. 4.4: ``V_M = F``), so an edge to a point already in ``C`` adds
+    no weight. With ``C`` empty the selection equals PyAMG's ``amg_core.cr_helper``, the
+    reference implementation of [BF10] step 3.1f.
 
-    Only row ``i`` of the adjacency is consulted when removing neighbors, so
-    the graph is treated as undirected. Callers passing a directional graph
-    (such as the algebraic-distance strength graph, where ``r_ij != r_ji``)
-    must symmetrize it themselves - ``BAMGCoarsening._coarse_mask`` does,
-    and documents why it unions rather than intersects.
+    The adjacency is ``guidance_graph`` when given (e.g. the algebraic-distance-guided
+    strength graph ``M_d``, [AD11] eq. 4.4, which ``BAMGCoarsening`` wires in), else
+    ``matrix``'s own nonzero off-diagonal pattern, taken from
+    ``_algebraic_distance.depth_neighborhood(matrix, 1)`` ([AD11] eq. 4.2 at depth 1).
+    Only row ``i`` is read, so the graph is treated as undirected; callers passing a
+    directional graph must symmetrize it themselves - ``BAMGCoarsening._coarse_mask`` does.
 
     Cost:
-        ``n`` nodes, ``e`` the edges of the adjacency, dense ``(n, n)`` adjacency:
-        ``W = n^2`` for the one dense ``nonzero`` scan (comparisons, no flops),
-        plus ``O(n log n)`` for the priority sort and ``O(n + e)`` host steps for
-        the greedy loop; ``Q`` about ``n^2`` bytes for the boolean scan plus
-        ``O(n + e)`` index bytes; ``D = n`` (each pick depends on every earlier one,
-        a strict priority order); ``L`` about 8 (sort, the host copies, the scan,
-        ``searchsorted``, the result) and ``S = 3`` on an accelerator (the sorted
-        order, the candidate mask and the adjacency come to the host once each;
-        none on the CPU). Executed: the loop reads native Python integers and
-        booleans instead of one scalar-tensor access and one length-``n`` row AND
-        per pick.
+        ``n`` nodes, ``e`` the edges of the adjacency, ``d`` the largest degree, dense
+        ``(n, n)`` adjacency: ``W = n^2`` for the one dense ``nonzero`` scan (comparisons,
+        no flops), plus ``O((n + e d) log n)`` host steps for the heap of weights (one push
+        per weight gain); ``Q`` about ``n^2`` bytes for the boolean scan plus ``O(n + e)``
+        index bytes; ``D = n`` (each pick depends on every earlier one); ``L`` about 8 and
+        ``S = 4`` on an accelerator (the measure, the two masks and the adjacency come to the
+        host once each; none on the CPU).
 
     Args:
-        candidates (torch.Tensor): Boolean mask, shape ``(n,)``, the
-            eligible node set ``Z``.
-        matrix (torch.Tensor): Graph source; a nonzero off-diagonal entry
-            ``(i, j)`` marks an edge, shape ``(n, n)``. Ignored in favor of
-            ``guidance_graph`` when the latter is given.
-        priority (torch.Tensor): Per-node priority (``sigma_i``), shape
-            ``(n,)``; higher is visited first.
-        guidance_graph (torch.Tensor | None): Boolean adjacency, shape
-            ``(n, n)``, overriding ``matrix``'s own graph as the
-            independent-set guide; ``None`` keeps the default matrix-graph
+        candidates (torch.Tensor): Boolean mask, shape ``(n,)``, the eligible node set
+            ``Z``, a subset of ``fine``.
+        matrix (torch.Tensor): Graph source; a nonzero off-diagonal entry ``(i, j)`` marks
+            an edge, shape ``(n, n)``. Ignored in favor of ``guidance_graph`` when given.
+        measure (torch.Tensor): Candidate measure ``sigma_i``, shape ``(n,)``.
+        fine (torch.Tensor): Boolean mask, shape ``(n,)``, the current fine points ``F``.
+        guidance_graph (torch.Tensor | None): Boolean adjacency, shape ``(n, n)``,
+            overriding ``matrix``'s own graph; ``None`` keeps the default matrix-graph
             behavior.
 
     Returns:
-        torch.Tensor: Boolean mask, shape ``(n,)``, the selected independent
-        subset of ``candidates``.
+        torch.Tensor: Boolean mask, shape ``(n,)``, the selected independent subset of
+        ``candidates``.
     """
     n = matrix.shape[0]
     device = matrix.device
     adjacency = guidance_graph if guidance_graph is not None else depth_neighborhood(matrix, 1)
-    # Greedy MIS is inherently sequential (each pick invalidates neighbors
-    # for every later pick), so it can't be batched the way `fit_candidates`
-    # batches independent aggregates - it's one long dependent chain. Every
-    # iteration below previously touched CUDA tensors (`eligible[i]` alone
-    # forces a device sync via the `if not eligible[i]:` bool conversion),
-    # i.e. one host<->device round trip per candidate node. Doing the whole
-    # loop CPU-resident removes that entirely; only `adjacency`/`eligible`
-    # need one one-time transfer instead of n syncs.
-    order = torch.argsort(priority, descending=True).cpu().tolist()
-    eligible = candidates.cpu().tolist()
-    # One bulk scan turns the dense rows into neighbor lists: the loop then
-    # visits only each picked node's neighbors instead of AND-ing a full
-    # length-``n`` row (and reading scalar tensors) per pick.
+    # The selection is one long dependent chain, so it runs on the host over native Python
+    # lists; one bulk scan turns the dense rows into neighbour lists.
     edge_rows, edge_cols = adjacency.cpu().nonzero(as_tuple=True)
     row_start = torch.searchsorted(edge_rows, torch.arange(n + 1)).tolist()
     neighbors = edge_cols.tolist()
+    is_fine = fine.cpu().tolist()
+    values = measure.to(dtype=torch.float64, device="cpu").tolist()
+
+    def fine_neighbors(i: int) -> list[int]:
+        return [j for j in neighbors[row_start[i] : row_start[i + 1]] if is_fine[j]]
+
+    weight = [0.0] * n
+    heap: list[tuple[float, int]] = []
+    for i, eligible in enumerate(candidates.cpu().tolist()):
+        if eligible:
+            weight[i] = len(fine_neighbors(i)) + values[i]
+            heap.append((-weight[i], i))
+    heapq.heapify(heap)
     selected = [False] * n
-    for i in order:
-        if not eligible[i]:
+    while heap:
+        negative, i = heapq.heappop(heap)
+        # A stale entry: the node closed or gained weight after this push.
+        if -negative <= 0.0 or weight[i] != -negative:
             continue
         selected[i] = True
-        eligible[i] = False
-        for neighbor in neighbors[row_start[i] : row_start[i + 1]]:
-            eligible[neighbor] = False
+        weight[i] = 0.0
+        removed = fine_neighbors(i)
+        for j in removed:
+            weight[j] = 0.0
+        for j in removed:
+            for k in fine_neighbors(j):
+                if weight[k] != 0.0:
+                    weight[k] += 1.0
+                    heapq.heappush(heap, (-weight[k], k))
     return torch.tensor(selected, dtype=torch.bool, device=device)
 
 
@@ -299,7 +310,10 @@ def compatible_relaxation_coarsening(
         else torch.zeros(n, dtype=torch.bool, device=matrix.device)
     )
     prepared = relaxation.prepare(matrix)
-    rho_f, e = cr_rate(matrix, coarse_mask, prepared, nu, draw)
+    # [AD11] Algorithm 1 runs every CR pass "with constant u0": one draw, reused per stage.
+    start = draw(n)
+    fixed_start: Callable[[int], torch.Tensor] = lambda _: start
+    rho_f, e = cr_rate(matrix, coarse_mask, prepared, nu, fixed_start)
     iterations = 0
     while rho_f > delta:
         if iterations >= max_iterations:
@@ -312,8 +326,8 @@ def compatible_relaxation_coarsening(
         tol = 1.0 - rho_f
         candidates = ~coarse_mask & (sigma > tol)
         coarse_mask = coarse_mask | _independent_set_of(
-            candidates, matrix, sigma, guidance_graph=guidance_graph
+            candidates, matrix, sigma, ~coarse_mask, guidance_graph=guidance_graph
         )
-        rho_f, e = cr_rate(matrix, coarse_mask, prepared, nu, draw)
+        rho_f, e = cr_rate(matrix, coarse_mask, prepared, nu, fixed_start)
         iterations += 1
     return coarse_mask

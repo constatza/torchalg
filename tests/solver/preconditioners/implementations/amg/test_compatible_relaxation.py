@@ -264,7 +264,9 @@ def test_independent_set_of_respects_matrix_graph_and_priority(
     """Greedy independent set never selects two matrix-graph neighbors, highest priority first."""
     matrix = poisson_1d_factory(5)
 
-    selected = _independent_set_of(five_true_candidates, matrix, descending_priority_5)
+    selected = _independent_set_of(
+        five_true_candidates, matrix, descending_priority_5, five_true_candidates
+    )
 
     assert selected.tolist() == [True, False, True, False, True]
 
@@ -278,11 +280,14 @@ def test_independent_set_of_uses_guidance_graph_when_given(
     """A ``guidance_graph`` overrides the matrix's own graph and can change which set is chosen."""
     matrix = poisson_1d_factory(5)
 
-    selected_default = _independent_set_of(five_true_candidates, matrix, descending_priority_5)
+    selected_default = _independent_set_of(
+        five_true_candidates, matrix, descending_priority_5, five_true_candidates
+    )
     selected_guided = _independent_set_of(
         five_true_candidates,
         matrix,
         descending_priority_5,
+        five_true_candidates,
         guidance_graph=skip_one_guidance_graph_5,
     )
 

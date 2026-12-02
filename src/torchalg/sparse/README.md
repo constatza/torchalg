@@ -408,6 +408,10 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   path, missing diagonals read `0.0`); the torch path scatters masked values instead of
   boolean-indexing them, and its `repeat_interleave` row-index expansion passes
   `output_size`, so neither reads a count back from the device.
-- The compatible-relaxation greedy independent set (`_compatible_relaxation._independent_set_of`)
-  is integer-only graph work, so it runs in the Rust extension on every device after a host
-  copy of the adjacency, priority order and candidate mask; the priority sort stays in torch.
+- The compatible-relaxation independent set (`_compatible_relaxation._independent_set_of`)
+  weighs each candidate by its fine neighbours plus its CR measure and picks the heaviest
+  first, updating weights like a classical AMG first pass ([AD11] Sec. 4.2, Brannick and
+  Falgout's Algorithm 3.1 step 3.1f, equal to PyAMG's `cr_helper` when `C` is empty). It is
+  sequential graph work, so it runs in the Rust extension (a weight heap) on every device
+  after a host copy of the adjacency, measure and masks. Every CR stage restarts from the
+  same initial vector ([AD11] Algorithm 1, "with constant u0").

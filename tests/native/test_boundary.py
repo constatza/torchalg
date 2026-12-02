@@ -140,10 +140,10 @@ def test_pcg_rejects_a_triangular_pair_of_another_size(
         _pcg(diagonal_csr, (forward, backward))
 
 
-def test_independent_set_rejects_an_out_of_range_order() -> None:
+def test_independent_set_rejects_a_short_measure() -> None:
     crow, col = np.array([0, 0], dtype=np.int64), np.array([], dtype=np.int64)
-    with pytest.raises(ValueError, match="order entry out of range"):
-        _rust.independent_set(np.array([1]), np.array([True]), crow, col)
+    with pytest.raises(ValueError, match="measure has length 0, expected 1"):
+        _rust.independent_set(np.array([]), np.array([True]), np.array([True]), crow, col)
 
 
 def test_level_schedule_raises_memory_error_on_an_unallocatable_size() -> None:

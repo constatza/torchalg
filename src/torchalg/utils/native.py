@@ -433,13 +433,19 @@ def csr_diagonal(
 
 
 def independent_set(
-    order: torch.Tensor, eligible: torch.Tensor, crow: torch.Tensor, col: torch.Tensor
+    measure: torch.Tensor,
+    eligible: torch.Tensor,
+    fine: torch.Tensor,
+    crow: torch.Tensor,
+    col: torch.Tensor,
 ) -> torch.Tensor:
-    """Greedy independent set visiting nodes in ``order``, blocking each pick's neighbours.
+    """Compatible-relaxation independent set: fine-neighbour count plus measure, heaviest first.
 
     Args:
-        order: int64 node ids in visiting order, on the CPU.
+        measure: float64 ``(n,)`` candidate measure, on the CPU.
         eligible: Boolean ``(n,)`` candidate mask, on the CPU.
+        fine: Boolean ``(n,)`` mask of the current fine points, on the CPU; edges to other
+            points are ignored.
         crow: CSR row pointer of the guiding adjacency, on the CPU.
         col: CSR column indices of the adjacency, same dtype as ``crow``.
 
@@ -447,7 +453,7 @@ def independent_set(
         torch.Tensor: Boolean ``(n,)`` mask of the selected nodes.
     """
     return torch.from_numpy(
-        _rust.independent_set(_view(order), _view(eligible), *_indices(crow, col))
+        _rust.independent_set(_view(measure), _view(eligible), _view(fine), *_indices(crow, col))
     )
 
 

@@ -366,7 +366,9 @@ Brandt/Brannick/Kahl/Livshits, SIAM J. Sci. Comput. 33(2), 2011): unlike
 strength-of-connection measure and the interpolation weights are all
 derived from test vectors instead of `A`'s raw entries or an M-matrix sign
 assumption. `_compatible_relaxation.py` (compatible relaxation, choosing
-`C`), `_algebraic_distance.py` (the algebraic-distance strength graph
+`C`: each stage restarts from one fixed random vector and adds an independent set of the
+slow-to-converge candidates, weighted by fine neighbours plus measure as in Brannick and
+Falgout's Algorithm 3.1, [AD11] Sec. 4.2), `_algebraic_distance.py` (the algebraic-distance strength graph
 `M_d`) and `_least_squares.py` (LS/LSR interpolation, greedy
 caliber-bounded interpolatory-set selection) are pure per-kernel modules;
 `bootstrap.py`'s `BAMGCoarsening` wires them into one `build_transfer(A)` =

@@ -15,9 +15,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
+import pyamg
 import pytest
 import torch
 
+from tests.support.reference_native import torch_independent_set
 from torchalg.preconditioners.implementations.amg._compatible_relaxation import (
     _independent_set_of as dense_independent_set_of,
 )
@@ -85,6 +88,37 @@ def skip_one_guidance_graph_5() -> torch.Tensor:
     graph[0, 2] = graph[2, 0] = True
     graph[1, 3] = graph[3, 1] = True
     return graph
+
+
+@pytest.fixture
+def path_graph_5() -> torch.Tensor:
+    graph = torch.zeros(5, 5, dtype=torch.bool)
+    for i in range(4):
+        graph[i, i + 1] = graph[i + 1, i] = True
+    return graph
+
+
+@pytest.fixture
+def end_heavy_measure_5() -> torch.Tensor:
+    return torch.tensor([1.0, 0.5, 0.5, 0.5, 0.5], dtype=torch.float64)
+
+
+@pytest.fixture
+def path_graph_4() -> torch.Tensor:
+    graph = torch.zeros(4, 4, dtype=torch.bool)
+    for i in range(3):
+        graph[i, i + 1] = graph[i + 1, i] = True
+    return graph
+
+
+@pytest.fixture
+def last_of_four_coarse() -> torch.Tensor:
+    return torch.tensor([False, False, False, True])
+
+
+@pytest.fixture
+def interior_heavy_measure_4() -> torch.Tensor:
+    return torch.tensor([0.5, 0.5, 0.9, 0.0], dtype=torch.float64)
 
 
 class TestHcrOperator:
@@ -187,8 +221,8 @@ class TestCrRate:
 @pytest.fixture(params=[0, 1, 2, 3])
 def random_graph_case(
     request: pytest.FixtureRequest,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Seeded random ``(dense directional adjacency, candidates, priority)`` on 60 nodes.
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Seeded random ``(dense directional adjacency, candidates, measure, fine)`` on 60 nodes.
 
     The adjacency is deliberately not symmetric: ``_independent_set_of`` reads
     only row ``i``, so a directional graph exercises exactly that contract.
@@ -197,24 +231,10 @@ def random_graph_case(
     n = 60
     adjacency = torch.rand(n, n, generator=generator) < 0.08
     adjacency.fill_diagonal_(False)
-    candidates = torch.rand(n, generator=generator) < 0.8
-    priority = torch.rand(n, generator=generator)
-    return adjacency, candidates, priority
-
-
-def _reference_independent_set(
-    candidates: torch.Tensor, adjacency: torch.Tensor, priority: torch.Tensor
-) -> torch.Tensor:
-    """Greedy set by plain tensor-scalar reads: the definition the list-based loop must equal."""
-    eligible = candidates.clone()
-    selected = torch.zeros_like(candidates)
-    for i in torch.argsort(priority, descending=True).tolist():
-        if not eligible[i]:
-            continue
-        selected[i] = True
-        eligible[i] = False
-        eligible &= ~adjacency[i]
-    return selected
+    fine = torch.rand(n, generator=generator) < 0.9
+    candidates = (torch.rand(n, generator=generator) < 0.8) & fine
+    measure = torch.rand(n, generator=generator, dtype=torch.float64)
+    return adjacency, candidates, measure, fine
 
 
 class TestIndependentSetOf:
@@ -227,8 +247,12 @@ class TestIndependentSetOf:
         dense = poisson_1d_factory(5)
         sparse = dense.to_sparse_csr()
 
-        expected = dense_independent_set_of(five_true_candidates, dense, descending_priority_5)
-        actual = _independent_set_of(five_true_candidates, sparse, descending_priority_5)
+        expected = dense_independent_set_of(
+            five_true_candidates, dense, descending_priority_5, five_true_candidates
+        )
+        actual = _independent_set_of(
+            five_true_candidates, sparse, descending_priority_5, five_true_candidates
+        )
         assert actual.tolist() == expected.tolist()
 
     def test_matches_dense_with_guidance_graph(
@@ -246,28 +270,116 @@ class TestIndependentSetOf:
             five_true_candidates,
             dense,
             descending_priority_5,
+            five_true_candidates,
             guidance_graph=skip_one_guidance_graph_5,
         )
         actual = _independent_set_of(
-            five_true_candidates, sparse, descending_priority_5, guidance_graph=sparse_guidance
+            five_true_candidates,
+            sparse,
+            descending_priority_5,
+            five_true_candidates,
+            guidance_graph=sparse_guidance,
         )
         assert actual.tolist() == expected.tolist()
 
-    def test_matches_tensor_scalar_reference_on_random_directional_graphs(
-        self, random_graph_case: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    def test_matches_scan_reference_on_random_directional_graphs(
+        self, random_graph_case: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
     ) -> None:
-        adjacency, candidates, priority = random_graph_case
+        adjacency, candidates, measure, fine = random_graph_case
         sparse_adjacency = adjacency.to_sparse_csr()
         matrix = sparse_adjacency.to(torch.float64)
 
-        actual = _independent_set_of(candidates, matrix, priority, guidance_graph=sparse_adjacency)
+        actual = _independent_set_of(
+            candidates, matrix, measure, fine, guidance_graph=sparse_adjacency
+        )
         dense = dense_independent_set_of(
-            candidates, adjacency.to(torch.float64), priority, guidance_graph=adjacency
+            candidates, adjacency.to(torch.float64), measure, fine, guidance_graph=adjacency
         )
 
-        expected = _reference_independent_set(candidates, adjacency, priority)
+        expected = torch_independent_set(candidates, sparse_adjacency, measure, fine)
         assert torch.equal(actual, expected)
         assert torch.equal(dense, expected)
+
+    def test_weights_fine_neighbours_over_the_measure(
+        self,
+        path_graph_5: torch.Tensor,
+        five_true_candidates: torch.Tensor,
+        end_heavy_measure_5: torch.Tensor,
+    ) -> None:
+        """[AD11] Sec. 4.2 / [BF10] step 3.1f: weight = fine neighbours + measure, not measure alone.
+
+        Ordering by the measure alone picks the end node 0 first and yields ``{0, 2, 4}``; the
+        neighbour count makes the interior nodes heavier and yields ``{1, 3}``.
+        """
+        sparse = path_graph_5.to_sparse_csr()
+
+        actual = _independent_set_of(
+            five_true_candidates, sparse, end_heavy_measure_5, five_true_candidates
+        )
+        dense = dense_independent_set_of(
+            five_true_candidates, path_graph_5, end_heavy_measure_5, five_true_candidates
+        )
+
+        assert actual.tolist() == [False, True, False, True, False]
+        assert torch.equal(dense, actual)
+
+    def test_coarse_neighbours_do_not_count(
+        self,
+        path_graph_4: torch.Tensor,
+        last_of_four_coarse: torch.Tensor,
+        interior_heavy_measure_4: torch.Tensor,
+    ) -> None:
+        """[AD11] eq. 4.4 restricts the strength graph to ``F``: an edge to ``C`` adds no weight.
+
+        Counting node 3 (already coarse) would make node 2 heaviest and yield ``{0, 2}``.
+        """
+        fine = ~last_of_four_coarse
+        sparse = path_graph_4.to_sparse_csr()
+
+        actual = _independent_set_of(fine, sparse, interior_heavy_measure_4, fine)
+        dense = dense_independent_set_of(fine, path_graph_4, interior_heavy_measure_4, fine)
+
+        assert actual.tolist() == [False, True, False, False]
+        assert torch.equal(dense, actual)
+
+    @pytest.mark.parametrize("shape", [(30, 30), (9, 9, 9)])
+    def test_matches_pyamg_cr_helper(self, shape: tuple[int, ...]) -> None:
+        """First CR stage (``C`` empty) on the matrix graph equals PyAMG's ``cr_helper``."""
+        matrix = pyamg.gallery.poisson(shape, format="csr")
+        n = matrix.shape[0]
+        error = np.random.default_rng(0).random(n)
+        measure = np.abs(error) / np.abs(error).max()
+        threshold = 0.3
+        splitting = np.zeros(n, dtype=np.intc)
+        indices = np.concatenate([[n], np.arange(n)]).astype(np.intc)
+        pyamg.amg_core.cr_helper(
+            matrix.indptr,
+            matrix.indices,
+            np.ones(n),
+            error.copy(),
+            indices,
+            splitting,
+            np.zeros(n),
+            threshold,
+        )
+        graph = torch.sparse_csr_tensor(
+            torch.from_numpy(matrix.indptr.astype(np.int64)),
+            torch.from_numpy(matrix.indices.astype(np.int64)),
+            torch.ones(matrix.nnz, dtype=torch.bool),
+            (n, n),
+            check_invariants=False,
+        )
+        candidates = torch.from_numpy(measure > threshold)
+
+        actual = _independent_set_of(
+            candidates,
+            graph.to(torch.float64),
+            torch.from_numpy(measure),
+            torch.ones(n, dtype=torch.bool),
+            guidance_graph=graph,
+        )
+
+        assert torch.equal(actual, torch.from_numpy(splitting == 1))
 
 
 class TestCompatibleRelaxationCoarsening:
@@ -288,6 +400,31 @@ class TestCompatibleRelaxationCoarsening:
             sparse, sparse_relaxation, nu=5, delta=0.7, draw=seeded_draw_factory(1)
         )
         assert torch.equal(actual, expected)
+
+    def test_restarts_every_stage_from_one_draw(
+        self,
+        dense_relaxation: DenseRelaxation,
+        sparse_relaxation: GaussSeidelMemo,
+        poisson_1d_factory: Callable[[int], torch.Tensor],
+        seeded_draw_factory: Callable[[int], Callable[[int], torch.Tensor]],
+    ) -> None:
+        """[AD11] Algorithm 1 runs every CR pass "with constant u0": one draw per coarsening."""
+        dense = poisson_1d_factory(16)
+        draws: list[int] = []
+        source = seeded_draw_factory(1)
+
+        def counting(n: int) -> torch.Tensor:
+            draws.append(n)
+            return source(n)
+
+        compatible_relaxation_coarsening(
+            dense.to_sparse_csr(), sparse_relaxation, nu=5, delta=0.7, draw=counting
+        )
+        dense_compatible_relaxation_coarsening(
+            dense, dense_relaxation, nu=5, delta=0.7, draw=counting
+        )
+
+        assert draws == [16, 16]
 
     def test_terminates_and_grows_c(
         self,

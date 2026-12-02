@@ -113,12 +113,13 @@ def csr_diagonal(
     """Return the float64 diagonal of a CSR matrix (``0.0`` where none is stored)."""
 
 def independent_set(
-    order: NDArray[np.int64],
+    measure: NDArray[np.float64],
     eligible: NDArray[np.bool_],
+    fine: NDArray[np.bool_],
     crow: IndexArray,
     col: IndexArray,
 ) -> NDArray[np.bool_]:
-    """Return the boolean mask of the greedy independent set visited in ``order``."""
+    """Return the boolean mask of the compatible-relaxation independent set."""
 
 def strength_of_connection(
     crow: IndexArray,
