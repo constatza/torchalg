@@ -225,7 +225,8 @@ _PREBUILT: dict[str, Prebuilt] = {
     "adaptive_sa": AdaptiveSAPreconditioner,
     # The default delta (0.7) leaves the 6^3 box a single level; 0.5 coarsens it.
     "bootstrap": partial(BootstrapAMGPreconditioner, delta=0.5),
-    "bootcmatch": BootCMatchPreconditioner,
+    # The default 40 n^(1/3) coarse bound leaves these n <= 216 grids a single level.
+    "bootcmatch": partial(BootCMatchPreconditioner, max_coarse=10),
 }
 
 

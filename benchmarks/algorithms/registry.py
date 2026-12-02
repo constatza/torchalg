@@ -77,13 +77,9 @@ AMG_THETA = 0.02
 1/26.5 of the diagonal, so the default 0.25 marks every connection weak and leaves nothing to
 aggregate (see the report on the empty-aggregate crash)."""
 
-BOOTCMATCH_MAX_LEVELS = 5
-"""BootCMatch depth cap, as in ``benchmarks/sparse_dense/scaling.py``."""
-
-BOOTCMATCH_CAP_FACTOR = 4
-"""BootCMatch's PCG cap is this multiple of ``sqrt(n)``: 5 levels leave a coarsest grid that
-grows with ``n``, so its count grows like ``sqrt(n)`` on the Laplacian (28 at n=484, 107 at
-n=10000, 305 at n=90000, about ``1.0-1.3 sqrt(n)``); a fixed cap would tighten with size."""
+BOOTCMATCH_MAX_ITERATIONS = 150
+"""BootCMatch's PCG cap: its default hierarchy (constant seed vector, double pairwise
+aggregates down to ``40 n^(1/3)``) needs 11-28 iterations on lap2d and box3d up to n=40000."""
 
 POD_RANK = 16
 POD_SNAPSHOTS = 32
@@ -347,8 +343,8 @@ REGISTRY: tuple[PreconditionerSpec, ...] = (
     PreconditionerSpec(
         "bootcmatch",
         Tree.DENSE,
-        lambda _p: BootCMatchPreconditioner(seed=ALGORITHM_SEED, max_levels=BOOTCMATCH_MAX_LEVELS),
-        _sqrt_cap(BOOTCMATCH_CAP_FACTOR),
+        lambda _p: BootCMatchPreconditioner(seed=ALGORITHM_SEED),
+        _fixed_cap(BOOTCMATCH_MAX_ITERATIONS),
         max_n=DENSE_AMG_CAP,
         cap_reason=DENSE_AMG_REASON,
         setup_repeats=2,
@@ -357,10 +353,8 @@ REGISTRY: tuple[PreconditionerSpec, ...] = (
     PreconditionerSpec(
         "bootcmatch",
         Tree.CSR,
-        lambda _p: SparseBootCMatchPreconditioner(
-            seed=ALGORITHM_SEED, max_levels=BOOTCMATCH_MAX_LEVELS
-        ),
-        _sqrt_cap(BOOTCMATCH_CAP_FACTOR),
+        lambda _p: SparseBootCMatchPreconditioner(seed=ALGORITHM_SEED),
+        _fixed_cap(BOOTCMATCH_MAX_ITERATIONS),
         setup_repeats=2,
         setup_warmups=0,
     ),
@@ -369,10 +363,9 @@ REGISTRY: tuple[PreconditionerSpec, ...] = (
         Tree.CSR,
         lambda _p: SparseBootCMatchPreconditioner(
             seed=ALGORITHM_SEED,
-            max_levels=BOOTCMATCH_MAX_LEVELS,
             smoother=SparseGaussSeidelSmoother(),
         ),
-        _sqrt_cap(BOOTCMATCH_CAP_FACTOR),
+        _fixed_cap(BOOTCMATCH_MAX_ITERATIONS),
         setup_repeats=2,
         setup_warmups=0,
     ),

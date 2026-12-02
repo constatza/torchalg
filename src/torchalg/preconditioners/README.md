@@ -545,6 +545,16 @@ The test vectors are drawn uniform on `[0, 1)` (the `draw` source), whereas
 [STATUS14] draws them from `N(0, 1)` (Sec. 3, before Table 1). This is a
 known deviation, kept as it is.
 
+`BootCMatchPreconditioner` (`amg/bootcmatch.py`, CSR sibling in `torchalg.sparse`) runs
+`multigrid.bootcmatch_setup.BootCMatchSetup`: hierarchies built by compatible weighted
+matching, composed multiplicatively until the measured rate meets `rho_desired`. Its
+defaults follow D'Ambra, Filippone and Vassilevski (ACM TOMS 44(4), 2018, Section 7) and
+their reference drivers: the first hierarchy is seeded with the constant vector (a random
+seed left lap2d at 76-211 PCG iterations), each level composes `matching_sweeps = 2`
+pairwise matchings (double pairwise aggregates) and coarsening stops at
+`toms_max_coarse(n) = floor(40 n^(1/3))` rows. The solve cycle stays a weighted-Jacobi
+V(1,1); the paper's K-cycle was not cheaper here.
+
 ## References
 
 - [AD11] Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2011). An

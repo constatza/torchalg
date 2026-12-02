@@ -31,7 +31,6 @@ pytestmark = pytest.mark.slow
 _SEED = 0
 _N_LEVELS = 3
 _THETA = 0.02
-_BOOTCMATCH_MAX_LEVELS = 5
 _RTOL = 1e-8
 _MAXITER = 500
 _RHS_SEED = 11
@@ -47,7 +46,7 @@ _PRESETS: dict[str, Callable[[], MatrixSetupPreconditioner]] = {
     "adaptive_sa": lambda: AdaptiveSAPreconditioner(seed=_SEED),
     "adaptive_sa_gs": lambda: AdaptiveSAPreconditioner(seed=_SEED, smoother=GaussSeidelSmoother()),
     "bootstrap": lambda: BootstrapAMGPreconditioner(seed=_SEED),
-    "bootcmatch": lambda: BootCMatchPreconditioner(seed=_SEED, max_levels=_BOOTCMATCH_MAX_LEVELS),
+    "bootcmatch": lambda: BootCMatchPreconditioner(seed=_SEED),
 }
 
 _S16 = (aggregation, "SMOOTHED_PROLONGATION_BY_DEVICE")

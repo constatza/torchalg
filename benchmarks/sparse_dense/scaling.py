@@ -365,14 +365,10 @@ def _pcg_cells(
                         # BootCMatch setup is intentionally inside the timed
                         # path: unlike Jacobi, its bootstrap hierarchy is the
                         # cost a caller pays before the first PCG iteration.
-                        # max_levels=5 caps the benchmark's own hierarchy
-                        # depth (the library default stays 10) - keeps this
-                        # sweep's larger sparse-only sizes from building more
-                        # levels than a solve actually benefits from.
                         preconditioner = (
-                            BootCMatchPreconditioner(seed=0, max_levels=5).setup(operand)
+                            BootCMatchPreconditioner(seed=0).setup(operand)
                             if fmt == "dense"
-                            else SparseBootCMatchPreconditioner(seed=0, max_levels=5).setup(operand)
+                            else SparseBootCMatchPreconditioner(seed=0).setup(operand)
                         )
                     return pcg(
                         operand,

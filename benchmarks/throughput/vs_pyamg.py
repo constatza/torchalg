@@ -40,7 +40,6 @@ SEED = 0
 AMG_LEVELS = 3
 AMG_THETA = 0.02
 """Aggregation settings of ``time_to_solution``; ``box3d`` needs the low threshold."""
-BOOTCMATCH_MAX_LEVELS = 5
 
 PyamgBuild = Callable[[csr_matrix], pyamg.multilevel.MultilevelSolver]
 
@@ -51,12 +50,14 @@ PYAMG_METHODS: dict[str, PyamgBuild] = {
     "pyamg RS-CR": lambda matrix: pyamg.ruge_stuben_solver(matrix, CF="CR"),
     "pyamg SA": pyamg.smoothed_aggregation_solver,
     "pyamg aSA": lambda matrix: pyamg.aggregation.adaptive_sa_solver(matrix)[0],
+    # Closest PyAMG relative of BootCMatch: Notay's double pairwise aggregation.
+    "pyamg pairwise": pyamg.aggregation.pairwise_solver,
 }
 
 TORCHALG_METHODS: dict[str, Callable[[], MatrixSetupPreconditioner]] = {
     "ta SA": lambda: vcycle_amg(n_levels=AMG_LEVELS, theta=AMG_THETA),
     "ta aSA": AdaptiveSAPreconditioner,
-    "ta BootCMatch": lambda: BootCMatchPreconditioner(seed=SEED, max_levels=BOOTCMATCH_MAX_LEVELS),
+    "ta BootCMatch": lambda: BootCMatchPreconditioner(seed=SEED),
     "ta BAMG": lambda: BootstrapAMGPreconditioner(seed=SEED),
 }
 

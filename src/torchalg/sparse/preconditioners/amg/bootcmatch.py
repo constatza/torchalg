@@ -15,6 +15,7 @@ the dense tree's equivalents.
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -77,7 +78,12 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
         draw (Callable[[int], torch.Tensor] | None): Explicit uniform
             ``[0, 1)`` source overriding ``seed``.
         max_levels (int): Maximum number of levels per hierarchy.
-        max_coarse (int): Stop coarsening at this many coarse nodes.
+        max_coarse (int | None): Stop coarsening at this many coarse nodes;
+            ``None`` takes TOMS Section 7's ``40 n^(1/3)``
+            (``bootcmatch_setup.toms_max_coarse``).
+        matching_sweeps (int): Pairwise matchings composed into one level; the
+            default 2 builds the double pairwise aggregates of TOMS Section 7 (a
+            coarsening ratio up to 4).
         k_max (int): Power-iteration sweeps per outer-loop round.
         rho_desired (float): Target asymptotic convergence rate; see
             ``BootCMatchSetup``'s docstring for the 0.8 default's rationale.
@@ -101,7 +107,8 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
         seed: int = 0,
         draw: Callable[[int], torch.Tensor] | None = None,
         max_levels: int = 10,
-        max_coarse: int = 10,
+        max_coarse: int | None = None,
+        matching_sweeps: int = 2,
         k_max: int = 10,
         rho_desired: float = 0.8,
         max_hierarchies: int = 5,
@@ -117,7 +124,9 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
             draw (Callable[[int], torch.Tensor] | None): Explicit uniform
                 ``[0, 1)`` source overriding ``seed``.
             max_levels (int): Maximum number of levels per hierarchy.
-            max_coarse (int): Stop coarsening at this many coarse nodes.
+            max_coarse (int | None): Stop coarsening at this many coarse nodes,
+                or ``None`` for ``40 n^(1/3)``.
+            matching_sweeps (int): Pairwise matchings composed into one level.
             k_max (int): Power-iteration sweeps per outer-loop round.
             rho_desired (float): Target asymptotic convergence rate.
             max_hierarchies (int): Hard cap on the number of hierarchies in
@@ -135,7 +144,7 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
         )
         self.placement = self._cycle.placement
         self._bootcmatch_setup = BootCMatchSetup(
-            coarsening_factory=BootCMatchCoarsening,
+            coarsening_factory=partial(BootCMatchCoarsening, matching_sweeps=matching_sweeps),
             cycle=self._cycle,
             draw=draw if draw is not None else seeded_draw(seed),
             max_levels=max_levels,
