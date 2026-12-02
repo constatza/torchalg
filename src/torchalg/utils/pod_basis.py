@@ -40,8 +40,11 @@ def _resolve_rank(singular_values: torch.Tensor, rank: float, max_rank: int) -> 
     if isinstance(rank, float):
         if not (0.0 < rank <= 1.0):
             raise ValueError(f"rank as an energy threshold must be in (0, 1], got {rank}")
-        energy = singular_values.pow(2)
-        cumulative = torch.cumsum(energy, dim=0) / energy.sum()
+        cumulative = torch.cumsum(singular_values.pow(2), dim=0)
+        # Normalize by the last cumulative entry, not ``sum()``: the two add in different
+        # orders, and an ulp gap keeps every ratio below 1.0, so ``rank=1.0`` would pick
+        # up eps-level tail modes depending on the platform's summation order.
+        cumulative = cumulative / cumulative[-1]
         resolved = int((cumulative < rank).sum().item()) + 1
         return min(resolved, max_rank)
 

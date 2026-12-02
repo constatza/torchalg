@@ -79,6 +79,20 @@ class TestComputePodBasis:
         basis = compute_pod_basis(poisson_snapshots, rank=1.0)
         assert basis.shape[1] == min(poisson_snapshots.shape)
 
+    def test_energy_threshold_one_ignores_rounded_away_tail(
+        self, rounding_tail_snapshots: torch.Tensor
+    ) -> None:
+        """rank=1.0 stops where the cumulative energy stops growing, whatever ``sum()`` rounds to.
+
+        Normalizing by ``sum()`` instead of the last cumulative entry left every ratio
+        an ulp below ``1.0``, so the count jumped to ``max_rank``. Whether that happened
+        depended on BLAS summation order, so the Gram and SVD routes disagreed per platform.
+        """
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            basis = compute_pod_basis(rounding_tail_snapshots, rank=1.0)
+        assert basis.shape[1] == 1
+
     def test_energy_threshold_out_of_range_raises(self, poisson_snapshots: torch.Tensor) -> None:
         """An energy threshold outside (0, 1] must raise ValueError."""
         with pytest.raises(ValueError, match="energy threshold"):
@@ -136,7 +150,8 @@ def _svd_reference(
     """The thin-SVD basis the Gram route must reproduce: leading right singular vectors."""
     _, s, vh = (svd or torch.linalg.svd)(snapshots, full_matrices=False)
     if isinstance(rank, float):
-        cumulative = torch.cumsum(s.square(), dim=0) / s.square().sum()
+        cumulative = torch.cumsum(s.square(), dim=0)
+        cumulative = cumulative / cumulative[-1]
         rank = min(int((cumulative < rank).sum()) + 1, len(s))
     return vh[:rank].T.contiguous()
 

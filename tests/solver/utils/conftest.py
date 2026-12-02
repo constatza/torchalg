@@ -114,6 +114,25 @@ def single_dominant_row_scales(poisson_snapshots: torch.Tensor) -> torch.Tensor:
 
 
 @pytest.fixture
+def rounding_tail_snapshots() -> torch.Tensor:
+    """One dominant mode plus a tail whose energy rounds away against it.
+
+    Exactly diagonal, so the singular values are exact: ``1`` and fifteen ``1e-8``. Each
+    tail energy ``1e-16`` is below half an ulp of ``1``, so a sequential ``cumsum`` stays
+    at ``1.0``, while a reordered ``sum()`` accumulates the tail first and ends near
+    ``1 + 1.3e-15``: dividing one by the other never reaches ``1.0``.
+
+    Returns:
+        torch.Tensor: Shape ``(16, 200)``, float64.
+    """
+    snapshots = torch.zeros(16, 200, dtype=torch.float64)
+    singular_values = torch.full((16,), 1e-8, dtype=torch.float64)
+    singular_values[0] = 1.0
+    snapshots[range(16), range(16)] = singular_values
+    return snapshots
+
+
+@pytest.fixture
 def snapshots_with_spectrum(test_seed: int) -> Callable[[list[float], int], torch.Tensor]:
     """Factory of float64 snapshot matrices with a prescribed singular spectrum.
 
