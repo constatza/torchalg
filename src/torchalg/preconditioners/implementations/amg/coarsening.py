@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from torchalg.multigrid import MultigridHierarchy, assemble_hierarchy
+from torchalg.utils.tentative import NearNullSpace, fit_candidates
 from torchalg.utils.theta_search import adaptive_theta_scan
 from torchalg.utils.weak_cache import weak_memo
 
@@ -27,7 +29,15 @@ from ._aggregation import (
     strong_at,
 )
 from ._jacobi_omega import PROLONGATION_NOMINAL, jacobi_omega
+from ._node_strength import node_strength
+from .smoothers import GaussSeidelSmoother
 from .transfer import DenseTransferOperator, NeuralTransferOperator
+
+IMPROVE_CANDIDATE_SWEEPS = 4
+"""PyAMG's ``improve_candidates`` default: four symmetric Gauss-Seidel sweeps on ``A x = 0``.
+
+Dense sibling of the sparse tree's constant of the same name (see its rationale).
+"""
 
 if TYPE_CHECKING:
     from ...ports import ExtraInputPredictorPort
@@ -45,7 +55,7 @@ def _cached_aggregation_build_transfer(
     distinct, coincidentally-equal matrices. Backs
     `TargetDimensionCoarsening`'s `cache_candidates=True` option.
     """
-    return AggregationCoarsening(theta=theta, omega=omega).build_transfer(A)
+    return AggregationCoarsening(theta=theta, omega=omega, improve_candidates=0).build_transfer(A)
 
 
 class AggregationCoarsening:
@@ -87,6 +97,17 @@ class AggregationCoarsening:
             rho(D^{-1}A)``, estimated once per level matrix and shared with
             the relaxation (see ``_jacobi_omega``); a float or 0-d tensor
             fixes it.
+        candidates (torch.Tensor | None): Fine-level near-null-space candidates
+            ``(n, k)``, node-major (rigid-body modes for elasticity). ``None`` is
+            ``kron(1, I_d)``.
+        dofs_per_node (int): Dofs per node of the fine matrix (node-major rows).
+        improve_candidates (int): Symmetric Gauss-Seidel sweeps relaxing the fine-level
+            candidates on ``A x = 0``; 0 keeps them as given.
+
+    Near-null space: as the sparse sibling (its docstring has the full account). One
+    scalar candidate scales the indicator columns and leaves the constant as the coarse
+    candidate; several candidates or dofs per node use node strength and
+    ``fit_candidates``, and ``build_hierarchy`` threads ``R`` to the next level.
 
     References:
         - Vanek, P., Mandel, J., & Brezina, M. (1996). Algebraic multigrid by
@@ -94,18 +115,47 @@ class AggregationCoarsening:
           Computing, 56(3), 179-196.
         - Xu, J., & Zikatanov, L. (2017). Algebraic multigrid methods. Acta
           Numerica, 26, 591-721 (arXiv:1611.01917).
+        - Brezina, M., Falgout, R., MacLachlan, S., Manteuffel, T., McCormick, S.,
+          & Ruge, J. (2004). Adaptive smoothed aggregation (alpha-SA). SIAM J. Sci.
+          Comput., 25(6), 1896-1920 (relaxing on ``A x = 0`` exposes the near-null
+          space).
+        - Bell, N., Olson, L. N., Schroder, J. B., & Southworth, B. (2022). PyAMG:
+          algebraic multigrid solvers in Python. J. Open Source Softw., 7(72), 4142
+          (``improve_candidates``, four symmetric Gauss-Seidel sweeps, by default).
     """
 
-    def __init__(self, theta: float = 0.25, omega: float | torch.Tensor | None = None) -> None:
-        """Store the strength-of-connection threshold and smoothing damping factor.
+    def __init__(
+        self,
+        theta: float = 0.25,
+        omega: float | torch.Tensor | None = None,
+        *,
+        candidates: torch.Tensor | None = None,
+        dofs_per_node: int = 1,
+        improve_candidates: int = IMPROVE_CANDIDATE_SWEEPS,
+    ) -> None:
+        """Store the threshold, damping and fine-level near-null-space settings.
 
         Args:
             theta (float): Strength-of-connection threshold theta in (0, 1).
             omega (float | torch.Tensor | None): Jacobi damping, or ``None``
                 for ``(4/3) / rho``.
+            candidates (torch.Tensor | None): Fine-level candidates ``(n, k)``, or
+                ``None`` for ``kron(1, I_d)``.
+            dofs_per_node (int): Dofs per node of the fine matrix.
+            improve_candidates (int): Fine-level relaxation sweeps on the candidates.
+
+        Raises:
+            ValueError: If ``dofs_per_node`` is below 1 or ``improve_candidates`` negative.
         """
+        if dofs_per_node < 1:
+            raise ValueError(f"dofs_per_node must be at least 1, got {dofs_per_node}")
+        if improve_candidates < 0:
+            raise ValueError(f"improve_candidates must be at least 0, got {improve_candidates}")
         self._theta = theta
         self._omega = omega
+        self._candidates = candidates
+        self._dofs_per_node = dofs_per_node
+        self._improve_candidates = improve_candidates
 
     @property
     def theta(self) -> float:
@@ -190,14 +240,100 @@ class AggregationCoarsening:
                 transfer)`` where ``A_coarse`` is a dense ``(n_c, n_c)``
                 tensor (the coarse dimension is small by construction).
         """
-        strength = strength_of_connection(A, self._theta)
-        aggregate = standard_aggregation(strength)
-        tentative = piecewise_constant_prolongation(aggregate, dtype=A.dtype)
+        coarse_matrix, transfer, _ = self.build_level(A, self.fine_candidates(A))
+        return coarse_matrix, transfer
+
+    def fine_candidates(self, A: torch.Tensor) -> NearNullSpace:
+        """The fine level's candidates: given or ``kron(1, I_d)``, then relaxed on ``A x = 0``.
+
+        Cost:
+            ``improve_candidates`` symmetric Gauss-Seidel iterations on ``k`` columns
+            (``GaussSeidelSmoother``'s Cost) plus its ``prepare``; nothing when it is 0.
+
+        Args:
+            A (torch.Tensor): Dense fine-grid matrix ``(n, n)``.
+
+        Returns:
+            NearNullSpace: The candidates the fine level aggregates against.
+
+        Raises:
+            ValueError: If ``candidates`` does not have ``n`` rows.
+        """
+        if self._candidates is None:
+            candidates = NearNullSpace.constant(A, self._dofs_per_node)
+        else:
+            candidates = NearNullSpace(
+                self._candidates.to(dtype=A.dtype, device=A.device), self._dofs_per_node
+            )
+        if candidates.vectors.shape[0] != A.shape[0]:
+            raise ValueError(
+                f"candidates have {candidates.vectors.shape[0]} rows, the matrix {A.shape[0]}"
+            )
+        if self._improve_candidates == 0:
+            return candidates
+        vectors = candidates.vectors
+        relaxed = (
+            GaussSeidelSmoother()
+            .prepare(A)
+            .smooth(torch.zeros_like(vectors), vectors, self._improve_candidates)
+        )
+        return NearNullSpace(relaxed, candidates.dofs_per_node)
+
+    def build_level(
+        self, A: torch.Tensor, candidates: NearNullSpace
+    ) -> tuple[torch.Tensor, DenseTransferOperator, NearNullSpace]:
+        """Build one coarse level of ``A`` against ``candidates``.
+
+        Cost: ``build_transfer``'s, with the tentative step either the indicator matrix
+        scaled by the candidate (one scalar candidate) or node strength, standard
+        aggregation and ``fit_candidates``.
+
+        Args:
+            A (torch.Tensor): Dense level matrix ``(n, n)``.
+            candidates (NearNullSpace): The level's near-null-space candidates.
+
+        Returns:
+            tuple[torch.Tensor, DenseTransferOperator, NearNullSpace]: ``(A_coarse,
+                transfer, coarse_candidates)``.
+        """
+        vectors = candidates.vectors
+        if candidates.is_single_scalar:
+            aggregate = standard_aggregation(strength_of_connection(A, self._theta))
+            tentative = piecewise_constant_prolongation(aggregate, dtype=A.dtype) * vectors
+            coarse_vectors = torch.ones(
+                tentative.shape[1], 1, dtype=vectors.dtype, device=vectors.device
+            )
+        else:
+            strength = node_strength(A, candidates.dofs_per_node, self._theta)
+            tentative, coarse_vectors = fit_candidates(standard_aggregation(strength), vectors)
         omega = jacobi_omega(A, PROLONGATION_NOMINAL, self._omega)
         prolongation = smoothed_prolongation(A, tentative, omega)
-
         coarse_matrix = prolongation.T @ A @ prolongation
-        return coarse_matrix, DenseTransferOperator(prolongation)
+        return (
+            coarse_matrix,
+            DenseTransferOperator(prolongation),
+            NearNullSpace(coarse_vectors, vectors.shape[1]),
+        )
+
+    def build_hierarchy(self, matrix: torch.Tensor, n_levels: int) -> MultigridHierarchy:
+        """Build ``n_levels`` levels, each aggregating against its finer level's ``R``.
+
+        Cost: ``fine_candidates`` once, then ``build_level`` per coarse level.
+
+        Args:
+            matrix (torch.Tensor): Dense finest matrix.
+            n_levels (int): Total number of levels, including the finest.
+
+        Returns:
+            MultigridHierarchy: The unprepared hierarchy.
+        """
+        candidates = self.fine_candidates(matrix)
+        matrices, transfers = [matrix], []
+        for _ in range(n_levels - 1):
+            coarse_matrix, transfer, candidates = self.build_level(matrices[-1], candidates)
+            matrices.append(coarse_matrix)
+            transfers.append(transfer)
+        return assemble_hierarchy(matrices, transfers)
 
 
 class TargetDimensionCoarsening:
@@ -451,7 +587,7 @@ class TargetDimensionCoarsening:
             a_coarse, transfer = _cached_aggregation_build_transfer(A, theta, self._omega)
         else:
             a_coarse, transfer = AggregationCoarsening(
-                theta=theta, omega=self._omega
+                theta=theta, omega=self._omega, improve_candidates=0
             ).build_transfer(A)
         return theta, a_coarse, transfer
 

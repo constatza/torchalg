@@ -16,6 +16,7 @@ import pytest
 import scipy.linalg
 import torch
 
+from tests.conftest import BLOCK_NODE_DOFS
 from tests.support.pyamg_reference import (
     pyamg_sa_two_level,
     pyamg_strong_pairs,
@@ -24,6 +25,7 @@ from tests.support.pyamg_reference import (
 from torchalg.analysis.spectral import condition_number, preconditioned_condition_number
 from torchalg.preconditioners.implementations.amg import AggregationCoarsening
 from torchalg.preconditioners.implementations.amg._aggregation import strength_of_connection
+from torchalg.utils.tentative import NearNullSpace
 
 SA_PROLONGATION_OMEGA = 4.0 / 3.0
 """PyAMG's nominal Jacobi prolongation damping, divided by ``rho(D^-1 A)``."""
@@ -53,12 +55,64 @@ def test_aggregation_level_matches_pyamg_smoothed_aggregation(
         reference_matrix, reference_constant_candidate, theta, SA_PROLONGATION_OMEGA, 1, 1
     )
     expected_prolongation, expected_coarse = sa_level_in_indicator_basis(reference)
+    coarse, transfer = AggregationCoarsening(
+        theta=theta, omega=omega, improve_candidates=0
+    ).build_transfer(reference_matrix)
+    prolongation = transfer.prolongate(torch.eye(coarse.shape[0], dtype=coarse.dtype))
+    np.testing.assert_allclose(prolongation.numpy(), expected_prolongation, atol=LEVEL_ATOL)
+    np.testing.assert_allclose(coarse.numpy(), expected_coarse, atol=LEVEL_ATOL)
+
+
+@pytest.mark.parametrize("theta", [0.0, 0.25])
+def test_improved_candidate_level_matches_pyamg_default(
+    reference_matrix: torch.Tensor, reference_constant_candidate: torch.Tensor, theta: float
+) -> None:
+    """The default fine level relaxes the constant as PyAMG's ``improve_candidates``."""
+    reference, omega = pyamg_sa_two_level(
+        reference_matrix,
+        reference_constant_candidate,
+        theta,
+        SA_PROLONGATION_OMEGA,
+        1,
+        1,
+        improve_candidates=True,
+    )
+    expected_prolongation, expected_coarse = sa_level_in_indicator_basis(reference)
     coarse, transfer = AggregationCoarsening(theta=theta, omega=omega).build_transfer(
         reference_matrix
     )
     prolongation = transfer.prolongate(torch.eye(coarse.shape[0], dtype=coarse.dtype))
     np.testing.assert_allclose(prolongation.numpy(), expected_prolongation, atol=LEVEL_ATOL)
     np.testing.assert_allclose(coarse.numpy(), expected_coarse, atol=LEVEL_ATOL)
+
+
+@pytest.mark.parametrize("theta", [0.0, 0.25])
+def test_block_candidate_level_matches_pyamg(
+    block_reference_matrix: torch.Tensor, block_reference_candidates: torch.Tensor, theta: float
+) -> None:
+    """Node strength over 3-dof blocks, ``fit_candidates``, ``P``, ``A_c`` and coarse ``B``."""
+    reference, omega = pyamg_sa_two_level(
+        block_reference_matrix,
+        block_reference_candidates,
+        theta,
+        SA_PROLONGATION_OMEGA,
+        1,
+        1,
+        blocksize=BLOCK_NODE_DOFS,
+    )
+    coarsening = AggregationCoarsening(theta=theta, omega=omega, improve_candidates=0)
+    coarse, transfer, coarse_candidates = coarsening.build_level(
+        block_reference_matrix, NearNullSpace(block_reference_candidates, BLOCK_NODE_DOFS)
+    )
+    prolongation = transfer.prolongate(torch.eye(coarse.shape[0], dtype=coarse.dtype))
+    np.testing.assert_allclose(
+        prolongation.numpy(), reference.levels[0].P.toarray(), atol=LEVEL_ATOL
+    )
+    np.testing.assert_allclose(coarse.numpy(), reference.levels[1].A.toarray(), atol=LEVEL_ATOL)
+    np.testing.assert_allclose(
+        coarse_candidates.vectors.numpy(), reference.levels[1].B, atol=LEVEL_ATOL
+    )
+    assert coarse_candidates.dofs_per_node == BLOCK_NODE_DOFS
 
 
 def test_condition_number_matches_numpy(reference_matrix: torch.Tensor) -> None:

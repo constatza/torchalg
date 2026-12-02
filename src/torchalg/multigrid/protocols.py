@@ -169,6 +169,21 @@ class CoarseningStrategy(Protocol):
         ...
 
 
+@runtime_checkable
+class BuildsHierarchy(Protocol):
+    """A coarsening that builds the whole hierarchy itself, carrying state between levels.
+
+    ``build_hierarchy`` hands such a strategy the finest matrix instead of calling
+    ``build_transfer`` level by level: a level's coarsening may need data its finer
+    level produced (smoothed aggregation's coarse near-null-space candidates), and
+    the fine level may need treatment no coarse level gets (candidate improvement).
+    """
+
+    def build_hierarchy(self, matrix: torch.Tensor, n_levels: int) -> MultigridHierarchy:
+        """Build ``n_levels`` levels from the finest ``matrix``."""
+        ...
+
+
 class CompiledCycle(Protocol):
     """A whole cycle over one prepared hierarchy, run as one call outside the torch cycle.
 

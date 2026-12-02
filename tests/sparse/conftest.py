@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Protocol
 
+import pyamg
 import pytest
 import torch
 
@@ -324,24 +325,10 @@ def gauss_seidel_block(poisson_2d_dense: torch.Tensor, test_seed: int) -> tuple[
     return rhs, x, rows
 
 
-BLOCK_NODE_DOFS = 3
-"""Dofs per node of ``block_reference_matrix`` (PyAMG reads it as 3x3 BSR)."""
-
-
 @pytest.fixture
 def reference_csr(reference_matrix: torch.Tensor) -> torch.Tensor:
     """``reference_matrix`` (``tests/conftest.py``) as sparse CSR, for SciPy/PyAMG parity."""
     return reference_matrix.to_sparse_csr()
-
-
-@pytest.fixture
-def block_reference_matrix(torch_dtype: torch.dtype, test_seed: int) -> torch.Tensor:
-    """Seeded 30x30 SPD matrix of 10 nodes x 3 dofs with thresholded, uneven block norms."""
-    generator = torch.Generator().manual_seed(test_seed)
-    raw = torch.randn(30, 30, generator=generator, dtype=torch_dtype)
-    matrix = raw @ raw.T + 30 * torch.eye(30, dtype=torch_dtype)
-    matrix[torch.abs(matrix) < 4.0] = 0.0
-    return matrix.fill_diagonal_(30.0)
 
 
 @pytest.fixture
@@ -366,3 +353,44 @@ def aniso_2d_residual(aniso_2d_reference_matrix: torch.Tensor, test_seed: int) -
     generator = torch.Generator().manual_seed(test_seed + 2)
     n = aniso_2d_reference_matrix.shape[0]
     return torch.randn(n, generator=generator, dtype=aniso_2d_reference_matrix.dtype)
+
+
+@pytest.fixture
+def poisson_1d_large_candidates(poisson_1d_large_dense: torch.Tensor) -> torch.Tensor:
+    """Two near-null-space candidates ``(64, 2)``: the constant and a linear ramp."""
+    n = poisson_1d_large_dense.shape[0]
+    ramp = torch.linspace(0.0, 1.0, n, dtype=poisson_1d_large_dense.dtype)
+    return torch.stack([torch.ones_like(ramp), ramp], dim=1)
+
+
+@pytest.fixture
+def scaled_poisson_2d_csr(
+    anisotropic_2d_factory: Callable[[int, float], torch.Tensor], test_seed: int
+) -> torch.Tensor:
+    """``D A D`` for the 20x20 2D Poisson matrix, ``D = diag(10**U(-2, 2))``, sparse CSR.
+
+    The scaling leaves the symmetric strength graph unchanged but moves the near-null
+    space from the constant to ``D^-1 1``, which the constant candidate misses.
+    """
+    matrix = anisotropic_2d_factory(20, 1.0)
+    generator = torch.Generator().manual_seed(test_seed)
+    exponent = 4.0 * torch.rand(matrix.shape[0], generator=generator, dtype=matrix.dtype) - 2.0
+    scale = 10.0**exponent
+    return (scale[:, None] * matrix * scale[None, :]).to_sparse_csr()
+
+
+@pytest.fixture
+def elasticity_2d() -> tuple[torch.Tensor, torch.Tensor]:
+    """PyAMG's 2D elasticity on a 12x12 grid: CSR ``A`` and its rigid-body modes ``(n, 3)``."""
+    matrix, modes = pyamg.gallery.linear_elasticity((12, 12))
+    csr = matrix.tocsr()
+    return (
+        torch.sparse_csr_tensor(
+            torch.from_numpy(csr.indptr).long(),
+            torch.from_numpy(csr.indices).long(),
+            torch.from_numpy(csr.data).double(),
+            size=csr.shape,
+            check_invariants=False,
+        ),
+        torch.from_numpy(modes).double(),
+    )

@@ -23,6 +23,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from .protocols import BuildsHierarchy
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
@@ -204,6 +206,7 @@ def build_hierarchy(
 ) -> MultigridHierarchy:
     """Iteratively apply ``coarsening`` to build all levels.
 
+    A strategy implementing ``BuildsHierarchy`` builds all levels itself instead.
     Pure function of its arguments (apart from any state the strategy itself
     keeps), so trial hierarchies can be built without instantiating an
     ``AMGPreconditioner``.
@@ -217,6 +220,8 @@ def build_hierarchy(
     Returns:
         MultigridHierarchy: Frozen hierarchy of levels from fine to coarse.
     """
+    if isinstance(coarsening, BuildsHierarchy):
+        return coarsening.build_hierarchy(matrix, n_levels)
     fine: list[MultigridFineLevel] = []
     current_matrix = matrix
     for _ in range(n_levels - 1):

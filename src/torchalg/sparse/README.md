@@ -373,8 +373,10 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   `STRENGTH_BY_DEVICE` (`sparse_strength_of_connection`), `NODE_STRENGTH_BY_DEVICE`
   (`sparse_node_strength`, one dof per node; blocks stay torch) and
   `STRONG_AGGREGATION_BY_DEVICE` (`sparse_strong_aggregation`, strength fused with the
-  native aggregation so the graph is never built; `AggregationCoarsening` and
-  `TargetDimensionCoarsening` call it). torch's vectorized `sqrt` is not correctly
+  native aggregation so the graph is never built; `AggregationCoarsening` with one
+  scalar candidate and `TargetDimensionCoarsening` call it; several candidates or dofs per
+  node take `sparse_node_strength`, `sparse_standard_aggregation` and
+  `fit_candidates_csr`). torch's vectorized `sqrt` is not correctly
   rounded (about 1% of f64 inputs are 1 ulp off), so a strength within an ulp of
   `theta` can flip against the torch path; `tests/native/test_strength_parity.py`
   requires identical hierarchy sizes and PCG iteration counts instead. The tentative

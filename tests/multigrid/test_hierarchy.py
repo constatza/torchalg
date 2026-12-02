@@ -16,6 +16,7 @@ from collections.abc import Callable
 import pytest
 import torch
 
+from torchalg.multigrid import BuildsHierarchy
 from torchalg.multigrid.coarse_solve import lu_coarse_solver
 from torchalg.multigrid.cycle import VCycle, WCycle
 from torchalg.multigrid.hierarchy import (
@@ -64,6 +65,16 @@ class TestBuildHierarchy:
         assert hierarchy.levels[0].matrix is poisson_matrix
         assert sizes == sorted(sizes, reverse=True)
         assert len(set(sizes)) == len(sizes)
+
+    def test_strategy_that_builds_hierarchy_owns_every_level(
+        self, poisson_matrix: torch.Tensor, coarsening: AggregationCoarsening
+    ) -> None:
+        """A ``BuildsHierarchy`` strategy is handed the finest matrix, not one level at a time."""
+        assert isinstance(coarsening, BuildsHierarchy)
+        expected = coarsening.build_hierarchy(poisson_matrix, 3)
+        actual = build_hierarchy(poisson_matrix, coarsening, 3)
+        for ours, theirs in zip(actual.levels, expected.levels, strict=True):
+            torch.testing.assert_close(ours.matrix, theirs.matrix)
 
 
 class TestPreparedHierarchyTypes:

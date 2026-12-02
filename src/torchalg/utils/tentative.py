@@ -34,6 +34,69 @@ from dataclasses import dataclass
 import torch
 
 
+@dataclass(frozen=True, slots=True)
+class NearNullSpace:
+    """Near-null-space candidates ``B`` of one smoothed-aggregation level.
+
+    Rows are node-major: node ``i`` owns rows ``i * dofs_per_node`` to
+    ``(i + 1) * dofs_per_node - 1`` (PyAMG's BSR layout). Aggregation runs on nodes, and
+    ``fit_candidates`` gives the coarse level ``vectors.shape[1]`` dofs per node.
+
+    Attributes:
+        vectors (torch.Tensor): Candidates, shape ``(n_dofs, k)``.
+        dofs_per_node (int): Rows per node, at least 1, dividing ``n_dofs``.
+
+    Raises:
+        ValueError: If ``vectors`` is not 2-D, or ``dofs_per_node`` is below 1 or does not
+            divide its row count.
+    """
+
+    vectors: torch.Tensor
+    dofs_per_node: int = 1
+
+    def __post_init__(self) -> None:
+        """Validate the shape against ``dofs_per_node``."""
+        if self.vectors.ndim != 2:
+            raise ValueError(
+                f"candidates must be (n_dofs, k), got shape {tuple(self.vectors.shape)}"
+            )
+        if self.dofs_per_node < 1 or self.vectors.shape[0] % self.dofs_per_node:
+            raise ValueError(
+                f"dofs_per_node={self.dofs_per_node} must be at least 1 and divide "
+                f"{self.vectors.shape[0]} rows"
+            )
+
+    @classmethod
+    def constant(cls, matrix: torch.Tensor, dofs_per_node: int) -> NearNullSpace:
+        """PyAMG's default candidates: one constant per dof of a node, ``kron(1, I_d)``.
+
+        Args:
+            matrix (torch.Tensor): Level matrix; supplies the row count, dtype and device.
+            dofs_per_node (int): Rows per node.
+
+        Returns:
+            NearNullSpace: ``dofs_per_node`` candidates (the constant for a scalar matrix).
+
+        Raises:
+            ValueError: If ``dofs_per_node`` does not divide the matrix order.
+        """
+        if dofs_per_node < 1 or matrix.shape[0] % dofs_per_node:
+            raise ValueError(
+                f"dofs_per_node={dofs_per_node} must be at least 1 and divide {matrix.shape[0]}"
+            )
+        eye = torch.eye(dofs_per_node, dtype=matrix.dtype, device=matrix.device)
+        return cls(eye.repeat(matrix.shape[0] // dofs_per_node, 1), dofs_per_node)
+
+    @property
+    def is_single_scalar(self) -> bool:
+        """One candidate on one dof per node: aggregation can scale indicator columns.
+
+        Returns:
+            bool: ``True`` when ``k = 1`` and ``dofs_per_node = 1``.
+        """
+        return self.dofs_per_node == 1 and self.vectors.shape[1] == 1
+
+
 def _fit_aggregates_batched(block: torch.Tensor, tol: float) -> tuple[torch.Tensor, torch.Tensor]:
     """Modified Gram-Schmidt of every aggregate's candidate block, batched.
 

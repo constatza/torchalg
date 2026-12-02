@@ -233,3 +233,31 @@ def reference_iterate_pair(
 def reference_constant_candidate(reference_matrix: torch.Tensor) -> torch.Tensor:
     """The constant near-null-space candidate ``(n, 1)`` smoothed aggregation starts from."""
     return torch.ones(reference_matrix.shape[0], 1, dtype=reference_matrix.dtype)
+
+
+BLOCK_NODE_DOFS = 3
+"""Dofs per node of ``block_reference_matrix`` (PyAMG reads it as 3x3 BSR)."""
+
+
+@pytest.fixture
+def block_reference_matrix(torch_dtype: torch.dtype, test_seed: int) -> torch.Tensor:
+    """Seeded 30x30 SPD matrix of 10 nodes x 3 dofs with thresholded, uneven block norms."""
+    generator = torch.Generator().manual_seed(test_seed)
+    raw = torch.randn(30, 30, generator=generator, dtype=torch_dtype)
+    matrix = raw @ raw.T + 30 * torch.eye(30, dtype=torch_dtype)
+    matrix[torch.abs(matrix) < 4.0] = 0.0
+    return matrix.fill_diagonal_(30.0)
+
+
+@pytest.fixture
+def block_reference_candidates(
+    block_reference_matrix: torch.Tensor, test_seed: int
+) -> torch.Tensor:
+    """Seeded near-null-space candidates ``(30, 3)`` for ``block_reference_matrix``."""
+    generator = torch.Generator().manual_seed(test_seed + 2)
+    return torch.randn(
+        block_reference_matrix.shape[0],
+        BLOCK_NODE_DOFS,
+        generator=generator,
+        dtype=block_reference_matrix.dtype,
+    )

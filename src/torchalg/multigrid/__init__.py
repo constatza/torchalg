@@ -41,6 +41,7 @@ from .hierarchy import (
     prepare_hierarchy,
 )
 from .protocols import (
+    BuildsHierarchy,
     CoarseningStrategy,
     CompiledCycle,
     CompilesCycle,
@@ -51,6 +52,7 @@ from .protocols import (
 
 __all__ = [
     "AMGPreconditioner",
+    "BuildsHierarchy",
     "VCycle",
     "WCycle",
     "CycleExport",

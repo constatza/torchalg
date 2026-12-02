@@ -132,7 +132,15 @@ def pyamg_adaptive_sa(matrix: torch.Tensor, seed: int, **kwargs: object) -> Mult
 
 
 def pyamg_sa_two_level(
-    matrix: torch.Tensor, vectors: torch.Tensor, theta: float, omega: float, n_pre: int, n_post: int
+    matrix: torch.Tensor,
+    vectors: torch.Tensor,
+    theta: float,
+    omega: float,
+    n_pre: int,
+    n_post: int,
+    *,
+    improve_candidates: bool = False,
+    blocksize: int = 1,
 ) -> tuple[MultilevelSolver, float]:
     """PyAMG smoothed aggregation with given test vectors, plus its effective prolongator omega.
 
@@ -149,17 +157,26 @@ def pyamg_sa_two_level(
         omega (float): PyAMG's nominal prolongator omega (4/3 is the SA default).
         n_pre (int): Pre-smoothing sweeps (weighted Jacobi, fixed 0.67).
         n_post (int): Post-smoothing sweeps.
+        improve_candidates (bool): Apply PyAMG's default candidate improvement (four
+            symmetric Gauss-Seidel sweeps on ``A x = 0``) instead of none.
+        blocksize (int): Dofs per node; above 1 PyAMG reads the matrix as BSR.
 
     Returns:
         tuple[MultilevelSolver, float]: Two-level solver and ``omega_eff``.
     """
     smoother = ("jacobi", {"omega": 0.67, "withrho": False})
+    operand = (
+        to_csr(matrix)
+        if blocksize == 1
+        else sp.bsr_matrix(matrix.numpy(), blocksize=(blocksize, blocksize))
+    )
+    improve: dict[str, object] = {} if improve_candidates else {"improve_candidates": None}
     solver = pyamg.smoothed_aggregation_solver(
-        to_csr(matrix),
+        operand,
         B=vectors.numpy(),
         max_levels=2,
         max_coarse=1,
-        improve_candidates=None,
+        **improve,
         keep=True,
         strength=("symmetric", {"theta": theta}),
         aggregate="standard",
@@ -267,19 +284,21 @@ def pyamg_standard_aggregates(matrix: torch.Tensor, theta: float) -> np.ndarray:
 
 
 def sa_level_in_indicator_basis(solver: MultilevelSolver) -> tuple[np.ndarray, np.ndarray]:
-    """PyAMG's first ``P`` and second-level ``A`` rescaled to 0/1 aggregate indicator columns.
+    """PyAMG's first ``P`` and second-level ``A`` rescaled to the candidate's own columns.
 
-    With the constant candidate PyAMG's tentative prolongator has unit-norm columns
-    ``1 / sqrt(|aggregate|)``, torchalg's piecewise-constant one has 0/1 columns. The
-    smoothed ``P`` and the Galerkin ``A_c`` differ only by that diagonal column scaling.
+    With one candidate ``b`` PyAMG's tentative prolongator has unit-norm columns
+    ``b / |b_agg|``, torchalg's has columns ``b`` restricted to each aggregate (0/1 for
+    the constant candidate). The smoothed ``P`` and the Galerkin ``A_c`` differ only by
+    that diagonal column scaling, ``T^T b``.
 
     Args:
-        solver (MultilevelSolver): Solver built with ``keep=True`` and ``B`` = ones.
+        solver (MultilevelSolver): Solver built with ``keep=True`` and one candidate.
 
     Returns:
-        tuple[np.ndarray, np.ndarray]: Dense ``(P, A_c)`` in the indicator basis.
+        tuple[np.ndarray, np.ndarray]: Dense ``(P, A_c)`` in the candidate basis.
     """
-    sizes = np.sqrt(np.asarray(solver.levels[0].AggOp.sum(axis=0)).ravel())
+    level = solver.levels[0]
+    sizes = np.asarray(level.T.T @ level.B).ravel()
     prolongation = solver.levels[0].P.toarray() * sizes
     coarse = sizes[:, None] * solver.levels[1].A.toarray() * sizes
     return prolongation, coarse

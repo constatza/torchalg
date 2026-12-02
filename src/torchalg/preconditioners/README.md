@@ -72,6 +72,21 @@ code that wants "algebraically smooth" probe vectors, reusing
 `amg.hierarchy.build_hierarchy(matrix, coarsening, n_levels)` is the pure
 function `AMGPreconditioner` uses to build its levels, so setup code can build
 trial hierarchies without instantiating a preconditioner.
+A strategy implementing `multigrid.BuildsHierarchy` builds the whole hierarchy itself:
+`AggregationCoarsening` (both trees) does, because each level aggregates against
+near-null-space candidates `B` (`utils.tentative.NearNullSpace`) that the finer level
+produced. The fine level starts from `candidates` (default PyAMG's `kron(1, I_d)`, the
+constant for a scalar matrix) with `dofs_per_node` node-major rows, and relaxes them with
+`improve_candidates` (default 4) symmetric Gauss-Seidel sweeps on `A x = 0`, PyAMG's
+`improve_candidates` default; on a diagonally scaled Laplacian `D A D` this cuts PCG from
+90 to 14 iterations at n = 5 041 and leaves Poisson-type counts unchanged. One scalar
+candidate scales the 0/1 tentative columns and leaves the constant as the coarse
+candidate (the fused native strength-and-aggregation path stays in use); several
+candidates (rigid-body modes for elasticity) or dofs per node go through node strength
+and `fit_candidates`, and the coarse level inherits `R` with `k` dofs per node.
+`vcycle_amg`/`wcycle_amg` pass `candidates`, `dofs_per_node` and `improve_candidates`
+through. `build_transfer` builds one level as a fine level; `TargetDimensionCoarsening`
+keeps the constant without improvement.
 The generic AMG engine has no POD dependency or concrete coarsening type
 checks. POD imports the exact AMG engine/cycle modules it composes, and owns
 its preset-specific display string. Shared device-resident graph traversal

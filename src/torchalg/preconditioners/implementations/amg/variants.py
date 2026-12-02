@@ -29,11 +29,13 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from .amg import AMGPreconditioner
-from .coarsening import AggregationCoarsening
+from .coarsening import IMPROVE_CANDIDATE_SWEEPS, AggregationCoarsening
 from .cycle import VCycle, WCycle
 from .smoothers import resolve_jacobi_default
 
 if TYPE_CHECKING:
+    import torch
+
     from .protocols import MultigridSmoother
 
 
@@ -45,6 +47,10 @@ def vcycle_amg(
     n_post: int = 2,
     theta: float = 0.25,
     smoother: MultigridSmoother | None = None,
+    *,
+    candidates: torch.Tensor | None = None,
+    dofs_per_node: int = 1,
+    improve_candidates: int = IMPROVE_CANDIDATE_SWEEPS,
 ) -> AMGPreconditioner:
     """Build an AMG preconditioner with V-cycle and smoothed aggregation (SA-AMG).
 
@@ -105,6 +111,12 @@ def vcycle_amg(
         smoother (MultigridSmoother | None): Explicit solve-time smoother.
             ``None`` selects weighted Jacobi. When supplied,
             ``smoother_omega`` must remain ``None``.
+        candidates (torch.Tensor | None): Fine-level near-null-space candidates
+            ``(n, k)``, node-major (rigid-body modes for elasticity); ``None`` is the
+            constant per dof (``AggregationCoarsening``).
+        dofs_per_node (int): Dofs per node of the fine matrix.
+        improve_candidates (int): Symmetric Gauss-Seidel sweeps relaxing the fine-level
+            candidates on ``A x = 0`` (PyAMG's default 4); 0 keeps them as given.
 
     Returns:
         AMGPreconditioner: Wired with smoothed-aggregation coarsening and a
@@ -116,7 +128,13 @@ def vcycle_amg(
         - Briggs, Henson & McCormick (2000), Algorithm 3.7 (V-cycle).
     """
     return AMGPreconditioner(
-        coarsening=AggregationCoarsening(theta=theta, omega=prolongation_omega),
+        coarsening=AggregationCoarsening(
+            theta=theta,
+            omega=prolongation_omega,
+            candidates=candidates,
+            dofs_per_node=dofs_per_node,
+            improve_candidates=improve_candidates,
+        ),
         cycle=VCycle(
             resolve_jacobi_default(smoother, smoother_omega),
             n_pre=n_pre,
@@ -135,6 +153,10 @@ def wcycle_amg(
     n_post: int = 2,
     theta: float = 0.25,
     smoother: MultigridSmoother | None = None,
+    *,
+    candidates: torch.Tensor | None = None,
+    dofs_per_node: int = 1,
+    improve_candidates: int = IMPROVE_CANDIDATE_SWEEPS,
 ) -> AMGPreconditioner:
     """Build an AMG preconditioner with W-cycle and smoothed aggregation (SA-AMG).
 
@@ -174,6 +196,12 @@ def wcycle_amg(
         smoother (MultigridSmoother | None): Explicit solve-time smoother.
             ``None`` selects weighted Jacobi. When supplied,
             ``smoother_omega`` must remain ``None``.
+        candidates (torch.Tensor | None): Fine-level near-null-space candidates
+            ``(n, k)``, node-major (rigid-body modes for elasticity); ``None`` is the
+            constant per dof (``AggregationCoarsening``).
+        dofs_per_node (int): Dofs per node of the fine matrix.
+        improve_candidates (int): Symmetric Gauss-Seidel sweeps relaxing the fine-level
+            candidates on ``A x = 0`` (PyAMG's default 4); 0 keeps them as given.
 
     Returns:
         AMGPreconditioner: Wired with smoothed-aggregation coarsening and a
@@ -193,7 +221,13 @@ def wcycle_amg(
           the paper text (paywalled) - cited for the general topic only.
     """
     return AMGPreconditioner(
-        coarsening=AggregationCoarsening(theta=theta, omega=prolongation_omega),
+        coarsening=AggregationCoarsening(
+            theta=theta,
+            omega=prolongation_omega,
+            candidates=candidates,
+            dofs_per_node=dofs_per_node,
+            improve_candidates=improve_candidates,
+        ),
         cycle=WCycle(
             resolve_jacobi_default(smoother, smoother_omega),
             n_pre=n_pre,
