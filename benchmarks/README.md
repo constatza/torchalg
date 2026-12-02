@@ -161,6 +161,8 @@ threads included) and assert only correctness, never time. Matrix cases come fro
 - `device_crossover`: CPU against GPU per operation as n grows (needs a GPU).
 - `time_to_solution`: setup, per-solve time, iterations and break-even count against
   Jacobi for every CSR preconditioner.
+- `vs_pyamg [--n 5000]`: PyAMG (Ruge-Stuben with RS or CR splitting, SA, adaptive SA) against the torchalg CSR AMG
+  variants on `lap2d` and `box3d`: setup, one PCG solve, iterations and level count.
 
 ## Running sparse-vs-dense experiments
 
