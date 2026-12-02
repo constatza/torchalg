@@ -5,6 +5,7 @@ for symmetric positive-definite (SPD) linear systems, on PyTorch tensors, with
 a Rust extension for the CPU hot paths.
 
 ![Python 3.14](https://img.shields.io/badge/python-3.14-blue)
+![Rust 1.100](https://img.shields.io/badge/rust-1.100-orange?logo=rust)
 ![code style: ruff](https://img.shields.io/badge/code_style-ruff-261230)
 [![Test](https://github.com/constatza/torchalg/actions/workflows/testing.yml/badge.svg)](https://github.com/constatza/torchalg/actions/workflows/testing.yml)
 
