@@ -42,4 +42,34 @@ repos:
         language: system
         pass_filenames: false
         stages: [pre-push]
-        files: ^(src/|tests/|pyproject\.toml|uv\.lock|\.pre-commit-config\.yaml|\.github/workflows/|README\.md)
+        # uv run rebuilds the editable extension when the crate changes (tool.uv cache-keys).
+        files: ^(src/|tests/|native/|rust-toolchain\.toml|\.cargo/|pyproject\.toml|uv\.lock|\.pre-commit-config\.yaml|\.github/workflows/|README\.md)
+      - id: cargo-fmt
+        name: "cargo: format"
+        entry: cargo fmt --manifest-path native/Cargo.toml
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+        files: ^(native/|rust-toolchain\.toml|\.cargo/|\.pre-commit-config\.yaml|\.github/workflows/)
+      - id: cargo-clippy
+        name: "cargo: clippy"
+        entry: bash -c 'PYO3_PYTHON="$PWD/.venv/bin/python" cargo clippy --manifest-path native/Cargo.toml --all-targets --all-features -- -D warnings'
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+        files: ^(native/|rust-toolchain\.toml|\.cargo/|\.pre-commit-config\.yaml|\.github/workflows/)
+      # Both feature sets, as in CI: --no-default-features proves the core builds without pyo3.
+      - id: cargo-test-core
+        name: "cargo: test core"
+        entry: cargo test --manifest-path native/Cargo.toml --no-default-features
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+        files: ^(native/|rust-toolchain\.toml|\.cargo/|\.pre-commit-config\.yaml|\.github/workflows/)
+      - id: cargo-test-python
+        name: "cargo: test with Python bindings"
+        entry: bash -c 'PYO3_PYTHON="$PWD/.venv/bin/python" cargo test --manifest-path native/Cargo.toml --all-features'
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+        files: ^(native/|rust-toolchain\.toml|\.cargo/|\.pre-commit-config\.yaml|\.github/workflows/)

@@ -4,8 +4,8 @@
 use crate::csr::{self, Order, Pattern, Structure};
 use crate::error::NativeError;
 use faer::Index;
-use std::cell::RefCell;
 use rayon::prelude::*;
+use std::cell::RefCell;
 
 /// Rows one parallel task expands: a depth-3 row walks hundreds of nodes, so blocks stay
 /// small enough to balance across the pool. Any split gives the same output (each row's
