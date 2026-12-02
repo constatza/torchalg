@@ -1,6 +1,6 @@
 [project]
 name = "torchalg"
-version = "0.3.0"
+version = "0.3.1"
 description = "Iterative solvers and preconditioners for PyTorch, with a Rust extension for the CPU hot paths"
 readme = "README.md"
 license = "GPL-3.0-or-later"
