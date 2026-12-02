@@ -26,6 +26,7 @@ from tests.support.pyamg_reference import (
 from torchalg import pcg
 from torchalg.preconditioners.implementations.amg import (
     AggregationCoarsening,
+    GaussSeidelSmoother,
     JacobiSmoother,
     MultigridSmoother,
     VCycle,
@@ -92,7 +93,7 @@ class TestResidualHistoryAgainstPyAMG:
         ours = AdaptiveSAPreconditioner(
             theta=0.25,
             draw=replay_draw(41),
-            smoother_omega=OMEGA,
+            smoother=JacobiSmoother(OMEGA),
             **options,
         )
         ours.setup(aniso_matrix)
@@ -124,11 +125,11 @@ class TestResidualHistoryAgainstPyAMG:
         with pytest.raises(RuntimeError, match="configured smoother used"):
             preconditioner.setup(aniso_matrix)
 
-    def test_adaptive_sa_defaults_to_jacobi_at_solve_time(
+    def test_adaptive_sa_defaults_to_gauss_seidel_at_solve_time(
         self,
         aniso_matrix: torch.Tensor,
     ) -> None:
-        """The quick solve path defaults to Jacobi without changing GS-based setup."""
+        """The solve smoother defaults to PyAMG's symmetric Gauss-Seidel, as the setup."""
         preconditioner = AdaptiveSAPreconditioner(
             num_candidates=1,
             max_levels=2,
@@ -137,7 +138,7 @@ class TestResidualHistoryAgainstPyAMG:
         preconditioner.setup(aniso_matrix)
         assert isinstance(
             preconditioner._cycle._smoother,  # ty: ignore[unresolved-attribute]
-            JacobiSmoother,
+            GaussSeidelSmoother,
         )
 
     def test_adaptive_sa_defaults_to_v11_solve_cycle(

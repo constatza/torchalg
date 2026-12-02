@@ -49,7 +49,11 @@ from torchalg.sparse.preconditioners.amg._gauss_seidel import (
     SweepProducts,
     prepare_csr_gauss_seidel,
 )
-from torchalg.sparse.preconditioners.amg._jacobi_omega import scaled_by_inverse_diagonal
+from torchalg.sparse.preconditioners.amg._jacobi_omega import (
+    SMOOTHING_NOMINAL,
+    jacobi_spectral_radius,
+    scaled_by_inverse_diagonal,
+)
 from torchalg.sparse.preconditioners.amg._node_strength import sparse_node_strength
 from torchalg.sparse.preconditioners.amg._presets import prebuilt_cycle
 from torchalg.sparse.preconditioners.amg.adaptive import adaptive_sa_hierarchy
@@ -270,6 +274,26 @@ class TestRelaxation:
             omega=SMOOTHER_OMEGA,
         )
         ours = JacobiSmoother(SMOOTHER_OMEGA).prepare(reference_csr).smooth(b, x, 2)
+        np.testing.assert_allclose(ours.numpy(), expected, atol=ATOL)
+
+    def test_smoothing_rule_matches_pyamg_jacobi_at_four_thirds_over_rho(
+        self,
+        reference_csr: torch.Tensor,
+        reference_iterate_pair: tuple[torch.Tensor, torch.Tensor],
+    ) -> None:
+        """The SA presets' default: PyAMG ``jacobi`` with ``omega = 4 / (3 rho)``, same ``rho``."""
+        x, b = reference_iterate_pair
+        rho = float(jacobi_spectral_radius(reference_csr))
+        expected = x.numpy().copy()
+        pyamg_jacobi(
+            to_csr(reference_csr.to_dense()),
+            expected,
+            b.numpy(),
+            iterations=2,
+            omega=4.0 / (3.0 * rho),
+        )
+        smoother = JacobiSmoother(nominal=SMOOTHING_NOMINAL)
+        ours = smoother.prepare(reference_csr).smooth(b, x, 2)
         np.testing.assert_allclose(ours.numpy(), expected, atol=ATOL)
 
 

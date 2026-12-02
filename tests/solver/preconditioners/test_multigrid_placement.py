@@ -100,7 +100,7 @@ class TestPresetPlacement:
         (_PRESET_FACTORIES["vcycle_amg"], Placement.SPMV_BOUND),
         (_PRESET_FACTORIES["wcycle_amg"], Placement.SPMV_BOUND),
         (_PRESET_FACTORIES["pod2g"], Placement.SPMV_BOUND),
-        (_PRESET_FACTORIES["adaptive_sa"], Placement.SPMV_BOUND),
+        (_PRESET_FACTORIES["adaptive_sa"], Placement.SEQUENTIAL_SWEEP),
         (_PRESET_FACTORIES["bootstrap"], Placement.SEQUENTIAL_SWEEP),
         (_PRESET_FACTORIES["bootcmatch"], Placement.SPMV_BOUND),
     ],
@@ -109,5 +109,5 @@ class TestPresetPlacement:
 def test_default_placement_follows_the_default_smoother(
     factory: Callable[..., Preconditioner], expected: Placement, snapshots: torch.Tensor
 ) -> None:
-    """Jacobi by default, except bootstrap AMG's Gauss-Seidel ([STATUS14] Table 6)."""
+    """Jacobi by default; Gauss-Seidel for adaptive SA (PyAMG's default) and bootstrap AMG."""
     assert factory(None, snapshots).placement is expected

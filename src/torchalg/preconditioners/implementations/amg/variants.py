@@ -28,6 +28,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from ._jacobi_omega import SMOOTHING_NOMINAL
 from .amg import AMGPreconditioner
 from .coarsening import IMPROVE_CANDIDATE_SWEEPS, AggregationCoarsening
 from .cycle import VCycle, WCycle
@@ -94,8 +95,9 @@ def vcycle_amg(
             tune per problem, or use ``TargetDimensionCoarsening``
             (``coarsening.py``) to target a coarse dimension directly.
         smoother_omega (float | None): Weighted-Jacobi relaxation damping.
-            ``None`` (default) is ``1 / rho(D^{-1}A)`` per level (PyAMG's
-            rule); a float fixes it.
+            ``None`` (default) is ``(4/3) / rho(D^{-1}A)`` per level
+            (``SMOOTHING_NOMINAL``: the minimax over ``[rho/2, rho]``, measured faster
+            overall than PyAMG's ``1 / rho`` relaxation rule); a float fixes it.
         prolongation_omega (float | None): Damping of the Jacobi step that
             smooths the tentative prolongator. ``None`` (default) is
             ``(4/3) / rho(D^{-1}A)`` (Vanek et al. 1996, Section 3); a float
@@ -136,7 +138,7 @@ def vcycle_amg(
             improve_candidates=improve_candidates,
         ),
         cycle=VCycle(
-            resolve_jacobi_default(smoother, smoother_omega),
+            resolve_jacobi_default(smoother, smoother_omega, SMOOTHING_NOMINAL),
             n_pre=n_pre,
             n_post=n_post,
         ),
@@ -229,7 +231,7 @@ def wcycle_amg(
             improve_candidates=improve_candidates,
         ),
         cycle=WCycle(
-            resolve_jacobi_default(smoother, smoother_omega),
+            resolve_jacobi_default(smoother, smoother_omega, SMOOTHING_NOMINAL),
             n_pre=n_pre,
             n_post=n_post,
         ),

@@ -311,16 +311,6 @@ REGISTRY: tuple[PreconditionerSpec, ...] = (
         setup_warmups=0,
     ),
     PreconditionerSpec(
-        "adaptive_sa_gs",
-        Tree.CSR,
-        lambda _p: SparseAdaptiveSAPreconditioner(
-            seed=ALGORITHM_SEED, smoother=SparseGaussSeidelSmoother()
-        ),
-        _fixed_cap(80),
-        setup_repeats=1,
-        setup_warmups=0,
-    ),
-    PreconditionerSpec(
         "bootstrap",
         Tree.DENSE,
         lambda _p: BootstrapAMGPreconditioner(seed=ALGORITHM_SEED),

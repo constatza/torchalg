@@ -44,7 +44,6 @@ _PRESETS: dict[str, Callable[[], MatrixSetupPreconditioner]] = {
     "sa": lambda: vcycle_amg(n_levels=_N_LEVELS, theta=_THETA),
     "sa_gs": lambda: vcycle_amg(n_levels=_N_LEVELS, theta=_THETA, smoother=GaussSeidelSmoother()),
     "adaptive_sa": lambda: AdaptiveSAPreconditioner(seed=_SEED),
-    "adaptive_sa_gs": lambda: AdaptiveSAPreconditioner(seed=_SEED, smoother=GaussSeidelSmoother()),
     "bootstrap": lambda: BootstrapAMGPreconditioner(seed=_SEED),
     "bootcmatch": lambda: BootCMatchPreconditioner(seed=_SEED),
 }

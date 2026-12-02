@@ -14,14 +14,17 @@ from typing import Any
 import pytest
 import torch
 
+from torchalg.preconditioners.implementations.amg import JacobiSmoother as DenseJacobiSmoother
 from torchalg.sparse.preconditioners.amg import _jacobi_omega as jacobi_omega_module
 from torchalg.sparse.preconditioners.amg._jacobi_omega import (
     PROLONGATION_NOMINAL,
     RELAXATION_NOMINAL,
+    SMOOTHING_NOMINAL,
     jacobi_omega,
     jacobi_spectral_radius,
 )
-from torchalg.sparse.preconditioners.amg.variants import vcycle_amg
+from torchalg.sparse.preconditioners.amg.smoothers import JacobiSmoother
+from torchalg.sparse.preconditioners.amg.variants import vcycle_amg, wcycle_amg
 from torchalg.utils.spectral import approximate_spectral_radius
 
 _SEED = 0
@@ -118,3 +121,29 @@ class TestJacobiOmega:
 
     def test_module_holds_no_global_cache(self) -> None:
         assert not hasattr(jacobi_omega_module, "_cache")
+
+
+class TestSmoothingRule:
+    """``SMOOTHING_NOMINAL``: weighted Jacobi at ``omega = (4/3) / rho``, the SA presets' default."""
+
+    def test_smoother_matches_the_dense_oracle(
+        self, poisson_matrix: torch.Tensor, seeded_draw: Callable[[int], torch.Tensor]
+    ) -> None:
+        start = seeded_draw(64)
+        zero = torch.zeros_like(start)
+        rho = jacobi_spectral_radius(poisson_matrix.to_sparse_csr())
+        sparse = JacobiSmoother(nominal=SMOOTHING_NOMINAL).prepare(poisson_matrix.to_sparse_csr())
+        dense = DenseJacobiSmoother(nominal=SMOOTHING_NOMINAL).prepare(poisson_matrix)
+        fixed = JacobiSmoother(omega=(4.0 / 3.0) / rho).prepare(poisson_matrix.to_sparse_csr())
+        torch.testing.assert_close(sparse.smooth(zero, start, 3), dense.smooth(zero, start, 3))
+        torch.testing.assert_close(sparse.smooth(zero, start, 3), fixed.smooth(zero, start, 3))
+
+    @pytest.mark.parametrize("preset", [vcycle_amg, wcycle_amg])
+    def test_presets_default_to_it(
+        self, preset: Callable[..., Any], poisson_matrix: torch.Tensor
+    ) -> None:
+        csr = poisson_matrix.to_sparse_csr()
+        residual = torch.ones(64, dtype=poisson_matrix.dtype)
+        explicit = preset(smoother=JacobiSmoother(nominal=SMOOTHING_NOMINAL)).setup(csr)
+        default = preset().setup(csr)
+        assert torch.equal(default.apply(residual), explicit.apply(residual))

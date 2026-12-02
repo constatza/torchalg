@@ -111,10 +111,14 @@ tolerance), and `_relaxation.py` (symmetric Gauss-Seidel as triangular solves;
 PyAMG's block GS is point-wise, hence identical). Candidate construction
 applies the hierarchy with PyAMG's symmetric-GS V(1,1)-cycle and a
 pseudo-inverse coarse solve (`cycle.pseudo_inverse_solve`), so setup remains
-faithful to PyAMG. The public preconditioner's solve-time V(1,1)-cycle instead
-defaults to `JacobiSmoother` for parallel performance; its `smoother` argument
-can restore GS or inject another strategy without changing setup, and
-`smoother_omega` controls only the Jacobi default. Other setup defaults follow
+faithful to PyAMG. The public preconditioner's solve-time V(1,1)-cycle also
+defaults to symmetric Gauss-Seidel (`GaussSeidelSmoother`, PyAMG's
+`prepostsmoother`): against weighted Jacobi at `1 / rho` and `(4/3) / rho` and
+multicolour Gauss-Seidel it had the lowest setup plus solve time on lap2d n = 5k/20k/40k
+and box3d n = 5k/27k (4 threads) and the fewest PCG iterations on the hard problems
+(n = 5 041: Poisson 7, D·A·D 9, rotated anisotropy 38, jump 330 against Jacobi's
+14/19/85/500). Its `smoother` argument injects another strategy without changing
+setup; there is no `smoother_omega`. Other setup defaults follow
 PyAMG (`theta=0`, `omega=4/3`, `candidate_iters=5`,
 `max_levels=max_coarse=10`).
 All random vectors (including the spectral-radius starts) come from one
@@ -250,13 +254,21 @@ pivot, over the numpy view of the dense matrix; float32, autograd and accelerato
 matrices keep the torch elimination, which is also the oracle the native results match.
 
 Weighted-Jacobi damping has two roles with separate parameters, both
-defaulting to a spectral rule with `rho = rho(D^-1 A)` (`amg/_jacobi_omega.py`,
-PyAMG's rules): **relaxation** (`JacobiSmoother`, presets' `smoother_omega`,
-applied to the error every cycle) uses `omega = 1 / rho`; **prolongation
+defaulting to a spectral rule `omega = nominal / rho` with `rho = rho(D^-1 A)`
+(`amg/_jacobi_omega.py`): **relaxation** (`JacobiSmoother`, presets'
+`smoother_omega`, applied to the error every cycle) and **prolongation
 smoothing** (`AggregationCoarsening`, presets' `prolongation_omega`, one Jacobi
-step on the tentative prolongator at setup) uses `omega = (4/3) / rho`
-(Vanek, Mandel & Brezina 1996). `None` selects the rule, a float fixes the
-value. `rho` is a seeded, hence deterministic, Arnoldi estimate
+step on the tentative prolongator at setup, `omega = (4/3) / rho`, Vanek, Mandel &
+Brezina 1996). `JacobiSmoother(nominal=...)` picks the relaxation numerator:
+`RELAXATION_NOMINAL` (`1 / rho`, PyAMG's relaxation default and the class default)
+or `SMOOTHING_NOMINAL` (`(4/3) / rho`, the minimax damping over the upper half
+`[rho/2, rho]` of the spectrum: Briggs, Henson & McCormick 2000, §2, `omega = 2/3`
+at `rho = 2`). `vcycle_amg` and `wcycle_amg` default to `SMOOTHING_NOMINAL`: on
+lap2d n = 5k/20k/40k and box3d n = 5k/27k (4 threads) it had a lower setup plus
+solve time than `1 / rho` on every case and 20 % fewer PCG iterations, and on the
+hard problems (n = 5 041) 8/13/52/11 iterations against 10/14/60/13. Symmetric
+Gauss-Seidel (PyAMG's SA default) cut iterations further but lost 20-35 % in time
+from n = 20k on. `None` selects the rule, a float fixes the value. `rho` is a seeded, hence deterministic, Arnoldi estimate
 (`utils.spectral.approximate_spectral_radius`), a pure function of `A`. It is
 memoized per matrix object (`utils.weak_cache.tensor_memo`: entries die with the
 matrix, an in-place edit invalidates, inference tensors are never cached), so
@@ -283,20 +295,21 @@ case up to lap2d n = 40 000. Other CPU matrices run the torch modified
 Gram-Schmidt loop, bit-identical to PyAMG's. `"cuda"` runs the torch loop with
 classical Gram-Schmidt and one reorthogonalization (`ORTHOGONALIZER_BY_DEVICE`:
 four block products per step, O(m) launches per pass).
-For `rho ~= 2` the rules give about 0.5 and 0.67; unlike a fixed 0.67 they keep
+For `rho ~= 2` the rules give about 0.5 (`1 / rho`) and 0.67 (`(4/3) / rho`); unlike a fixed 0.67 they keep
 the smoother convergent when `rho > 3` (`omega` must stay below `2 / rho`).
 The POD helpers `apply_jacobi_damping[_trajectory]` and
 `smoother_persistence_scales` default to the relaxation rule as well.
 Gauss-Seidel has no damping parameter.
 
 Device placement follows the smoother. `MultigridSmoother.placement` and
-`MultigridCycle.placement` are `Placement` members: `JacobiSmoother` is `SPMV_BOUND`,
-`GaussSeidelSmoother` (and the sparse `GaussSeidelMemo`) is `SEQUENTIAL_SWEEP`, a cycle
+`MultigridCycle.placement` are `Placement` members: `JacobiSmoother` and
+`MulticolorGaussSeidelSmoother` are `SPMV_BOUND`, `GaussSeidelSmoother` (and the sparse
+`GaussSeidelMemo`) is `SEQUENTIAL_SWEEP`, a cycle
 exposes its smoother's, and `AMGPreconditioner` and `BootCMatchPreconditioner` (dense and
 sparse) set `placement` on the instance from their solve cycle. So `vcycle_amg`,
-`wcycle_amg`, `pod2g_preconditioner`, `AdaptiveSAPreconditioner`, `BootstrapAMGPreconditioner`
-and BootCMatch are `SPMV_BOUND` by default and `SEQUENTIAL_SWEEP` when given a
-Gauss-Seidel solve smoother; the Gauss-Seidel used inside adaptive/bootstrap setup does not
+`wcycle_amg`, `pod2g_preconditioner` and BootCMatch are `SPMV_BOUND` by default and
+`SEQUENTIAL_SWEEP` when given a Gauss-Seidel solve smoother, and
+`AdaptiveSAPreconditioner` and `BootstrapAMGPreconditioner` the reverse; the Gauss-Seidel used inside adaptive/bootstrap setup does not
 count, since setup runs once on the matrix's own device and only `apply` is placed.
 
 Smoothers follow a prepare/apply split. A `MultigridSmoother` holds only
@@ -324,12 +337,12 @@ level just refitted and shares the other levels and the coarsest inverse), and
 `MultigridSmoother`, not a callable.
 
 All preset solve cycles accept a `smoother` strategy. `vcycle_amg`,
-`wcycle_amg`, `AdaptiveSAPreconditioner`, and `pod2g_preconditioner` default
-to weighted Jacobi for solve-time performance; supplying both a custom
+`wcycle_amg` and `pod2g_preconditioner` default to weighted Jacobi
+(`(4/3) / rho` for the SA presets, `1 / rho` for POD); supplying both a custom
 smoother and `smoother_omega` is rejected because the damping belongs only to
-the Jacobi default. `BootstrapAMGPreconditioner` instead defaults to
-symmetric Gauss-Seidel, the solve cycle of [STATUS14] Table 6, and has no
-`smoother_omega`. In both
+the Jacobi default. `AdaptiveSAPreconditioner` (PyAMG's `prepostsmoother`) and
+`BootstrapAMGPreconditioner` (the solve cycle of [STATUS14] Table 6) default to
+symmetric Gauss-Seidel and have no `smoother_omega`. In both
 adaptive SA and BAMG, this solve-time choice is deliberately isolated from
 the setup relaxation used to construct or improve test vectors: BAMG's
 compatible-relaxation coarsening keeps symmetric Gauss-Seidel

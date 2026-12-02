@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING
 
 from torchalg.multigrid import AMGPreconditioner, VCycle, WCycle
 
+from ._jacobi_omega import SMOOTHING_NOMINAL
 from ._native_cycle import export_cycle
 from .coarse_solve import dense_lu_coarse_solver
 from .coarsening import IMPROVE_CANDIDATE_SWEEPS, AggregationCoarsening
@@ -94,7 +95,9 @@ def vcycle_amg(
             rho(D^{-1}A)``, estimated once per level.
         n_levels (int): Number of hierarchy levels; must be at least 2.
         smoother_omega (float | None): Weighted-Jacobi relaxation damping.
-            ``None`` (default) is ``1 / rho(D^{-1}A)`` per level.
+            ``None`` (default) is ``(4/3) / rho(D^{-1}A)`` per level
+            (``SMOOTHING_NOMINAL``: the minimax over ``[rho/2, rho]``, measured faster
+            overall than PyAMG's ``1 / rho`` relaxation rule); a float fixes it.
         n_pre (int): Pre-smoothing steps (symmetric pre/post preserves SPD).
         n_post (int): Post-smoothing steps.
         smoother (MultigridSmoother | None): Explicit solve-time smoother.
@@ -120,7 +123,7 @@ def vcycle_amg(
             improve_candidates=improve_candidates,
         ),
         cycle=VCycle(
-            resolve_jacobi_default(smoother, smoother_omega),
+            resolve_jacobi_default(smoother, smoother_omega, SMOOTHING_NOMINAL),
             n_pre=n_pre,
             n_post=n_post,
             coarse_solver_factory=dense_lu_coarse_solver,
@@ -194,7 +197,7 @@ def wcycle_amg(
             improve_candidates=improve_candidates,
         ),
         cycle=WCycle(
-            resolve_jacobi_default(smoother, smoother_omega),
+            resolve_jacobi_default(smoother, smoother_omega, SMOOTHING_NOMINAL),
             n_pre=n_pre,
             n_post=n_post,
             coarse_solver_factory=dense_lu_coarse_solver,

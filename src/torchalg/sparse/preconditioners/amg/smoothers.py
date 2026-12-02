@@ -124,8 +124,12 @@ class JacobiSmoother:
 
     Args:
         omega (float | torch.Tensor | None): Damping factor. ``None``
-            (default) is the relaxation rule ``1 / rho(D^{-1}A)``, estimated
+            (default) is the spectral rule ``nominal / rho(D^{-1}A)``, estimated
             in ``prepare`` (never during sweeps); a float or 0-d tensor fixes it.
+        nominal (float): Numerator of the spectral rule: ``RELAXATION_NOMINAL``
+            (default, ``1 / rho``, PyAMG's relaxation default) or ``SMOOTHING_NOMINAL``
+            (``(4/3) / rho``, the minimax damping over ``[rho/2, rho]``; Briggs,
+            Henson & McCormick 2000, §2), the SA presets' default.
 
     Cost:
         Setup (``prepare``, once per matrix), ``z = nnz``, ``m`` the largest row
@@ -146,13 +150,18 @@ class JacobiSmoother:
 
     placement = Placement.SPMV_BOUND
 
-    def __init__(self, omega: float | torch.Tensor | None = None) -> None:
-        """Store the Jacobi damping factor.
+    def __init__(
+        self, omega: float | torch.Tensor | None = None, *, nominal: float = RELAXATION_NOMINAL
+    ) -> None:
+        """Store the Jacobi damping factor and the spectral rule's numerator.
 
         Args:
-            omega (float | None): Damping factor, or ``None`` for ``1 / rho``.
+            omega (float | None): Damping factor, or ``None`` for ``nominal / rho``.
+            nominal (float): Numerator of the spectral rule: ``RELAXATION_NOMINAL``
+                (``1 / rho``) or ``SMOOTHING_NOMINAL`` (``(4/3) / rho``).
         """
         self._omega = omega
+        self._nominal = nominal
 
     def prepare(self, A: torch.Tensor) -> PreparedJacobi:
         """Extract the diagonal and resolve the damping, once, for ``A``.
@@ -164,7 +173,7 @@ class JacobiSmoother:
             PreparedJacobi: Jacobi sweeps bound to ``A``.
         """
         diag = sparse_diagonal(A)
-        omega = jacobi_omega(A, RELAXATION_NOMINAL, self._omega)
+        omega = jacobi_omega(A, self._nominal, self._omega)
         diag_inv = torch.where(
             diag.abs() > _NEAR_ZERO_DIAGONAL_TOL,
             omega / diag,
@@ -322,6 +331,7 @@ class GaussSeidelMemo:
 def resolve_jacobi_default(
     smoother: MultigridSmoother | None,
     smoother_omega: float | None,
+    nominal: float = RELAXATION_NOMINAL,
 ) -> MultigridSmoother:
     """Select an injected smoother or construct the preset's sparse Jacobi default.
 
@@ -333,6 +343,8 @@ def resolve_jacobi_default(
     Args:
         smoother (MultigridSmoother | None): Explicit smoother strategy.
         smoother_omega (float | None): Damping for the sparse Jacobi default.
+        nominal (float): The Jacobi default's spectral-rule numerator when
+            ``smoother_omega`` is ``None`` (``RELAXATION_NOMINAL`` or ``SMOOTHING_NOMINAL``).
 
     Returns:
         MultigridSmoother: The explicit strategy or a sparse weighted-Jacobi
@@ -343,4 +355,6 @@ def resolve_jacobi_default(
     """
     if smoother is not None and smoother_omega is not None:
         raise ValueError("smoother_omega only applies when smoother is not provided")
-    return smoother if smoother is not None else JacobiSmoother(omega=smoother_omega)
+    if smoother is not None:
+        return smoother
+    return JacobiSmoother(omega=smoother_omega, nominal=nominal)

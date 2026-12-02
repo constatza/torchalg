@@ -178,6 +178,10 @@ class JacobiSmoother(SmootherBase):
             ``rho ~= 2``) - a tensor is accepted so callers holding an
             already-computed spectral-radius-derived value never have to
             round-trip it through Python before passing it back in.
+        nominal (float): Numerator of the spectral rule: ``RELAXATION_NOMINAL``
+            (default, ``1 / rho``, PyAMG's relaxation default) or ``SMOOTHING_NOMINAL``
+            (``(4/3) / rho``, the minimax damping over ``[rho/2, rho]``), the SA
+            presets' default.
 
     Attributes:
         placement (Placement): ``SPMV_BOUND``; a sweep is one matvec plus vector updates.
@@ -188,17 +192,27 @@ class JacobiSmoother(SmootherBase):
         - Vanek, P., Mandel, J., & Brezina, M. (1996). Algebraic multigrid by
           smoothed aggregation for second and fourth order elliptic problems.
           Computing, 56(3), 179-196. Section 3: omega = 4 / (3 * rho(D^{-1}A)).
+        - Briggs, W. L., Henson, V. E., & McCormick, S. F. (2000). *A Multigrid
+          Tutorial* (2nd ed.). SIAM. doi:10.1137/1.9780898719505. §2: weighted Jacobi
+          with omega = 2/3 damps the oscillatory modes of the 1-D model problem
+          (rho = 2) by 1/3, the ``SMOOTHING_NOMINAL`` rule.
     """
 
     placement = Placement.SPMV_BOUND
 
-    def __init__(self, omega: float | torch.Tensor | None = None) -> None:
-        """Store the Jacobi damping override.
+    def __init__(
+        self, omega: float | torch.Tensor | None = None, *, nominal: float = RELAXATION_NOMINAL
+    ) -> None:
+        """Store the Jacobi damping override and the spectral rule's numerator.
 
         Args:
-            omega (float | torch.Tensor | None): Damping factor, or ``None`` for ``1 / rho``.
+            omega (float | torch.Tensor | None): Damping factor, or ``None`` for
+                ``nominal / rho``.
+            nominal (float): Numerator of the spectral rule: ``RELAXATION_NOMINAL``
+                (``1 / rho``) or ``SMOOTHING_NOMINAL`` (``(4/3) / rho``).
         """
         self._omega = omega
+        self._nominal = nominal
 
     def prepare(self, A: torch.Tensor) -> PreparedJacobi:
         """Resolve the damping and the damped diagonal inverse of ``A``, eagerly.
@@ -210,7 +224,7 @@ class JacobiSmoother(SmootherBase):
             PreparedJacobi: Jacobi sweeps bound to ``A``.
         """
         diag = torch.diagonal(A)
-        omega = jacobi_omega(A, RELAXATION_NOMINAL, self._omega)
+        omega = jacobi_omega(A, self._nominal, self._omega)
         diag_inv = torch.where(
             diag.abs() > _NEAR_ZERO_DIAGONAL_TOL,
             omega / diag,
@@ -291,6 +305,7 @@ class MulticolorGaussSeidelSmoother(SmootherBase):
 def resolve_jacobi_default(
     smoother: MultigridSmoother | None,
     smoother_omega: float | None,
+    nominal: float = RELAXATION_NOMINAL,
 ) -> MultigridSmoother:
     """Select an injected smoother or construct the preset's Jacobi default.
 
@@ -301,6 +316,8 @@ def resolve_jacobi_default(
     Args:
         smoother (MultigridSmoother | None): Explicit smoother strategy.
         smoother_omega (float | None): Damping for the Jacobi default.
+        nominal (float): The Jacobi default's spectral-rule numerator when
+            ``smoother_omega`` is ``None`` (``RELAXATION_NOMINAL`` or ``SMOOTHING_NOMINAL``).
 
     Returns:
         MultigridSmoother: The explicit strategy or a weighted-Jacobi smoother.
@@ -310,4 +327,6 @@ def resolve_jacobi_default(
     """
     if smoother is not None and smoother_omega is not None:
         raise ValueError("smoother_omega only applies when smoother is not provided")
-    return smoother if smoother is not None else JacobiSmoother(omega=smoother_omega)
+    if smoother is not None:
+        return smoother
+    return JacobiSmoother(omega=smoother_omega, nominal=nominal)

@@ -171,7 +171,7 @@ def test_bootcmatch_estimates_the_finest_matrix_once_across_hierarchies(
 def test_adaptive_sa_fine_estimates_differ_by_start_vector(
     tree: Tree, operand: torch.Tensor, estimates: Estimates
 ) -> None:
-    tree.adaptive_sa(seed=SEED, num_candidates=2).setup(operand)
+    tree.adaptive_sa(seed=SEED, num_candidates=2, smoother=tree.jacobi_smoother()).setup(operand)
 
     assert len(estimates.prolongator) == ADAPTIVE_PROLONGATOR_ESTIMATES
     fine = [

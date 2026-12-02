@@ -190,8 +190,9 @@ passed to `PreparedTriangularSolve` on CPU/CUDA.
 
 ## Prepared smoothers
 
-Each smoother declares a `placement` (`Placement`): `JacobiSmoother` is `SPMV_BOUND`,
-`GaussSeidelSmoother` and `GaussSeidelMemo` are `SEQUENTIAL_SWEEP`. Cycles expose the
+Each smoother declares a `placement` (`Placement`): `JacobiSmoother` and
+`MulticolorGaussSeidelSmoother` are `SPMV_BOUND`, `GaussSeidelSmoother` and
+`GaussSeidelMemo` are `SEQUENTIAL_SWEEP`. Cycles expose the
 smoother's, and the AMG/BootCMatch preconditioners take their device placement from it, so a
 Jacobi-smoothed sparse AMG is placed like an SpMV and a Gauss-Seidel-smoothed one stays on the
 CPU.
@@ -201,8 +202,9 @@ matrix-dependent one-off computation and returns the object that sweeps, so
 `apply()` never estimates, schedules or factors anything.
 
 - `JacobiSmoother.prepare(A)` extracts the diagonal once and resolves the
-  damping eagerly (`1 / rho(D^-1 A)` from a fixed-seed Arnoldi estimate, or the
-  explicit override); the prepared object holds `omega / diag` with a zero
+  damping eagerly (`nominal / rho(D^-1 A)` from a fixed-seed Arnoldi estimate,
+  `nominal` 1 by default and 4/3 (`SMOOTHING_NOMINAL`) in `vcycle_amg`/`wcycle_amg`,
+  or the explicit override); the prepared object holds `omega / diag` with a zero
   step for near-zero diagonals. `smooth` is `x + diag_inv * (rhs - A @ x)`
   with no clone; `smooth_from_zero` skips the first `A @ 0`. Both accept a
   vector `(n,)` or a block `(n, k)`.
@@ -271,6 +273,27 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   (`utils.csr_index.compact_csr_indices`): PyTorch's CPU sparse BLAS narrows
   int64 indices on every product, so narrowing once at setup makes SpMV
   1.5-2.5x faster and the AMG V-cycles 1.2-1.8x faster, bit-identical.
+- `MulticolorGaussSeidelSmoother.prepare(A)` colours the pattern of `A + A^T` greedily
+  (`native.greedy_coloring`: rows in ascending order, each the smallest colour its
+  neighbours leave free; Saad 2003 §3.3.3 Alg. 3.6, §12.4) and returns symmetric
+  Gauss-Seidel in colour order (Adams 2001): a forward sweep visits the colour classes in
+  ascending colour, the backward sweep in descending colour, and the rows of one class,
+  which never read each other, update at once. A different linear operator from
+  `GaussSeidelSmoother` (red-black on a 5-point grid), so cycles and iteration counts
+  differ. On the CPU a float64 matrix gets `NativeSymmetricGaussSeidel` with
+  `order="multicolor"`: the extension stores each row's entries by colour (a counting
+  sort per row) and runs each class as one parallel level over `torch.get_num_threads()`
+  threads when some class exceeds 512 rows (`levels::splits`), else row by row in the
+  same order (classes that narrow were measured 8x slower with the atomic copies, on
+  30-70 colour coarse levels); either way bitwise equal across pool sizes. Other
+  operands get the torch sweeps `PreparedMulticolorGaussSeidel` (two row slices per
+  class), equal to rounding. A native cycle exports multicolour levels (each
+  `MultigridLevel` carries its order). Measured at 4 threads it is no preset's default:
+  its sweeps beat serial Gauss-Seidel's (box3d n = 27 000 SA solve 10.2 against 15.7 ms),
+  but colouring and the sorted copy cost about 12 ms per prepare at that size against
+  1.3 ms, paid twice per level (the smoother and the native cycle each prepare), so
+  setup plus solve lost to serial Gauss-Seidel and to weighted Jacobi on lap2d
+  n = 20k/40k and box3d n = 5k/27k, and bootstrap AMG took more PCG iterations with it.
 - `vcycle_amg`, `wcycle_amg` and the prebuilt presets' `_presets.prebuilt_cycle`
   (adaptive SA, bootstrap AMG, BootCMatch) give their cycle
   `export=_native_cycle.export_cycle`, which looks the finest matrix's device type up in `CYCLE_EXPORT_BY_DEVICE`. On the CPU,
@@ -296,7 +319,7 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   box3d n = 2 744; Gauss-Seidel smoothed adaptive SA and bootstrap AMG 1.22-1.28x,
   BootCMatch 1.25x at box3d and 1.07x at lap2d (its 970-row coarse inverse is one
   single-threaded product). Weighted-Jacobi hierarchies, the default of every preset
-  except bootstrap AMG (Gauss-Seidel by default), do not export: a Jacobi level is products only, and MKL's single-threaded CSR product
+  except adaptive SA and bootstrap AMG (Gauss-Seidel by default), do not export: a Jacobi level is products only, and MKL's single-threaded CSR product
   is about 1.5x faster than the extension's row kernel (lap2d n = 40 000: 100 against
   150 us). Compiled on row-parallel products at torch's thread count, every preset lost
   from n = 10 000 on (0.57-0.90x over 1-4 threads). A single-hierarchy preset whose
