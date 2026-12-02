@@ -35,8 +35,18 @@ def depth_neighborhood(
     col: IndexArray,
     n: int,
     depth: int,
+    threads: int,
 ) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
     """Return int64 ``(crow, col)`` of the off-diagonal depth-``depth`` reach."""
+
+def ls_candidates(
+    crow: IndexArray,
+    col: IndexArray,
+    coarse_mask: NDArray[np.bool_],
+    depth: int,
+    threads: int,
+) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
+    """Return int64 ``(local_row, col)``: each fine row's coarse depth-``depth`` reach."""
 
 class IC0Breakdown(ValueError):
     """IC(0) met a non-positive pivot; ``args`` are ``(row, pivot)``."""

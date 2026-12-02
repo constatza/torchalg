@@ -123,15 +123,16 @@ def snapshots_with_spectrum(test_seed: int) -> Callable[[list[float], int], torc
 
     Returns:
         Callable: ``(singular_values, n_samples) -> (n_samples, 200)`` snapshots; a
-            spectrum shorter than ``n_samples`` is padded with exact zeros.
+            spectrum shorter than ``min(n_samples, 200)`` is padded with exact zeros.
     """
     n_dofs = 200
 
     def build(singular_values: list[float], n_samples: int) -> torch.Tensor:
         generator = torch.Generator().manual_seed(test_seed)
-        u, _ = torch.linalg.qr(torch.randn(n_samples, n_samples, generator=generator).double())
-        v, _ = torch.linalg.qr(torch.randn(n_dofs, n_samples, generator=generator).double())
-        sigma = torch.zeros(n_samples, dtype=torch.float64)
+        modes = min(n_samples, n_dofs)
+        u, _ = torch.linalg.qr(torch.randn(n_samples, modes, generator=generator).double())
+        v, _ = torch.linalg.qr(torch.randn(n_dofs, modes, generator=generator).double())
+        sigma = torch.zeros(modes, dtype=torch.float64)
         sigma[: len(singular_values)] = torch.tensor(singular_values, dtype=torch.float64)
         return (u * sigma) @ v.mT
 

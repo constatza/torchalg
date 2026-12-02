@@ -96,3 +96,15 @@ class TestSparseAlgebraicDistance:
         test_vectors = torch.randn(poisson_1d_dense.shape[0], 2, dtype=poisson_1d_dense.dtype)
         with pytest.raises(ValueError, match="sparse CSR"):
             sparse_algebraic_distance(test_vectors, poisson_1d_dense, depth=1)
+
+
+def test_given_product_is_bitwise_equal_to_computing_it(
+    poisson_2d_csr: torch.Tensor, poisson_2d_test_vectors: torch.Tensor
+) -> None:
+    """A caller's ``A @ V`` replaces the kernel's own: same op, same inputs, same bits."""
+    product = poisson_2d_csr @ poisson_2d_test_vectors
+    expected = sparse_algebraic_distance(poisson_2d_test_vectors, poisson_2d_csr, depth=2)
+    actual = sparse_algebraic_distance(
+        poisson_2d_test_vectors, poisson_2d_csr, depth=2, product=product
+    )
+    assert torch.equal(actual.values(), expected.values())

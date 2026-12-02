@@ -29,6 +29,7 @@ from torchalg.preconditioners.implementations.amg.bootcmatch import (
 from torchalg.preconditioners.implementations.amg.bootstrap import (
     BootstrapAMGPreconditioner as DenseBootstrap,
 )
+from torchalg.preconditioners.implementations.amg.variants import vcycle_amg as dense_vcycle_amg
 from torchalg.sparse.preconditioners.amg import _jacobi_omega as sparse_jacobi
 from torchalg.sparse.preconditioners.amg import adaptive as sparse_adaptive
 from torchalg.sparse.preconditioners.amg.adaptive import (
@@ -40,6 +41,8 @@ from torchalg.sparse.preconditioners.amg.bootcmatch import (
 from torchalg.sparse.preconditioners.amg.bootstrap import (
     BootstrapAMGPreconditioner as SparseBootstrap,
 )
+from torchalg.sparse.preconditioners.amg.variants import vcycle_amg as sparse_vcycle_amg
+from torchalg.utils.weak_cache import fresh_memos
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -48,6 +51,7 @@ POISSON_SIZE = 300
 SEED = 0
 ADAPTIVE_PROLONGATOR_ESTIMATES = 18
 ADAPTIVE_FINE_ESTIMATES = 4
+SA_LEVELS = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,12 +63,19 @@ class Tree:
     adaptive_sa: type
     bootstrap: type
     bootcmatch: type
+    vcycle_amg: Callable[..., Any]
     to_operand: Callable[[torch.Tensor], torch.Tensor]
 
 
 TREES = {
     "dense": Tree(
-        dense_jacobi, dense_adaptive, DenseAdaptiveSA, DenseBootstrap, DenseBootCMatch, lambda a: a
+        dense_jacobi,
+        dense_adaptive,
+        DenseAdaptiveSA,
+        DenseBootstrap,
+        DenseBootCMatch,
+        dense_vcycle_amg,
+        lambda a: a,
     ),
     "sparse": Tree(
         sparse_jacobi,
@@ -72,6 +83,7 @@ TREES = {
         SparseAdaptiveSA,
         SparseBootstrap,
         SparseBootCMatch,
+        sparse_vcycle_amg,
         lambda a: a.to_sparse_csr(),
     ),
 }
@@ -163,3 +175,23 @@ def test_adaptive_sa_fine_estimates_differ_by_start_vector(
     assert len(fine) == ADAPTIVE_FINE_ESTIMATES
     assert len(set(fine)) == len(fine)
     assert estimates.smoother == [POISSON_SIZE, 200, 68, 24]
+
+
+def test_smoothed_aggregation_level_shares_one_estimate_inside_fresh_memos(
+    tree: Tree, operand: torch.Tensor, estimates: Estimates
+) -> None:
+    with fresh_memos():
+        preconditioner = tree.vcycle_amg(n_levels=SA_LEVELS).setup(operand)
+
+    assert estimates.smoother == _level_sizes(preconditioner)[:-1]
+
+
+def test_each_fresh_memos_block_pays_the_fine_estimate_again(
+    tree: Tree, operand: torch.Tensor, estimates: Estimates
+) -> None:
+    tree.vcycle_amg(n_levels=SA_LEVELS).setup(operand)
+    for _ in range(2):
+        with fresh_memos():
+            tree.vcycle_amg(n_levels=SA_LEVELS).setup(operand)
+
+    assert estimates.smoother.count(POISSON_SIZE) == 3

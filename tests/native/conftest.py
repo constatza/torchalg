@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
+
 import pytest
 import torch
 
@@ -226,3 +229,20 @@ def grid_csr(request: pytest.FixtureRequest) -> torch.Tensor:
     if request.param == "lap2d_10k":
         return request.getfixturevalue("lap2d_10k_csr")
     return request.getfixturevalue(f"{request.param}_dense").to_sparse_csr()
+
+
+@pytest.fixture
+def with_threads() -> Iterator[Callable[[int], AbstractContextManager[None]]]:
+    """Runs a block under ``torch.set_num_threads(count)``; restores the count after."""
+    saved = torch.get_num_threads()
+
+    @contextmanager
+    def threads(count: int) -> Iterator[None]:
+        torch.set_num_threads(count)
+        try:
+            yield
+        finally:
+            torch.set_num_threads(saved)
+
+    yield threads
+    torch.set_num_threads(saved)

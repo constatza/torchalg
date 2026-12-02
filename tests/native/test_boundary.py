@@ -58,7 +58,7 @@ def test_depth_neighborhood_rejects_unsorted_columns(
 ) -> None:
     crow, col = unsorted_row_csr
     with pytest.raises(ValueError, match="not strictly ascending"):
-        _rust.depth_neighborhood(crow, col, 2, 1)
+        _rust.depth_neighborhood(crow, col, 2, 1, 1)
 
 
 def test_depth_neighborhood_rejects_mixed_index_widths(
@@ -66,7 +66,7 @@ def test_depth_neighborhood_rejects_mixed_index_widths(
 ) -> None:
     crow, col = unsorted_row_csr
     with pytest.raises(ValueError, match="share one index dtype"):
-        _rust.depth_neighborhood(crow, col.astype(np.int32), 2, 1)
+        _rust.depth_neighborhood(crow, col.astype(np.int32), 2, 1, 1)
 
 
 def test_depth_neighborhood_rejects_a_negative_index(
@@ -74,7 +74,18 @@ def test_depth_neighborhood_rejects_a_negative_index(
 ) -> None:
     crow, _ = unsorted_row_csr
     with pytest.raises(ValueError, match="negative index"):
-        _rust.depth_neighborhood(crow, np.array([-1, 0], dtype=np.int64), 2, 1)
+        _rust.depth_neighborhood(crow, np.array([-1, 0], dtype=np.int64), 2, 1, 1)
+
+
+def test_ls_candidates_reject_a_mask_that_disagrees_with_the_matrix() -> None:
+    """The mask sets ``n``, so a mismatch surfaces as the row pointer's length."""
+    crow, col = np.array([0, 1, 2], dtype=np.int64), np.array([1, 0], dtype=np.int64)
+    with pytest.raises(ValueError, match="crow has length 4, expected 3"):
+        _rust.ls_candidates(
+            np.array([0, 1, 2, 2], dtype=np.int64), col, np.zeros(2, dtype=bool), 1, 1
+        )
+    with pytest.raises(ValueError, match="thread"):
+        _rust.ls_candidates(crow, col, np.zeros(2, dtype=bool), 1, 0)
 
 
 @pytest.fixture

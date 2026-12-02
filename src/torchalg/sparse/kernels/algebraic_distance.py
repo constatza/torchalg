@@ -46,6 +46,7 @@ def sparse_algebraic_distance(
     matrix: torch.Tensor,
     depth: int = 1,
     weights: torch.Tensor | None = None,
+    product: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Pairwise caliber-one algebraic distance ``r_ij`` ([AD11] eq. 4.3), sparse CSR.
 
@@ -59,6 +60,8 @@ def sparse_algebraic_distance(
             (``test_vector_weights``), shape ``(k,)``; ``None`` computes the ``T = I``
             reduction here. A caller that also fits interpolation to the same vectors
             passes the weights it computed once for both.
+        product (torch.Tensor | None): ``matrix @ test_vectors``, shape ``(n, k)``,
+            shared by the weights and the LSR correction; ``None`` computes it here.
 
     Returns:
         torch.Tensor: Sparse CSR algebraic-distance matrix ``r``, shape
@@ -71,9 +74,13 @@ def sparse_algebraic_distance(
     _require_csr(matrix, "sparse_algebraic_distance")
     n = matrix.shape[0]
     neighborhood = sparse_depth_neighborhood(matrix, depth)
+    if product is None:
+        product = matrix @ test_vectors
     if weights is None:
-        weights = test_vector_weights(test_vectors, matrix)
-    corrected = sparse_lsr_correction(test_vectors, matrix, torch.arange(n, device=matrix.device))
+        weights = test_vector_weights(test_vectors, matrix, product=product)
+    corrected = sparse_lsr_correction(
+        test_vectors, matrix, torch.arange(n, device=matrix.device), product=product
+    )
 
     row = _expand_row_index(neighborhood)
     col = neighborhood.col_indices()

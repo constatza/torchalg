@@ -99,6 +99,15 @@ def jacobi_omega(
 ) -> torch.Tensor:
     """Resolve a Jacobi damping factor: the explicit value, else ``nominal / rho``.
 
+    Cost:
+        An explicit ``override`` costs one scalar conversion. Otherwise a memo miss
+        costs one ``jacobi_spectral_radius`` run (``n^2`` for the diagonal scaling
+        plus one Arnoldi estimate) and a memo hit (a second consumer of the same
+        level matrix) one division. The memo outlives a setup, so repeated setups
+        of one matrix object skip the estimate after the first; a benchmark
+        includes it in every timed setup by running each one inside
+        ``torchalg.utils.weak_cache.fresh_memos()``.
+
     Args:
         matrix (torch.Tensor): Matrix the damping is applied to.
         nominal (float): ``RELAXATION_NOMINAL`` or ``PROLONGATION_NOMINAL``.

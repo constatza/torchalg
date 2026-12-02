@@ -11,7 +11,7 @@ Size caps keep the whole suite within minutes on a CPU: dense IC(0)/ILU are mask
 column sweeps and dense adaptive/bootstrap setups cost tens of seconds near n = 3000,
 so they skip the n = 10000 case. Dense Jacobi stops at n = 10000 (dense storage), so the
 large cases (``benchmarks.cases.large_csr_cases``) are CSR-only. Sparse variants run every
-case except sparse bootstrap AMG, whose setup alone takes ~24 s at n = 27 000.
+case except sparse bootstrap AMG beyond n = 30 000 (setup about 2.1 s at n = 27 000).
 """
 
 from __future__ import annotations
@@ -194,7 +194,7 @@ DENSE_AMG_REASON = (
 DENSE_BOOTSTRAP_CAP = 2744
 DENSE_BOOTSTRAP_REASON = "dense bootstrap/adaptive setup takes tens of seconds at n~3000"
 SPARSE_BOOTSTRAP_CAP = 30000
-SPARSE_BOOTSTRAP_REASON = "sparse bootstrap setup takes ~5 s at n=27000; larger is skipped"
+SPARSE_BOOTSTRAP_REASON = "sparse bootstrap setup takes ~2.1 s at n=27000; larger is skipped"
 
 # Iteration caps are generous multiples of the counts first observed; a method needing
 # more than its cap has regressed, not merely slowed.
