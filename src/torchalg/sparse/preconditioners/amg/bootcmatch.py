@@ -9,7 +9,7 @@ device-move handling). Every change from the dense class follows directly
 from storage format, not a different algorithm: this tree's own
 ``BootCMatchCoarsening`` (sparse CSR, ``bootcmatch_coarsening.py``) and
 ``_presets.prebuilt_cycle``/``smoothers.resolve_jacobi_default`` (sparse
-Jacobi default, ``dense_pseudo_inverse_solve`` coarse solver) in place of
+Jacobi default, ``dense_lu_coarse_solver`` coarse solver) in place of
 the dense tree's equivalents.
 """
 
@@ -21,25 +21,34 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 
-from torchalg.multigrid import PreparedHierarchy, VCycle
+from torchalg.multigrid import KCycle, PreparedHierarchy
 from torchalg.multigrid.bootcmatch_setup import BootCMatchSetup
 from torchalg.preconditioners.base import (
     MatrixSetupPreconditioner,
     PreconditionerContext,
 )
+from torchalg.utils.bootcmatch_options import (
+    TOMS_MAX_LEVELS,
+    CoarseSizeRule,
+    CompositeOrder,
+    MatchingWeights,
+    SolveCycle,
+)
 from torchalg.utils.device import moved_to
 
 from ._presets import prebuilt_cycle, seeded_draw
 from .bootcmatch_coarsening import BootCMatchCoarsening
-from .smoothers import resolve_jacobi_default
+from .coarse_solve import dense_lu_coarse_solver
+from .smoothers import ForwardBackwardGaussSeidelSmoother, resolve_jacobi_default
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import Self
 
-    from torchalg.multigrid.protocols import MultigridSmoother
+    from torchalg.multigrid.coarse_solve import CoarseSolverFactory
+    from torchalg.multigrid.protocols import MultigridCycle, MultigridSmoother
 
-__all__ = ["BootCMatchPreconditioner"]
+__all__ = ["BootCMatchPreconditioner", "toms2018_preconditioner"]
 
 
 class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
@@ -53,31 +62,36 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
         right-hand-side columns; per hierarchy ``j`` its levels ``l`` with ``z_l``,
         ``n_l`` and prolongator entries ``p_l``, coarsest dimension ``c_j``.
         Setup is ``BootCMatchSetup.run`` (its Cost: ``r`` hierarchy builds and
-        preparations, ``k_max r(r + 1) / 2`` power-iteration cycles, ``S`` one rate
-        read per round plus the coarsening reads), with the sparse
+        preparations, ``R`` power-iteration rounds of ``C`` cycles in all, ``S`` one
+        rate read per round plus the coarsening reads), with the sparse
         ``BootCMatchCoarsening.build_transfer`` per level and the solve-time cycle's
-        preparation (Jacobi: one diagonal and one Arnoldi estimate per level):
+        preparation (Jacobi: one diagonal and one Arnoldi estimate per level; the
+        coarsest level's LU factorization):
         ``W = sum_j (W_bt,j + W_prep,j) + C (2z + n + W_cyc)``,
         ``D = sum_j (D_bt,j + D_prep,j) + C (D_cyc + ceil(log2 m) + 2)``,
-        ``L = sum_j (L_bt,j + L_prep,j) + C (L_cyc + 2) + 12 r`` and
-        ``S = sum_j (S_bt,j + S_prep,j) + r``, with ``C = k_max r(r + 1) / 2`` and
-        ``bt`` summed over the levels of hierarchy ``j``.
-        Apply: one multiplicative sweep over the ``r`` hierarchies, each a product
-        ``A x``, a subtraction, one cycle and a correction (the first product is on
-        the zero iterate). With the default Jacobi V(1,1),
+        ``L = sum_j (L_bt,j + L_prep,j) + C (L_cyc + 2) + 12 R`` and
+        ``S = sum_j (S_bt,j + S_prep,j) + R``, with ``R = r``, or ``R = r - 1`` once
+        ``r = max_hierarchies`` (a full composite skips its rate round),
+        ``C = k_max R(R + 1) / 2`` and ``bt`` summed over the levels of hierarchy ``j``.
+        Apply: one sweep over the ``s`` cycles of ``composite_order`` (``s = 2r - 1``
+        symmetrized, the default; ``s = r`` multiplicative), each a product ``A x``, a
+        subtraction, one cycle and a correction (the first product is on the zero
+        iterate). With the default Jacobi V(1,1) and LU coarse solve,
         ``W_cyc,j = sum_l (4z_l + 6n_l + 4p_l)k + 2c_j^2 k``, so
-        ``W = r(2z + 2n)k + sum_j W_cyc,j``,
-        ``D = sum_j [D_cyc,j + ceil(log2 m) + 3]`` (the hierarchies are applied in
-        sequence), ``L = 1 + sum_j (3 + L_cyc,j)`` with ``L_cyc,j = 10 N_j - 9``
-        (``N_j`` levels) and ``S = 0``.
+        ``W = s(2z + 2n)k + sum W_cyc,j`` over the ``s`` cycles,
+        ``D = sum [D_cyc,j + ceil(log2 m) + 3]`` over the ``s`` cycles (applied in
+        sequence; the LU coarse solve puts ``2c_j`` in ``D_cyc,j``),
+        ``L = 1 + sum (3 + L_cyc,j)`` with ``L_cyc,j = 10 N_j - 9`` (``N_j`` levels)
+        and ``S = 0``.
         Roofline and work-depth: as ``AMGPreconditioner`` per hierarchy
-        (memory-bound SpMVs); the composite multiplies the depth by ``r``.
+        (memory-bound SpMVs); the composite multiplies the depth by ``s``.
 
     Args:
         seed (int): Seed of the default random-vector source.
         draw (Callable[[int], torch.Tensor] | None): Explicit uniform
             ``[0, 1)`` source overriding ``seed``.
-        max_levels (int): Maximum number of levels per hierarchy.
+        max_levels (int): Maximum number of levels per hierarchy; the default is TOMS
+            Section 7's 40.
         max_coarse (int | None): Stop coarsening at this many coarse nodes;
             ``None`` takes TOMS Section 7's ``40 n^(1/3)``
             (``bootcmatch_setup.toms_max_coarse``).
@@ -95,6 +109,15 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
             weighted-Jacobi solve smoother.
         n_pre (int): Solve-time pre-smoothing sweeps.
         n_post (int): Solve-time post-smoothing sweeps.
+        matching_weights (MatchingWeights): Transform of the edge weights before
+            matching.
+        coarse_size_rule (CoarseSizeRule): How each hierarchy's coarse-size bound
+            evolves (TOMS Section 7's slow-coarsening rule or a fixed bound).
+        coarse_solver (CoarseSolverFactory): Coarsest-level solve; the default
+            ``dense_lu_coarse_solver`` is TOMS Section 7's direct solve, ``dense_pseudo_inverse_coarse_solver``
+            the robust choice for a singular coarsest level.
+        solve_cycle (SolveCycle): V-cycle (linear, PCG) or K-cycle (flexible CG).
+        composite_order (CompositeOrder): Order of the composite's hierarchies.
 
     References:
         - D'Ambra, Filippone, Vassilevski (2018). BootCMatch: a Software
@@ -106,7 +129,7 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
         self,
         seed: int = 0,
         draw: Callable[[int], torch.Tensor] | None = None,
-        max_levels: int = 10,
+        max_levels: int = TOMS_MAX_LEVELS,
         max_coarse: int | None = None,
         matching_sweeps: int = 2,
         k_max: int = 10,
@@ -116,6 +139,11 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
         smoother_omega: float | None = None,
         n_pre: int = 1,
         n_post: int = 1,
+        matching_weights: MatchingWeights = MatchingWeights.LOG_PRODUCT,
+        coarse_size_rule: CoarseSizeRule = CoarseSizeRule.FIXED,
+        coarse_solver: CoarseSolverFactory = dense_lu_coarse_solver,
+        solve_cycle: SolveCycle = SolveCycle.V_CYCLE,
+        composite_order: CompositeOrder = CompositeOrder.SYMMETRIZED,
     ) -> None:
         """Store setup hyperparameters; ``setup()`` runs the BootCMatch bootstrap loop.
 
@@ -137,14 +165,27 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
                 weighted-Jacobi solve smoother.
             n_pre (int): Solve-time pre-smoothing sweeps.
             n_post (int): Solve-time post-smoothing sweeps.
+            matching_weights (MatchingWeights): Transform of the edge weights.
+            coarse_size_rule (CoarseSizeRule): How the coarse-size bound evolves.
+            coarse_solver (CoarseSolverFactory): Coarsest-level solve.
+            solve_cycle (SolveCycle): V-cycle or K-cycle.
+            composite_order (CompositeOrder): Order of the composite's hierarchies.
         """
         nn.Module.__init__(self)
-        self._cycle: VCycle = prebuilt_cycle(
-            resolve_jacobi_default(smoother, smoother_omega), n_pre=n_pre, n_post=n_post
+        self._solve_cycle = solve_cycle
+        self._composite_order = composite_order
+        self._cycle: MultigridCycle = _build_cycle(
+            solve_cycle,
+            resolve_jacobi_default(smoother, smoother_omega),
+            n_pre,
+            n_post,
+            coarse_solver,
         )
         self.placement = self._cycle.placement
         self._bootcmatch_setup = BootCMatchSetup(
-            coarsening_factory=partial(BootCMatchCoarsening, matching_sweeps=matching_sweeps),
+            coarsening_factory=partial(
+                BootCMatchCoarsening, matching_sweeps=matching_sweeps, weights=matching_weights
+            ),
             cycle=self._cycle,
             draw=draw if draw is not None else seeded_draw(seed),
             max_levels=max_levels,
@@ -152,6 +193,7 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
             k_max=k_max,
             rho_desired=rho_desired,
             max_hierarchies=max_hierarchies,
+            coarse_size_rule=coarse_size_rule,
         )
         self._hierarchies: tuple[PreparedHierarchy, ...] = ()
         self._matrix: torch.Tensor
@@ -218,17 +260,17 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
         """Whether Flexible CG is required.
 
         Returns:
-            bool: ``False`` - a fixed linear composite of fixed linear
-                cycles, same as ``BootstrapAMGPreconditioner``.
+            bool: ``True`` for the K-cycle, which is nonlinear; ``False`` for the
+                V-cycle, a fixed linear composite of fixed linear cycles.
         """
-        return False
+        return self._solve_cycle is SolveCycle.K_CYCLE
 
     def apply(
         self,
         residual: torch.Tensor,
         context: PreconditionerContext | None = None,
     ) -> torch.Tensor:
-        """Apply the multiplicative composite correction.
+        """Apply the composite correction, hierarchies in ``composite_order``.
 
         Args:
             residual (torch.Tensor): Current residual vector r_k.
@@ -237,10 +279,10 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
 
         Returns:
             torch.Tensor: Approximate solution to ``A z = r`` from sweeping
-            every hierarchy's cycle once, multiplicative-Schwarz style.
+            every cycle of the composite order once, multiplicative-Schwarz style.
         """
         x = torch.zeros_like(residual)
-        for hierarchy in self._hierarchies:
+        for hierarchy in _application_order(self._hierarchies, self._composite_order):
             x = x + self._cycle.apply(hierarchy, residual - self._matrix @ x)
         return x
 
@@ -251,3 +293,80 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
             str: e.g. ``"BootCMatch(n_hierarchies=2)"``.
         """
         return f"BootCMatch(n_hierarchies={len(self._hierarchies)})"
+
+
+def _build_cycle(
+    solve_cycle: SolveCycle,
+    smoother: MultigridSmoother,
+    n_pre: int,
+    n_post: int,
+    coarse_solver: CoarseSolverFactory,
+) -> MultigridCycle:
+    """The solve-time cycle ``solve_cycle`` names, around ``smoother`` and ``coarse_solver``.
+
+    Args:
+        solve_cycle (SolveCycle): Cycle kind.
+        smoother (MultigridSmoother): Smoother of every non-coarsest level.
+        n_pre (int): Pre-smoothing steps.
+        n_post (int): Post-smoothing steps.
+        coarse_solver (CoarseSolverFactory): Coarsest-level solve.
+
+    Returns:
+        MultigridCycle: The cycle.
+    """
+    match solve_cycle:
+        case SolveCycle.V_CYCLE:
+            return prebuilt_cycle(smoother, n_pre, n_post, coarse_solver_factory=coarse_solver)
+        case SolveCycle.K_CYCLE:
+            return KCycle(smoother, n_pre, n_post, coarse_solver_factory=coarse_solver)
+
+
+def _application_order(
+    hierarchies: tuple[PreparedHierarchy, ...], order: CompositeOrder
+) -> tuple[PreparedHierarchy, ...]:
+    """The hierarchies in the order one composite application visits them.
+
+    Args:
+        hierarchies (tuple[PreparedHierarchy, ...]): ``B_0, ..., B_{r-1}``.
+        order (CompositeOrder): Composite order.
+
+    Returns:
+        tuple[PreparedHierarchy, ...]: ``B_0 .. B_{r-1}``, or ``B_0 .. B_{r-1} .. B_0``.
+    """
+    match order:
+        case CompositeOrder.MULTIPLICATIVE:
+            return hierarchies
+        case CompositeOrder.SYMMETRIZED:
+            return hierarchies + hierarchies[-2::-1]
+
+
+def toms2018_preconditioner(seed: int = 0) -> BootCMatchPreconditioner:
+    """BootCMatch as TOMS 2018 Section 7 runs it for Table 5 (single component).
+
+    One hierarchy (no bootstrap, ``nboot = 1``), seeded with the constant vector;
+    double pairwise unsmoothed aggregation on log-product matching weights; a coarse
+    bound of ``40 n^(1/3)`` raised tenfold after slow coarsening; at most 40 levels;
+    an LU coarsest solve (the paper's SuperLU, here dense); a symmetric K-cycle with two
+    inner flexible-CG steps and one forward Gauss-Seidel pre- and one backward
+    post-smoothing sweep on every level. Solve with flexible CG under
+    ``bootcmatch_options.TOMS2018_KRYLOV`` (FCG(1), ``rtol = 1e-6``, 1000 iterations).
+
+    Args:
+        seed (int): Seed of the random source (unused by a single component, kept for
+            a reproducible preconditioner).
+
+    Returns:
+        BootCMatchPreconditioner: The preset, before ``setup``.
+    """
+    return BootCMatchPreconditioner(
+        seed=seed,
+        max_levels=TOMS_MAX_LEVELS,
+        matching_sweeps=2,
+        max_hierarchies=1,
+        smoother=ForwardBackwardGaussSeidelSmoother(),
+        matching_weights=MatchingWeights.LOG_PRODUCT,
+        coarse_size_rule=CoarseSizeRule.SLOW_COARSENING,
+        coarse_solver=dense_lu_coarse_solver,
+        solve_cycle=SolveCycle.K_CYCLE,
+        composite_order=CompositeOrder.MULTIPLICATIVE,
+    )

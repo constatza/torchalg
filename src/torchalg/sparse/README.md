@@ -12,7 +12,9 @@ algorithm based on the matrix representation they already own.
   takes a CSR matrix directly, since its basis and coarse matrix are dense.
   Every sparse AMG preset (`vcycle_amg`, `wcycle_amg`, `AdaptiveSAPreconditioner`,
   `BootstrapAMGPreconditioner`, `BootCMatchPreconditioner`) is constructed from
-  configuration alone and bound to a CSR matrix by `.setup(A)`.
+  configuration alone and bound to a CSR matrix by `.setup(A)`. BootCMatch's
+  literature options and measured defaults are described once, for both trees, in
+  `torchalg/preconditioners/README.md`.
 - Device-specific implementations are chosen by per-operation registries keyed
   by device type (`kernels.triangular.TRIANGULAR_SOLVER_BY_DEVICE`,
   `LEVEL_SCHEDULER_BY_DEVICE`), never by device checks at call sites.

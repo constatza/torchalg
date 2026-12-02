@@ -585,13 +585,39 @@ known deviation, kept as it is.
 
 `BootCMatchPreconditioner` (`amg/bootcmatch.py`, CSR sibling in `torchalg.sparse`) runs
 `multigrid.bootcmatch_setup.BootCMatchSetup`: hierarchies built by compatible weighted
-matching, composed multiplicatively until the measured rate meets `rho_desired`. Its
+matching, composed multiplicatively until the measured rate meets `rho_desired`, and
+applied in symmetrized order (`B_0 .. B_{r-1} .. B_0`). Its
 defaults follow D'Ambra, Filippone and Vassilevski (ACM TOMS 44(4), 2018, Section 7) and
 their reference drivers: the first hierarchy is seeded with the constant vector (a random
 seed left lap2d at 76-211 PCG iterations), each level composes `matching_sweeps = 2`
 pairwise matchings (double pairwise aggregates) and coarsening stops at
-`toms_max_coarse(n) = floor(40 n^(1/3))` rows. The solve cycle stays a weighted-Jacobi
-V(1,1); the paper's K-cycle was not cheaper here.
+`toms_max_coarse(n) = floor(40 n^(1/3))` rows.
+
+Where this implementation and the paper differ, both variants are selectable through
+`utils.bootcmatch_options` and the measured winner is the default; on a tie (same
+iterations, time within noise) the paper's variant is. `toms2018_preconditioner()` sets
+every paper choice at once (one hierarchy, K-cycle, forward/backward Gauss-Seidel, solved
+with FCG(1) under `TOMS2018_KRYLOV`). Measured setup + solve ms, PCG to `rtol = 1e-8`, 4
+threads, CPU, min of 3, on lap2d n = 10 000 / 40 000 / 99 856, box3d n = 10 648 / 27 000
+/ 97 336 and the n = 10 000 scaled `D A D`, rotated-anisotropic and coefficient-jump
+problems:
+
+| choice | variants (paper last) | default | evidence |
+|---|---|---|---|
+| matching weights | raw `a_hat` / log-product | log-product | the same matching on SPD matrices (proof in `MatchingWeights`); 9/9 cases equal iterations and time |
+| `max_levels` | 10 / 40 | 40 | no case reaches 10 levels; tie |
+| coarsest solve | pseudo-inverse / LU | LU | setup faster on 9/9 (lap2d 99 856: 153 against 196 ms), solve 1-20 % slower; total 4 % lower in geometric mean (lap2d 10 000 and 99 856: -16 % and -11 %; `D A D` and jump: +4 %). The pseudo-inverse stays the choice for a singular coarsest level, where LU raises, and for many solves per setup (break-even about 90 iterations at lap2d 99 856) |
+| coarse bound | fixed / slow coarsening | fixed | slow coarsening roughly doubles the coarsest level where it triggers and costs more there: lap2d 40 000 112.6 against 69.2 ms, `D A D` 91.0 against 84.3, jump 32.1 against 29.3 (36 against 39 iterations); elsewhere within noise |
+| composite order | one pass / symmetrized | symmetrized | identical with one hierarchy, which every default run above builds. Forced to 2 or 3 hierarchies (`rho_desired = 0.05`) the symmetrized order takes 22-37 % fewer iterations, solve time within noise at 2 hierarchies and 0-21 % slower at 3; only it is symmetric, which PCG requires |
+| solve cycle | V(1,1) / K-cycle | V(1,1) | the K-cycle (Jacobi, Gauss-Seidel or forward/backward Gauss-Seidel) and the Gauss-Seidel V-cycles mostly take fewer iterations (K-cycle Jacobi takes more on `D A D` and jump) but are slower in total on 8/9 (lap2d 99 856: 264 against 317-493 ms) and within noise on box3d 27 000 |
+| solve smoother | weighted Jacobi / forward-backward Gauss-Seidel | Jacobi | as the solve-cycle row |
+
+The slow-coarsening factor is the paper's 10 (Section 7: 40 to 400 `n^(1/3)`); the
+reference code multiplies by 100 (`ftcoarse`). Both build the same hierarchies on the `D A
+D`, jump, anisotropic, lap2d 40 000 and box3d 27 000 problems. The preset's setup is 5-45 %
+below the default's on all nine, yet its total wins only on lap2d 10 000 and 99 856 and
+box3d; it loses on lap2d 40 000 and on the three hard problems (`D A D` 124 against 84 ms).
+Open items are in `docs/future-algorithmic-changes.md` section 18.
 
 ## References
 

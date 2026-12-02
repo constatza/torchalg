@@ -61,8 +61,11 @@ depends_on = []
 path = "torchalg.utils.matching_rounds"
 depends_on = []
 [[modules]]
+path = "torchalg.utils.bootcmatch_options"
+depends_on = []
+[[modules]]
 path = "torchalg.multigrid"
-depends_on = ["torchalg.preconditioners.base", "torchalg.utils.device", "torchalg.utils.energy"]
+depends_on = ["torchalg.preconditioners.base", "torchalg.utils.bootcmatch_options", "torchalg.utils.device", "torchalg.utils.energy"]
 [[modules]]
 path = "torchalg.analysis"
 depends_on = []
@@ -179,10 +182,10 @@ path = "torchalg.sparse.preconditioners.amg.variants"
 depends_on = ["torchalg.multigrid", "torchalg.sparse.preconditioners.amg._jacobi_omega", "torchalg.sparse.preconditioners.amg._native_cycle", "torchalg.sparse.preconditioners.amg.coarse_solve", "torchalg.sparse.preconditioners.amg.coarsening", "torchalg.sparse.preconditioners.amg.smoothers"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg.bootcmatch_coarsening"
-depends_on = ["torchalg.sparse.kernels.bootcmatch_matching", "torchalg.sparse.kernels.bootcmatch_weights", "torchalg.sparse.kernels.galerkin", "torchalg.sparse.kernels.prolongation", "torchalg.sparse.preconditioners.amg.transfer", "torchalg.utils.bootcmatch_aggregation"]
+depends_on = ["torchalg.sparse.kernels.bootcmatch_matching", "torchalg.sparse.kernels.bootcmatch_weights", "torchalg.sparse.kernels.galerkin", "torchalg.sparse.kernels.prolongation", "torchalg.sparse.preconditioners.amg.transfer", "torchalg.utils.bootcmatch_aggregation", "torchalg.utils.bootcmatch_options"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg.bootcmatch"
-depends_on = ["torchalg.multigrid", "torchalg.preconditioners.base", "torchalg.sparse.preconditioners.amg._presets", "torchalg.sparse.preconditioners.amg.bootcmatch_coarsening", "torchalg.sparse.preconditioners.amg.smoothers", "torchalg.utils.device"]
+depends_on = ["torchalg.multigrid", "torchalg.preconditioners.base", "torchalg.sparse.preconditioners.amg._presets", "torchalg.sparse.preconditioners.amg.bootcmatch_coarsening", "torchalg.sparse.preconditioners.amg.coarse_solve", "torchalg.sparse.preconditioners.amg.smoothers", "torchalg.utils.bootcmatch_options", "torchalg.utils.device"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg.bootstrap"
 depends_on = ["torchalg.multigrid", "torchalg.preconditioners.base", "torchalg.sparse.kernels.algebraic_distance", "torchalg.sparse.kernels.depth_neighborhood", "torchalg.sparse.kernels.diagonal", "torchalg.sparse.kernels.galerkin", "torchalg.sparse.kernels.lsr_correction", "torchalg.sparse.kernels.prolongation", "torchalg.sparse.kernels.strength", "torchalg.sparse.preconditioners.amg._compatible_relaxation", "torchalg.sparse.preconditioners.amg._presets", "torchalg.sparse.preconditioners.amg.smoothers", "torchalg.sparse.preconditioners.amg.transfer", "torchalg.utils.ls_interpolation", "torchalg.utils.test_vector_weights"]
@@ -260,10 +263,10 @@ path = "torchalg.preconditioners.implementations.amg._bootcmatch_matching"
 depends_on = ["torchalg.utils.matching_rounds"]
 [[modules]]
 path = "torchalg.preconditioners.implementations.amg.bootcmatch_coarsening"
-depends_on = ["torchalg.preconditioners.implementations.amg._bootcmatch_matching", "torchalg.preconditioners.implementations.amg._bootcmatch_weights", "torchalg.utils.bootcmatch_aggregation", "torchalg.utils.dense_transfer"]
+depends_on = ["torchalg.preconditioners.implementations.amg._bootcmatch_matching", "torchalg.preconditioners.implementations.amg._bootcmatch_weights", "torchalg.utils.bootcmatch_aggregation", "torchalg.utils.bootcmatch_options", "torchalg.utils.dense_transfer"]
 [[modules]]
 path = "torchalg.preconditioners.implementations.amg.bootcmatch"
-depends_on = ["torchalg.multigrid", "torchalg.preconditioners.base", "torchalg.preconditioners.implementations.amg", "torchalg.preconditioners.implementations.amg.bootcmatch_coarsening", "torchalg.preconditioners.implementations.amg.smoothers", "torchalg.utils.device"]
+depends_on = ["torchalg.multigrid", "torchalg.preconditioners.base", "torchalg.preconditioners.implementations.amg", "torchalg.preconditioners.implementations.amg.bootcmatch_coarsening", "torchalg.preconditioners.implementations.amg.smoothers", "torchalg.utils.bootcmatch_options", "torchalg.utils.device"]
 [[modules]]
 path = "torchalg.preconditioners.implementations.amg._compatible_relaxation"
 depends_on = ["torchalg.preconditioners.implementations.amg._graph"]

@@ -28,7 +28,7 @@ from collections.abc import Callable
 
 import torch
 
-from torchalg.multigrid.coarse_solve import pseudo_inverse_coarse_solver
+from torchalg.multigrid.coarse_solve import CoarseSolverFactory, pseudo_inverse_coarse_solver
 
 from .cycle import VCycle
 from .protocols import MultigridSmoother
@@ -49,7 +49,12 @@ cycles are built separately so changing their smoother cannot perturb setup.
 """
 
 
-def prebuilt_cycle(smoother: MultigridSmoother, n_pre: int = 1, n_post: int = 1) -> VCycle:
+def prebuilt_cycle(
+    smoother: MultigridSmoother,
+    n_pre: int = 1,
+    n_post: int = 1,
+    coarse_solver_factory: CoarseSolverFactory = pseudo_inverse_coarse_solver,
+) -> VCycle:
     """Build the solve-time cycle for a prebuilt hierarchy preset, V(1,1) by default.
 
     [STATUS14] treats pre/post sweep counts as experiment-specific rather
@@ -62,6 +67,7 @@ def prebuilt_cycle(smoother: MultigridSmoother, n_pre: int = 1, n_post: int = 1)
         smoother (MultigridSmoother): Solve-time smoothing strategy.
         n_pre (int): Pre-smoothing steps.
         n_post (int): Post-smoothing steps.
+        coarse_solver_factory (CoarseSolverFactory): Coarsest-level solve.
 
     Returns:
         VCycle: Symmetric-step cycle with a pseudo-inverse coarse solve.
@@ -70,7 +76,7 @@ def prebuilt_cycle(smoother: MultigridSmoother, n_pre: int = 1, n_post: int = 1)
         smoother,
         n_pre=n_pre,
         n_post=n_post,
-        coarse_solver_factory=pseudo_inverse_coarse_solver,
+        coarse_solver_factory=coarse_solver_factory,
     )
 
 
