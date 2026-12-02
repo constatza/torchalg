@@ -621,6 +621,25 @@ def test_bootstrap_amg_preconditioner_reduces_pcg_iterations(
     assert result.iterations < baseline.iterations
 
 
+def test_bootstrap_amg_preconditioner_coarsens_a_symmetrically_scaled_matrix(
+    symmetrically_scaled_poisson_2d: torch.Tensor,
+    pcg_rhs_64: torch.Tensor,
+) -> None:
+    """``D A D`` builds a multilevel hierarchy and PCG converges with it."""
+    precond = BootstrapAMGPreconditioner(seed=5).setup(symmetrically_scaled_poisson_2d)
+
+    _, result = pcg(
+        symmetrically_scaled_poisson_2d,
+        pcg_rhs_64,
+        preconditioner=precond,
+        rtol=1e-8,
+        maxiter=200,
+    )
+
+    assert len(precond.result.matrices) > 1
+    assert result.converged
+
+
 def test_bootstrap_amg_preconditioner_is_linear_and_does_not_require_flexible_cg(
     bootstrap_amg_preconditioner_64: BootstrapAMGPreconditioner,
 ) -> None:

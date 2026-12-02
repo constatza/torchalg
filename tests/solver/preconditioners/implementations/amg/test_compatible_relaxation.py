@@ -335,6 +335,41 @@ def test_compatible_relaxation_coarsening_terminates_and_grows_c(
     assert 0 < coarse_mask.sum() < 16
 
 
+def test_cr_rate_is_the_ratio_of_the_last_two_iterates(
+    poisson_1d_factory: Callable[[int], torch.Tensor],
+    alternating_coarse_mask_factory: Callable[[int], torch.Tensor],
+    seeded_draw_factory: Callable[[int], Callable[[int], torch.Tensor]],
+) -> None:
+    """``rho_f = ||e^(nu)|| / ||e^(nu-1)||``, [BF10] eq. 3.3."""
+    matrix = poisson_1d_factory(16)
+    coarse_mask = alternating_coarse_mask_factory(16)
+    prepared = GaussSeidelSmoother().prepare(matrix)
+    start = seeded_draw_factory(0)(16)
+
+    rho, e = cr_rate(matrix, coarse_mask, prepared, sweeps=5, draw=lambda _: start)
+
+    previous = hcr_operator(matrix, coarse_mask, prepared, 4, start=start)
+    assert rho == pytest.approx((torch.linalg.norm(e) / torch.linalg.norm(previous)).item())
+
+
+def test_compatible_relaxation_coarsening_keeps_fine_points_of_scaled_matrix(
+    symmetrically_scaled_poisson_2d: torch.Tensor,
+    seeded_draw_factory: Callable[[int], Callable[[int], torch.Tensor]],
+) -> None:
+    """A symmetric diagonal scaling ``D A D`` must not turn every point coarse."""
+    n = symmetrically_scaled_poisson_2d.shape[0]
+
+    coarse_mask = compatible_relaxation_coarsening(
+        symmetrically_scaled_poisson_2d,
+        GaussSeidelSmoother(),
+        nu=5,
+        delta=0.7,
+        draw=seeded_draw_factory(1),
+    )
+
+    assert 0 < coarse_mask.sum() < n
+
+
 def test_compatible_relaxation_coarsening_preserves_initial_coarse(
     poisson_1d_factory: Callable[[int], torch.Tensor],
     two_of_eight_coarse_mask: torch.Tensor,

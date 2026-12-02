@@ -24,8 +24,8 @@ What is measured:
     ``rho = ||e^nu||_A / ||e^{nu-1}||_A`` (energy/A-norm ratio of two
     successive iterates), on the homogeneous system ``A x = 0`` starting
     from a random error. This directly parallels
-    ``_compatible_relaxation.py``'s ``cr_rate`` (``AD11`` eq. 3.4's
-    root-form rate estimate), but applies the full
+    ``_compatible_relaxation.py``'s ``cr_rate`` (``BF10`` eq. 3.3's
+    last-two-iterate ratio), but applies the full
     ``BootstrapAMGPreconditioner.apply()`` V-cycle each step instead of a
     single-level HCR F-relaxation sweep - i.e. it is the actual solver
     convergence factor [STATUS14] Table 2 reports, not the CR

@@ -261,3 +261,32 @@ def block_reference_candidates(
         generator=generator,
         dtype=block_reference_matrix.dtype,
     )
+
+
+SCALED_POISSON_GRID = 8
+"""Grid side of the symmetrically scaled 2D Poisson fixture (64 unknowns)."""
+
+SCALED_POISSON_DECADES = 2.0
+"""The scaling ``D`` spreads over ``10^-2 .. 10^2``, the range that broke the CR rate."""
+
+
+@pytest.fixture
+def symmetrically_scaled_poisson_2d(
+    anisotropic_2d_factory: Callable[[int, float], torch.Tensor],
+    torch_dtype: torch.dtype,
+    test_seed: int,
+) -> torch.Tensor:
+    """Dense ``D A D``: 8x8 isotropic Poisson scaled by a seeded diagonal ``D``.
+
+    A Euclidean compatible-relaxation rate measured from the first sweep exceeds
+    one on this matrix and marks every point coarse; bootstrap AMG must still
+    coarsen it.
+    """
+    generator = torch.Generator().manual_seed(test_seed)
+    n = SCALED_POISSON_GRID * SCALED_POISSON_GRID
+    exponents = SCALED_POISSON_DECADES * (
+        2.0 * torch.rand(n, generator=generator, dtype=torch_dtype) - 1.0
+    )
+    scaling = 10.0**exponents
+    matrix = anisotropic_2d_factory(SCALED_POISSON_GRID, 1.0)
+    return scaling[:, None] * matrix * scaling[None, :]

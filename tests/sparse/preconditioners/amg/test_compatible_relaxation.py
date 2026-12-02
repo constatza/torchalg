@@ -401,6 +401,26 @@ class TestCompatibleRelaxationCoarsening:
         )
         assert torch.equal(actual, expected)
 
+    def test_matches_dense_on_symmetrically_scaled_matrix(
+        self,
+        dense_relaxation: DenseRelaxation,
+        sparse_relaxation: GaussSeidelMemo,
+        symmetrically_scaled_poisson_2d: torch.Tensor,
+        seeded_draw_factory: Callable[[int], Callable[[int], torch.Tensor]],
+    ) -> None:
+        """``D A D`` keeps fine points ([BF10] eq. 3.3 rate) in both trees."""
+        dense = symmetrically_scaled_poisson_2d
+
+        expected = dense_compatible_relaxation_coarsening(
+            dense, dense_relaxation, nu=5, delta=0.7, draw=seeded_draw_factory(1)
+        )
+        actual = compatible_relaxation_coarsening(
+            dense.to_sparse_csr(), sparse_relaxation, nu=5, delta=0.7, draw=seeded_draw_factory(1)
+        )
+
+        assert torch.equal(actual, expected)
+        assert 0 < actual.sum() < dense.shape[0]
+
     def test_restarts_every_stage_from_one_draw(
         self,
         dense_relaxation: DenseRelaxation,

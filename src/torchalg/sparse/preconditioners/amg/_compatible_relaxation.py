@@ -45,15 +45,16 @@ References:
     - Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2011). An algebraic
       distances measure of AMG strength of connection. arXiv:1106.5990.
       Cited as [AD11]: eq. 3.3 (F-relaxation operator), eq. 3.4 (asymptotic
-      rate estimate), Remark 4.2 (candidate-set measure sigma_i), Algorithm 1
+      rate, "for any norm"), Remark 4.2 (candidate-set measure sigma_i), Algorithm 1
       (the CR coarsening outer loop).
     - Brandt, Brannick, Kahl, Livshits (2014). Bootstrap Algebraic
       Multigrid: status report, open problems, and outlook. arXiv:1406.1819.
       Cited as [STATUS14]: Algorithm 2.1, verbatim with [AD11] Algorithm 1.
     - Brannick, J. J., & Falgout, R. D. (2010). Compatible relaxation and
       coarsening in algebraic multigrid. SIAM J. Sci. Comput. 32(3),
-      1393-1416. Cited as [BF10]: Algorithm 3.1, steps 3.1d-3.1f (the
-      candidate weighting of the independent set).
+      1393-1416. Cited as [BF10]: eq. 3.3 (the CR rate as the ratio of the last
+      two iterates), Algorithm 3.1, steps 3.1d-3.1f (the candidate weighting of
+      the independent set).
 """
 
 from __future__ import annotations
@@ -119,7 +120,19 @@ def cr_rate(
     sweeps: int,
     draw: Callable[[int], torch.Tensor],
 ) -> tuple[float, torch.Tensor]:
-    """Estimate the HCR asymptotic convergence rate rho_f ([AD11] eq. 3.4).
+    """Estimate the HCR asymptotic convergence rate rho_f ([BF10] eq. 3.3).
+
+    Runs ``hcr_operator`` for ``sweeps`` sweeps from a random start drawn via
+    ``draw`` and returns ``rho_f = ||e^sweeps|| / ||e^(sweeps-1)||``, the ratio
+    of the last two iterates ([BF10] eq. 3.3). Both this ratio and the [AD11]
+    eq. 3.4 root form ``(||e^sweeps|| / ||e^0||)^(1/sweeps)`` tend to the
+    spectral radius ``rho(E_f)``, but the root form averages in the transient
+    of the first sweeps from the random start. On a symmetrically scaled
+    ``D A D`` with ``D`` spread over 1e-2..1e2 that first Euclidean step grows
+    the error (the start is uniform in the scaled unknowns, the smoothed error
+    is not), the root form exceeds one, and every point becomes coarse; the
+    last-step ratio stays below one there.
+    An all-coarse mask (zero ``e^(sweeps-1)``) returns ``rho_f = 0.0``.
 
     Args:
         matrix (torch.Tensor): Sparse CSR system matrix ``A``, shape
@@ -141,12 +154,12 @@ def cr_rate(
         .to(dtype=matrix.dtype, device=matrix.device)
         .masked_fill(coarse_mask, 0.0)
     )
-    initial_norm = torch.linalg.norm(start)
-    e = hcr_operator(matrix, coarse_mask, relaxation, sweeps, start=start)
-    if initial_norm == 0.0:
+    previous = hcr_operator(matrix, coarse_mask, relaxation, sweeps - 1, start=start)
+    previous_norm = torch.linalg.norm(previous)
+    e = hcr_operator(matrix, coarse_mask, relaxation, 1, start=previous)
+    if previous_norm == 0.0:
         return 0.0, e
-    final_norm = torch.linalg.norm(e)
-    rho_f = (final_norm / initial_norm).item() ** (1.0 / sweeps)
+    rho_f = (torch.linalg.norm(e) / previous_norm).item()
     return rho_f, e
 
 

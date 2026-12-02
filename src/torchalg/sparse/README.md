@@ -417,6 +417,16 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   sequential graph work, so it runs in the Rust extension (a weight heap) on every device
   after a host copy of the adjacency, measure and masks. Every CR stage restarts from the
   same initial vector ([AD11] Algorithm 1, "with constant u0").
+- The CR rate is the ratio of the last two CR iterates, `||e^nu|| / ||e^(nu-1)||`
+  (Brannick and Falgout's eq. 3.3), not the [AD11] eq. 3.4 root `(||e^nu|| / ||e^0||)^(1/nu)`.
+  Both tend to the spectral radius of the F-relaxation, but the root keeps the first
+  sweeps' transient from the random start: on a symmetrically scaled `D A D` (`D` over
+  1e-2..1e2) that transient grows the Euclidean error, the root exceeds one, every point
+  turns coarse and setup ends with one level. The last-step ratio coarsens `D A D` and
+  keeps or lowers the PCG iterations of Poisson, rotated anisotropy and high-contrast
+  diffusion. Neither rate is scale-invariant: the measure stays Euclidean in the given
+  unknowns, because the diagonally normalized variants under-coarsen high-contrast
+  diffusion (`docs/future-algorithmic-changes.md` §9).
 - `BootstrapAMGPreconditioner` implements the [STATUS14]/[AD11] variant of bootstrap
   AMG (compatible relaxation, algebraic distances, LS/LSR interpolation) without the
   multigrid eigensolver (MGE) of [STATUS14] Sec. 4: the dense tree's MGE gave no
@@ -435,8 +445,8 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   distances measure of AMG strength of connection. arXiv:1106.5990. Compatible-relaxation
   coarsening (Algorithm 1), algebraic distance (eq. 4.3-4.4), LS interpolation (Sec. 4.3).
 - [BF10] Brannick, J. J., & Falgout, R. D. (2010). Compatible relaxation and coarsening
-  in algebraic multigrid. SIAM J. Sci. Comput. 32(3), 1393-1416. Algorithm 3.1, the
-  compatible-relaxation independent set.
+  in algebraic multigrid. SIAM J. Sci. Comput. 32(3), 1393-1416. Eq. 3.3, the CR rate;
+  Algorithm 3.1, the compatible-relaxation independent set.
 - [STATUS14] Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2015). Bootstrap
   algebraic multigrid: status report, open problems, and outlook. Numer. Math. Theor.
   Meth. Appl. 8(1), 112-135. arXiv:1406.1819. The bootstrap setup (Sec. 4), LSR

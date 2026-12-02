@@ -486,7 +486,8 @@ weighted-LS fit; `hcr_operator` leaves the coarse entries exactly zero
 the general habituated-CR projector `π`, using the simpler
 F-relaxation/masking form instead, which is a deliberate approximation of
 `E_ff`, documented in its own docstring and in `test_compatible_relaxation.py`), `cr_rate`
-stays in `[0, 1)`; `ls_interpolation_row` reproduces the test vectors
+(the last-two-iterate ratio of [BF10] eq. 3.3, which keeps a symmetrically scaled
+`D A D` from turning every point coarse) stays in `[0, 1)`; `ls_interpolation_row` reproduces the test vectors
 exactly when the interpolatory set has full local rank, `lsr_correction`
 never increases fit error; `BAMGCoarsening` always returns a PSD Galerkin
 operator (with and without LSR) and, after a real bug was caught and fixed,
@@ -563,7 +564,8 @@ V(1,1); the paper's K-cycle was not cheaper here.
   distance (eq. 4.3-4.4) and LS interpolation (Sec. 4.3).
 - [BF10] Brannick, J. J., & Falgout, R. D. (2010). Compatible relaxation and
   coarsening in algebraic multigrid. SIAM J. Sci. Comput. 32(3), 1393-1416.
-  Algorithm 3.1, the compatible-relaxation independent set.
+  Eq. 3.3, the CR rate `||e^nu|| / ||e^(nu-1)||`; Algorithm 3.1, the
+  compatible-relaxation independent set.
 - [STATUS14] Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2015).
   Bootstrap algebraic multigrid: status report, open problems, and outlook.
   Numer. Math. Theor. Meth. Appl. 8(1), 112-135. arXiv:1406.1819. The

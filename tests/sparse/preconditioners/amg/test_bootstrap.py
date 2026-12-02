@@ -376,6 +376,32 @@ class TestBootstrapAMGPreconditioner:
         assert dense_info.converged and sparse_info.converged
         torch.testing.assert_close(sparse_solution, dense_solution, rtol=1e-5, atol=1e-6)
 
+    def test_symmetrically_scaled_matrix_matches_dense(
+        self, symmetrically_scaled_poisson_2d: torch.Tensor
+    ) -> None:
+        """``D A D`` coarsens to the dense hierarchy, and PCG converges with it."""
+        from torchalg.preconditioners.implementations.amg.bootstrap import (
+            BootstrapAMGPreconditioner as DenseBootstrapAMGPreconditioner,
+        )
+        from torchalg.sparse.preconditioners.amg.bootstrap import BootstrapAMGPreconditioner
+
+        sparse_matrix = symmetrically_scaled_poisson_2d.to_sparse_csr()
+        dense_preconditioner = DenseBootstrapAMGPreconditioner(seed=5)
+        dense_preconditioner.setup(symmetrically_scaled_poisson_2d)
+        sparse_preconditioner = BootstrapAMGPreconditioner(seed=5)
+        sparse_preconditioner.setup(sparse_matrix)
+        rhs = torch.ones(sparse_matrix.shape[0], dtype=sparse_matrix.dtype)
+
+        _, info = pcg(
+            sparse_matrix, rhs, preconditioner=sparse_preconditioner, rtol=1e-8, maxiter=200
+        )
+
+        dense_sizes = [m.shape[0] for m in dense_preconditioner.result.matrices]
+        sparse_sizes = [m.shape[0] for m in sparse_preconditioner.result.matrices]
+        assert len(sparse_sizes) > 1
+        assert sparse_sizes == dense_sizes
+        assert info.converged
+
     def test_defaults_follow_status14(self) -> None:
         """Gauss-Seidel V(1,1) solve ([STATUS14] Table 6) after a V^1 setup (Sec. 4, m = 1)."""
         from torchalg.sparse.preconditioners.amg.bootstrap import BootstrapAMGPreconditioner
