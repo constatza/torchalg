@@ -179,8 +179,8 @@ def _independent_set_of(
     joins ``C`` (lowest index on ties), its neighbours leave ``Z``, and every open candidate
     next to one of those neighbours gains one. The graph is restricted to the current fine
     points ``F`` ([AD11] eq. 4.4: ``V_M = F``), so an edge to a point already in ``C`` adds
-    no weight. With ``C`` empty the selection equals PyAMG's ``amg_core.cr_helper``, the
-    reference implementation of [BF10] step 3.1f.
+    no weight. Given the same relaxed error, the selection equals PyAMG's ``amg_core.cr_helper``,
+    the reference implementation of [BF10] step 3.1f, at every stage of PyAMG's ``CR`` loop.
 
     The adjacency is ``guidance_graph`` when given (e.g. the algebraic-distance-guided
     strength graph ``M_d``, [AD11] eq. 4.4, which ``BAMGCoarsening`` wires in), else

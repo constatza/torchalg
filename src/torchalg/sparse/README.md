@@ -404,6 +404,27 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   `theta` can flip against the torch path; `tests/native/test_strength_parity.py`
   requires identical hierarchy sizes and PCG iteration counts instead. The tentative
   `P0` is built straight as CSR.
+- Standard aggregation walks each node's neighbours in ascending column order, a
+  deliberate deviation from PyAMG. Pass 2 attaches a node to its *first*
+  already-aggregated neighbour, so the aggregates depend on the order of each row's
+  columns. PyAMG aggregates its strength graph as SciPy stores it, and on aSA's coarse
+  levels that graph comes out of SciPy sparse products whose columns stay in
+  accumulation order: unpatched, PyAMG's level-1 aggregates on Poisson 40^2 differ from
+  the sorted ones at 46 nodes, and every coarser operator differs by 16-78 % relative.
+  torchalg's products (MKL through torch, faer natively) order columns differently
+  again, so only a canonical order makes the result independent of the product
+  backend. `sparse_standard_aggregation(order="sorted")` (the default) requires
+  ascending columns and rejects any other order; `order="stored"` walks them as stored
+  and reproduces PyAMG exactly on SciPy's unsorted graph. With PyAMG patched to sort
+  its graph first, multilevel SA, aSA and the CR splitting match PyAMG's discrete
+  decisions exactly and its operators within the rounding bound on Poisson 2D 40^2 and
+  3D 12^3, a rotated anisotropy and a coefficient jump (`tests/sparse/test_reference_parity.py`).
+- `GaussSeidelSmoother` relaxes point by point on every level. PyAMG's `gauss_seidel`
+  on a multi-candidate level, which it stores as BSR with one block per node, relaxes
+  node by node instead, solving with each diagonal block, so the two cycles differ there
+  (on the coefficient jump with candidates `[1, x, y]`, PyAMG's block cycle takes 7 PCG
+  steps and the pointwise one 9). On CSR levels PyAMG relaxes pointwise and the cycles
+  agree to rounding, with equal PCG iteration counts.
 - The Galerkin product and prolongation smoothing run native on the CPU for float64 CSR
   operands outside autograd whose sizes fit 32-bit indices: `GALERKIN_BY_DEVICE`
   (`form_sparse_sparse`) and `SMOOTHED_PROLONGATION_BY_DEVICE`
@@ -436,7 +457,8 @@ matrix-dependent one-off computation and returns the object that sweeps, so
 - The compatible-relaxation independent set (`_compatible_relaxation._independent_set_of`)
   weighs each candidate by its fine neighbours plus its CR measure and picks the heaviest
   first, updating weights like a classical AMG first pass ([AD11] Sec. 4.2, Brannick and
-  Falgout's Algorithm 3.1 step 3.1f, equal to PyAMG's `cr_helper` when `C` is empty). It is
+  Falgout's Algorithm 3.1 step 3.1f, equal to PyAMG's `cr_helper` at every stage of its `CR`
+  loop, given the same relaxed error). It is
   sequential graph work, so it runs in the Rust extension (a weight heap) on every device
   after a host copy of the adjacency, measure and masks. Every CR stage restarts from the
   same initial vector ([AD11] Algorithm 1, "with constant u0").

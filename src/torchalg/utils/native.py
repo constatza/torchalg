@@ -44,6 +44,11 @@ type SweepOrder = Literal["natural", "multicolor"]
 (``"natural"``), or by greedy colour class, each class's rows updated in parallel
 (``"multicolor"``, ``greedy_coloring``)."""
 
+type NeighborOrder = Literal["sorted", "stored"]
+"""The order standard aggregation's pass 2 walks a node's neighbours in, taking the first
+already-aggregated one: ascending column order, required and validated (``"sorted"``), or
+each row's columns as stored (``"stored"``)."""
+
 Multigrid = _rust.Multigrid
 """A validated, immutable native multigrid hierarchy; ``deepcopy`` shares it."""
 
@@ -339,18 +344,25 @@ def ic0_factor(crow: torch.Tensor, col: torch.Tensor, values: torch.Tensor, n: i
     return Ic0Arrays(CsrArrays(lc, lk, lv), uc, uk, perm)
 
 
-def standard_aggregation(crow: torch.Tensor, col: torch.Tensor, n: int) -> torch.Tensor:
+def standard_aggregation(
+    crow: torch.Tensor, col: torch.Tensor, n: int, order: NeighborOrder = "sorted"
+) -> torch.Tensor:
     """Greedy three-pass aggregate index per node of a strength graph.
 
     Args:
         crow: CSR row pointer of the strength graph, on the CPU.
-        col: CSR column indices (strictly ascending per row), same dtype as ``crow``.
+        col: CSR column indices, same dtype as ``crow``; strictly ascending per row under
+            ``order="sorted"``.
         n: Number of nodes.
+        order: The order pass 2 walks each row's neighbours in.
 
     Returns:
         torch.Tensor: int64 aggregate index per node, ``-1`` for an isolated node.
+
+    Raises:
+        ValueError: A row's columns do not ascend under ``order="sorted"``.
     """
-    return torch.from_numpy(_rust.standard_aggregation(*_indices(crow, col), n))
+    return torch.from_numpy(_rust.standard_aggregation(*_indices(crow, col), n, order))
 
 
 def dense_ic0_factor(matrix: torch.Tensor) -> torch.Tensor:

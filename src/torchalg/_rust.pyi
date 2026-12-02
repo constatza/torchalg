@@ -70,8 +70,9 @@ def standard_aggregation(
     crow: IndexArray,
     col: IndexArray,
     n: int,
+    order: Literal["sorted", "stored"] = "sorted",
 ) -> NDArray[np.int64]:
-    """Return the int64 aggregate index per node of a strength graph (``-1`` for isolated)."""
+    """Return the int64 aggregate index per node of a strength graph (``-1`` for isolated), neighbours walked in ``order``."""
 
 def dense_ic0_factor(matrix: NDArray[np.float64]) -> NDArray[np.float64]:
     """Return the dense lower IC(0) factor; raises ``IC0Breakdown`` on a non-positive pivot."""
