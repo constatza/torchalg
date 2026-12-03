@@ -190,7 +190,7 @@ asks `_native_final_state` for a `NativeFinal` (final state and `NativeApply`) b
 running the torch loop; the other answer is a `TorchLoop(reason)`.
 `ConjugateGradientSolver` answers with a native run when the pure capability check
 `pcg_plan` returns a plan (it returns a `TorchReason` for the first condition that fails): Fletcher-Reeves PCG without reorthogonalization, `CombinedToleranceCriterion`
-on the Euclidean norm, `TraceMode` DISABLED or MINIMAL, an `x_exact` (if any) shaped
+on the Euclidean norm, an `x_exact` (if any) shaped
 as `b` in float64 on its device, a float64 CSR matrix outside autograd whose indices
 fit 32 bits on a device in `NATIVE_PCG_BY_DEVICE` (`"cpu"`), and a preconditioner that
 exports a `utils.native.PcgPreconditioner` (`Identity`; sparse Jacobi, IC(0), ILU(0)
@@ -207,10 +207,7 @@ logs them (the errors through `log_iteration(error_norm=...)`) and the final
 `pcg_plan` narrows an int64 matrix once with `compact_csr_indices` (a no-op after
 placement narrowed it; it matters for a grad-requiring matrix solved outside
 autograd, which placement leaves alone) and a matrix whose indices do not fit is refused like any other refusal on the native
-contract. FULL tracing is refused on the native contract (`TraceMode.FULL` returns three vectors per
-iteration, and
-its consumers pass a matvec callable, which never runs natively.
-`deflated_pcg()` passes a `deflation.DeflatedOperator(A, deflation)` (a callable `P A v`
+contract. `deflated_pcg()` passes a `deflation.DeflatedOperator(A, deflation)` (a callable `P A v`
 for the torch loop) instead of a bare closure, so `pcg_plan` can read the CSR matrix and
 the `Deflation` off it: a float64 CSR `A` and float64 `A Z`, `Z` and factor outside
 autograd on the matrix's device plan natively, and the plan carries the deflation. The

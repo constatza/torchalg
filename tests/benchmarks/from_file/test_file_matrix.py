@@ -50,7 +50,7 @@ def test_fcg_pcg_equivalence_on_file(system, convergence_tolerances, precond_typ
         rtol=rtol,
         atol=atol,
         maxiter=10000,
-        trace_mode=TraceMode.FULL,
+        trace_mode=TraceMode.MINIMAL,
     )
     _, result_fcg = flexible_cg(
         a,
@@ -60,7 +60,7 @@ def test_fcg_pcg_equivalence_on_file(system, convergence_tolerances, precond_typ
         rtol=rtol,
         atol=atol,
         maxiter=10000,
-        trace_mode=TraceMode.FULL,
+        trace_mode=TraceMode.MINIMAL,
     )
 
     assert result_pcg.converged, f"PCG failed to converge. Iterations: {result_pcg.iterations}"

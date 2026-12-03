@@ -31,24 +31,27 @@ def test_trace_columns_match_single_rhs_pcg(
     )
 
     for j in range(batched_rhs.shape[1]):
-        _, info = pcg(
+        x, info = pcg(
             batched_operator,
             batched_rhs[:, j],
             preconditioner=batched_preconditioner,
             maxiter=batched_iterations,
             rtol=0.0,
             atol=0.0,
-            trace_mode=TraceMode.FULL,
+            trace_mode=TraceMode.MINIMAL,
             device=torch.device("cpu"),
-            # FULL tracing has no native loop; the torch loop is the oracle here.
+            # The torch loop is the oracle here.
             loop=LoopPolicy.TORCH,
         )
         assert info.iterations == batched_iterations
         torch.testing.assert_close(
-            trace.residuals[:, :, j], info.residual_vectors, rtol=ROUNDING_RTOL, atol=ROUNDING_ATOL
+            trace.residuals[:, :, j].norm(dim=1),
+            torch.tensor(info.residual_history_abs, dtype=trace.residuals.dtype),
+            rtol=ROUNDING_RTOL,
+            atol=ROUNDING_ATOL,
         )
         torch.testing.assert_close(
-            trace.iterates[:, :, j], info.solution_vectors, rtol=ROUNDING_RTOL, atol=ROUNDING_ATOL
+            trace.iterates[-1, :, j], x, rtol=ROUNDING_RTOL, atol=ROUNDING_ATOL
         )
 
 

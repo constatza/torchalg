@@ -2,7 +2,7 @@
 
 A CG solve runs its loop in the extension, one call, when ``pcg_plan`` returns a plan:
 the Fletcher-Reeves two-term recurrence without reorthogonalization, the
-``CombinedToleranceCriterion`` on the Euclidean norm, ``TraceMode`` DISABLED or MINIMAL,
+``CombinedToleranceCriterion`` on the Euclidean norm,
 an ``x_exact`` (if any) of ``b``'s shape on its device in float64, a float64 CSR matrix
 outside autograd on a device listed in ``NATIVE_PCG_BY_DEVICE`` whose indices fit 32
 bits, and a preconditioner that exports a ``native.PcgPreconditioner`` (the identity
@@ -22,9 +22,7 @@ placement already narrowed them (every matrix that does not require grad), so th
 extension never narrows per call. Narrowing at all costs 16-19 us per solve on the 2-d Laplacian
 n = 10 000 (0.1-0.2 % of a Jacobi or IC(0) solve), too little to cache per matrix.
 ``x_exact`` adds one difference and one dot per iteration, as in the torch history, and
-leaves every other output bitwise unchanged; FULL tracing would return three vectors per
-iteration and stays torch, since its consumers pass a matvec callable that never runs
-natively anyway.
+leaves every other output bitwise unchanged.
 
 A ``BatchedPCGSolver`` solve or trace runs in the extension (``native.pcg_block``) when
 ``batched_pcg_plan`` returns a plan: a float64 CSR matrix outside autograd on a device
@@ -57,7 +55,6 @@ import torch
 
 from torchalg.deflation import DeflatedOperator, Deflation
 from torchalg.models.execution import NativeApply, TorchReason
-from torchalg.monitoring import TraceMode
 from torchalg.preconditioners.base import Identity, Preconditioner
 from torchalg.strategies.convergence import CombinedToleranceCriterion, IConvergenceCriterion
 from torchalg.strategies.direction import DirectionStrategy, TwoTermRecurrenceStrategy
@@ -190,15 +187,12 @@ def _native_vector(tensor: torch.Tensor | None, b: torch.Tensor) -> bool:
 def _loop_refusal(
     direction_strategy: DirectionStrategy,
     criterion: CombinedToleranceCriterion,
-    trace_mode: TraceMode,
 ) -> TorchReason | None:
     """Why the native loop cannot run this iteration and stopping test, or ``None``."""
     if type(direction_strategy) is not TwoTermRecurrenceStrategy:
         return TorchReason.DIRECTION_STRATEGY
     if criterion.norm is not euclidean_norm:
         return TorchReason.CRITERION_NORM
-    if trace_mode not in (TraceMode.DISABLED, TraceMode.MINIMAL):
-        return TorchReason.FULL_TRACE
     return None
 
 
@@ -266,7 +260,6 @@ def pcg_plan(
     *,
     direction_strategy: DirectionStrategy,
     criterion: IConvergenceCriterion,
-    trace_mode: TraceMode,
     x_exact: torch.Tensor | None,
     preconditioner: Preconditioner,
     matrix: object,
@@ -278,7 +271,6 @@ def pcg_plan(
     Args:
         direction_strategy (DirectionStrategy): The solver's direction strategy.
         criterion (IConvergenceCriterion): The solver's stopping test.
-        trace_mode (TraceMode): The solver's tracing level.
         x_exact (torch.Tensor | None): The exact solution the history measures errors
             against, if any.
         preconditioner (Preconditioner): The solver's preconditioner.
@@ -298,7 +290,7 @@ def pcg_plan(
         return TorchReason.CRITERION_NOT_COMBINED
     if not isinstance(matrix, torch.Tensor):
         return TorchReason.CALLABLE_OPERATOR
-    refusal = _loop_refusal(direction_strategy, criterion, trace_mode) or _operands_refusal(
+    refusal = _loop_refusal(direction_strategy, criterion) or _operands_refusal(
         matrix, b, x0, x_exact
     )
     if refusal is not None:

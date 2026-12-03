@@ -111,15 +111,14 @@ x.sum().backward()  # rhs.grad holds d(sum x)/d rhs
 
 ### Convergence traces
 
-`trace_mode=TraceMode.FULL` records every iterate. Default `MINIMAL` keeps residual norms
-only; `DISABLED` keeps nothing.
+`trace_mode=TraceMode.MINIMAL` (the default) records residual norms; `DISABLED`
+keeps nothing. Iterate vectors are never stored.
 
 ```python
 from torchalg.monitoring import TraceMode
 
-x, info = pcg(A, b, trace_mode=TraceMode.FULL)
+x, info = pcg(A, b, trace_mode=TraceMode.MINIMAL)
 info.residual_history_rel  # (1.0, 0.457..., 0.167..., ...)
-info.solution_vectors  # (iterations + 1, n)
 ```
 
 ### Comparing preconditioners

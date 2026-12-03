@@ -5,7 +5,7 @@ Jacobi, and the IC(0), ILU(0) and incomplete-Cholesky triangular pairs) runs the
 PCG loop in one extension call, also when it tracks ``x_exact``. It must take exactly the
 torch loop's iteration count and agree with its solution to ``rel <= 1e-10``, with the same
 residual, energy and ``x_exact`` error histories to rounding. Everything else keeps the
-torch loop: FULL tracing, float32, autograd, other devices, preconditioners without an
+torch loop: float32, autograd, other devices, preconditioners without an
 export, FCG and reorthogonalized PCG. A loop that meets a non-finite value reruns in torch.
 """
 
@@ -343,11 +343,6 @@ def forbid_native(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.usefixtures("forbid_native")
 class TestTorchLoopFallbacks:
     """Solves the extension does not take run the torch loop."""
-
-    def test_full_trace(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
-        assert pcg(matrix, rhs, rtol=_SOLVE_RTOL, trace_mode="full", loop=LoopPolicy.TORCH)[
-            1
-        ].converged
 
     def test_float32_x_exact(self, matrix: torch.Tensor, exact: torch.Tensor) -> None:
         _, info = pcg(matrix, matrix @ exact, rtol=_SOLVE_RTOL, x_exact=exact.float())

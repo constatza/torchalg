@@ -357,7 +357,7 @@ class TestDeflatedPCG:
             tang_rhs,
             deflation=deflation,
             rtol=SOLVE_RTOL,
-            trace_mode=TraceMode.FULL,
+            trace_mode=TraceMode.MINIMAL,
         )
         assert result.residual_history_rel is not None
         true_residual = float((tang_rhs - tang_problem.matrix @ x).norm() / tang_rhs.norm())

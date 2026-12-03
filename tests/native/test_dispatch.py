@@ -1,7 +1,7 @@
 """Native dispatch: IC(0) for float64 values outside autograd, and the PCG loop's plan.
 
 The PCG plan takes CSR matrices of either index width (int64 narrowed once to int32 on the
-Python side) and solves that track ``x_exact``; FULL tracing keeps the torch loop.
+Python side) and solves that track ``x_exact``.
 """
 
 from __future__ import annotations
@@ -14,7 +14,6 @@ import torch
 
 from torchalg import _native_pcg, pcg
 from torchalg.models.execution import TorchReason
-from torchalg.monitoring import TraceMode
 from torchalg.preconditioners.base import Identity
 from torchalg.sparse.preconditioners.ic0 import IC0_FACTORS_BY_DEVICE, sparse_ic0
 from torchalg.strategies.convergence import CombinedToleranceCriterion
@@ -100,21 +99,18 @@ def test_eligible_is_false_for_float32_and_autograd() -> None:
     assert not native.eligible(torch.ones(3, dtype=torch.float32))
 
 
-type Plan = Callable[[TraceMode, torch.Tensor | None], _native_pcg.PcgPlan | TorchReason]
+type Plan = Callable[[torch.Tensor | None], _native_pcg.PcgPlan | TorchReason]
 
 
 @pytest.fixture
 def plan(spd_csr: torch.Tensor) -> Plan:
-    """``pcg_plan`` of an identity-preconditioned solve of ``spd_csr`` at a trace mode."""
+    """``pcg_plan`` of an identity-preconditioned solve of ``spd_csr``."""
     rhs = torch.ones(spd_csr.shape[0], dtype=torch.float64)
 
-    def plan_for(
-        trace_mode: TraceMode, x_exact: torch.Tensor | None
-    ) -> _native_pcg.PcgPlan | TorchReason:
+    def plan_for(x_exact: torch.Tensor | None) -> _native_pcg.PcgPlan | TorchReason:
         return _native_pcg.pcg_plan(
             direction_strategy=TwoTermRecurrenceStrategy(),
             criterion=CombinedToleranceCriterion(rtol=1e-8, atol=0.0),
-            trace_mode=trace_mode,
             x_exact=x_exact,
             preconditioner=Identity(),
             matrix=spd_csr,
@@ -126,7 +122,7 @@ def plan(spd_csr: torch.Tensor) -> Plan:
 
 
 def test_pcg_plan_takes_both_index_widths_as_int32(plan: Plan) -> None:
-    made = plan(TraceMode.MINIMAL, None)
+    made = plan(None)
 
     assert not isinstance(made, TorchReason)
     assert made.matrix.crow_indices().dtype == torch.int32
@@ -136,24 +132,21 @@ def test_pcg_plan_takes_both_index_widths_as_int32(plan: Plan) -> None:
 def test_pcg_plan_carries_x_exact(plan: Plan, spd_csr: torch.Tensor) -> None:
     exact = torch.zeros(spd_csr.shape[0], dtype=torch.float64)
 
-    made = plan(TraceMode.MINIMAL, exact)
+    made = plan(exact)
 
     assert not isinstance(made, TorchReason)
     assert made.x_exact is exact
 
 
 @pytest.mark.parametrize(
-    ("trace_mode", "x_exact", "reason"),
+    ("x_exact", "reason"),
     [
-        pytest.param(TraceMode.FULL, None, TorchReason.FULL_TRACE, id="full-trace"),
         pytest.param(
-            TraceMode.MINIMAL,
             torch.zeros(3, dtype=torch.float64),
             TorchReason.OPERANDS,
             id="x-exact-length",
         ),
         pytest.param(
-            TraceMode.MINIMAL,
             torch.zeros(1, dtype=torch.float32),
             TorchReason.OPERANDS,
             id="x-exact-float32",
@@ -161,9 +154,9 @@ def test_pcg_plan_carries_x_exact(plan: Plan, spd_csr: torch.Tensor) -> None:
     ],
 )
 def test_pcg_plan_keeps_torch(
-    plan: Plan, trace_mode: TraceMode, x_exact: torch.Tensor | None, reason: TorchReason
+    plan: Plan, x_exact: torch.Tensor | None, reason: TorchReason
 ) -> None:
-    assert plan(trace_mode, x_exact) is reason
+    assert plan(x_exact) is reason
 
 
 @pytest.fixture

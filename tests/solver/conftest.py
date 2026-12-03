@@ -821,7 +821,7 @@ def _scipy_cg(
         rtol: Relative tolerance for convergence.
         atol: Absolute tolerance for convergence.
         maxiter: Maximum number of iterations.
-        trace_mode: Tracing granularity ("minimal" or "full").
+        trace_mode: Tracing granularity ("disabled" or "minimal").
 
     Returns:
         Tuple of (x, result): solution vector and ``SolverResult``.

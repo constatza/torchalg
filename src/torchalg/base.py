@@ -448,15 +448,9 @@ class IterativeSolverBase[S: SolverState](ABC):
         """
         residual = None
         solution = None
-        direction = None
-        needs_error_norm = self.iteration_history.x_exact is not None
-        if isinstance(state, HasVectors) and (
-            self.trace_mode == TraceMode.FULL or needs_error_norm
-        ):
+        if isinstance(state, HasVectors) and self.iteration_history.x_exact is not None:
             residual = state.r
             solution = state.u
-        if self.trace_mode == TraceMode.FULL and isinstance(state, HasVectors):
-            direction = state.d
 
         energy_decrement = None
         if isinstance(state, HasEnergyDecrement):
@@ -470,7 +464,6 @@ class IterativeSolverBase[S: SolverState](ABC):
             residual_norm=state.residual_norm,
             residual=residual,
             solution=solution,
-            direction=direction,
             energy_decrement=energy_decrement,
         )
 
@@ -500,18 +493,16 @@ class IterativeSolverBase[S: SolverState](ABC):
     ) -> tuple[
         tuple[float, ...] | None,
         tuple[float, ...] | None,
-        torch.Tensor | None,
-        torch.Tensor | None,
-        torch.Tensor | None,
         tuple[float, ...] | None,
         tuple[float, ...] | None,
     ]:
         """Extract result histories from the configured iteration history.
 
+        Returns ``(residual_abs, residual_rel, error_a_norm, energy_decrements)``.
         ``self.iteration_history`` is always a real object; when disabled,
         ``log_iteration()`` ensures these histories stay empty.
         """
-        empty_result = (None, None, None, None, None, None, None)
+        empty_result = (None, None, None, None)
 
         residual_history_abs = tuple(self.iteration_history.residual_norms.to_list())
         if not residual_history_abs:
@@ -522,27 +513,12 @@ class IterativeSolverBase[S: SolverState](ABC):
         else:
             residual_history_rel = residual_history_abs
 
-        residual_vectors = None
-        if self.iteration_history.residuals is not None:
-            residual_vectors = self.iteration_history.residuals.to_tensor()
-
-        solution_vectors = None
-        if self.iteration_history.solutions is not None:
-            solution_vectors = self.iteration_history.solutions.to_tensor()
-
-        direction_vectors = None
-        if self.iteration_history.directions is not None:
-            direction_vectors = self.iteration_history.directions.to_tensor()
-
         error_history_a_norm = tuple(self.iteration_history.error_norms.to_list()) or None
         energy_decrements = tuple(self.iteration_history.energy_decrements.to_list()) or None
 
         return (
             residual_history_abs,
             residual_history_rel,
-            residual_vectors,
-            solution_vectors,
-            direction_vectors,
             error_history_a_norm,
             energy_decrements,
         )

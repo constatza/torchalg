@@ -14,9 +14,6 @@ class TraceMode(StrEnum):
     MINIMAL = "minimal"
     """Collect scalar residual norms only."""
 
-    FULL = "full"
-    """Collect scalar residual norms and per-iteration vectors."""
-
 
 def coerce_trace_mode(value: TraceMode | str) -> TraceMode:
     """Convert string trace modes to ``TraceMode`` values."""

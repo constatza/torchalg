@@ -12,17 +12,6 @@ def as_scalar_value(value: torch.Tensor | float) -> torch.Tensor:
     return torch.as_tensor(value, dtype=torch.float64)
 
 
-def to_cpu_copy(vector: torch.Tensor) -> torch.Tensor:
-    """Detach and copy ``vector`` into a fresh CPU tensor.
-
-    ``copy=True`` makes ``.to`` allocate even when ``vector`` is already on
-    CPU (where a plain ``.to("cpu")`` returns ``vector`` itself), so the stored
-    copy is immune to the caller mutating its own tensor afterward. From an
-    accelerator it is the single device-to-host transfer, with no second copy.
-    """
-    return vector.detach().to("cpu", copy=True)
-
-
 @dataclass(frozen=True, slots=True)
 class ScalarHistory:
     """Immutable history of scalar values over iterations, stored as 0-d tensors.
@@ -68,50 +57,3 @@ class ScalarHistory:
     def __getitem__(self, index: int) -> torch.Tensor:
         """Return the scalar value at ``index`` as a 0-d tensor."""
         return self.values[index]
-
-
-@dataclass(frozen=True, slots=True)
-class VectorHistory:
-    """Immutable history of tensor values over iterations.
-
-    Vectors are always stored on the CPU, regardless of the device they were
-    computed on: ``add``/``prepend`` move each vector to host memory
-    immediately, one at a time, rather than accumulating on the solve device
-    and transferring at the end - the latter would not bound peak device
-    memory at all, since the accumulation itself is what exhausts it (keeping
-    every iterate on the solve device grows device memory as
-    ``O(3 * iterations * n)``, which exhausted GPU memory in ``FULL`` trace mode).
-
-    ``add``/``prepend`` copy the whole tuple (``O(k)`` each); the solver loop
-    appends to lists in ``IterationHistory`` instead (see ``ScalarHistory``).
-    """
-
-    vectors: tuple[torch.Tensor, ...] = ()
-    """Tensor values over iterations, always CPU-resident."""
-
-    @classmethod
-    def empty(cls) -> VectorHistory:
-        """Create an empty vector history."""
-        return cls(vectors=())
-
-    def add(self, vector: torch.Tensor) -> VectorHistory:
-        """Return a new history with ``vector`` appended, moved to CPU."""
-        return VectorHistory(vectors=(*self.vectors, to_cpu_copy(vector)))
-
-    def prepend(self, vector: torch.Tensor) -> VectorHistory:
-        """Return a new history with ``vector`` prepended, moved to CPU."""
-        return VectorHistory(vectors=(to_cpu_copy(vector), *self.vectors))
-
-    def to_tensor(self) -> torch.Tensor:
-        """Stack vectors into a tensor with iteration as the first dimension."""
-        if not self.vectors:
-            return torch.empty((0,), dtype=torch.float64)
-        return torch.stack(self.vectors)
-
-    def __len__(self) -> int:
-        """Return the number of stored vectors."""
-        return len(self.vectors)
-
-    def __getitem__(self, index: int) -> torch.Tensor:
-        """Return a clone of the vector at ``index``."""
-        return self.vectors[index].clone()

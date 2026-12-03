@@ -7,7 +7,7 @@ import dataclasses
 import pytest
 import torch
 
-from torchalg.monitoring.storage import ScalarHistory, VectorHistory, to_cpu_copy
+from torchalg.monitoring.storage import ScalarHistory
 
 
 class TestScalarHistory:
@@ -83,77 +83,3 @@ class TestScalarHistory:
         history = history.prepend(torch.tensor(1.0))
 
         assert history.to_list() == [1.0, 2.0, 3.0]
-
-
-class TestVectorHistory:
-    """Tests for torch tensor iteration-history storage."""
-
-    def test_empty_to_tensor_is_empty_float64(self) -> None:
-        """A fresh vector history stacks to an empty float64 tensor."""
-        history = VectorHistory.empty()
-        stacked = history.to_tensor()
-        assert stacked.shape == (0,)
-        assert stacked.dtype == torch.float64
-
-    def test_add_and_prepend_stack_vectors(self, residual_vector: torch.Tensor) -> None:
-        """Functional updates preserve vector order and stack into rows."""
-        history = VectorHistory.empty()
-        appended = history.add(residual_vector)
-        prepended = appended.prepend(torch.zeros_like(residual_vector))
-
-        expected = torch.stack((torch.zeros_like(residual_vector), residual_vector))
-        assert torch.equal(prepended.to_tensor(), expected)
-        assert len(history) == 0
-        assert len(appended) == 1
-        assert len(prepended) == 2
-
-    def test_add_clones_input_tensor(self, residual_vector: torch.Tensor) -> None:
-        """Stored vectors do not alias tensors later mutated by the caller."""
-        vector = residual_vector.clone()
-        history = VectorHistory.empty().add(vector)
-
-        vector.fill_(999.0)
-
-        assert not torch.equal(history[0], vector)
-
-    def test_getitem_returns_clone(self, residual_vector: torch.Tensor) -> None:
-        """Indexing returns a clone so callers cannot mutate stored history."""
-        history = VectorHistory.empty().add(residual_vector)
-        vector = history[0]
-
-        vector.fill_(999.0)
-
-        assert not torch.equal(history[0], vector)
-
-    def test_add_moves_to_cpu(self, residual_vector: torch.Tensor) -> None:
-        """Stored vectors are always CPU-resident, regardless of solve device."""
-        history = VectorHistory.empty().add(residual_vector)
-        assert history[0].device.type == "cpu"
-
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
-    def test_add_moves_cuda_tensor_to_cpu(self) -> None:
-        """A CUDA-resident vector is copied to host memory immediately, not left on device."""
-        vector = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64, device="cuda")
-        history = VectorHistory.empty().add(vector)
-        assert history[0].device.type == "cpu"
-
-    def test_history_is_frozen(self) -> None:
-        """Mutating a field after construction raises."""
-        history = VectorHistory.empty()
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            history.vectors = (torch.ones(1),)  # ty: ignore[invalid-assignment]
-
-
-class TestToCpuCopy:
-    """``to_cpu_copy`` returns a detached CPU tensor that owns its storage."""
-
-    def test_cpu_input_is_not_aliased(self, residual_vector: torch.Tensor) -> None:
-        copy = to_cpu_copy(residual_vector)
-
-        assert copy.untyped_storage().data_ptr() != residual_vector.untyped_storage().data_ptr()
-        assert torch.equal(copy, residual_vector)
-
-    def test_result_is_detached(self, residual_vector: torch.Tensor) -> None:
-        copy = to_cpu_copy(residual_vector.clone().requires_grad_(True))
-
-        assert not copy.requires_grad

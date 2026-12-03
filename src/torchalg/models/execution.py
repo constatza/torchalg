@@ -43,8 +43,6 @@ class TorchReason(StrEnum):
     """Not the Fletcher-Reeves two-term recurrence (FCG, reorthogonalized PCG)."""
     CRITERION_NORM = "criterion_norm"
     """The stopping test does not use the Euclidean norm."""
-    FULL_TRACE = "full_trace"
-    """``TraceMode.FULL`` returns vectors per iteration."""
     DEVICE = "device"
     """No native loop is registered for the device type."""
     OPERANDS = "operands"

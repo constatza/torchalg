@@ -41,8 +41,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-import torch
-
 from .diagnostics import TerminationDiagnostics
 from .execution import ExecutionReport
 
@@ -80,12 +78,6 @@ class SolverResult:
             (convergence/breakdown iteration and reason); see
             ``torchalg.models.diagnostics``.
         stopping_criterion (str | None): Description of why solver stopped.
-        residual_vectors (torch.Tensor | None): Optional full residual
-            vectors (shape: iterations x n).
-        solution_vectors (torch.Tensor | None): Optional full solution
-            vectors (shape: iterations x n).
-        direction_vectors (torch.Tensor | None): Optional full search-direction
-            vectors (shape: iterations x n).
 
     Example:
         >>> result = SolverResult(
@@ -145,21 +137,6 @@ class SolverResult:
 
     stopping_criterion: str | None = None
     """Description of why solver stopped (e.g., 'converged', 'max_iter', 'breakdown')."""
-
-    residual_vectors: torch.Tensor | None = None
-    """Optional full residual vectors (shape: iterations x n). Always a CPU
-    tensor, regardless of the solve device - populated only in ``FULL``
-    trace mode. Heavy, use sparingly."""
-
-    solution_vectors: torch.Tensor | None = None
-    """Optional full solution vectors (shape: iterations x n). Always a CPU
-    tensor, regardless of the solve device - populated only in ``FULL``
-    trace mode. Heavy, use sparingly."""
-
-    direction_vectors: torch.Tensor | None = None
-    """Optional full search-direction vectors (shape: iterations x n). Always
-    a CPU tensor, regardless of the solve device - populated only in
-    ``FULL`` trace mode. Heavy, use sparingly."""
 
     error_history_a_norm: tuple[float, ...] | None = None
     """Exact ``||u_k - x_exact||_A`` per iteration; populated only when

@@ -11,7 +11,7 @@ def test_trace_mode_values_match_public_strings() -> None:
     """Trace mode enum values are stable public configuration strings."""
     assert TraceMode.DISABLED == "disabled"
     assert TraceMode.MINIMAL == "minimal"
-    assert TraceMode.FULL == "full"
+    assert [mode.value for mode in TraceMode] == ["disabled", "minimal"]
 
 
 def test_coerce_trace_mode_accepts_enum() -> None:
@@ -21,7 +21,7 @@ def test_coerce_trace_mode_accepts_enum() -> None:
 
 def test_coerce_trace_mode_accepts_string() -> None:
     """Coercion converts valid strings to enum values."""
-    assert coerce_trace_mode("full") is TraceMode.FULL
+    assert coerce_trace_mode("minimal") is TraceMode.MINIMAL
 
 
 def test_coerce_trace_mode_rejects_unknown_string() -> None:

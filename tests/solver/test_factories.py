@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from torchalg.factories import flexible_cg, pcg
-from torchalg.monitoring import TraceMode, energy_norm_history
+from torchalg.monitoring import TraceMode
 from torchalg.preconditioners.base import (
     BindableInputs,
     Preconditioner,
@@ -111,44 +111,22 @@ def test_flexible_cg_solves_with_jacobi_preconditioner(
     assert torch.allclose(solution, expected, rtol=1e-10, atol=1e-12)
 
 
-def test_factory_full_trace_records_vectors(
-    identity_matrix_small: NDArray,
-    rhs_ones_small: NDArray,
-    to_torch: Callable[[NDArray], torch.Tensor],
-) -> None:
-    """FULL trace mode records residual and solution vectors on the result."""
-    matrix = to_torch(identity_matrix_small)
-    rhs = to_torch(rhs_ones_small)
-
-    _, result = pcg(matrix, rhs, trace_mode=TraceMode.FULL, maxiter=5)
-
-    assert result.residual_vectors is not None
-    assert result.solution_vectors is not None
-    assert result.direction_vectors is not None
-    assert result.residual_vectors.shape[1:] == rhs.shape
-    assert result.solution_vectors.shape[1:] == rhs.shape
-    assert result.direction_vectors.shape[1:] == rhs.shape
-    assert result.residual_vectors.device.type == "cpu"
-    assert result.solution_vectors.device.type == "cpu"
-    assert result.direction_vectors.device.type == "cpu"
-
-
-def test_factory_x_exact_populates_error_history_matching_full_trace(
+def test_factory_x_exact_populates_error_history_matching_final_error(
     tridiagonal_spd_small: NDArray,
     rhs_ones_small: NDArray,
     to_torch: Callable[[NDArray], torch.Tensor],
 ) -> None:
-    """``x_exact`` populates ``error_history_a_norm`` matching a post-hoc computation."""
+    """``x_exact`` populates ``error_history_a_norm``; its last entry is the returned iterate's A-norm error."""
     matrix = to_torch(tridiagonal_spd_small)
     rhs = to_torch(rhs_ones_small)
     x_exact = torch.linalg.solve(matrix, rhs)
 
-    _, result = pcg(matrix, rhs, x_exact=x_exact, trace_mode=TraceMode.FULL, maxiter=20)
+    solution, result = pcg(matrix, rhs, x_exact=x_exact, trace_mode=TraceMode.MINIMAL, maxiter=20)
 
     assert result.error_history_a_norm is not None
-    assert result.solution_vectors is not None
-    reference = energy_norm_history(matrix, x_exact, result.solution_vectors)
-    assert list(result.error_history_a_norm) == pytest.approx(reference.tolist(), abs=1e-8)
+    error = solution - x_exact
+    final_error = float(torch.sqrt(error @ (matrix @ error)))
+    assert result.error_history_a_norm[-1] == pytest.approx(final_error, abs=1e-8)
 
 
 def test_factory_without_x_exact_omits_error_history(
@@ -194,9 +172,6 @@ def test_factory_disabled_trace_omits_histories(
 
     assert result.residual_history_abs is None
     assert result.residual_history_rel is None
-    assert result.residual_vectors is None
-    assert result.solution_vectors is None
-    assert result.direction_vectors is None
 
 
 def test_factory_binds_extra_inputs_before_solve(

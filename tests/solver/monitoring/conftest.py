@@ -21,12 +21,6 @@ def solution_vector() -> torch.Tensor:
 
 
 @pytest.fixture
-def direction_vector() -> torch.Tensor:
-    """Fixture: representative search direction vector."""
-    return torch.tensor([-1.0, 0.0, 1.0], dtype=torch.float64)
-
-
-@pytest.fixture
 def x_exact_vector() -> torch.Tensor:
     """Fixture: known exact solution paired with ``solution_vector``/``residual_vector``."""
     return torch.tensor([0.5, 0.5, 0.5], dtype=torch.float64)

@@ -211,7 +211,6 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
         plan = pcg_plan(
             direction_strategy=self.direction_strategy,
             criterion=self.convergence_criterion,
-            trace_mode=self.trace_mode,
             x_exact=self.iteration_history.x_exact,
             preconditioner=self.preconditioner,
             matrix=A,
@@ -463,9 +462,6 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
         (
             residual_abs_hist,
             residual_rel_hist,
-            residual_vectors,
-            solution_vectors,
-            direction_vectors,
             error_history_a_norm,
             energy_decrements,
         ) = self._extract_histories_from_iteration_history(rhs_norm_float)
@@ -492,9 +488,6 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
             maxiter=maxiter,
             diagnostics=diagnostics,
             stopping_criterion=stopping_criterion,
-            residual_vectors=residual_vectors,
-            solution_vectors=solution_vectors,
-            direction_vectors=direction_vectors,
             error_history_a_norm=error_history_a_norm,
             energy_decrements=energy_decrements,
         )
