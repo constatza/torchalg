@@ -49,7 +49,11 @@ from torchalg.models.history import DirectionHistory
 from torchalg.models.result import SolverResult
 from torchalg.models.state import CGState, SolverState
 from torchalg.monitoring import IterationHistory, TraceMode
-from torchalg.preconditioners.base import Identity, Preconditioner
+from torchalg.preconditioners.base import (
+    Identity,
+    Preconditioner,
+    require_fixed_preconditioner,
+)
 from torchalg.strategies.convergence import (
     CombinedToleranceCriterion,
     IConvergenceCriterion,
@@ -630,7 +634,13 @@ class PCGSolver(ConjugateGradientSolver):
         trace_mode: TraceMode = TraceMode.MINIMAL,
         loop: LoopPolicy = LoopPolicy.AUTO,
     ) -> None:
-        """Initialize PCG solver."""
+        """Initialize PCG solver.
+
+        Raises:
+            ValueError: If ``preconditioner`` requires flexible CG (use ``FCGSolver``).
+        """
+        if preconditioner is not None:
+            require_fixed_preconditioner(preconditioner, "PCG")
         self.reorthogonalization = reorthogonalization
         self.beta_formula = beta_formula
         base_strategy = TwoTermRecurrenceStrategy(beta_formula=beta_formula)

@@ -33,6 +33,11 @@ class CallablePreconditioner(NonLinearPreconditioner):
         """
         self._func = func
 
+    @property
+    def requires_flexible_cg(self) -> bool:
+        """Fixtures wrap fixed linear functions, which the two-term recurrence accepts."""
+        return False
+
     def apply(self, residual: NDArray, context: PreconditionerContext | None = None) -> NDArray:
         """Apply function to residual.
 

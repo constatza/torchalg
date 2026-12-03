@@ -32,7 +32,7 @@ from collections.abc import Callable
 import pytest
 import torch
 
-from torchalg.multigrid import PreparedCoarsestLevel, PreparedHierarchy
+from torchalg.multigrid import KCycle, PreparedCoarsestLevel, PreparedHierarchy
 from torchalg.preconditioners.base import PreconditionerContext, PreconditionerNotReadyError
 from torchalg.preconditioners.implementations import AMGPreconditioner, Identity
 from torchalg.preconditioners.implementations.amg import (
@@ -653,6 +653,14 @@ class TestAMGPreconditioner:
             coarsening=AggregationCoarsening(),
             cycle=VCycle(smoother=JacobiSmoother()),
             linear=False,
+        )
+        assert precond.requires_flexible_cg is True
+
+    def test_k_cycle_requires_flexible_cg_by_default(self) -> None:
+        """The K-cycle is nonlinear: the cycle alone makes the preconditioner flexible."""
+        precond = AMGPreconditioner(
+            coarsening=AggregationCoarsening(),
+            cycle=KCycle(smoother=JacobiSmoother()),
         )
         assert precond.requires_flexible_cg is True
 

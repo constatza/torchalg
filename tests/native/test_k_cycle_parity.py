@@ -18,7 +18,9 @@ from collections.abc import Callable
 import pytest
 import torch
 
-from torchalg import flexible_cg
+from torchalg import flexible_cg, pcg
+from torchalg.batched_cg import BatchedPCGSolver
+from torchalg.conjugate_gradient import PCGSolver
 from torchalg.multigrid import (
     AMGPreconditioner,
     Compiled,
@@ -87,7 +89,6 @@ def native_amg(smoother: MultigridSmoother, matrix: torch.Tensor) -> AMGPrecondi
         coarsening=vcycle_amg(n_levels=_N_LEVELS, theta=_THETA).coarsening,
         cycle=KCycle(smoother, coarse_solver_factory=dense_lu_coarse_solver),
         n_levels=_N_LEVELS,
-        linear=False,
     ).setup(matrix)
     assert amg._hierarchy is not None
     assert len(amg._hierarchy.fine) == _N_LEVELS - 1
@@ -148,3 +149,22 @@ def test_flexible_cg_matches_the_torch_k_cycle(
     assert got.converged
     assert got.iterations == want.iterations
     assert _relative(x_native, x_torch) <= _SOLUTION_REL_TOL
+
+
+def test_pcg_rejects_the_nonlinear_k_cycle(
+    native_amg: AMGPreconditioner, matrix: torch.Tensor, rhs: torch.Tensor
+) -> None:
+    with pytest.raises(ValueError, match="flexible_cg"):
+        pcg(matrix, rhs, preconditioner=native_amg)
+    with pytest.raises(ValueError, match="flexible_cg"):
+        PCGSolver(preconditioner=native_amg)
+
+
+def test_batched_pcg_rejects_the_nonlinear_k_cycle(
+    native_amg: AMGPreconditioner, matrix: torch.Tensor, block: torch.Tensor
+) -> None:
+    solver = BatchedPCGSolver(native_amg)
+    with pytest.raises(ValueError, match="flexible_cg"):
+        solver.solve(matrix, block, iterations=2)
+    with pytest.raises(ValueError, match="flexible_cg"):
+        solver.trace(matrix, block, iterations=2)

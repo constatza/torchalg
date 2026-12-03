@@ -40,7 +40,7 @@ from torchalg.multigrid import (
     Undecided,
     keep_torch_cycle,
 )
-from torchalg.preconditioners.base import Identity, Preconditioner
+from torchalg.preconditioners.base import Identity, Linearity, Preconditioner
 from torchalg.preconditioners.implementations.callable import CallablePreconditioner
 from torchalg.sparse.preconditioners.amg import _native_cycle as native_cycle_module
 from torchalg.sparse.preconditioners.amg.bootcmatch import BootCMatchPreconditioner
@@ -83,7 +83,7 @@ def native_kind(request: pytest.FixtureRequest) -> tuple[Build, NativeApply]:
 @pytest.fixture
 def unexported() -> Preconditioner:
     """A plain function preconditioner: it has no native export."""
-    return CallablePreconditioner(lambda residual: residual.clone())
+    return CallablePreconditioner(lambda residual: residual.clone(), Linearity.LINEAR)
 
 
 @pytest.fixture
@@ -310,10 +310,10 @@ def test_refused_hierarchy_raises_under_forced_torch_and_fcg(
     )
     assert isinstance(amg.cycle_form(), Refused)
 
-    for solve in (
-        lambda: pcg(grid_csr, spd_rhs, preconditioner=amg, loop=LoopPolicy.TORCH),
-        lambda: flexible_cg(grid_csr, spd_rhs, preconditioner=amg),
-    ):
+    solves = [lambda: flexible_cg(grid_csr, spd_rhs, preconditioner=amg)]
+    if cycle == "v":  # PCG rejects the K-cycle's nonlinear preconditioner outright
+        solves.append(lambda: pcg(grid_csr, spd_rhs, preconditioner=amg, loop=LoopPolicy.TORCH))
+    for solve in solves:
         with pytest.raises(NativeLoopUnavailable) as raised:
             solve()
         assert raised.value.reason is RefusalReason.NO_EXPORT

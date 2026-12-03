@@ -36,7 +36,8 @@ use crate::csr::{Csr, CsrRef, check};
 use crate::error::NativeError;
 use crate::gauss_seidel::{Start, SymmetricGaussSeidel};
 use crate::par::{
-    DOT_CHUNK, ROW_MIN, block_row_min, dense_dot, dot, dot_group, entries, groups, norm, with_width,
+    DOT_CHUNK, ROW_MIN, block_row_min, chunks, dense_dot, dot_group, dot_with, entries, groups,
+    with_width,
 };
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -504,12 +505,22 @@ struct LevelWork {
 }
 
 /// One intermediate level's inner flexible-CG vectors of a K-cycle: `A c`, the residual
-/// after the first step, the second cycle `d` and `A d`.
+/// after the first step, the second cycle `d` and `A d`, and the chunk partials of its
+/// dots and norms, so an inner step allocates nothing.
 struct KrylovWork {
     v: Vec<f64>,
     tilde: Vec<f64>,
     d: Vec<f64>,
     w: Vec<f64>,
+    partials: Vec<f64>,
+}
+
+/// [`dot`] with its chunk partials in `partials` (one per [`DOT_CHUNK`] chunk of `a`).
+fn dot_in(a: &[f64], b: &[f64], partials: &mut [f64]) -> f64 {
+    if a.len() <= DOT_CHUNK {
+        return dense_dot(a, b);
+    }
+    dot_with(a, b, partials)
 }
 
 /// Every vector one cycle needs, sized to one hierarchy and block width by
@@ -610,6 +621,7 @@ impl Hierarchy {
                     tilde: vec![0.0; n],
                     d: vec![0.0; n],
                     w: vec![0.0; n],
+                    partials: vec![0.0; chunks(n)],
                 }
             })
             .collect();
@@ -836,36 +848,42 @@ impl Hierarchy {
         rhs: &[f64],
         out: &mut [f64],
     ) {
+        let KrylovWork {
+            v,
+            tilde,
+            d,
+            w,
+            partials,
+        } = inner;
         let a = levels[0].a();
         // `c` lives in `out` until the final combination overwrites it in place.
         self.cycle(levels, work, deeper, rhs, out, 1);
-        a.mul_into(out, &mut inner.v);
-        let rho1 = dot(out, &inner.v);
-        let alpha1 = dot(out, rhs);
+        a.mul_into(out, v);
+        let rho1 = dot_in(out, v, partials);
+        let alpha1 = dot_in(out, rhs, partials);
         let step = alpha1 / rho1;
-        inner
-            .tilde
+        tilde
             .par_iter_mut()
             .zip(rhs)
-            .zip(&inner.v)
+            .zip(&*v)
             .with_min_len(ROW_MIN)
             .for_each(|((t, b), v)| *t = b - step * v);
-        if norm(&inner.tilde) <= threshold * norm(rhs) {
+        if dot_in(tilde, tilde, partials).sqrt() <= threshold * dot_in(rhs, rhs, partials).sqrt() {
             out.par_iter_mut()
                 .with_min_len(ROW_MIN)
                 .for_each(|c| *c *= step);
             return;
         }
-        self.cycle(levels, work, deeper, &inner.tilde, &mut inner.d, 1);
-        a.mul_into(&inner.d, &mut inner.w);
-        let gamma = dot(&inner.d, &inner.v);
-        let beta = dot(&inner.d, &inner.w);
-        let alpha2 = dot(&inner.d, &inner.tilde);
+        self.cycle(levels, work, deeper, tilde, d, 1);
+        a.mul_into(d, w);
+        let gamma = dot_in(d, v, partials);
+        let beta = dot_in(d, w, partials);
+        let alpha2 = dot_in(d, tilde, partials);
         let rho2 = beta - gamma * gamma / rho1;
         let along_c = alpha1 / rho1 - gamma * alpha2 / (rho1 * rho2);
         let along_d = alpha2 / rho2;
         out.par_iter_mut()
-            .zip(&inner.d)
+            .zip(&*d)
             .with_min_len(ROW_MIN)
             .for_each(|(c, d)| *c = along_c * *c + along_d * d);
     }
@@ -1175,6 +1193,7 @@ mod tests {
 
     use super::*;
     use crate::csr::Order;
+    use crate::par::{dot, norm};
     use crate::testing::{bits, on_pool};
     use testing::Dense;
 

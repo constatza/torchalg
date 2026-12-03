@@ -31,6 +31,7 @@ from torchalg.multigrid import (
     PreparedHierarchy,
     TorchCycle,
     Undecided,
+    VGamma,
     keep_torch_cycle,
 )
 from torchalg.preconditioners.base import MatrixSetupPreconditioner
@@ -224,7 +225,7 @@ def test_native_pcg_loop_matches_the_torch_loop(
 
 def test_other_cycle_shape_does_not_export_to_the_pcg_loop(native_amg: AMGPreconditioner) -> None:
     hierarchy = _hierarchy(native_amg)
-    other = wcycle_amg if _native_cycle(hierarchy).shape.gamma == 1 else vcycle_amg
+    other = wcycle_amg if _native_cycle(hierarchy).shape.gamma == VGamma() else vcycle_amg
     native_amg._cycle = other(
         n_levels=_N_LEVELS, theta=_THETA, smoother=GaussSeidelSmoother()
     )._cycle
@@ -259,7 +260,7 @@ class TestTorchCycleOperands:
         self, native_amg: AMGPreconditioner, rhs: torch.Tensor
     ) -> None:
         hierarchy = _hierarchy(native_amg)
-        other = wcycle_amg if _native_cycle(hierarchy).shape.gamma == 1 else vcycle_amg
+        other = wcycle_amg if _native_cycle(hierarchy).shape.gamma == VGamma() else vcycle_amg
         cycle = other(n_levels=_N_LEVELS, theta=_THETA, smoother=GaussSeidelSmoother())._cycle
         with pytest.raises(NativeLoopUnavailable) as raised:
             cycle.apply(hierarchy, rhs)

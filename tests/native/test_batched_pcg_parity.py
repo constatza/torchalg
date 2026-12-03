@@ -20,7 +20,7 @@ import torch
 
 from torchalg import BatchedPCGSolver, LoopPolicy, NativeLoopUnavailable, _native_pcg
 from torchalg.models.execution import RefusalReason
-from torchalg.preconditioners.base import Identity, Preconditioner
+from torchalg.preconditioners.base import Identity, Linearity, Preconditioner
 from torchalg.preconditioners.implementations.callable import CallablePreconditioner
 from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelSmoother
 from torchalg.sparse.preconditioners.amg.variants import vcycle_amg
@@ -137,7 +137,7 @@ class TestTorchLoopOperands:
         self, grid_csr: torch.Tensor, block: torch.Tensor
     ) -> None:
         with pytest.raises(NativeLoopUnavailable) as raised:
-            BatchedPCGSolver(CallablePreconditioner(lambda r: r)).solve(
+            BatchedPCGSolver(CallablePreconditioner(lambda r: r, Linearity.LINEAR)).solve(
                 grid_csr, block, iterations=2
             )
         assert raised.value.reason is RefusalReason.NO_EXPORT

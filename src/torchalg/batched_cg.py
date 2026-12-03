@@ -42,7 +42,11 @@ from torchalg.models.execution import (
     NativeLoopUnavailable,
     RefusalReason,
 )
-from torchalg.preconditioners.base import Identity, Preconditioner
+from torchalg.preconditioners.base import (
+    Identity,
+    Preconditioner,
+    require_fixed_preconditioner,
+)
 from torchalg.utils.cg_kernels import cg_update, inner, two_term_direction
 from torchalg.utils.csr_index import compact_csr_indices
 from torchalg.utils.grad_mode import reject_autograd
@@ -136,10 +140,12 @@ class BatchedPCGSolver:
             ``x_iterations``, shape ``(n, k)``.
 
         Raises:
-            ValueError: If ``iterations < 0``, ``B`` is not 2-D or not finite, or a
+            ValueError: If the preconditioner requires flexible CG (use ``flexible_cg``),
+                ``iterations < 0``, ``B`` is not 2-D or not finite, or a
                 tensor ``A`` is not square, not finite, or has another row count.
         """
         reject_autograd(A if isinstance(A, torch.Tensor) else None, B)
+        require_fixed_preconditioner(self.preconditioner, "Batched PCG")
         with torch.inference_mode():
             _validate(A, B, iterations)
             plan = self._plan(A, B, loop)
@@ -173,10 +179,12 @@ class BatchedPCGSolver:
             Both histories, shape ``(iterations + 1, n, k)`` each.
 
         Raises:
-            ValueError: If ``iterations < 0``, ``B`` is not 2-D or not finite, or a
+            ValueError: If the preconditioner requires flexible CG (use ``flexible_cg``),
+                ``iterations < 0``, ``B`` is not 2-D or not finite, or a
                 tensor ``A`` is not square, not finite, or has another row count.
         """
         reject_autograd(A if isinstance(A, torch.Tensor) else None, B)
+        require_fixed_preconditioner(self.preconditioner, "Batched PCG")
         with torch.inference_mode():
             _validate(A, B, iterations)
             plan = self._plan(A, B, loop)

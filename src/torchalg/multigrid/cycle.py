@@ -54,6 +54,8 @@ from .hierarchy import (
     TorchCycle,
     TorchCycleCause,
     Undecided,
+    VGamma,
+    WGamma,
     prepare_hierarchy,
 )
 
@@ -287,7 +289,7 @@ class VCycle:
         self._n_post = n_post
         self._coarse_solver_factory = coarse_solver_factory
         self._export = export
-        self._shape = CycleShape(gamma=1, n_pre=n_pre, n_post=n_post)
+        self._shape = CycleShape(gamma=VGamma(), n_pre=n_pre, n_post=n_post)
 
     def prepare(self, hierarchy: MultigridHierarchy | PreparedHierarchy) -> PreparedHierarchy:
         """Prepare every level once and return the prepared hierarchy.
@@ -449,7 +451,7 @@ class WCycle:
         self._n_post = n_post
         self._coarse_solver_factory = coarse_solver_factory
         self._export = export
-        self._shape = CycleShape(gamma=2, n_pre=n_pre, n_post=n_post)
+        self._shape = CycleShape(gamma=WGamma(), n_pre=n_pre, n_post=n_post)
 
     def prepare(self, hierarchy: MultigridHierarchy | PreparedHierarchy) -> PreparedHierarchy:
         """Prepare every level once and return the prepared hierarchy.

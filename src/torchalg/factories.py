@@ -28,7 +28,7 @@ from torchalg.deflation import DeflatedOperator, Deflation
 from torchalg.models.execution import LoopPolicy
 from torchalg.models.result import SolverResult
 from torchalg.monitoring import IterationHistory, TraceMode, coerce_trace_mode
-from torchalg.preconditioners.base import BindableInputs, Preconditioner
+from torchalg.preconditioners.base import BindableInputs, Linearity, Preconditioner
 from torchalg.preconditioners.implementations import (
     CallablePreconditioner,
     Identity,
@@ -129,7 +129,7 @@ def flexible_cg(
         tuple[torch.Tensor, SolverResult]: Final solution and diagnostics.
     """
     trace_mode_enum = coerce_trace_mode(trace_mode)
-    precond_strategy = _coerce_preconditioner(preconditioner)
+    precond_strategy = _coerce_preconditioner(preconditioner, Linearity.NONLINEAR)
     _bind_extra_inputs(precond_strategy, extra_inputs)
     solver = FCGSolver(
         orthogonalization=create_fcg_orthogonalization(m_max=m_max),
@@ -239,10 +239,14 @@ def pcg(
 
     Returns:
         tuple[torch.Tensor, SolverResult]: Final solution and diagnostics.
+
+    Raises:
+        ValueError: If the preconditioner requires flexible CG (a K-cycle AMG, a neural
+            preconditioner, a ``CallablePreconditioner`` of ``Linearity.NONLINEAR``): use ``flexible_cg()``.
     """
     trace_mode_enum = coerce_trace_mode(trace_mode)
     rtol_value = rtol if tol is None else tol
-    precond_strategy = _coerce_preconditioner(preconditioner)
+    precond_strategy = _coerce_preconditioner(preconditioner, Linearity.LINEAR)
     _bind_extra_inputs(precond_strategy, extra_inputs)
     reorthogonalization = None
     if m_max is not None:
@@ -364,13 +368,18 @@ def deflated_pcg(
 
 def _coerce_preconditioner(
     preconditioner: Preconditioner | Callable[[torch.Tensor], torch.Tensor] | None,
+    linearity: Linearity,
 ) -> Preconditioner:
-    """Normalize public preconditioner inputs to the ``Preconditioner`` interface."""
+    """Normalize public preconditioner inputs to the ``Preconditioner`` interface.
+
+    A raw callable takes the ``linearity`` of the solver that received it: choosing PCG
+    asserts it is a fixed linear ``M``, flexible CG assumes it is not.
+    """
     if preconditioner is None:
         return Identity()
     if isinstance(preconditioner, Preconditioner):
         return preconditioner
-    return CallablePreconditioner(preconditioner)
+    return CallablePreconditioner(preconditioner, linearity)
 
 
 def _bind_extra_inputs(

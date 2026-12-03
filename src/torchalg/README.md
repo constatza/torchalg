@@ -38,6 +38,12 @@ The solver layer is split into explicit dependency boundaries:
 Public solver entry points are `pcg()`, `flexible_cg()`, `deflated_pcg()`,
 `BatchedPCGSolver`, and `run_cg_comparison()`.
 
+`pcg()`, `PCGSolver` and `BatchedPCGSolver` raise `ValueError` for a preconditioner whose
+`requires_flexible_cg` is true (a K-cycle AMG, a neural preconditioner, a
+`CallablePreconditioner` of `Linearity.NONLINEAR`): the two-term recurrence needs a fixed
+linear `M`, so `flexible_cg()` is the solver. A raw callable is wrapped as `LINEAR` by
+`pcg()` and as `NONLINEAR` by `flexible_cg()`.
+
 `deflated_pcg()` is DEF1 of Tang, Nabben, Vuik & Erlangga (2009): PCG on
 `P A x_hat = P b` with `P = I - A Z E^-1 Z^T`, `E = Z^T A Z`, then
 `x = Q b + P^T x_hat` with `Q = Z E^-1 Z^T`. `deflation.Deflation.build(A, Z)` forms

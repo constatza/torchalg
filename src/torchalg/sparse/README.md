@@ -367,11 +367,15 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   cycle on the contract: an apply to a float64 CPU right-hand side (a direct `apply`, FCG,
   a forced torch loop) raises `NativeLoopUnavailable(NO_EXPORT)`, as does a native PCG
   plan; other right-hand sides run the torch cycle. `KCycle` compiles through the same
-  default export (`CycleShape` gamma `KCycleGamma(threshold)`, `Gamma::K` in
+  default export (`CycleShape` gamma `KCycleGamma(threshold)`, one of the closed `VGamma | WGamma |
+  KCycleGamma` the compiler matches exhaustively; `Gamma::K` in
   `multigrid.rs`): below every intermediate level the inner flexible-CG steps keep the
   torch scalar expressions and early-stop test, so one apply equals the torch K-cycle to
   rounding; being nonlinear in its input, a block runs column by column (column `j`
-  bitwise the one-column apply), and the solver that pairs with it is flexible CG. A
+  bitwise the one-column apply; the inner dots and norms reuse a partials buffer kept in
+  `KrylovWork`), and the solver that pairs with it is flexible CG: `AMGPreconditioner`
+  derives `requires_flexible_cg` from the `KCycle`, and `pcg()`, `PCGSolver` and
+  `BatchedPCGSolver` raise `ValueError` for it, native or torch. A
   torch reference passes `export=keep_torch_cycle`. A
   `TorchCycle` preconditioner set up off the contract (float32, another device) used in an
   on-contract solve raises

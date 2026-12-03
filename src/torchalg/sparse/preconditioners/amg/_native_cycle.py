@@ -40,7 +40,7 @@ import torch
 
 from torchalg.multigrid.coarse_solve import LUCoarseSolve, PseudoInverseCoarseSolve
 from torchalg.multigrid.cycle import register_cycle_export
-from torchalg.multigrid.hierarchy import Compiled, KCycleGamma, Refused
+from torchalg.multigrid.hierarchy import Compiled, KCycleGamma, Refused, VGamma, WGamma
 from torchalg.sparse.kernels.triangular import ZERO_PIVOT_TOL
 from torchalg.utils import native
 from torchalg.utils.dense_transfer import DenseTransferOperator
@@ -224,8 +224,10 @@ def compile_native_cycle(levels: PreparedLevels, shape: CycleShape) -> Compiled 
             handle = native.k_cycle_multigrid(
                 exported, coarse, threshold, shape.n_pre, shape.n_post
             )
-        case 1 | 2 as gamma:
-            handle = native.multigrid(exported, coarse, gamma, shape.n_pre, shape.n_post)
+        case VGamma():
+            handle = native.multigrid(exported, coarse, 1, shape.n_pre, shape.n_post)
+        case WGamma():
+            handle = native.multigrid(exported, coarse, 2, shape.n_pre, shape.n_post)
         case unreachable:
             assert_never(unreachable)
     return Compiled(NativeCycle(shape, handle))

@@ -32,6 +32,7 @@ from torchalg.multigrid import (
     Refused,
     TorchCycle,
     VCycle,
+    VGamma,
     export_registered,
     keep_torch_cycle,
 )
@@ -241,7 +242,7 @@ def test_refusal_narrows_nothing_and_is_decided_once(
 ) -> None:
     hierarchy = _hierarchy(refused_pod2g)
     csr_operand_calls.clear()
-    shape = CycleShape(gamma=1, n_pre=2, n_post=2)
+    shape = CycleShape(gamma=VGamma(), n_pre=2, n_post=2)
     assert isinstance(export_registered(hierarchy.levels, shape), Refused)
     assert csr_operand_calls == []
     assert refused_pod2g._cycle.prepare(hierarchy) is hierarchy

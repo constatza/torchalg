@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Self
+from typing import Self, assert_never
 
 import torch
 
-from ..base import NonLinearPreconditioner, PreconditionerContext, StaticSetupPreconditioner
+from ..base import Linearity, PreconditionerContext, StaticSetupPreconditioner
 
 
-class CallablePreconditioner(NonLinearPreconditioner, StaticSetupPreconditioner):
+class CallablePreconditioner(StaticSetupPreconditioner):
     """Wrap an arbitrary function as a preconditioner.
 
     For custom/experimental preconditioners provided as plain functions.
@@ -26,23 +26,42 @@ class CallablePreconditioner(NonLinearPreconditioner, StaticSetupPreconditioner)
     Args:
         func (Callable[[torch.Tensor], torch.Tensor]): Function taking a
             residual and returning the preconditioned residual.
+        linearity (Linearity): ``LINEAR`` when ``func`` is a fixed linear ``M`` (PCG
+            accepts it), ``NONLINEAR`` otherwise (flexible CG only).
 
     Example:
         >>> import torch
         >>> def my_precond(r: torch.Tensor) -> torch.Tensor:
         ...     return r * 0.5  # Simple damping
-        >>> precond = CallablePreconditioner(my_precond)
+        >>> precond = CallablePreconditioner(my_precond, Linearity.LINEAR)
         >>> z = precond.apply(torch.tensor([2.0, 4.0]))
     """
 
-    def __init__(self, func: Callable[[torch.Tensor], torch.Tensor]) -> None:
+    def __init__(self, func: Callable[[torch.Tensor], torch.Tensor], linearity: Linearity) -> None:
         """Initialize from function.
 
         Args:
             func (Callable[[torch.Tensor], torch.Tensor]): Function taking a
                 residual and returning the preconditioned residual.
+            linearity (Linearity): Whether ``func`` is a fixed linear ``M``.
         """
         self._func = func
+        self._linearity = linearity
+
+    @property
+    def requires_flexible_cg(self) -> bool:
+        """Whether Flexible CG is required.
+
+        Returns:
+            bool: ``True`` for ``Linearity.NONLINEAR``, ``False`` for ``LINEAR``.
+        """
+        match self._linearity:
+            case Linearity.LINEAR:
+                return False
+            case Linearity.NONLINEAR:
+                return True
+            case unreachable:
+                assert_never(unreachable)
 
     def setup(self, context: PreconditionerContext | None = None) -> Self:
         """No-op: the wrapped function is already usable after construction.

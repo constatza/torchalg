@@ -117,6 +117,13 @@ class PreconditionerContext:
     rhs_norm: torch.Tensor | float
 
 
+class Linearity(Enum):
+    """Whether a caller-supplied function is a fixed linear ``M`` (PCG) or not (FCG)."""
+
+    LINEAR = auto()
+    NONLINEAR = auto()
+
+
 class Preconditioner(ABC):
     """Base class for all preconditioners.
 
@@ -290,6 +297,24 @@ class Preconditioner(ABC):
             ``.apply()`` directly if you need to pass context.
         """
         return self.apply(residual)
+
+
+def require_fixed_preconditioner(preconditioner: Preconditioner, solver: str) -> None:
+    """Reject, for a solver whose two-term recurrence needs a fixed SPD ``M``, one that is not.
+
+    Args:
+        preconditioner (Preconditioner): The preconditioner the solver was given.
+        solver (str): The solver's name, for the message.
+
+    Raises:
+        ValueError: If ``preconditioner.requires_flexible_cg``; flexible CG is the solver.
+    """
+    if preconditioner.requires_flexible_cg:
+        raise ValueError(
+            f"{solver} needs a fixed linear preconditioner, but "
+            f"{type(preconditioner).__name__} requires flexible CG; use flexible_cg() "
+            "(FCGSolver) instead."
+        )
 
 
 @runtime_checkable

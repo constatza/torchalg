@@ -44,6 +44,7 @@ from torchalg.preconditioners.base import (
 )
 from torchalg.utils.device import moved_to
 
+from .cycle import KCycle
 from .hierarchy import MultigridHierarchy, PreparedHierarchy, Refused, build_hierarchy
 from .protocols import CompilesCycle
 
@@ -78,7 +79,8 @@ class AMGPreconditioner(MatrixSetupPreconditioner, nn.Module):
         n_levels (int): Total number of levels; must be at least 2
             (2 = one coarse grid).
         linear (bool): Whether the preconditioner is linear (False for
-            neural AMG). Controls ``requires_flexible_cg``.
+            neural AMG). A ``KCycle`` is nonlinear whatever this says. Controls
+            ``requires_flexible_cg``.
 
     Cost:
         Format-agnostic: the formulas hold for any injected coarsening and cycle,
@@ -254,10 +256,11 @@ class AMGPreconditioner(MatrixSetupPreconditioner, nn.Module):
         """Whether Flexible CG is required.
 
         Returns:
-            bool: ``True`` for neural AMG (non-linear cycle); ``False`` for
+            bool: ``True`` for neural AMG (``linear=False``) or a ``KCycle`` (its
+                inner flexible-CG solve is nonlinear in the residual); ``False`` for
                 classical AMG.
         """
-        return not self._linear
+        return not self._linear or isinstance(self._cycle, KCycle)
 
     def setup(
         self,

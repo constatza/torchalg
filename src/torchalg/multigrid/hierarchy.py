@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from dataclasses import InitVar, dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 from torchalg.utils.device import moved_to
 
@@ -179,6 +179,16 @@ class MultigridHierarchy:
 
 
 @dataclass(frozen=True, slots=True)
+class VGamma:
+    """The V-cycle's coarse correction: one per visit."""
+
+
+@dataclass(frozen=True, slots=True)
+class WGamma:
+    """The W-cycle's coarse correction: two per visit, the residual recomputed between them."""
+
+
+@dataclass(frozen=True, slots=True)
 class KCycleGamma:
     """The K-cycle's coarse correction (Notay 2010, Algorithm 3.2).
 
@@ -193,18 +203,22 @@ class KCycleGamma:
     threshold: float
 
 
+# The closed set of coarse corrections; a compiler handles all three exhaustively.
+CycleGamma = VGamma | WGamma | KCycleGamma
+
+
 @dataclass(frozen=True, slots=True)
 class CycleShape:
     """What a cycle does at each level, independent of the hierarchy it runs on.
 
     Attributes:
-        gamma (Literal[1, 2] | KCycleGamma): Coarse corrections per visit: 1 for V, 2 for
-            W, or the K-cycle's inner flexible-CG solve.
+        gamma (CycleGamma): Coarse correction per visit: ``VGamma`` (one), ``WGamma``
+            (two) or ``KCycleGamma`` (the inner flexible-CG solve).
         n_pre (int): Pre-smoothing steps, from the zero guess.
         n_post (int): Post-smoothing steps.
     """
 
-    gamma: Literal[1, 2] | KCycleGamma
+    gamma: CycleGamma
     n_pre: int
     n_post: int
 

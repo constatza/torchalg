@@ -9,7 +9,7 @@ import torch
 
 from torchalg import BatchedPCGSolver, LoopPolicy, pcg
 from torchalg.monitoring import TraceMode
-from torchalg.preconditioners.base import Preconditioner
+from torchalg.preconditioners.base import Linearity, Preconditioner
 from torchalg.preconditioners.implementations.callable import CallablePreconditioner
 
 Operator = torch.Tensor | Callable[[torch.Tensor], torch.Tensor]
@@ -158,7 +158,7 @@ def test_rejects_negative_iterations(
 def test_rejects_shape_changing_preconditioner(
     batched_spd_matrix: torch.Tensor, batched_rhs: torch.Tensor
 ) -> None:
-    solver = BatchedPCGSolver(CallablePreconditioner(lambda r: r[:, :1]))
+    solver = BatchedPCGSolver(CallablePreconditioner(lambda r: r[:, :1], Linearity.LINEAR))
 
     with pytest.raises(ValueError, match="shape"):
         solver.solve(batched_spd_matrix, batched_rhs, iterations=1)
