@@ -35,6 +35,31 @@ The solver layer is split into explicit dependency boundaries:
   and ranking policy. Its runner uses the factory default for the baseline,
   so it does not import concrete preconditioners directly.
 
+## Native and torch paths
+
+The split follows the operation hierarchy, not the preconditioner: a component shared by
+every preconditioner has one path, so a solve never mixes a native loop for some
+preconditioners with a torch loop for the rest. The native contract is a float64 CPU CSR
+operator with float64 CPU vectors. Off it (dense, float32, another device, a callable `A`)
+torch is the designated path of every node and the solve reports `TorchLoop`; on it, a native
+node that cannot take an operand raises `NativeLoopUnavailable`, never a silent torch rerun.
+Autograd is unsupported on both.
+
+| Level | Node | Path |
+|---|---|---|
+| L0 loop | PCG (with deflation), batched PCG, Arnoldi | native, for every preconditioner |
+| L0 loop | FCG, reorthogonalized PCG | torch (`DIRECTION_STRATEGY`); its applies call native L1 leaves |
+| L1 apply | Identity, Jacobi | fused into the native loop; torch inside the FCG loop |
+| L1 apply | IC(0), ILU(0), incomplete Cholesky, AMG cycle (every hierarchy kind), BootCMatch composite | native, also from the FCG loop |
+| L2 cycle | Gauss-Seidel sweeps (symmetric, forward/backward; one column or `k` wide), weighted Jacobi, transfers, coarse apply | native inside the cycle |
+| L2 smoother | `smooth` outside the cycle | native for one column of symmetric Gauss-Seidel; torch for a `k > 1` block and for forward/backward (reached only by the torch cycle) |
+| L3 setup | sequential kernels (factorizations, aggregation, matching, Arnoldi), large-n parallel kernels with a fused form (strength, smoothed P, Galerkin) | native |
+| L3 setup | Jacobi prepare, coarse factorization, POD basis, `m x m` eig, LS greedy | torch |
+
+A sequential or depth-bound leaf is native; an embarrassingly parallel leaf is torch unless
+a specialized kernel wins at large n. Weighted Jacobi is therefore a torch leaf on its own and
+native inside the cycle and the loop, which are native as units.
+
 Public solver entry points are `pcg()`, `flexible_cg()`, `deflated_pcg()`,
 `BatchedPCGSolver`, and `run_cg_comparison()`.
 
@@ -93,7 +118,7 @@ telemetry and `SolverResult` assume one vector. Its preconditioner must accept
 an `(n, k)` block (`Identity`, Jacobi, the IC(0)/ILU triangular solves and the
 compiled AMG cycle do); it does not place its operands on a device. A CPU
 float64 CSR matrix (indices fitting 32 bits) with the identity, sparse Jacobi, an
-IC(0)/ILU(0)/incomplete-Cholesky triangular pair or a compiled Gauss-Seidel cycle
+IC(0)/ILU(0)/incomplete-Cholesky triangular pair, a compiled multigrid cycle or a BootCMatch composite
 (`_native_pcg.batched_pcg_plan`) runs the whole solve or trace in one extension
 call, `native.pcg_block`: each product and apply reads its matrices once per
 block, and column `j` is bitwise the native single-column loop on `B[:, j]`

@@ -478,12 +478,12 @@ class LibraryTriangularSolve(nn.Module):
     of ``matrix`` incl. the diagonal) with one library call per solve instead of a
     level-scheduled loop. It has no zero-pivot freeze and no ``active`` masking, so build
     it through ``prepare_triangular_solve``, which only picks it when every pivot is
-    nonzero. Gradients are not supported by the library call: a target that requires
-    grad is solved by a ``PreparedTriangularSolve`` on the same triangle instead. That
-    fallback is built on the first such call and reused, because its level schedule is an
+    nonzero. The library call does not accept a tracked operand: a target or triangle that
+    requires grad (off the supported contract, where autograd is unsupported) is solved by
+    a level-scheduled ``PreparedTriangularSolve`` on the same triangle instead. That torch
+    solve is built on the first such call and reused, because its level schedule is an
     ``O(n + nnz)`` host recurrence. A triangle that itself requires grad is the exception:
-    the fallback captures its values, and so its graph, at construction, so it is rebuilt
-    on every call.
+    the solve captures its values at construction, so it is rebuilt on every call.
 
     Cost:
         One ``solve``, ``k`` columns, ``T`` the stored triangle with
@@ -518,7 +518,7 @@ class LibraryTriangularSolve(nn.Module):
         self.register_buffer("triangle", triangle, persistent=False)
         self._direction: Literal["forward", "backward"] = direction
         # A submodule once built, so ``.to()`` moves it with the triangle.
-        self._autograd_fallback: PreparedTriangularSolve | None = None
+        self._level_scheduled_copy: PreparedTriangularSolve | None = None
         self._widened: native.TriangularSolver | None = None
 
     def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> Self:
@@ -585,13 +585,13 @@ class LibraryTriangularSolve(nn.Module):
         )
         return masked
 
-    def _fallback(self) -> PreparedTriangularSolve:
-        """The level-scheduled solve on ``triangle`` that carries gradients."""
+    def _level_scheduled(self) -> PreparedTriangularSolve:
+        """The off-contract level-scheduled torch solve on ``triangle``, built on first use."""
         if self.triangle.requires_grad:
             return PreparedTriangularSolve(self.triangle, self._direction)
-        if self._autograd_fallback is None:
-            self._autograd_fallback = PreparedTriangularSolve(self.triangle, self._direction)
-        return self._autograd_fallback
+        if self._level_scheduled_copy is None:
+            self._level_scheduled_copy = PreparedTriangularSolve(self.triangle, self._direction)
+        return self._level_scheduled_copy
 
     def solve(self, target: torch.Tensor) -> torch.Tensor:
         """Solve the triangular system for ``target`` (``(n,)`` or ``(n, k)``).
@@ -603,7 +603,7 @@ class LibraryTriangularSolve(nn.Module):
             torch.Tensor: Solution, same shape as ``target``.
         """
         if target.requires_grad or self.triangle.requires_grad:
-            return self._fallback().solve(target)
+            return self._level_scheduled().solve(target)
         # The library call misreads a strided target (a column view of a block): copy it.
         column = target if target.ndim == 2 else target.unsqueeze(-1)
         column = column.contiguous()
@@ -619,7 +619,7 @@ class NativeTriangularSolve(LibraryTriangularSolve):
     Only the call differs: it holds a validated copy of the triangle in the extension
     (``u32`` indices when they fit) and solves ``k`` columns with one sequential sparse
     substitution, equal to the MKL solve to rounding. Everything else is inherited: the
-    autograd fallback, ``with_identity_rows`` (which rebuilds the copy for its new values)
+    off-contract level-scheduled solve, ``with_identity_rows`` (which rebuilds the copy for its new values)
     and the contract that every pivot is nonzero. The copy exists only for a float64
     triangle; otherwise, for a target that is not float64 or requires
     grad, and for a grad-tracked triangle while grad is enabled (a same-dtype ``.to()``

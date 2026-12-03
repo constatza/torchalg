@@ -25,7 +25,7 @@ native loop refuses a solve that must run it. The reasons are two closed types:
 carries, and `RefusalReason` (a native component cannot take an on-contract solve),
 the only kind the solvers' refusal raises; `TorchReason` is their union, carried by
 `NativeLoopUnavailable` because `LoopPolicy.NATIVE` raises for either. Their values are
-distinct, since `StrEnum` members compare by value. Autograd: unsupported (raises
+distinct, since `StrEnum` members compare by value. The partition is the operation tree's (`torchalg/README.md`, "Native and torch paths"): a designated reason names a node whose path is torch (the FCG loop, an operand off the contract, an explicit `LoopPolicy.TORCH`), a refusal names a native node that could not take an operand on the contract. Autograd: unsupported (raises
 `AutogradUnsupported`, `utils/grad_mode.py`, at every public boundary).
 `PRECONDITIONER_OFF_CONTRACT` names a multigrid preconditioner set up off the native
 contract (float32, another device) meeting an on-contract solve, apart from

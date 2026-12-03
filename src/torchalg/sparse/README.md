@@ -18,6 +18,14 @@ algorithm based on the matrix representation they already own.
 - Device-specific implementations are chosen by per-operation registries keyed
   by device type (`kernels.triangular.TRIANGULAR_SOLVER_BY_DEVICE`,
   `LEVEL_SCHEDULER_BY_DEVICE`), never by device checks at call sites.
+- Each node's native or torch path is fixed by its place in the operation hierarchy
+  (`torchalg/README.md`, "Native and torch paths"), not by the preconditioner. The sparse
+  tree's leaves: the triangular substitutions, the Gauss-Seidel sweeps inside a cycle (symmetric
+  and forward/backward, one column or a block), the weighted-Jacobi levels inside a cycle, the
+  transfers and the coarse apply are native on the contract (float64 CPU CSR); the Jacobi prepare,
+  the coarse factorization and the LS greedy are torch. The smoother's own `smooth` outside a
+  cycle is native for one column of symmetric Gauss-Seidel and torch for a `k > 1` block and for
+  forward/backward, the latter reached only by the torch cycle (off the contract, or the oracle).
 - Every public sparse preconditioner, smoother and coarsening (and the
   `vcycle_amg`/`wcycle_amg` factories) documents its cost in a `Cost:` docstring
   section: work `W`, bytes moved `Q`, depth `D`, kernel launches `L` and, where
@@ -44,11 +52,12 @@ it. Both implementations expose `solve(target)` with results equal to rounding:
   (MKL on CPU, cuSPARSE `SpSV` on CUDA). Registered for `"cuda"`, and for `"cpu"`
   when the operand is float32; used when no pivot is within
   `diagonal_tol` of zero (checked once at setup). At n = 10000 (5-point Laplacian, 199 dependency
-  levels) an IC(0) apply takes 0.28 ms against 14.7 ms level-scheduled. A target
-  that requires grad falls back to the level-scheduled solve, since the library
-  call has no autograd. That fallback is built on the first such call and kept as a
+  levels) an IC(0) apply takes 0.28 ms against 14.7 ms level-scheduled. The library call
+  does not take a tracked operand, so a target or triangle that requires grad (off the
+  supported contract: autograd is unsupported) is solved by the level-scheduled torch
+  solve (`_level_scheduled`). It is built on the first such call and kept as a
   submodule (its schedule is an `O(n + nnz)` host recurrence), except when the triangle
-  itself requires grad: the fallback captures the triangle's graph at construction, so it
+  itself requires grad: that solve captures the triangle's values at construction, so it
   is then rebuilt per call. The triangle's `crow_indices` take the operand's
   `col_indices` dtype, so an int32 operand stays int32 end to end (MKL then does not
   narrow int64 indices on every call).
@@ -61,7 +70,7 @@ it. Both implementations expose `solve(target)` with results equal to rounding:
   the extension checks). Equal to MKL to rounding (rel <= 1e-12). Inside the native PCG
   loop at more than one thread, a triangle whose dependency levels average at least 4096
   rows substitutes level by level, rows of a level in parallel, bitwise equal to faer. A target that is not
-  float64 takes the inherited path, so the autograd fallback and
+  float64 takes the inherited path, so the level-scheduled torch solve and
   `with_identity_rows` (which rebuilds the copy) are inherited. `.to()` rebuilds the
   copy for the moved triangle or drops it; `copy`/`deepcopy` of the handle share it.
   The copy does not pickle: pickling drops it and a load rebuilds it, as `.to()` does.
@@ -216,9 +225,10 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   float64 matrix gets `NativeSymmetricGaussSeidel`: the extension holds a
   validated copy of `A` (a pickle stores `A` and its products; a load prepares again
   through the registry) and runs every sweep of a single-column `smooth` call in one
-  call, row by row over `A` itself. A block of `k > 1` columns takes the torch sweeps,
-  whose multi-column library solves load each entry once for all columns (at k = 4 the
-  row sweep took 495 against about 350 us at lap2d n = 10 000). Each row reads one half-row product off the previous sweep (the
+  call, row by row over `A` itself. A block of `k > 1` columns takes the torch sweeps
+  (`torch_sweeps`, the designated torch path of this smoother), whose multi-column library
+  solves load each entry once for all columns; the compiled cycle sweeps a block natively
+  instead. Each row reads one half-row product off the previous sweep (the
   backward sweep's `U` row product is the next forward sweep's, the forward sweep's `L`
   row product the backward sweep's), so an iteration streams every stored entry once,
   like the two torch solves. Inside a native cycle or PCG loop at more than one thread,
@@ -232,7 +242,7 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   at lap2d n = 484 and 1.2 times at box3d n = 2 744, at parity from n = 10 000, where both
   are bound by streaming `A` once per iteration on one thread. `residual` stays the torch
   SpMV on the int32-compacted `A`, which is multithreaded. A block of more than one column
-  runs the torch sweeps, built on first use. Either kind moves (`.to()`, through
+  runs the torch sweeps, built on first use by `torch_sweeps`. Either kind moves (`.to()`, through
   `moved_to`) by preparing its matrix again through `GAUSS_SEIDEL_BY_DEVICE` on the
   target: a CPU float64 hierarchy moved to CUDA or to float32 gets the torch sweeps, and a
   torch-sweep level moved back to the CPU in float64 gets the native ones. Everything below describes those

@@ -181,6 +181,23 @@ def test_setup_stores_a_detached_matrix(amg_over_tracked_matrix: AMGPrecondition
     assert not amg_over_tracked_matrix.matrix.requires_grad
 
 
+@pytest.fixture
+def amg_over_parameter(matrix: torch.Tensor) -> AMGPreconditioner:
+    """A hierarchy set up under ``no_grad`` over an ``nn.Parameter`` matrix."""
+    with torch.no_grad():
+        return vcycle_amg(n_levels=2).setup(torch.nn.Parameter(matrix))
+
+
+def test_move_after_a_detached_setup_keeps_the_matrix_untracked(
+    amg_over_parameter: AMGPreconditioner, rhs: torch.Tensor
+) -> None:
+    """``.to()`` re-applies over the stored matrix: it stays detached and the torch cycle applies."""
+    amg_over_parameter.to(torch.float64)
+
+    assert not amg_over_parameter.matrix.requires_grad
+    assert not amg_over_parameter.apply(rhs).requires_grad
+
+
 @pytest.fixture(params=[Compiled, Refused], ids=["compiled", "refused"])
 def prepared_form(
     request: pytest.FixtureRequest, matrix: torch.Tensor

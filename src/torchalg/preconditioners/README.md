@@ -18,6 +18,17 @@ dense representation (an `n x n` matvec is `2n^2` flops, a triangular solve
 one-off work) and `Apply` (one application, one sweep for a smoother).
 `tests/test_cost_docstrings.py` requires `W`, `D` and `L` in each phase.
 
+Where a preconditioner's apply runs is fixed by its place in the operation hierarchy
+(`torchalg/README.md`, "Native and torch paths"), not chosen per preconditioner. On the native
+contract (float64 CPU CSR) the IC(0), ILU(0) and incomplete-Cholesky substitutions, every AMG
+cycle (hand-built `AMGPreconditioner` and POD-2G included) and BootCMatch's composite are
+native, and so are identity and Jacobi inside the native PCG loops. The FCG loop is torch,
+designated, and its preconditioner applies still call those native leaves. A callable or neural
+preconditioner is a torch leaf: it runs in the FCG loop and a native PCG loop refuses it.
+Off the contract (dense matrices, float32, another device) every apply is torch. Identity and
+Jacobi are torch only as standalone leaves: they are embarrassingly parallel, so the
+native/torch rule gives them no native path of their own.
+
 Implementation modules keep validation local to their own scheduling or
 factorization rules. `ScheduledPreconditioner` rejects negative `start_iter`
 and negative bounded windows, and `NeuralPreconditioner` binds extra tensors

@@ -566,10 +566,11 @@ class NativeSymmetricGaussSeidel:
     Same sweeps as ``PreparedSymmetricGaussSeidel``, equal to rounding: each row reads
     its strict-triangle products off the previous sweep, so one iteration streams every
     stored entry once, and a call is one extension call however many steps it takes.
-    ``products`` does not change the native sweep; it only selects the torch path that
-    ``fallback`` builds, on the first such call, for operands the extension does not
-    take: blocks of more than one column, which the
-    library's multi-column solves sweep faster (one load of each entry for all columns).
+    ``products`` does not change the native sweep; it only selects the torch sweeps that
+    ``torch_sweeps`` builds, on the first call with an operand the extension does not take.
+    That is the designated torch path for a block of more than one column (the library's
+    multi-column solves load each entry once for all columns; the compiled cycle's own block
+    apply is native) and for vectors off the host or not float64.
 
     Cost:
         Apply, one symmetric iteration of one column (blocks take the torch sweeps),
@@ -590,8 +591,8 @@ class NativeSymmetricGaussSeidel:
             move prepares the same sweeps on its target.
         order (native.SweepOrder): The row order of each iteration; ``"multicolor"``
             updates each colour class's rows in parallel on ``torch.get_num_threads()``
-            threads, and its torch fallback is ``PreparedMulticolorGaussSeidel``.
-        fallback (Callable[[], PreparedSymmetricGaussSeidel]): Builds, once, the torch
+            threads, and its torch sweeps are ``PreparedMulticolorGaussSeidel``.
+        torch_sweeps (Callable[[], PreparedSymmetricGaussSeidel]): Builds, once, the torch
             sweeps for operands the extension does not take.
     """
 
@@ -599,7 +600,7 @@ class NativeSymmetricGaussSeidel:
     handle: native.GaussSeidel
     products: SweepProducts
     order: native.SweepOrder
-    fallback: Callable[[], TorchGaussSeidel]
+    torch_sweeps: Callable[[], TorchGaussSeidel]
 
     def residual(self, rhs: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         """Return ``rhs - A x`` with the bound level matrix.
@@ -615,7 +616,7 @@ class NativeSymmetricGaussSeidel:
 
     def _takes(self, *operands: torch.Tensor) -> bool:
         # A block of several columns keeps the torch sweeps: the library's multi-column
-        # solve loads each entry once for all columns, which the row sweep here does not.
+        # solve loads each entry once for all columns.
         return all(native.host_column(t) for t in operands)
 
     def _sweep(
@@ -658,7 +659,7 @@ class NativeSymmetricGaussSeidel:
         if steps == 0:
             return x.clone()
         if not self._takes(rhs, x):
-            return self.fallback().smooth(rhs, x, steps, rows=rows)
+            return self.torch_sweeps().smooth(rhs, x, steps, rows=rows)
         return self._sweep(rhs, x, steps, rows)
 
     def smooth_from_zero(self, rhs: torch.Tensor, steps: int) -> torch.Tensor:
@@ -674,7 +675,7 @@ class NativeSymmetricGaussSeidel:
         if steps == 0:
             return torch.zeros_like(rhs)
         if not self._takes(rhs):
-            return self.fallback().smooth_from_zero(rhs, steps)
+            return self.torch_sweeps().smooth_from_zero(rhs, steps)
         return self._sweep(rhs, None, steps, None)
 
     def moved_to(self, device: torch.device, dtype: torch.dtype) -> SymmetricGaussSeidel:
@@ -762,7 +763,7 @@ def _prepare_native(
         handle=native.gauss_seidel(matrix, ZERO_PIVOT_TOL, order),
         products=products,
         order=order,
-        fallback=cache(partial(_prepare_torch, matrix, products, order)),
+        torch_sweeps=cache(partial(_prepare_torch, matrix, products, order)),
     )
 
 
