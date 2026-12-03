@@ -10,7 +10,18 @@
 #![forbid(unsafe_code)]
 
 use crate::error::NativeError;
-use crate::par::{ROW_MIN, block_row_min, entries, groups, with_width};
+#[cfg(doc)]
+use crate::par::dense_dot;
+use crate::par::{LANES, ROW_MIN, entries, groups, with_width};
+
+/// Average stored entries per row up to which a product task takes [`ROW_MIN`] rows; the
+/// benchmark stencils (5 and 27 per row) stay below it.
+const HEAVY_ROW: usize = 32;
+
+/// Fewest stored entries for which a product row sums over [`LANES`] partial sums. Rows of
+/// 5-20 scattered entries ran 0.73-0.94x with lanes and 27-40 ran 1.18-1.22x (n = 50 176,
+/// 4 threads), so the 5-entry lap2d and most aggregation rows keep one running sum.
+const LANED_ROW: usize = 24;
 use faer::Index;
 use faer::sparse::{SparseRowMatRef, SymbolicSparseRowMatRef};
 use rayon::prelude::*;
@@ -22,7 +33,8 @@ use std::ops::Range;
 pub enum Order {
     /// Strictly ascending: what faer, binary searches and triangle splits need.
     Sorted,
-    /// Any order, repeats allowed: enough for products, which sum in storage order. torch
+    /// Any order, repeats allowed: enough for products, which sum in storage order
+    /// (over interleaved lanes). torch
     /// CSR does not sort Galerkin products or prolongators.
     Any,
 }
@@ -238,13 +250,41 @@ impl<'a, I: Index> CsrRef<'a, I> {
         }
     }
 
-    /// `(A x)_row`, summed in storage order.
+    /// Fewest rows a product task takes: [`ROW_MIN`], or fewer when rows average more
+    /// than [`HEAVY_ROW`] entries, so a few thousand long rows (a smoothed-aggregation
+    /// restriction, a Galerkin coarse matrix) still split over the pool: at [`ROW_MIN`]
+    /// the 2744-row restriction of box3d n = 64 000 ran as two tasks.
+    fn row_min(&self) -> usize {
+        let stored = self.values.len().max(1);
+        (ROW_MIN * HEAVY_ROW * self.n_rows() / stored).clamp(1, ROW_MIN)
+    }
+
+    /// `(A x)_row` in storage order: one running sum for a row shorter than [`LANED_ROW`],
+    /// else [`LANES`] interleaved partial sums combined as [`dense_dot`] combines them.
+    /// One running sum made the 27-entry box3d rows wait on the add chain (207 against 169
+    /// us at n = 64 000 on 4 threads; MKL, int32: 140), while lanes on every row slowed
+    /// lap2d Jacobi cycles by 6-17 %.
     fn row(&self, row: usize, x: &[f64]) -> f64 {
         let range = self.structure.range(row);
-        self.structure.col[range.clone()]
+        if range.len() < LANED_ROW {
+            return self.structure.col[range.clone()]
+                .iter()
+                .zip(&self.values[range])
+                .fold(0.0, |s, (&c, v)| s + v * x[c.zx()]);
+        }
+        let (columns, tail_columns) = self.structure.col[range.clone()].as_chunks::<LANES>();
+        let (values, tail_values) = self.values[range].as_chunks::<LANES>();
+        let mut lanes = [0.0; LANES];
+        for (c, v) in columns.iter().zip(values) {
+            for l in 0..LANES {
+                lanes[l] += v[l] * x[c[l].zx()];
+            }
+        }
+        let tail = tail_columns
             .iter()
-            .zip(&self.values[range])
-            .fold(0.0, |s, (&c, v)| s + v * x[c.zx()])
+            .zip(tail_values)
+            .fold(0.0, |s, (&c, v)| s + v * x[c.zx()]);
+        ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3])) + tail
     }
 
     /// `A x`, rows split over the current pool.
@@ -264,7 +304,7 @@ impl<'a, I: Index> CsrRef<'a, I> {
     pub fn mul_rows_into(&self, first: usize, x: &[f64], y: &mut [f64]) {
         y.par_iter_mut()
             .enumerate()
-            .with_min_len(ROW_MIN)
+            .with_min_len(self.row_min())
             .for_each(|(i, out)| *out = self.row(first + i, x));
     }
 
@@ -272,7 +312,7 @@ impl<'a, I: Index> CsrRef<'a, I> {
     pub fn mul_add_into(&self, x: &[f64], y: &mut [f64]) {
         y.par_iter_mut()
             .enumerate()
-            .with_min_len(ROW_MIN)
+            .with_min_len(self.row_min())
             .for_each(|(row, out)| *out += self.row(row, x));
     }
 
@@ -289,26 +329,49 @@ impl<'a, I: Index> CsrRef<'a, I> {
         out.par_iter_mut()
             .zip(rhs)
             .enumerate()
-            .with_min_len(ROW_MIN)
+            .with_min_len(self.row_min())
             .for_each(|(row, (out, b))| *out = b - self.row(row, x));
     }
 
     /// [`Self::row`] for `W` columns of the row-major `k`-column block `x`, from column
-    /// `s`: the row's entries are read once and each column sums in storage order, so
-    /// column `j` is bitwise `row(row, x_j)`.
+    /// `s`: the row's entries are read once and each column keeps `row`'s lanes, tail and
+    /// combine, so column `j` is bitwise `row(row, x_j)`.
     fn row_group<const W: usize>(&self, row: usize, x: &[f64], k: usize, s: usize) -> [f64; W] {
         let range = self.structure.range(row);
-        let mut sums = [0.0; W];
-        for (&c, v) in self.structure.col[range.clone()]
-            .iter()
-            .zip(&self.values[range])
-        {
-            let xr = entries::<W>(x, c.zx() * k + s);
-            for j in 0..W {
-                sums[j] += v * xr[j];
+        if range.len() < LANED_ROW {
+            let mut sums = [0.0; W];
+            for (&c, v) in self.structure.col[range.clone()]
+                .iter()
+                .zip(&self.values[range])
+            {
+                let xr = entries::<W>(x, c.zx() * k + s);
+                for j in 0..W {
+                    sums[j] += v * xr[j];
+                }
+            }
+            return sums;
+        }
+        let (columns, tail_columns) = self.structure.col[range.clone()].as_chunks::<LANES>();
+        let (values, tail_values) = self.values[range].as_chunks::<LANES>();
+        let mut lanes = [[0.0; W]; LANES];
+        for (c, v) in columns.iter().zip(values) {
+            for l in 0..LANES {
+                let xr = entries::<W>(x, c[l].zx() * k + s);
+                for j in 0..W {
+                    lanes[l][j] += v[l] * xr[j];
+                }
             }
         }
-        sums
+        let mut tail = [0.0; W];
+        for (&c, v) in tail_columns.iter().zip(tail_values) {
+            let xr = entries::<W>(x, c.zx() * k + s);
+            for j in 0..W {
+                tail[j] += v * xr[j];
+            }
+        }
+        std::array::from_fn(|j| {
+            ((lanes[0][j] + lanes[1][j]) + (lanes[2][j] + lanes[3][j])) + tail[j]
+        })
     }
 
     /// Rows `first..` of `A X` for the row-major `(n_cols, k)` block `x`, one row of `y`
@@ -327,7 +390,7 @@ impl<'a, I: Index> CsrRef<'a, I> {
         }
         y.par_chunks_mut(k)
             .enumerate()
-            .with_min_len(block_row_min(k))
+            .with_min_len((self.row_min() / k).max(1))
             .for_each(|(i, out)| {
                 for (s, w) in groups(k) {
                     with_width!(w, W => {
@@ -663,34 +726,54 @@ mod tests {
     #[test]
     fn block_products_equal_column_products_bitwise() {
         use crate::testing::{bits, each_pool, grid, seeded};
+
+        fn check_block_products(a: &CsrRef<'_, u32>) {
+            let n = a.n_rows();
+            for k in [1, 5, 8, 13] {
+                let (x, rhs, base) = (seeded(n * k, 1), seeded(n * k, 2), seeded(n * k, 3));
+                let column = |v: &[f64], j: usize| -> Vec<f64> {
+                    v.iter().skip(j).step_by(k).copied().collect()
+                };
+                each_pool(&[1, 3, 7], |threads| {
+                    let (mut product, mut added, mut residual) =
+                        (vec![0.0; n * k], base.clone(), vec![0.0; n * k]);
+                    a.mul_rows_block_into(0, &x, k, &mut product);
+                    a.mul_add_block_into(&x, k, &mut added);
+                    a.residual_block_into(&rhs, &x, k, &mut residual);
+                    for j in 0..k {
+                        let xj = column(&x, j);
+                        let mut added_j = column(&base, j);
+                        a.mul_add_into(&xj, &mut added_j);
+                        let case = format!("k {k}, column {j}, {threads} threads");
+                        assert_eq!(bits(&column(&product, j)), bits(&a.mul(&xj)), "{case}");
+                        assert_eq!(bits(&column(&added, j)), bits(&added_j), "{case}");
+                        let want = a.residual(&column(&rhs, j), &xj);
+                        assert_eq!(bits(&column(&residual, j)), bits(&want), "{case}");
+                    }
+                });
+            }
+        }
+
+        let n = 4200;
+        // Rows of 0 to 40 entries, so both the one-sum rows and the laned rows (with and
+        // without a tail) are covered; the columns are unsorted and may repeat.
+        let lengths: Vec<u32> = (0..n).map(|i| u32::try_from(i % 41).unwrap()).collect();
+        let wide_crow: Vec<u32> = std::iter::once(0)
+            .chain(lengths.iter().scan(0, |at, &len| {
+                *at += len;
+                Some(*at)
+            }))
+            .collect();
+        let wide_col: Vec<u32> = (0..n)
+            .flat_map(|i| (0..i % 41).map(move |m| u32::try_from((i * 7 + m * 13) % n).unwrap()))
+            .collect();
+        let wide_values = seeded(wide_col.len(), 9);
         let (crow, col, values) = grid(70, 60, 8);
-        let a = CsrRef::new((4200, 4200), &crow, &col, &values, Order::Any).unwrap();
-        for k in [1, 5, 8, 13] {
-            let (x, rhs, base) = (
-                seeded(4200 * k, 1),
-                seeded(4200 * k, 2),
-                seeded(4200 * k, 3),
-            );
-            let column = |v: &[f64], j: usize| -> Vec<f64> {
-                v.iter().skip(j).step_by(k).copied().collect()
-            };
-            each_pool(&[1, 3, 7], |threads| {
-                let (mut product, mut added, mut residual) =
-                    (vec![0.0; 4200 * k], base.clone(), vec![0.0; 4200 * k]);
-                a.mul_rows_block_into(0, &x, k, &mut product);
-                a.mul_add_block_into(&x, k, &mut added);
-                a.residual_block_into(&rhs, &x, k, &mut residual);
-                for j in 0..k {
-                    let xj = column(&x, j);
-                    let mut added_j = column(&base, j);
-                    a.mul_add_into(&xj, &mut added_j);
-                    let case = format!("k {k}, column {j}, {threads} threads");
-                    assert_eq!(bits(&column(&product, j)), bits(&a.mul(&xj)), "{case}");
-                    assert_eq!(bits(&column(&added, j)), bits(&added_j), "{case}");
-                    let want = a.residual(&column(&rhs, j), &xj);
-                    assert_eq!(bits(&column(&residual, j)), bits(&want), "{case}");
-                }
-            });
+        for (crow, col, values) in [
+            (&crow, &col, &values),
+            (&wide_crow, &wide_col, &wide_values),
+        ] {
+            check_block_products(&CsrRef::new((n, n), crow, col, values, Order::Any).unwrap());
         }
     }
 
