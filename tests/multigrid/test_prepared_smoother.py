@@ -86,8 +86,8 @@ class TestPreparedSmoothers:
 
         expected = [level.matrix.shape[0] for level in hierarchy.levels[:-1]]
         assert smoother.prepared_for == expected
-        assert isinstance(prepared.levels[-1], PreparedCoarsestLevel)
-        assert all(isinstance(level, PreparedFineLevel) for level in prepared.levels[:-1])
+        assert isinstance(prepared.levels.levels[-1], PreparedCoarsestLevel)
+        assert all(isinstance(level, PreparedFineLevel) for level in prepared.levels.levels[:-1])
 
     def test_prepare_is_idempotent(
         self, cycle_class: type[VCycle | WCycle], hierarchy: MultigridHierarchy
@@ -99,7 +99,7 @@ class TestPreparedSmoothers:
         again = cycle.prepare(prepared)
 
         assert smoother.prepared_for == [level.matrix.shape[0] for level in hierarchy.levels[:-1]]
-        assert all(a is b for a, b in zip(again.levels, prepared.levels, strict=True))
+        assert all(a is b for a, b in zip(again.levels.levels, prepared.levels.levels, strict=True))
 
     def test_pre_smoothing_starts_from_zero_and_post_smoothing_does_not(
         self, cycle_class: type[VCycle | WCycle], hierarchy: MultigridHierarchy, rhs: torch.Tensor

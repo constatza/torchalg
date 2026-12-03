@@ -19,7 +19,11 @@ coupling to adaptive iteration collaborators.
 `execution.py` holds the `ExecutionReport` that `SolverResult.execution` carries: the
 device, the `PlacementDecision` and the loop as a `NativeLoop | TorchLoop` sum type,
 with the `LoopPolicy` that constrains it and the `NativeLoopUnavailable` raised when the
-native loop refuses a solve that must run it. It is pure data with no dependency on the solvers that fill it.
+native loop refuses a solve that must run it, carrying a `TorchReason`.
+`PRECONDITIONER_OFF_CONTRACT` names a multigrid preconditioner set up off the native
+contract (float32, another device, autograd) meeting an on-contract solve, apart from
+`NO_EXPORT` (an on-contract preconditioner with no native form). It is pure data with no
+dependency on the solvers that fill it.
 
 `DirectionHistory` (`history.py`) is the one deliberately mutable record: an
 append-only accumulator, owned by a single solve, holding FCG's last `m`

@@ -34,7 +34,6 @@ from typing import TYPE_CHECKING
 from torchalg.multigrid import AMGPreconditioner, VCycle, WCycle
 
 from ._jacobi_omega import SMOOTHING_NOMINAL
-from ._native_cycle import export_cycle
 from .coarse_solve import dense_lu_coarse_solver
 from .coarsening import IMPROVE_CANDIDATE_SWEEPS, AggregationCoarsening
 from .smoothers import resolve_jacobi_default
@@ -127,7 +126,6 @@ def vcycle_amg(
             n_pre=n_pre,
             n_post=n_post,
             coarse_solver_factory=dense_lu_coarse_solver,
-            export=export_cycle,
         ),
         n_levels=n_levels,
         linear=True,
@@ -201,7 +199,6 @@ def wcycle_amg(
             n_pre=n_pre,
             n_post=n_post,
             coarse_solver_factory=dense_lu_coarse_solver,
-            export=export_cycle,
         ),
         n_levels=n_levels,
         linear=True,

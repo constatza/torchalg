@@ -1,8 +1,10 @@
 """Sparse-CSR AMG building blocks: smoothers, coarsening, aggregation, transfer.
 
-``export_cycle`` is the native ``CycleExport``: pass it as ``export=`` to a hand-built
-``MultigridVCycle`` (for example POD2G) so its solve runs the native cycle and loop; the
-presets already inject it.
+Importing this package registers ``compile_native_cycle`` as the CPU whole-cycle compiler
+(``multigrid.cycle.CYCLE_EXPORT_BY_DEVICE``), so every ``VCycle`` or ``WCycle`` over a
+float64 CSR hierarchy compiles into ``NativeCycle`` at ``prepare``, however it was built
+(preset, ``vcycle_amg``, hand-built ``AMGPreconditioner``, custom ``CoarseningStrategy``).
+Every smoother that compiler takes lives in this package, so importing one registers it.
 
 ``variants.{vcycle_amg,wcycle_amg}`` are the end-to-end preset factories
 (wire everything in this package plus the shared ``torchalg.multigrid``
@@ -10,6 +12,6 @@ engine into a ready-to-``apply()`` ``AMGPreconditioner``); ``coarse_solve
 .dense_coarse_solve`` is the coarsest-level direct-solve adapter they inject.
 """
 
-from torchalg.sparse.preconditioners.amg._native_cycle import export_cycle
+from torchalg.sparse.preconditioners.amg._native_cycle import compile_native_cycle
 
-__all__ = ["export_cycle"]
+__all__ = ["compile_native_cycle"]

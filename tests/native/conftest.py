@@ -8,6 +8,20 @@ from contextlib import AbstractContextManager, contextmanager
 import pytest
 import torch
 
+from torchalg.multigrid import (
+    AMGPreconditioner,
+    CycleExport,
+    MultigridSmoother,
+    VCycle,
+    WCycle,
+    export_registered,
+)
+from torchalg.preconditioners.base import MatrixSetupPreconditioner
+from torchalg.preconditioners.implementations.pod import PODCoarseningStrategy
+from torchalg.sparse.preconditioners.amg.coarse_solve import dense_lu_coarse_solver
+from torchalg.sparse.preconditioners.amg.smoothers import resolve_jacobi_default
+from torchalg.utils.pod_basis import compute_pod_basis
+
 
 def _laplacian_1d(side: int) -> torch.Tensor:
     off = -torch.ones(side - 1, dtype=torch.float64)
@@ -265,3 +279,59 @@ def float32_csr(grid_csr: torch.Tensor) -> torch.Tensor:
         grid_csr.shape,
         check_invariants=False,
     )
+
+
+_POD_SNAPSHOTS = 30
+_POD_RANK = 12
+
+type Pod2gBuild = Callable[..., AMGPreconditioner]
+
+
+@pytest.fixture
+def pod_basis(grid_csr: torch.Tensor) -> torch.Tensor:
+    """POD basis of seeded snapshots; parity needs a dense basis, not a good one."""
+    generator = torch.Generator().manual_seed(11)
+    snapshots = torch.randn(
+        _POD_SNAPSHOTS, grid_csr.shape[0], generator=generator, dtype=torch.float64
+    )
+    return compute_pod_basis(snapshots, _POD_RANK)
+
+
+@pytest.fixture
+def pod2g(pod_basis: torch.Tensor) -> Pod2gBuild:
+    """Builds a hand-built POD-2G ``AMGPreconditioner`` on a matrix, as the benchmark registry.
+
+    No preset and no ``export``: the shared cycle must compile it by itself. The smoother
+    defaults to the sparse weighted Jacobi; pass ``smoother=`` to swap it, and
+    ``export=keep_torch_cycle`` for the torch-cycle oracle.
+    """
+
+    def build(
+        matrix: torch.Tensor,
+        smoother: MultigridSmoother | None = None,
+        export: CycleExport = export_registered,
+    ) -> AMGPreconditioner:
+        cycle = VCycle(
+            resolve_jacobi_default(None, None) if smoother is None else smoother,
+            n_pre=2,
+            n_post=2,
+            coarse_solver_factory=dense_lu_coarse_solver,
+            export=export,
+        )
+        return AMGPreconditioner(
+            coarsening=PODCoarseningStrategy(pod_basis), cycle=cycle, n_levels=2, linear=True
+        ).setup(matrix)
+
+    return build
+
+
+def with_cycle_export[P: MatrixSetupPreconditioner](preconditioner: P, export: CycleExport) -> P:
+    """``preconditioner``, before ``setup``, with its solve cycle deciding forms by ``export``.
+
+    The presets build their ``VCycle``/``WCycle`` inside; ``export=keep_torch_cycle`` turns
+    one into the torch-cycle oracle of a parity test over the hierarchy its setup builds.
+    """
+    cycle = vars(preconditioner).get("_cycle")
+    assert isinstance(cycle, VCycle | WCycle)
+    cycle._export = export
+    return preconditioner

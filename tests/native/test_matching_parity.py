@@ -170,7 +170,9 @@ def test_float32_weights_stay_torch(
 
 
 def _hierarchy_sizes(preconditioner: BootCMatchPreconditioner) -> list[list[int]]:
-    return [[level.matrix.shape[0] for level in h.levels] for h in preconditioner.hierarchies]
+    return [
+        [level.matrix.shape[0] for level in h.levels.levels] for h in preconditioner.hierarchies
+    ]
 
 
 @pytest.mark.parametrize("grid", ["lap2d_dense", "box3d_dense"])

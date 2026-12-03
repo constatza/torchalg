@@ -195,8 +195,9 @@ as `b` in float64 on its device, a float64 CSR matrix outside autograd whose ind
 fit 32 bits on a device in `NATIVE_PCG_BY_DEVICE` (`"cpu"`), and a preconditioner that
 exports a `utils.native.PcgPreconditioner` (`Identity`; sparse Jacobi, IC(0), ILU(0)
 and incomplete Cholesky through `native_pcg_preconditioner()`; an `AMGPreconditioner`
-whose cycle compiled to a `NativeCycle` through `compiled_cycle()`, the
-`HasCompiledCycle` hop). The extension runs
+whose `cycle_form()` is `Compiled(NativeCycle)`, the `HasCycleForm` hop, matched
+exhaustively: a `Refused` form is `NO_EXPORT`, a `TorchCycle` one, set up off the
+contract, `PRECONDITIONER_OFF_CONTRACT`). The extension runs
 the whole loop in one call with the same recurrence, stopping threshold and
 preconditioner cores, and returns `x, r, w, d, q`, every residual norm and energy
 decrement, given `x_exact` every `||u_k - x_exact||_A` (formed as the torch history

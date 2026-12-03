@@ -24,7 +24,7 @@ import torch
 from numpy.typing import NDArray
 
 from torchalg import _rust
-from torchalg.utils.csr_index import compact_csr_indices
+from torchalg.utils.csr_index import INT32_INDEX_LIMIT, compact_csr_indices
 from torchalg.utils.grad_mode import tracks_autograd
 
 if TYPE_CHECKING:
@@ -245,12 +245,24 @@ def csr_operand(matrix: torch.Tensor) -> torch.Tensor | None:
     Returns:
         torch.Tensor | None: The int32-indexed operator, or ``None`` to keep the torch path.
     """
+    return compact_csr_indices(matrix) if csr_fits(matrix) else None
+
+
+def csr_fits(matrix: torch.Tensor) -> bool:
+    """Whether ``csr_operand`` takes ``matrix``, decided without narrowing an index.
+
+    Args:
+        matrix: The operator a caller may later pass to ``csr_operand``.
+
+    Returns:
+        bool: ``True`` for sparse CSR with ``eligible`` values whose indices are int32 or
+            whose dimensions and stored count fit 32-bit indices.
+    """
     if matrix.layout != torch.sparse_csr or not eligible(matrix.values()):
-        return None
-    narrowed = compact_csr_indices(matrix)
-    if torch.int32 != narrowed.crow_indices().dtype or torch.int32 != narrowed.col_indices().dtype:
-        return None
-    return narrowed
+        return False
+    if matrix.crow_indices().dtype == torch.int32:
+        return matrix.col_indices().dtype == torch.int32
+    return max(*matrix.shape, matrix.values().numel()) <= INT32_INDEX_LIMIT
 
 
 class _Decorator[**P, R](Protocol):

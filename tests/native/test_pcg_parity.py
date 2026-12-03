@@ -22,8 +22,8 @@ import torch
 from torchalg import LoopPolicy, NativeLoopUnavailable, _native_pcg, flexible_cg, pcg
 from torchalg.models.execution import TorchReason
 from torchalg.models.result import SolverResult
+from torchalg.multigrid import cycle as cycle_module
 from torchalg.preconditioners.base import Identity, Preconditioner
-from torchalg.sparse.preconditioners.amg import _native_cycle as native_cycle_module
 from torchalg.sparse.preconditioners.amg.variants import vcycle_amg
 from torchalg.sparse.preconditioners.ic0 import IC0Preconditioner, sparse_ic0
 from torchalg.sparse.preconditioners.icholesky import ICholeskyPreconditioner
@@ -67,9 +67,9 @@ def rhs(matrix: torch.Tensor) -> torch.Tensor:
 
 @pytest.fixture
 def uncompiled_amg(matrix: torch.Tensor, monkeypatch: pytest.MonkeyPatch) -> Preconditioner:
-    """An AMG preconditioner set up with no whole-cycle export: it has no native form."""
+    """An AMG preconditioner set up with no cycle compiler registered: ``Refused``."""
     with monkeypatch.context() as patch:
-        patch.setattr(native_cycle_module, "CYCLE_EXPORT_BY_DEVICE", {})
+        patch.setattr(cycle_module, "CYCLE_EXPORT_BY_DEVICE", {})
         return vcycle_amg(n_levels=2, theta=_THETA).setup(matrix)
 
 
@@ -365,13 +365,13 @@ class TestTorchLoopFallbacks:
             pcg(matrix, rhs, preconditioner=uncompiled_amg, rtol=_SOLVE_RTOL)
         assert raised.value.reason is TorchReason.NO_EXPORT
 
-    def test_preconditioner_without_export_runs_torch_when_forced(
+    def test_preconditioner_without_export_raises_when_forced(
         self, matrix: torch.Tensor, rhs: torch.Tensor, uncompiled_amg: Preconditioner
     ) -> None:
-        forced = pcg(
-            matrix, rhs, preconditioner=uncompiled_amg, rtol=_SOLVE_RTOL, loop=LoopPolicy.TORCH
-        )
-        assert forced[1].converged
+        """The refused cycle itself raises: the torch loop gets no torch-cycle fallback."""
+        with pytest.raises(NativeLoopUnavailable) as raised:
+            pcg(matrix, rhs, preconditioner=uncompiled_amg, rtol=_SOLVE_RTOL, loop=LoopPolicy.TORCH)
+        assert raised.value.reason is TorchReason.NO_EXPORT
 
     def test_callable_preconditioner(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
         forced = pcg(
@@ -404,7 +404,7 @@ class TestTorchLoopFallbacks:
 
 
 def test_plan_is_none_for_unsupported_preconditioner(uncompiled_amg: Preconditioner) -> None:
-    assert _native_pcg.preconditioner_export(uncompiled_amg) is None
+    assert _native_pcg.preconditioner_export(uncompiled_amg) is TorchReason.NO_EXPORT
 
 
 def test_plan_exports_jacobi_and_pairs(matrix: torch.Tensor) -> None:

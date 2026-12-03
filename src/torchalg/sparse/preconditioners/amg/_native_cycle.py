@@ -1,16 +1,19 @@
-"""Whole multigrid cycles compiled into one extension call, resolved per device.
+"""Whole multigrid cycles compiled into one extension call on the CPU.
 
-``export_cycle`` is the ``CycleExport`` the sparse presets give their ``VCycle`` or
-``WCycle`` (``vcycle_amg``, ``wcycle_amg``, and the adaptive SA, bootstrap AMG and
-BootCMatch presets through ``_presets.prebuilt_cycle``). It looks the finest matrix's
-device type up in ``CYCLE_EXPORT_BY_DEVICE``; on the CPU, ``export_native_cycle`` copies
-a hierarchy into the extension when every level exports: float64 CSR matrices and
-transfers whose indices fit 32 bits (``native.csr_operand``) or a float64 dense basis
-(``DenseTransferOperator``, POD2G) outside autograd, the native symmetric Gauss-Seidel
-smoother (``NativeSymmetricGaussSeidel``) or weighted Jacobi (``PreparedJacobi``), and the
-dense LU or (pseudo-)inverse coarse solve. One level that does not export keeps the torch
-cycle for the whole hierarchy. BootCMatch exports each hierarchy of its composite; the
-products between them stay torch.
+Importing this module registers ``compile_native_cycle`` as the ``"cpu"`` compiler of
+``multigrid.cycle.CYCLE_EXPORT_BY_DEVICE``, which every ``VCycle`` and ``WCycle``'s default
+export (``export_registered``) calls once it has decided that the finest matrix is on the
+native contract; the sparse AMG package imports it, and so does importing any smoother it
+compiles (``NativeSymmetricGaussSeidel``, ``PreparedJacobi``), since both live in the
+package. It copies the hierarchy into the extension when every level exports: float64 CSR
+matrices and transfers outside autograd whose indices fit 32 bits (``native.csr_operand``)
+or a float64 dense basis (``DenseTransferOperator``, POD2G), the native symmetric
+Gauss-Seidel smoother (``NativeSymmetricGaussSeidel``) or weighted Jacobi
+(``PreparedJacobi``), and the dense LU or (pseudo-)inverse coarse solve (``Compiled``). One
+level that does not export makes the whole hierarchy ``Refused``, checked before anything
+is narrowed or copied: a solve on the native contract refuses the native loop and an apply
+on a float64 CPU right-hand side raises. BootCMatch exports each hierarchy of its
+composite; the products between them stay torch.
 
 Weighted-Jacobi levels export so that every AMG runs inside the native PCG loop like
 IC(0). Their sweeps are products, and MKL's single-threaded CSR product is about 1.5x
@@ -27,15 +30,15 @@ recurrence on either path, gain the launches the torch cycle spends around them:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
-from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 import torch
 
-from torchalg.execution import dispatch
 from torchalg.multigrid.coarse_solve import LUCoarseSolve, PseudoInverseCoarseSolve
+from torchalg.multigrid.cycle import register_cycle_export
+from torchalg.multigrid.hierarchy import Compiled, Refused
 from torchalg.sparse.kernels.triangular import ZERO_PIVOT_TOL
 from torchalg.utils import native
 from torchalg.utils.dense_transfer import DenseTransferOperator
@@ -45,8 +48,8 @@ from .smoothers import PreparedJacobi
 from .transfer import SparseTransferOperator
 
 if TYPE_CHECKING:
-    from torchalg.multigrid import CompiledCycle, CycleExport, CycleShape, PreparedHierarchy
-    from torchalg.multigrid.hierarchy import PreparedFineLevel
+    from torchalg.multigrid import CycleShape
+    from torchalg.multigrid.hierarchy import PreparedLevels
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,130 +114,97 @@ class NativeCycle:
         """
         return native.PcgMultigrid(self.handle)
 
-    def moved_to(self, device: torch.device, dtype: torch.dtype) -> None:
-        """Drop the copy on a move: the moved hierarchy applies the torch cycle.
 
-        Args:
-            device (torch.device): Target device.
-            dtype (torch.dtype): Target floating dtype.
-        """
-        del device, dtype
-
-    def __reduce__(self) -> tuple[type[None], tuple[()]]:
-        """Pickle as ``None``: the extension's copy does not pickle and cannot be rebuilt here.
-
-        A loaded hierarchy applies the torch cycle until the next ``setup`` compiles it
-        again, as after a move.
-
-        Returns:
-            tuple[type[None], tuple[()]]: A load calls ``NoneType()``, which is ``None``.
-        """
-        return (type(None), ())
+type _Narrow = Callable[[torch.Tensor], torch.Tensor | None]
+"""A level CSR as the extension takes it, or ``None`` when it does not export."""
 
 
-def _exportable_csr(matrix: torch.Tensor) -> torch.Tensor | None:
-    # The copy outlives this call, so a grad-tracked matrix stays torch even under no_grad.
-    return None if matrix.requires_grad else native.csr_operand(matrix)
+def _fits(matrix: torch.Tensor) -> torch.Tensor | None:
+    """The check pass's ``_Narrow``: ``matrix`` itself when it exports, nothing narrowed."""
+    return matrix if native.csr_fits(matrix) else None
 
 
-def _exportable_dense(values: torch.Tensor) -> bool:
-    return native.eligible(values) and not values.requires_grad
-
-
-def _native_smoother(smoother: object) -> native.LevelGaussSeidel | native.LevelJacobi | None:
+def _native_smoother(
+    smoother: object, narrow: _Narrow
+) -> native.LevelGaussSeidel | native.LevelJacobi | None:
     match smoother:
         case NativeSymmetricGaussSeidel():
-            matrix = _exportable_csr(smoother.matrix)
+            matrix = narrow(smoother.matrix)
             # The tolerance ``_prepare_native`` gave the standalone sweeps.
             return (
                 None
                 if matrix is None
                 else native.LevelGaussSeidel(matrix, ZERO_PIVOT_TOL, smoother.order)
             )
-        case PreparedJacobi(matrix=matrix, diag_inv=scale) if _exportable_dense(scale):
-            exported = _exportable_csr(matrix)
+        case PreparedJacobi(matrix=matrix, diag_inv=scale) if native.eligible(scale):
+            exported = narrow(matrix)
             return None if exported is None else native.LevelJacobi(exported, scale)
         case _:
             return None
 
 
 def _native_transfer(
-    transfer: object,
+    transfer: object, narrow: _Narrow
 ) -> native.LevelSparseTransfer | native.LevelDenseTransfer | None:
     match transfer:
         case SparseTransferOperator(prolongation=prolongation, restriction=restriction):
-            p, r = _exportable_csr(prolongation), _exportable_csr(restriction)
+            p, r = narrow(prolongation), narrow(restriction)
             return None if p is None or r is None else native.LevelSparseTransfer(p, r)
         case DenseTransferOperator(prolongation=basis) if (
-            basis.layout == torch.strided and _exportable_dense(basis)
+            basis.layout == torch.strided and native.eligible(basis)
         ):
             return native.LevelDenseTransfer(basis)
         case _:
             return None
 
 
-def _native_level(level: PreparedFineLevel) -> native.MultigridLevel | None:
-    smoother = _native_smoother(level.smoother)
-    transfer = _native_transfer(level.transfer)
-    if smoother is None or transfer is None:
-        return None
-    return native.MultigridLevel(smoother, transfer)
+def _native_levels(levels: PreparedLevels, narrow: _Narrow) -> list[native.MultigridLevel] | None:
+    """Every non-coarsest level's native form, or ``None`` at the first that has none."""
+    exported: list[native.MultigridLevel] = []
+    for level in levels.fine:
+        smoother = _native_smoother(level.smoother, narrow)
+        transfer = _native_transfer(level.transfer, narrow)
+        if smoother is None or transfer is None:
+            return None
+        exported.append(native.MultigridLevel(smoother, transfer))
+    return exported
 
 
 def _native_coarse(coarse: object) -> native.CoarseLu | native.CoarseInverse | None:
     match coarse:
-        case LUCoarseSolve(lu=lu, pivots=pivots) if (
-            pivots.dtype == torch.int32 and _exportable_dense(lu)
+        case LUCoarseSolve(lu=lu, pivots=pivots) if pivots.dtype == torch.int32 and native.eligible(
+            lu
         ):
             return native.CoarseLu(lu, pivots)
-        case PseudoInverseCoarseSolve(inverse=inverse) if _exportable_dense(inverse):
+        case PseudoInverseCoarseSolve(inverse=inverse) if native.eligible(inverse):
             return native.CoarseInverse(inverse)
         case _:
             return None
 
 
-def export_native_cycle(hierarchy: PreparedHierarchy, shape: CycleShape) -> NativeCycle | None:
-    """Copy ``hierarchy`` into the extension, or ``None`` when some level does not export.
+def compile_native_cycle(levels: PreparedLevels, shape: CycleShape) -> Compiled | Refused:
+    """Compile ``shape`` over on-contract ``levels`` into the extension, or refuse it.
+
+    Every level is checked before any index is narrowed or any extension copy is made, so
+    a refusal costs one pass over the level kinds.
 
     Args:
-        hierarchy (PreparedHierarchy): Prepared hierarchy on the CPU.
+        levels (PreparedLevels): Prepared levels whose finest matrix is on the native
+            contract (``multigrid.cycle.export_registered`` decided it).
         shape (CycleShape): Gamma and smoothing steps of the cycle to compile.
 
     Returns:
-        NativeCycle | None: The compiled cycle, or ``None`` when a level has no native form
-            (the solve then refuses the native loop with ``NO_EXPORT`` on the native contract).
+        Compiled | Refused: ``Compiled`` with the ``NativeCycle``, or ``Refused`` when the
+            coarse solve or a level has no native form.
     """
-    coarse = _native_coarse(hierarchy.coarsest.coarse_solve)
-    if coarse is None:
-        return None
-    levels: list[native.MultigridLevel] = []
-    for level in hierarchy.fine:
-        exported = _native_level(level)
-        if exported is None:
-            return None
-        levels.append(exported)
-    handle = native.multigrid(levels, coarse, shape.gamma, shape.n_pre, shape.n_post)
-    return NativeCycle(shape, handle)
+    coarse = _native_coarse(levels.coarsest.coarse_solve)
+    if coarse is None or _native_levels(levels, _fits) is None:
+        return Refused()
+    exported = _native_levels(levels, native.csr_operand)
+    if exported is None:
+        return Refused()
+    handle = native.multigrid(exported, coarse, shape.gamma, shape.n_pre, shape.n_post)
+    return Compiled(NativeCycle(shape, handle))
 
 
-CYCLE_EXPORT_BY_DEVICE: Mapping[str, CycleExport] = MappingProxyType({"cpu": export_native_cycle})
-"""The one place that maps a device type to its whole-cycle export.
-
-Unlisted device types keep the torch cycle. ``"cpu"`` compiles a Gauss-Seidel or
-weighted-Jacobi smoothed hierarchy into ``NativeCycle``: one extension call per apply instead of the torch cycle's
-launches around every sweep. Callers never branch on the device; the sparse presets pass
-``export_cycle`` to their cycle."""
-
-
-def export_cycle(hierarchy: PreparedHierarchy, shape: CycleShape) -> CompiledCycle | None:
-    """The ``CycleExport`` registered for the device of ``hierarchy``'s finest matrix.
-
-    Args:
-        hierarchy (PreparedHierarchy): Freshly prepared hierarchy.
-        shape (CycleShape): Gamma and smoothing steps of the cycle to compile.
-
-    Returns:
-        CompiledCycle | None: The compiled cycle, or ``None`` to keep the torch cycle.
-    """
-    export = dispatch(CYCLE_EXPORT_BY_DEVICE, hierarchy.levels[0].matrix.device, None)
-    return None if export is None else export(hierarchy, shape)
+register_cycle_export("cpu", compile_native_cycle)

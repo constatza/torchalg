@@ -55,6 +55,10 @@ class TorchReason(StrEnum):
     ``b``'s device."""
     NO_EXPORT = "no_export"
     """The preconditioner has no native form."""
+    PRECONDITIONER_OFF_CONTRACT = "preconditioner_off_contract"
+    """The preconditioner was set up off the native contract (another dtype or device, or
+    under autograd), so a solve on the contract finds its multigrid cycle uncompiled. Set it
+    up, or move it, onto the solve's float64 CPU operands."""
     NATIVE_NON_FINITE = "native_non_finite"
     """The native loop met a non-finite value. On the native contract this raises."""
 

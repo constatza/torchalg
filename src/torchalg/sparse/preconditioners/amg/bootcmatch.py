@@ -231,7 +231,8 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
 
         ``nn.Module.to()`` moves the ``_matrix`` buffer but not the hierarchies built from
         it, so a real move moves every prepared hierarchy (level matrices, transfers,
-        smoothers, coarse factorization) with ``utils.device.moved_to``, once, here.
+        smoothers, coarse factorization) with ``utils.device.moved_to``, once, here, and the
+        cycle decides each one's form again (``cycle.prepare``, levels reused).
 
         Args:
             fn (Callable): Conversion applied to each parameter/buffer.
@@ -243,7 +244,8 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
         before = None if self._matrix is None else (self._matrix.device, self._matrix.dtype)
         result = super()._apply(fn, recurse=recurse)
         if before is not None and (self._matrix.device, self._matrix.dtype) != before:
-            self._hierarchies = moved_to(self._hierarchies, self._matrix.device, self._matrix.dtype)
+            moved = moved_to(self._hierarchies, self._matrix.device, self._matrix.dtype)
+            self._hierarchies = tuple(self._cycle.prepare(hierarchy) for hierarchy in moved)
         return result
 
     @property

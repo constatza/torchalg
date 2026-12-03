@@ -28,6 +28,7 @@ from torchalg.models.execution import (
     TorchLoop,
     TorchReason,
 )
+from torchalg.multigrid import Compiled, Refused, TorchCycle
 from torchalg.preconditioners.base import Identity, Preconditioner
 from torchalg.preconditioners.implementations.callable import CallablePreconditioner
 from torchalg.sparse.preconditioners.amg import _native_cycle as native_cycle_module
@@ -229,10 +230,10 @@ def test_non_finite_native_run_raises_with_its_reason(
 
 def test_moving_a_native_cycle_drops_it(grid_csr: torch.Tensor) -> None:
     amg = vcycle_amg(n_levels=2, theta=_THETA, smoother=GaussSeidelSmoother()).setup(grid_csr)
-    compiled = amg.compiled_cycle()
-    assert compiled is not None
+    form = amg.cycle_form()
+    assert isinstance(form, Compiled)
 
-    assert compiled.moved_to(torch.device("cpu"), torch.float64) is None
+    assert isinstance(form.moved_to(torch.device("cpu"), torch.float64), TorchCycle)
 
 
 def test_deflated_pcg_reports_the_native_loop(
@@ -322,13 +323,13 @@ def test_batched_jacobi_runs_the_column_loop_when_forced(
     assert torch.isfinite(forced).all()
 
 
-def test_unexportable_hierarchy_has_no_compiled_cycle(
+def test_unexportable_hierarchy_is_refused(
     monkeypatch: pytest.MonkeyPatch, grid_csr: torch.Tensor, spd_rhs: torch.Tensor
 ) -> None:
     monkeypatch.setattr(native_cycle_module, "_native_coarse", lambda _coarse: None)
     amg = vcycle_amg(n_levels=2, theta=_THETA, smoother=GaussSeidelSmoother()).setup(grid_csr)
 
-    assert amg.compiled_cycle() is None
+    assert isinstance(amg.cycle_form(), Refused)
     with pytest.raises(NativeLoopUnavailable) as raised:
         pcg(grid_csr, spd_rhs, preconditioner=amg, rtol=_RTOL)
 

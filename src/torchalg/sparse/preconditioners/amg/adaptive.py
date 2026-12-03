@@ -65,6 +65,8 @@ from torchalg.multigrid import (
     MultigridHierarchy,
     PreparedFineLevel,
     PreparedHierarchy,
+    PreparedLevels,
+    TorchCycle,
     assemble_hierarchy,
 )
 from torchalg.preconditioners.base import PreconditionerContext, PreconditionerNotReadyError
@@ -300,7 +302,7 @@ def _solve(
         torch.Tensor: Iterate after the cycles.
     """
     cycle = params.setup_cycle
-    matrix = hierarchy.levels[0].matrix
+    matrix = hierarchy.levels.levels[0].matrix
     residual = matrix @ x
     for _ in range(iterations):
         x = x - cycle.apply(hierarchy, residual)
@@ -440,7 +442,7 @@ def _general_setup_stage(levels: list[_Level], params: _Params) -> torch.Tensor:
         levels[i + 1].P = _jacobi_prolongation(levels[i + 1].A, bridge, params.omega, params)
         prepared_fine[i + 1] = _prepared_fine(levels[i + 1], params)
         x = _solve(
-            PreparedHierarchy(tuple(prepared_fine[i + 1 :]), prepared.coarsest),
+            PreparedLevels(tuple(prepared_fine[i + 1 :]), prepared.coarsest).exported(TorchCycle()),
             x,
             params.candidate_iters,
             params,

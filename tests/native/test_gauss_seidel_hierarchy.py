@@ -15,11 +15,14 @@ import pytest
 import torch
 
 from torchalg import LoopPolicy, pcg
+from torchalg.multigrid import keep_torch_cycle
 from torchalg.sparse.preconditioners.amg import _gauss_seidel as gauss_seidel_module
 from torchalg.sparse.preconditioners.amg.adaptive import AdaptiveSAPreconditioner
 from torchalg.sparse.preconditioners.amg.bootstrap import BootstrapAMGPreconditioner
 from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelSmoother
 from torchalg.sparse.preconditioners.amg.variants import vcycle_amg
+
+from .conftest import with_cycle_export
 
 _N_LEVELS = 3
 _THETA = 0.02
@@ -32,6 +35,9 @@ type Levels = list[tuple[int, int]]
 def _iterations(matrix: torch.Tensor, preconditioner, loop: LoopPolicy) -> int:
     generator = torch.Generator().manual_seed(11)
     rhs = torch.rand(matrix.shape[0], generator=generator, dtype=torch.float64)
+    if loop is LoopPolicy.TORCH:
+        # The torch sweeps have no native form: the oracle's cycle is the torch one by design.
+        with_cycle_export(preconditioner, keep_torch_cycle)
     preconditioner.setup(matrix)
     _, info = pcg(
         matrix, rhs, preconditioner=preconditioner, rtol=_RTOL, maxiter=_MAXITER, loop=loop

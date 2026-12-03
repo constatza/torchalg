@@ -1,7 +1,8 @@
 """Parity and dispatch of the native batched PCG loop (``BatchedPCGSolver`` on the CPU).
 
 A float64 CSR solve or trace whose preconditioner is the identity, sparse Jacobi, an
-IC(0), ILU(0) or incomplete-Cholesky triangular pair or a Gauss-Seidel AMG cycle runs ``native.pcg_block``.
+IC(0), ILU(0) or incomplete-Cholesky triangular pair, a Gauss-Seidel AMG cycle or a
+hand-built POD-2G cycle runs ``native.pcg_block``.
 Column ``j`` must equal the native single-column loop on ``B[:, j]`` bitwise, and every
 traced iterate must agree with the torch batched loop to ``rel <= 1e-10`` normwise
 (residuals relative to ``||B||``). The identity and sparse Jacobi applies run the same
@@ -29,6 +30,8 @@ from torchalg.sparse.preconditioners.ilu import ILUPreconditioner
 from torchalg.sparse.preconditioners.jacobi import JacobiPreconditioner
 from torchalg.utils import native
 
+from .conftest import Pod2gBuild
+
 _ITERATIONS = 12
 _COLUMNS = 5
 _ITERATE_REL_TOL = 1e-10
@@ -45,9 +48,16 @@ _PRECONDITIONERS: dict[str, Build] = {
 }
 
 
-@pytest.fixture(params=list(_PRECONDITIONERS))
-def preconditioner(request: pytest.FixtureRequest, grid_csr: torch.Tensor) -> Preconditioner:
-    return _PRECONDITIONERS[request.param](grid_csr)
+_POD2G = "pod2g"
+
+
+@pytest.fixture(params=[*_PRECONDITIONERS, _POD2G])
+def preconditioner(
+    request: pytest.FixtureRequest, grid_csr: torch.Tensor, pod2g: Pod2gBuild
+) -> Preconditioner:
+    """Each preconditioner, and POD2G built by hand (no preset, no ``export``)."""
+    build = pod2g if request.param == _POD2G else _PRECONDITIONERS[request.param]
+    return build(grid_csr)
 
 
 @pytest.fixture

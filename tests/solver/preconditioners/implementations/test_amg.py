@@ -696,7 +696,7 @@ class TestAMGPreconditioner:
         )
         precond.setup(poisson_1d)
         assert precond._hierarchy is not None
-        assert len(precond._hierarchy.levels) == 2
+        assert len(precond._hierarchy.levels.levels) == 2
 
     def test_rejects_single_level_hierarchy(self) -> None:
         """AMG must have at least one coarse level; n_levels=1 is a direct solve."""
@@ -715,7 +715,7 @@ class TestAMGPreconditioner:
         )
         precond.setup(poisson_1d)
         assert precond._hierarchy is not None
-        assert isinstance(precond._hierarchy.levels[-1], PreparedCoarsestLevel)
+        assert isinstance(precond._hierarchy.levels.levels[-1], PreparedCoarsestLevel)
 
     def test_move_keeps_the_prepared_hierarchy(self, poisson_1d: torch.Tensor) -> None:
         """``.to()`` moves the prepared hierarchy with the matrix instead of dropping it.
@@ -735,7 +735,7 @@ class TestAMGPreconditioner:
         z = moved.apply(residual.to(torch.float32))
 
         assert moved._hierarchy is not None
-        assert all(level.matrix.dtype == torch.float32 for level in moved._hierarchy.levels)
+        assert all(level.matrix.dtype == torch.float32 for level in moved._hierarchy.levels.levels)
         assert z.dtype == torch.float32
         torch.testing.assert_close(z, expected.to(torch.float32), rtol=1e-4, atol=1e-5)
 
@@ -1084,7 +1084,7 @@ def test_prepared_hierarchy_is_frozen(poisson_1d: torch.Tensor) -> None:
     hierarchy = precond._hierarchy
     assert isinstance(hierarchy, PreparedHierarchy)
     with pytest.raises(AttributeError):
-        hierarchy.fine = ()  # ty: ignore[invalid-assignment]
+        hierarchy.form = hierarchy.form  # ty: ignore[invalid-assignment]
 
 
 def test_cached_candidates_do_not_keep_the_matrix_alive(

@@ -65,7 +65,7 @@ path = "torchalg.utils.bootcmatch_options"
 depends_on = []
 [[modules]]
 path = "torchalg.multigrid"
-depends_on = ["torchalg.preconditioners.base", "torchalg.utils.bootcmatch_options", "torchalg.utils.device", "torchalg.utils.energy", "torchalg.utils.validation"]
+depends_on = ["torchalg.execution", "torchalg.models.execution", "torchalg.preconditioners.base", "torchalg.utils.bootcmatch_options", "torchalg.utils.device", "torchalg.utils.energy", "torchalg.utils.native", "torchalg.utils.validation"]
 [[modules]]
 path = "torchalg.analysis"
 depends_on = []
@@ -179,13 +179,13 @@ path = "torchalg.sparse.preconditioners.amg._prolongation"
 depends_on = ["torchalg.sparse.kernels.triangular"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg._presets"
-depends_on = ["torchalg.multigrid", "torchalg.sparse.preconditioners.amg._native_cycle", "torchalg.sparse.preconditioners.amg.coarse_solve", "torchalg.sparse.preconditioners.amg.smoothers", "torchalg.sparse.preconditioners.amg.transfer"]
+depends_on = ["torchalg.multigrid", "torchalg.sparse.preconditioners.amg.coarse_solve", "torchalg.sparse.preconditioners.amg.smoothers", "torchalg.sparse.preconditioners.amg.transfer"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg._native_cycle"
-depends_on = ["torchalg.execution", "torchalg.multigrid", "torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners.amg._gauss_seidel", "torchalg.sparse.preconditioners.amg.smoothers", "torchalg.sparse.preconditioners.amg.transfer", "torchalg.utils.dense_transfer", "torchalg.utils.native"]
+depends_on = ["torchalg.multigrid", "torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners.amg._gauss_seidel", "torchalg.sparse.preconditioners.amg.smoothers", "torchalg.sparse.preconditioners.amg.transfer", "torchalg.utils.dense_transfer", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg.variants"
-depends_on = ["torchalg.multigrid", "torchalg.sparse.preconditioners.amg._jacobi_omega", "torchalg.sparse.preconditioners.amg._native_cycle", "torchalg.sparse.preconditioners.amg.coarse_solve", "torchalg.sparse.preconditioners.amg.coarsening", "torchalg.sparse.preconditioners.amg.smoothers"]
+depends_on = ["torchalg.multigrid", "torchalg.sparse.preconditioners.amg._jacobi_omega", "torchalg.sparse.preconditioners.amg.coarse_solve", "torchalg.sparse.preconditioners.amg.coarsening", "torchalg.sparse.preconditioners.amg.smoothers"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg.bootcmatch_coarsening"
 depends_on = ["torchalg.sparse.kernels.bootcmatch_matching", "torchalg.sparse.kernels.bootcmatch_weights", "torchalg.sparse.kernels.galerkin", "torchalg.sparse.kernels.prolongation", "torchalg.sparse.preconditioners.amg.transfer", "torchalg.utils.bootcmatch_aggregation", "torchalg.utils.bootcmatch_options"]
@@ -336,7 +336,7 @@ path = "torchalg.base"
 depends_on = ["torchalg.models.execution", "torchalg.models.protocols", "torchalg.models.result", "torchalg.models.state", "torchalg.monitoring", "torchalg.placement", "torchalg.preconditioners.base", "torchalg.strategies", "torchalg.utils.csr_index", "torchalg.utils.grad_mode", "torchalg.utils.validation"]
 [[modules]]
 path = "torchalg._native_pcg"
-depends_on = ["torchalg.deflation", "torchalg.execution", "torchalg.models.execution", "torchalg.monitoring", "torchalg.preconditioners.base", "torchalg.strategies", "torchalg.utils.csr_index", "torchalg.utils.native"]
+depends_on = ["torchalg.deflation", "torchalg.execution", "torchalg.models.execution", "torchalg.monitoring", "torchalg.multigrid", "torchalg.preconditioners.base", "torchalg.strategies", "torchalg.utils.csr_index", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.conjugate_gradient"
 depends_on = ["torchalg._native_pcg", "torchalg.base", "torchalg.execution", "torchalg.models.diagnostics", "torchalg.models.execution", "torchalg.models.history", "torchalg.models.result", "torchalg.models.state", "torchalg.monitoring", "torchalg.preconditioners.base", "torchalg.strategies", "torchalg.utils.cg_kernels", "torchalg.utils.native", "torchalg.utils.numerics", "torchalg.utils.validation"]

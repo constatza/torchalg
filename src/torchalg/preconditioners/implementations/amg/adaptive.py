@@ -41,7 +41,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from torchalg.multigrid import PreparedFineLevel, PreparedHierarchy
+from torchalg.multigrid import PreparedFineLevel, PreparedHierarchy, PreparedLevels, TorchCycle
 from torchalg.preconditioners.base import PreconditionerContext, PreconditionerNotReadyError
 from torchalg.utils.spectral import approximate_spectral_radius
 from torchalg.utils.tentative import fit_candidates
@@ -242,7 +242,7 @@ def _solve(hierarchy: PreparedHierarchy, x: torch.Tensor, iterations: int) -> to
     Returns:
         torch.Tensor: Iterate after the cycles.
     """
-    matrix = hierarchy.levels[0].matrix
+    matrix = hierarchy.levels.levels[0].matrix
     residual = matrix @ x
     for _ in range(iterations):
         x = x - GS_SETUP_CYCLE.apply(hierarchy, residual)
@@ -392,7 +392,7 @@ def _general_setup_stage(levels: list[_Level], params: _Params) -> torch.Tensor:
         )
         prepared_fine[i + 1] = _prepared_fine(levels[i + 1])
         x = _solve(
-            PreparedHierarchy(tuple(prepared_fine[i + 1 :]), prepared.coarsest),
+            PreparedLevels(tuple(prepared_fine[i + 1 :]), prepared.coarsest).exported(TorchCycle()),
             x,
             params.candidate_iters,
         )

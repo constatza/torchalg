@@ -7,7 +7,7 @@ an ``x_exact`` (if any) of ``b``'s shape on its device in float64, a float64 CSR
 outside autograd on a device listed in ``NATIVE_PCG_BY_DEVICE`` whose indices fit 32
 bits, and a preconditioner that exports a ``native.PcgPreconditioner`` (the identity
 directly; others through ``ExportsPcgPreconditioner``, multigrid through the
-``CompiledCycle`` that ``HasCompiledCycle`` hands over). Anything else runs the torch
+``Compiled`` form that ``HasCycleForm`` hands over). Anything else runs the torch
 loop; on the native contract (``native_operator``) a refusal raises ``NativeLoopUnavailable``.
 
 The operator may be a ``DeflatedOperator`` (``deflated_pcg``): ``P A`` for a float64 CSR
@@ -49,12 +49,13 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, assert_never, runtime_checkable
 
 import torch
 
 from torchalg.deflation import DeflatedOperator, Deflation
 from torchalg.models.execution import NativeApply, TorchReason
+from torchalg.multigrid.hierarchy import Compiled, Refused, TorchCycle
 from torchalg.preconditioners.base import Identity, Preconditioner
 from torchalg.strategies.convergence import CombinedToleranceCriterion, IConvergenceCriterion
 from torchalg.strategies.direction import DirectionStrategy, TwoTermRecurrenceStrategy
@@ -62,7 +63,7 @@ from torchalg.strategies.norms import euclidean_norm
 from torchalg.utils import native
 
 if TYPE_CHECKING:
-    from torchalg.multigrid import CompiledCycle
+    from torchalg.multigrid.hierarchy import CycleForm
 
 
 @runtime_checkable
@@ -75,32 +76,58 @@ class ExportsPcgPreconditioner(Protocol):
 
 
 @runtime_checkable
-class HasCompiledCycle(Protocol):
-    """A preconditioner whose apply is one compiled cycle (``AMGPreconditioner``)."""
+class HasCycleForm(Protocol):
+    """A preconditioner whose apply is one multigrid cycle (``AMGPreconditioner``)."""
 
-    def compiled_cycle(self) -> CompiledCycle | None:
-        """The compiled cycle its apply runs, or ``None``."""
+    def cycle_form(self) -> CycleForm:
+        """How its cycle runs: ``Compiled``, ``TorchCycle`` or ``Refused``."""
         ...
 
 
-def preconditioner_export(preconditioner: Preconditioner) -> native.PcgPreconditioner | None:
-    """The native loop's form of ``preconditioner``, or ``None`` to keep the torch loop.
+def _cycle_export(form: CycleForm) -> native.PcgPreconditioner | TorchReason:
+    """The native loop's form of a cycle, or why it has none.
+
+    The shared cycle decides the contract on the hierarchy's own finest matrix and
+    re-decides it after every move and load, so a ``TorchCycle`` meets an on-contract solve
+    only when the preconditioner was set up off the contract (another dtype or device,
+    autograd): ``PRECONDITIONER_OFF_CONTRACT``. ``Refused`` is ``NO_EXPORT``.
+    """
+    match form:
+        case Compiled(cycle=compiled):
+            export = (
+                compiled.native_pcg_preconditioner()
+                if isinstance(compiled, ExportsPcgPreconditioner)
+                else None
+            )
+            return TorchReason.NO_EXPORT if export is None else export
+        case TorchCycle():
+            return TorchReason.PRECONDITIONER_OFF_CONTRACT
+        case Refused():
+            return TorchReason.NO_EXPORT
+        case unreachable:
+            assert_never(unreachable)
+
+
+def preconditioner_export(
+    preconditioner: Preconditioner,
+) -> native.PcgPreconditioner | TorchReason:
+    """The native loop's form of ``preconditioner``, or why the loop cannot apply it.
 
     Args:
         preconditioner (Preconditioner): The solver's preconditioner.
 
     Returns:
-        native.PcgPreconditioner | None: Its export.
+        native.PcgPreconditioner | TorchReason: Its export, else ``NO_EXPORT`` or, for a
+            multigrid cycle set up off the contract, ``PRECONDITIONER_OFF_CONTRACT``.
     """
     if type(preconditioner) is Identity:
         return native.PcgIdentity()
     if isinstance(preconditioner, ExportsPcgPreconditioner):
-        return preconditioner.native_pcg_preconditioner()
-    if isinstance(preconditioner, HasCompiledCycle):
-        compiled = preconditioner.compiled_cycle()
-        if isinstance(compiled, ExportsPcgPreconditioner):
-            return compiled.native_pcg_preconditioner()
-    return None
+        export = preconditioner.native_pcg_preconditioner()
+        return TorchReason.NO_EXPORT if export is None else export
+    if isinstance(preconditioner, HasCycleForm):
+        return _cycle_export(preconditioner.cycle_form())
+    return TorchReason.NO_EXPORT
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,8 +328,8 @@ def pcg_plan(
     if narrowed is None:
         return TorchReason.CSR_OPERAND
     export = preconditioner_export(preconditioner)
-    if export is None:
-        return TorchReason.NO_EXPORT
+    if isinstance(export, TorchReason):
+        return export
     return PcgPlan(narrowed, b, x0, export, criterion.rtol, criterion.atol, x_exact, deflation)
 
 
@@ -337,8 +364,8 @@ def batched_pcg_plan(
     if narrowed is None:
         return TorchReason.CSR_OPERAND
     export = preconditioner_export(preconditioner)
-    if export is None:
-        return TorchReason.NO_EXPORT
+    if isinstance(export, TorchReason):
+        return export
     return BatchedPcgPlan(narrowed, export)
 
 

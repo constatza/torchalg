@@ -8,20 +8,26 @@ registered directly on a module (see ``amg.py`` for the full
 device/dtype-propagation reasoning).
 
 Preparation is a type change, not a field fill: ``MultigridHierarchy`` is what a
-coarsening strategy builds, ``PreparedHierarchy`` is what a cycle applies, so a
-half-prepared hierarchy cannot be represented. ``prepare_hierarchy`` is the
-only transition between the two.
+coarsening strategy builds, ``PreparedLevels`` is every level prepared,
+``PreparedHierarchy`` is what a cycle applies, so a half-prepared hierarchy cannot be
+represented. ``prepare_hierarchy`` is the transition to ``PreparedLevels``; a cycle's
+``prepare`` then decides the cycle's ``CycleForm`` once (``Compiled``, ``TorchCycle`` or
+``Refused``) through ``PreparedLevels.exported``, the only way to a ``PreparedHierarchy``
+(a setup algorithm's sub-hierarchies pass ``TorchCycle`` to it explicitly).
 
-Both hierarchy types hold their levels structurally: a tuple of fine levels
-(each with a transfer to the next coarser level) plus exactly one coarsest
-level, so a hierarchy without a coarsest level, or with one in the middle,
-cannot be represented. ``levels`` is the read-only fine-then-coarsest view.
+``MultigridHierarchy`` and ``PreparedLevels`` hold their levels structurally: a tuple of
+fine levels (each with a transfer to the next coarser level) plus exactly one coarsest
+level, so a hierarchy without a coarsest level, or with one in the middle, cannot be
+represented. ``levels`` is their read-only fine-then-coarsest view. ``PreparedHierarchy``
+holds a ``PreparedLevels`` and the form, nothing repeated.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass
 from typing import TYPE_CHECKING, Literal
+
+from torchalg.utils.device import moved_to
 
 from .protocols import BuildsHierarchy, MultigridBlockSmoother
 
@@ -186,21 +192,110 @@ class CycleShape:
 
 
 @dataclass(frozen=True, slots=True)
-class PreparedHierarchy:
-    """Hierarchy whose every level is prepared; the only kind a cycle applies.
+class Compiled:
+    """The hierarchy runs as ``cycle``, one call per apply, for every operand it takes.
+
+    Its copies are bound to the values they were taken from, so a move or a pickle leaves
+    ``TorchCycle`` in its place until a cycle's ``prepare`` decides the form again over the
+    moved or loaded levels; ``AMGPreconditioner`` does so on every move and load.
+
+    Attributes:
+        cycle (CompiledCycle): The compiled cycle of ``cycle.shape``.
+    """
+
+    cycle: CompiledCycle
+
+    def moved_to(self, device: torch.device, dtype: torch.dtype) -> TorchCycle:
+        """Drop the compiled copy on a move.
+
+        Args:
+            device (torch.device): Target device.
+            dtype (torch.dtype): Target floating dtype.
+
+        Returns:
+            TorchCycle: The moved hierarchy's form.
+        """
+        del device, dtype
+        return TorchCycle()
+
+    def __reduce__(self) -> tuple[type[TorchCycle], tuple[()]]:
+        """Pickle as ``TorchCycle``: the extension's copy neither pickles nor rebuilds here.
+
+        Returns:
+            tuple[type[TorchCycle], tuple[()]]: A load calls ``TorchCycle()``.
+        """
+        return (TorchCycle, ())
+
+
+@dataclass(frozen=True, slots=True)
+class TorchCycle:
+    """The torch cycle is the designated path: nothing refused the native one.
+
+    The finest matrix is off the native contract (``native.native_contract``: not float64
+    CPU CSR outside autograd), or its cycle never compiles (``KCycle``, the setup cycles
+    with ``keep_torch_cycle``). A move or a pickle also leaves it until the next
+    ``prepare``.
+    """
+
+    def moved_to(self, device: torch.device, dtype: torch.dtype) -> TorchCycle:
+        """A move keeps the torch cycle.
+
+        Args:
+            device (torch.device): Target device.
+            dtype (torch.dtype): Target floating dtype.
+
+        Returns:
+            TorchCycle: This form.
+        """
+        del device, dtype
+        return self
+
+
+@dataclass(frozen=True, slots=True)
+class Refused:
+    """On the native contract, but the cycle has no native form.
+
+    No compiler is registered for the device, a level or the coarse solve does not export,
+    or the hierarchy was compiled for another cycle shape. The refusal is a property of the
+    levels, decided once: ``prepare`` keeps it rather than trying again. A solve on the
+    native contract refuses the native loop and an apply to a float64 CPU right-hand side
+    outside autograd raises ``NativeLoopUnavailable`` (``TorchReason.NO_EXPORT``); any
+    other right-hand side runs the torch cycle.
+    """
+
+    def moved_to(self, device: torch.device, dtype: torch.dtype) -> TorchCycle:
+        """A move leaves the contract the refusal was decided on.
+
+        Args:
+            device (torch.device): Target device.
+            dtype (torch.dtype): Target floating dtype.
+
+        Returns:
+            TorchCycle: The moved hierarchy's form.
+        """
+        del device, dtype
+        return TorchCycle()
+
+
+type CycleForm = Compiled | TorchCycle | Refused
+"""How a prepared hierarchy's cycle runs: decided once, when the cycle prepares it."""
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedLevels:
+    """Every level prepared, the cycle's form not yet decided; no cycle applies it.
+
+    ``prepare_hierarchy`` returns it and a cycle's ``prepare`` turns it into a
+    ``PreparedHierarchy`` through ``exported``, the one transition that decides the form.
 
     Attributes:
         fine (tuple[PreparedFineLevel, ...]): Prepared non-coarsest levels, finest
             first (empty for a single-level, direct-solve hierarchy).
         coarsest (PreparedCoarsestLevel): The one prepared coarsest level.
-        compiled (CompiledCycle | None): The whole cycle exported by the cycle that
-            prepared this hierarchy (the native one on the CPU), or ``None`` where no
-            export applies; the levels above stay the source of truth either way.
     """
 
     fine: tuple[PreparedFineLevel, ...]
     coarsest: PreparedCoarsestLevel
-    compiled: CompiledCycle | None = None
 
     def __post_init__(self) -> None:
         """Validate the level kinds once; the cycles trust them."""
@@ -214,6 +309,79 @@ class PreparedHierarchy:
             tuple[PreparedLevel, ...]: Levels from finest (index 0) to coarsest (index -1).
         """
         return (*self.fine, self.coarsest)
+
+    def exported(self, form: CycleForm) -> PreparedHierarchy:
+        """These levels with the cycle's form decided: the only way to a ``PreparedHierarchy``.
+
+        Args:
+            form (CycleForm): The export's result for these levels.
+
+        Returns:
+            PreparedHierarchy: The hierarchy a cycle applies.
+        """
+        return PreparedHierarchy(self, form, _EXPORTED)
+
+
+_EXPORTED = object()
+"""Held only by ``PreparedLevels.exported``: a ``PreparedHierarchy`` built any other way
+would carry a form nobody decided for its levels."""
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedHierarchy:
+    """Prepared levels whose cycle form is decided; the only kind a cycle applies.
+
+    Built by ``PreparedLevels.exported`` alone; a direct construction raises.
+
+    Attributes:
+        levels (PreparedLevels): The prepared levels, the source of truth for every form.
+        form (CycleForm): How the cycle that prepared it runs: ``Compiled`` (the native
+            cycle on the CPU), ``TorchCycle`` or ``Refused``.
+    """
+
+    levels: PreparedLevels
+    form: CycleForm
+    key: InitVar[object] = None
+
+    def __post_init__(self, key: object) -> None:
+        """Refuse any construction but ``PreparedLevels.exported``.
+
+        Raises:
+            TypeError: If built directly.
+        """
+        if key is not _EXPORTED:
+            raise TypeError("build a PreparedHierarchy with PreparedLevels.exported(form)")
+
+    @property
+    def fine(self) -> tuple[PreparedFineLevel, ...]:
+        """The prepared non-coarsest levels, finest first.
+
+        Returns:
+            tuple[PreparedFineLevel, ...]: ``levels.fine``.
+        """
+        return self.levels.fine
+
+    @property
+    def coarsest(self) -> PreparedCoarsestLevel:
+        """The prepared coarsest level.
+
+        Returns:
+            PreparedCoarsestLevel: ``levels.coarsest``.
+        """
+        return self.levels.coarsest
+
+    def moved_to(self, device: torch.device, dtype: torch.dtype) -> PreparedHierarchy:
+        """The levels moved, with the form a move leaves (``CycleForm.moved_to``).
+
+        Args:
+            device (torch.device): Target device.
+            dtype (torch.dtype): Target floating dtype.
+
+        Returns:
+            PreparedHierarchy: The moved hierarchy; a cycle's ``prepare`` decides its form
+                again.
+        """
+        return moved_to(self.levels, device, dtype).exported(self.form.moved_to(device, dtype))
 
 
 def build_hierarchy(
@@ -294,12 +462,13 @@ def prepare_hierarchy(
     hierarchy: MultigridHierarchy | PreparedHierarchy,
     smoother: MultigridSmoother,
     coarse_solver_factory: CoarseSolverFactory,
-) -> PreparedHierarchy:
+) -> PreparedLevels:
     """Bind smoothers to the non-coarsest levels and factorize the coarsest, once.
 
     A ``MultigridBlockSmoother`` is prepared with each level's ``block_size``; any other
-    smoother with the matrix alone. Idempotent: an already prepared hierarchy is returned as is, so repeated
-    preparation never redoes factorizations or spectral-radius estimates.
+    smoother with the matrix alone. Idempotent: an already prepared hierarchy gives its
+    levels back as is, so repeated preparation never redoes factorizations or
+    spectral-radius estimates.
 
     Args:
         hierarchy (MultigridHierarchy | PreparedHierarchy): Hierarchy to prepare.
@@ -308,13 +477,14 @@ def prepare_hierarchy(
             matrix.
 
     Returns:
-        PreparedHierarchy: Hierarchy whose levels all carry their prepared state.
+        PreparedLevels: Levels that all carry their prepared state; a cycle's ``prepare``
+            exports them into a ``PreparedHierarchy``.
     """
     match hierarchy:
         case PreparedHierarchy():
-            return hierarchy
+            return hierarchy.levels
         case MultigridHierarchy(fine=fine, coarsest=coarsest):
-            return PreparedHierarchy(
+            return PreparedLevels(
                 fine=tuple(
                     PreparedFineLevel(level.matrix, level.transfer, _prepared(smoother, level))
                     for level in fine

@@ -253,13 +253,24 @@ read-only `(*fine, coarsest)` view; a single-level hierarchy has an empty `fine`
 `build_hierarchy` returns a `MultigridHierarchy` of `MultigridFineLevel`s (matrix,
 transfer and `block_size`, the dofs per node: the fine candidates' `dofs_per_node`, then
 the candidate count on each aggregation-coarsened level, as in PyAMG's BSR levels) plus a `MultigridCoarsestLevel` (matrix only; no smoother, no coarse solve);
-`MultigridLevel` is their union. `cycle.prepare` / `prepare_hierarchy` return a
-`PreparedHierarchy` of `PreparedFineLevel`s (matrix, transfer, bound smoother) plus a
-`PreparedCoarsestLevel` (matrix, factorized solve); `PreparedLevel` is their union. A
-cycle's `apply` takes a `PreparedHierarchy` and recurses over `fine` down to `coarsest`
-without matching on level kinds; the one runtime `HierarchyNotPreparedError` check sits
-at `apply`'s entry, where a caller can still hand in an unprepared hierarchy. `prepare`
-of a `PreparedHierarchy` returns it unchanged. `assemble_hierarchy(matrices, transfers,
+`MultigridLevel` is their union. `prepare_hierarchy` returns `PreparedLevels`:
+`PreparedFineLevel`s (matrix, transfer, bound smoother) plus a `PreparedCoarsestLevel`
+(matrix, factorized solve); `PreparedLevel` is their union. `cycle.prepare` then decides
+the cycle's `CycleForm` (`Compiled | TorchCycle | Refused`) through its `export`, by
+default `multigrid.cycle.export_registered`: off the native contract
+(`utils.native.native_contract` on the finest matrix) `TorchCycle`, on it the compiler of
+the device registry `CYCLE_EXPORT_BY_DEVICE`, `Refused` for a device with none (see
+`sparse/README.md` for the CPU compiler). `PreparedLevels.exported(form)` gives the
+`PreparedHierarchy` it applies, which holds the `PreparedLevels` and the form and cannot
+be built any other way. A cycle's `apply` takes a `PreparedHierarchy`, runs a `Compiled`
+form for the operands it takes, raises `NativeLoopUnavailable(NO_EXPORT)` for a `Refused`
+form on a float64 CPU right-hand side outside autograd, and otherwise recurses over
+`fine` down to `coarsest` without matching on level kinds; the one runtime
+`HierarchyNotPreparedError` check sits at `apply`'s entry, where a caller can still hand
+in an unprepared hierarchy. `prepare` of a `PreparedHierarchy` returns it unchanged when
+its form is unchanged or `Refused`, and exports its levels again otherwise, so
+`AMGPreconditioner` re-derives the form after every move and pickle load without a new
+setup. `assemble_hierarchy(matrices, transfers,
 block_sizes=None)` builds a `MultigridHierarchy` from level matrices, the transfers
 between them and each fine level's block size (one by default). `prepare_hierarchy`
 prepares a `MultigridBlockSmoother` (`BlockGaussSeidelSmoother`) with

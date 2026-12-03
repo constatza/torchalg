@@ -119,6 +119,14 @@ a graph helper; genuinely shared graph operations belong in a neutral kernel.
   arithmetic through the pure leaf `utils.cg_kernels`, whose kernels accept one
   vector `(n,)` or a block of independent columns `(n, k)`; neither solver imports
   the other.
+- `_native_pcg` plans the native loops; it matches a multigrid preconditioner's closed
+  `CycleForm` (`Compiled | TorchCycle | Refused`, the `multigrid.hierarchy` records) and so
+  depends on `multigrid`, never on a concrete preconditioner. The whole-cycle export
+  registry (`multigrid.cycle.CYCLE_EXPORT_BY_DEVICE`) lives in `multigrid` and the sparse
+  AMG package registers its CPU compiler into it, so `multigrid` never imports `sparse`.
+  `multigrid` decides the native contract with `utils.native.native_contract` and raises
+  `models.execution.NativeLoopUnavailable` for a refused cycle on the contract, so it
+  depends on both leaves.
 - `factories` is the only solver composition root allowed to import the broad
   concrete-preconditioner facade.
 - `comparison.runner` calls factories and produces comparison records.

@@ -11,31 +11,57 @@ throughout the cycle - only the coarsest-level solve is format-committing
 adapters). Smoothers and the coarse solve are prepared once per hierarchy by
 ``cycle.prepare``; ``apply`` does no matrix-dependent one-off work.
 
-A cycle may also take an ``export`` (``CycleExport``) that compiles the whole prepared
-hierarchy into one ``CompiledCycle`` at ``prepare`` time; ``apply`` then runs that for
-every right-hand side it takes and recurses through the torch levels otherwise. The
-sparse presets inject the device registry ``sparse.preconditioners.amg.export_cycle``;
-the default keeps the torch cycle.
+Every ``VCycle`` and ``WCycle`` decides its ``CycleForm`` once, at ``prepare``, through
+its ``export`` (``CycleExport``): by default ``export_registered``, which decides the
+native contract here, in the shared cycle, with the predicate the native PCG loops use
+(``native.native_contract`` on the finest matrix). Off the contract the form is
+``TorchCycle``; on it, the compiler ``CYCLE_EXPORT_BY_DEVICE`` lists for the device
+compiles the cycle or refuses it, and a device with no compiler is ``Refused``, so the
+form never depends on which packages happen to be imported. The registry lives here so
+that every construction path (presets, ``vcycle_amg``, a hand-built
+``AMGPreconditioner``/``VCycle``, a custom ``CoarseningStrategy``) exports the same way;
+the backend that compiles a cycle registers itself (``sparse.preconditioners.amg._native_cycle``
+registers ``"cpu"`` when the sparse AMG package is imported, which every exportable
+smoother's import does). ``apply`` runs a ``Compiled`` form for every right-hand side it
+takes, raises ``NativeLoopUnavailable`` for a ``Refused`` one on a float64 CPU right-hand
+side outside autograd (no silent torch cycle on the contract), and recurses through the
+torch levels otherwise. Setup-time cycles pass ``keep_torch_cycle``.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, assert_never
 
 import torch
 
+from torchalg.execution import dispatch
+from torchalg.models.execution import NativeLoopUnavailable, TorchReason
+from torchalg.utils import native
+
 from .coarse_solve import CoarseSolverFactory, HierarchyNotPreparedError, lu_coarse_solver
-from .hierarchy import CycleShape, MultigridHierarchy, PreparedHierarchy, prepare_hierarchy
+from .hierarchy import (
+    Compiled,
+    CycleForm,
+    CycleShape,
+    MultigridHierarchy,
+    PreparedHierarchy,
+    PreparedLevels,
+    Refused,
+    TorchCycle,
+    prepare_hierarchy,
+)
 
 if TYPE_CHECKING:
     from torchalg.preconditioners.base import Placement
 
     from .protocols import CompiledCycle, MultigridSmoother
 
-type CycleExport = Callable[[PreparedHierarchy, CycleShape], CompiledCycle | None]
-"""Compiles a prepared hierarchy into one cycle of the given shape, or ``None``."""
+type CycleExport = Callable[[PreparedLevels, CycleShape], CycleForm]
+"""Decides the form of one cycle shape over prepared levels, compiling it when it can."""
+
+type CycleCompiler = Callable[[PreparedLevels, CycleShape], Compiled | Refused]
+"""Compiles one cycle shape over levels already on the native contract, or refuses it."""
 
 
 _NOT_PREPARED = "Call cycle.prepare(hierarchy) after building a hierarchy and apply the result."
@@ -52,36 +78,111 @@ def _require_prepared(hierarchy: object) -> PreparedHierarchy:
     return hierarchy
 
 
-def keep_torch_cycle(hierarchy: PreparedHierarchy, shape: CycleShape) -> None:
-    """The default ``CycleExport``: compile nothing, so every apply runs the torch cycle."""
-    del hierarchy, shape
+def keep_torch_cycle(levels: PreparedLevels, shape: CycleShape) -> TorchCycle:
+    """The ``CycleExport`` of a cycle that never compiles: every apply runs the torch cycle.
+
+    For setup-time cycles, whose results must stay those of the torch cycle.
+    """
+    del levels, shape
+    return TorchCycle()
 
 
-def _compiled(
-    prepared: PreparedHierarchy, shape: CycleShape, export: CycleExport
+CYCLE_EXPORT_BY_DEVICE: dict[str, CycleCompiler] = {}
+"""The one place that maps a device type to its whole-cycle compiler.
+
+Filled by ``register_cycle_export``; on the native contract an unlisted device type is
+``Refused``."""
+
+
+def register_cycle_export(device_type: str, compiler: CycleCompiler) -> None:
+    """Make ``compiler`` compile every on-contract cycle prepared on ``device_type``.
+
+    Args:
+        device_type (str): ``torch.device.type`` the compiler serves, e.g. ``"cpu"``.
+        compiler (CycleCompiler): Compiles a cycle over levels on that device, or refuses.
+    """
+    CYCLE_EXPORT_BY_DEVICE[device_type] = compiler
+
+
+def _no_compiler(levels: PreparedLevels, shape: CycleShape) -> Refused:
+    """The ``CycleCompiler`` of a device nothing registered: on the contract, no native form."""
+    del levels, shape
+    return Refused()
+
+
+def export_registered(levels: PreparedLevels, shape: CycleShape) -> CycleForm:
+    """The default ``CycleExport``: decide the contract, then the device's compiler.
+
+    Args:
+        levels (PreparedLevels): Freshly prepared levels.
+        shape (CycleShape): Gamma and smoothing steps of the cycle to compile.
+
+    Returns:
+        CycleForm: ``TorchCycle`` when the finest matrix is off the native contract, else
+            the registered compiler's ``Compiled`` or ``Refused`` (``Refused`` for a device
+            with none).
+    """
+    finest = levels.levels[0].matrix
+    if not native.native_contract(finest):
+        return TorchCycle()
+    return dispatch(CYCLE_EXPORT_BY_DEVICE, finest.device, _no_compiler)(levels, shape)
+
+
+def _exported(
+    hierarchy: MultigridHierarchy | PreparedHierarchy,
+    smoother: MultigridSmoother,
+    coarse_solver_factory: CoarseSolverFactory,
+    shape: CycleShape,
+    export: CycleExport,
 ) -> PreparedHierarchy:
-    """``prepared`` carrying the export of ``shape``; unchanged when already compiled."""
-    current = prepared.compiled
-    if current is not None and current.shape == shape:
-        return prepared
-    compiled = export(prepared, shape)
-    if compiled is None and current is None:
-        return prepared
-    return replace(prepared, compiled=compiled)
+    """``hierarchy`` prepared, with the form of ``shape``; unchanged when its form already is.
+
+    A ``Refused`` hierarchy stays refused: the refusal belongs to its levels, so exporting
+    them again would only repeat it.
+    """
+    match hierarchy:
+        case PreparedHierarchy(form=Compiled(cycle=compiled)) if compiled.shape == shape:
+            return hierarchy
+        case PreparedHierarchy(form=Refused()):
+            return hierarchy
+    levels = prepare_hierarchy(hierarchy, smoother, coarse_solver_factory)
+    form = export(levels, shape)
+    if isinstance(hierarchy, PreparedHierarchy) and form == hierarchy.form:
+        return hierarchy
+    return levels.exported(form)
 
 
-def _compiled_of(hierarchy: PreparedHierarchy, shape: CycleShape) -> CompiledCycle | None:
-    """The hierarchy's compiled cycle when it was built for ``shape``."""
-    compiled = hierarchy.compiled
-    return compiled if compiled is not None and compiled.shape == shape else None
+def _form_of(hierarchy: PreparedHierarchy, shape: CycleShape) -> CycleForm:
+    """The hierarchy's form for a cycle of ``shape``.
+
+    A cycle compiled for another shape is ``Refused`` here: this cycle recurses in torch,
+    and on the native contract its solve refuses the native loop.
+    """
+    match hierarchy.form:
+        case Compiled(cycle=compiled) if compiled.shape != shape:
+            return Refused()
+        case form:
+            return form
 
 
 def _compiled_for(
     hierarchy: PreparedHierarchy, shape: CycleShape, rhs: torch.Tensor
 ) -> CompiledCycle | None:
-    """The hierarchy's compiled cycle when it was built for ``shape`` and takes ``rhs``."""
-    compiled = _compiled_of(hierarchy, shape)
-    return compiled if compiled is not None and compiled.takes(rhs) else None
+    """The compiled cycle that runs ``rhs``, or ``None`` for the torch recursion.
+
+    Raises:
+        NativeLoopUnavailable: ``NO_EXPORT`` for a ``Refused`` form and a float64 CPU
+            ``rhs`` outside autograd: on the native contract the torch cycle is no fallback.
+    """
+    match _form_of(hierarchy, shape):
+        case Compiled(cycle=compiled) if compiled.takes(rhs):
+            return compiled
+        case Refused() if native.host_operand(rhs):
+            raise NativeLoopUnavailable(TorchReason.NO_EXPORT)
+        case Compiled() | TorchCycle() | Refused():
+            return None
+        case unreachable:
+            assert_never(unreachable)
 
 
 class VCycle:
@@ -132,8 +233,8 @@ class VCycle:
         n_post (int): Post-smoothing steps.
         coarse_solver_factory (CoarseSolverFactory): Builds the coarsest-level
             solve once per hierarchy (``prepare``); ``lu_coarse_solver`` by default.
-        export (CycleExport): Compiles the prepared hierarchy into one cycle call;
-            ``keep_torch_cycle`` by default.
+        export (CycleExport): Decides the cycle's form at ``prepare``;
+            ``export_registered`` by default.
 
     References:
         - Briggs, W. L., Henson, V. E., & McCormick, S. F. (2000).
@@ -148,7 +249,7 @@ class VCycle:
         n_pre: int = 2,
         n_post: int = 2,
         coarse_solver_factory: CoarseSolverFactory = lu_coarse_solver,
-        export: CycleExport = keep_torch_cycle,
+        export: CycleExport = export_registered,
     ) -> None:
         """Store the smoother, pre/post-smoothing step counts and coarse solver.
 
@@ -159,7 +260,7 @@ class VCycle:
             n_post (int): Post-smoothing steps.
             coarse_solver_factory (CoarseSolverFactory): Builds the coarsest-level
                 solve once per hierarchy.
-            export (CycleExport): Compiles the prepared hierarchy into one cycle call.
+            export (CycleExport): Decides the cycle's form at ``prepare``.
         """
         self._smoother = smoother
         self.placement: Placement = smoother.placement
@@ -184,19 +285,20 @@ class VCycle:
         Returns:
             PreparedHierarchy: Hierarchy that ``apply`` accepts.
         """
-        prepared = prepare_hierarchy(hierarchy, self._smoother, self._coarse_solver_factory)
-        return _compiled(prepared, self._shape, self._export)
+        return _exported(
+            hierarchy, self._smoother, self._coarse_solver_factory, self._shape, self._export
+        )
 
-    def compiled(self, hierarchy: PreparedHierarchy) -> CompiledCycle | None:
-        """The compiled cycle ``apply`` runs for every operand it takes, if any.
+    def form(self, hierarchy: PreparedHierarchy) -> CycleForm:
+        """How ``apply`` runs over ``hierarchy``.
 
         Args:
             hierarchy (PreparedHierarchy): Hierarchy returned by ``prepare``.
 
         Returns:
-            CompiledCycle | None: The hierarchy's compiled cycle of this cycle's shape.
+            CycleForm: The hierarchy's form; ``Refused`` when compiled for another shape.
         """
-        return _compiled_of(hierarchy, self._shape)
+        return _form_of(hierarchy, self._shape)
 
     def apply(self, hierarchy: PreparedHierarchy, rhs: torch.Tensor) -> torch.Tensor:
         """Compute one V-cycle starting from the finest level.
@@ -208,6 +310,10 @@ class VCycle:
         Returns:
             torch.Tensor: Approximate solution after one V-cycle (zero
                 initial guess).
+
+        Raises:
+            NativeLoopUnavailable: ``NO_EXPORT`` when the hierarchy's form is ``Refused``
+                and ``rhs`` is float64 on the CPU outside autograd.
         """
         prepared = _require_prepared(hierarchy)
         compiled = _compiled_for(prepared, self._shape, rhs)
@@ -282,8 +388,8 @@ class WCycle:
         coarse_solver_factory (CoarseSolverFactory): Builds the coarsest-level
             solve once per hierarchy (``prepare``); ``lu_coarse_solver`` by
             default (matches ``VCycle``'s equivalent parameter).
-        export (CycleExport): Compiles the prepared hierarchy into one cycle call;
-            ``keep_torch_cycle`` by default.
+        export (CycleExport): Decides the cycle's form at ``prepare``;
+            ``export_registered`` by default.
 
     References:
         - Briggs, W. L., Henson, V. E., & McCormick, S. F. (2000).
@@ -301,7 +407,7 @@ class WCycle:
         n_pre: int = 2,
         n_post: int = 2,
         coarse_solver_factory: CoarseSolverFactory = lu_coarse_solver,
-        export: CycleExport = keep_torch_cycle,
+        export: CycleExport = export_registered,
     ) -> None:
         """Store the smoother, pre/post-smoothing step counts and coarse solver.
 
@@ -312,7 +418,7 @@ class WCycle:
             n_post (int): Post-smoothing steps.
             coarse_solver_factory (CoarseSolverFactory): Builds the coarsest-level
                 solve once per hierarchy.
-            export (CycleExport): Compiles the prepared hierarchy into one cycle call.
+            export (CycleExport): Decides the cycle's form at ``prepare``.
         """
         self._smoother = smoother
         self.placement: Placement = smoother.placement
@@ -337,19 +443,20 @@ class WCycle:
         Returns:
             PreparedHierarchy: Hierarchy that ``apply`` accepts.
         """
-        prepared = prepare_hierarchy(hierarchy, self._smoother, self._coarse_solver_factory)
-        return _compiled(prepared, self._shape, self._export)
+        return _exported(
+            hierarchy, self._smoother, self._coarse_solver_factory, self._shape, self._export
+        )
 
-    def compiled(self, hierarchy: PreparedHierarchy) -> CompiledCycle | None:
-        """The compiled cycle ``apply`` runs for every operand it takes, if any.
+    def form(self, hierarchy: PreparedHierarchy) -> CycleForm:
+        """How ``apply`` runs over ``hierarchy``.
 
         Args:
             hierarchy (PreparedHierarchy): Hierarchy returned by ``prepare``.
 
         Returns:
-            CompiledCycle | None: The hierarchy's compiled cycle of this cycle's shape.
+            CycleForm: The hierarchy's form; ``Refused`` when compiled for another shape.
         """
-        return _compiled_of(hierarchy, self._shape)
+        return _form_of(hierarchy, self._shape)
 
     def apply(self, hierarchy: PreparedHierarchy, rhs: torch.Tensor) -> torch.Tensor:
         """Compute one W-cycle starting from the finest level.
@@ -361,6 +468,10 @@ class WCycle:
         Returns:
             torch.Tensor: Approximate solution after one W-cycle (zero
                 initial guess).
+
+        Raises:
+            NativeLoopUnavailable: ``NO_EXPORT`` when the hierarchy's form is ``Refused``
+                and ``rhs`` is float64 on the CPU outside autograd.
         """
         prepared = _require_prepared(hierarchy)
         compiled = _compiled_for(prepared, self._shape, rhs)
@@ -479,7 +590,8 @@ class KCycle:
         Returns:
             PreparedHierarchy: Hierarchy that ``apply`` accepts.
         """
-        return prepare_hierarchy(hierarchy, self._smoother, self._coarse_solver_factory)
+        levels = prepare_hierarchy(hierarchy, self._smoother, self._coarse_solver_factory)
+        return levels.exported(TorchCycle())
 
     def apply(self, hierarchy: PreparedHierarchy, rhs: torch.Tensor) -> torch.Tensor:
         """Compute one K-cycle from the zero guess on the finest level.

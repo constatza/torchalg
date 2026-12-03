@@ -26,11 +26,10 @@ from collections.abc import Callable
 
 import torch
 
-from torchalg.multigrid import VCycle
+from torchalg.multigrid import VCycle, keep_torch_cycle
 from torchalg.multigrid.coarse_solve import CoarseSolverFactory
 from torchalg.multigrid.protocols import MultigridSmoother
 
-from ._native_cycle import export_cycle
 from .coarse_solve import dense_pseudo_inverse_coarse_solver
 from .smoothers import GaussSeidelMemo
 from .transfer import SparseTransferOperator
@@ -45,7 +44,8 @@ def gs_setup_cycle(stage: GaussSeidelMemo) -> VCycle:
     through builds each level matrix's level schedules once; a cycle built from
     a fresh stage per setup run therefore never shares prepared state across
     runs. Public solve-time cycles are built separately (``prebuilt_cycle``) so
-    changing their smoother cannot perturb setup. ``dense_pseudo_inverse_coarse_solver``
+    changing their smoother cannot perturb setup, and this one keeps the torch cycle
+    (``keep_torch_cycle``) so setup stays bitwise what it was. ``dense_pseudo_inverse_coarse_solver``
     because the coarsest-level matrix here is still sparse CSR until that one
     deliberate densification.
 
@@ -60,6 +60,7 @@ def gs_setup_cycle(stage: GaussSeidelMemo) -> VCycle:
         n_pre=1,
         n_post=1,
         coarse_solver_factory=dense_pseudo_inverse_coarse_solver,
+        export=keep_torch_cycle,
     )
 
 
@@ -72,8 +73,8 @@ def prebuilt_cycle(
     """Build the solve-time cycle for a sparse prebuilt-hierarchy preset, V(1,1) by default.
 
     Sparse-CSR sibling of the dense ``_presets.prebuilt_cycle`` - same
-    default and rationale, ``dense_pseudo_inverse_coarse_solver`` coarse solver. Its
-    hierarchies export to the device's whole-cycle registry (``_native_cycle.export_cycle``):
+    default and rationale, ``dense_pseudo_inverse_coarse_solver`` coarse solver. Like every
+    ``VCycle`` it exports through the device registry (``multigrid.cycle.export_registered``):
     on the CPU a Gauss-Seidel smoothed float64 hierarchy runs as one extension call.
 
     Args:
@@ -91,7 +92,6 @@ def prebuilt_cycle(
         n_pre=n_pre,
         n_post=n_post,
         coarse_solver_factory=coarse_solver_factory,
-        export=export_cycle,
     )
 
 

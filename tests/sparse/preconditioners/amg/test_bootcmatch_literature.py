@@ -14,7 +14,13 @@ import pytest
 import torch
 
 from torchalg import LoopPolicy, flexible_cg
-from torchalg.multigrid import KCycle, MultigridCoarsestLevel, MultigridFineLevel, VCycle
+from torchalg.multigrid import (
+    KCycle,
+    MultigridCoarsestLevel,
+    MultigridFineLevel,
+    VCycle,
+    keep_torch_cycle,
+)
 from torchalg.multigrid.bootcmatch_setup import toms_max_coarse
 from torchalg.multigrid.coarse_solve import (
     CoarseSolverFactory,
@@ -100,7 +106,9 @@ def smooth_vector_900() -> torch.Tensor:
 
 
 def _level_sizes(preconditioner: BootCMatchPreconditioner | DenseBootCMatch) -> list[list[int]]:
-    return [[level.matrix.shape[0] for level in h.levels] for h in preconditioner.hierarchies]
+    return [
+        [level.matrix.shape[0] for level in h.levels.levels] for h in preconditioner.hierarchies
+    ]
 
 
 def _assert_oracle(
@@ -110,7 +118,9 @@ def _assert_oracle(
 ) -> None:
     assert _level_sizes(sparse) == _level_sizes(dense)
     for dense_h, sparse_h in zip(dense.hierarchies, sparse.hierarchies, strict=True):
-        for dense_level, sparse_level in zip(dense_h.levels, sparse_h.levels, strict=True):
+        for dense_level, sparse_level in zip(
+            dense_h.levels.levels, sparse_h.levels.levels, strict=True
+        ):
             torch.testing.assert_close(sparse_level.matrix.to_dense(), dense_level.matrix)
     torch.testing.assert_close(sparse.apply(residual), dense.apply(residual))
 
@@ -339,7 +349,14 @@ def test_k_cycle_on_two_levels_is_the_v_cycle(
     _, sparse_h = _two_level_pair(poisson_900, torch.ones(900, dtype=torch.float64), 2)
     smoother = SparseForwardBackward()
     k_cycle = KCycle(smoother, coarse_solver_factory=dense_lu_coarse_solver)
-    v_cycle = VCycle(smoother, n_pre=1, n_post=1, coarse_solver_factory=dense_lu_coarse_solver)
+    # The test smoother has no native form: the V-cycle runs torch by design.
+    v_cycle = VCycle(
+        smoother,
+        n_pre=1,
+        n_post=1,
+        coarse_solver_factory=dense_lu_coarse_solver,
+        export=keep_torch_cycle,
+    )
 
     torch.testing.assert_close(
         k_cycle.apply(k_cycle.prepare(sparse_h), residual_900),

@@ -58,11 +58,13 @@ class TestBootCMatchSetupRun:
 
         assert len(hierarchies) >= 1
         for hierarchy in hierarchies:
-            sizes = [level.matrix.shape[0] for level in hierarchy.levels]
+            sizes = [level.matrix.shape[0] for level in hierarchy.levels.levels]
             assert sizes == sorted(sizes, reverse=True)
             assert all(a > b for a, b in itertools.pairwise(sizes))
-            assert isinstance(hierarchy.levels[-1], PreparedCoarsestLevel)
-            assert all(isinstance(level, PreparedFineLevel) for level in hierarchy.levels[:-1])
+            assert isinstance(hierarchy.levels.levels[-1], PreparedCoarsestLevel)
+            assert all(
+                isinstance(level, PreparedFineLevel) for level in hierarchy.levels.levels[:-1]
+            )
 
     def test_low_rho_desired_grows_composite_and_computes_finite_rate(
         self, poisson_matrix: torch.Tensor, seeded_draw: Callable[[int], torch.Tensor]
@@ -104,7 +106,7 @@ class TestBootCMatchSetupRun:
 
         hierarchies = setup.run(poisson_matrix, seed_vector=seed_vector.clone())
 
-        torch.testing.assert_close(hierarchies[0].levels[1].matrix, expected_coarse)
+        torch.testing.assert_close(hierarchies[0].levels.levels[1].matrix, expected_coarse)
 
     def test_default_seed_vector_is_the_constant_vector(
         self, poisson_matrix: torch.Tensor, seeded_draw: Callable[[int], torch.Tensor]
@@ -124,7 +126,7 @@ class TestBootCMatchSetupRun:
 
         hierarchies = setup.run(poisson_matrix)
 
-        torch.testing.assert_close(hierarchies[0].levels[1].matrix, expected_coarse)
+        torch.testing.assert_close(hierarchies[0].levels.levels[1].matrix, expected_coarse)
 
 
 class TestTomsMaxCoarse:
@@ -148,6 +150,6 @@ class TestTomsMaxCoarse:
             max_hierarchies=1,
         )
 
-        sizes = [level.matrix.shape[0] for level in setup.run(matrix)[0].levels]
+        sizes = [level.matrix.shape[0] for level in setup.run(matrix)[0].levels.levels]
 
         assert sizes[-1] <= toms_max_coarse(1000) < sizes[-2]

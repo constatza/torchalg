@@ -50,7 +50,7 @@ from benchmarks.harness import time_callable
 from torchalg import LoopPolicy, _native_pcg, pcg
 from torchalg.batched_cg import BatchedPCGSolver
 from torchalg.models import SolverResult
-from torchalg.multigrid import AMGPreconditioner
+from torchalg.multigrid import AMGPreconditioner, Compiled
 from torchalg.preconditioners.base import Identity, Preconditioner
 from torchalg.sparse.preconditioners.amg._native_cycle import NativeCycle
 from torchalg.sparse.preconditioners.amg.transfer import SparseTransferOperator
@@ -541,8 +541,10 @@ def _preconditioner_shape(size: CsrSize, preconditioner: Preconditioner) -> Prec
 def _amg_shape(preconditioner: AMGPreconditioner) -> AMGShape:
     # No public accessor exposes the prepared levels; the model only reads their sizes.
     hierarchy = preconditioner._hierarchy
-    compiled = preconditioner.compiled_cycle()
-    if hierarchy is None or not isinstance(compiled, NativeCycle):
+    form = preconditioner.cycle_form()
+    if hierarchy is None or not (
+        isinstance(form, Compiled) and isinstance(form.cycle, NativeCycle)
+    ):
         raise ValueError("amg_gs must be set up with its native Gauss-Seidel cycle")
     levels = []
     for level in hierarchy.fine:
@@ -559,8 +561,8 @@ def _amg_shape(preconditioner: AMGPreconditioner) -> AMGShape:
     return AMGShape(
         tuple(levels),
         hierarchy.coarsest.matrix.shape[0],
-        compiled.shape.n_pre,
-        compiled.shape.n_post,
+        form.cycle.shape.n_pre,
+        form.cycle.shape.n_post,
     )
 
 
