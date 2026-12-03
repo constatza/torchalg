@@ -254,7 +254,7 @@ def test_multigrid_matches_bitwise_across_index_widths(
         _rust.multigrid(
             [
                 (
-                    ((*_as_index(laplacian_csr, dtype), 4, 4), 1e-14, "natural"),
+                    ("gauss_seidel", (*_as_index(laplacian_csr, dtype), 4, 4), 1e-14, "natural"),
                     (
                         (*_as_index(prolongation, dtype), 4, 2),
                         (*_as_index(restriction, dtype), 2, 4),
@@ -269,6 +269,20 @@ def test_multigrid_matches_bitwise_across_index_widths(
         for dtype in (np.int32, np.int64)
     )
     assert np.array_equal(narrow, wide)
+
+
+def test_multigrid_rejects_an_unknown_smoother_kind(
+    laplacian_csr: tuple[np.ndarray, np.ndarray, np.ndarray],
+    pair_transfers: tuple[tuple[np.ndarray, np.ndarray, np.ndarray], ...],
+) -> None:
+    prolongation, restriction = pair_transfers
+    level = (
+        ("chebyshev", (*laplacian_csr, 4, 4), 1e-14),
+        ((*prolongation, 4, 2), (*restriction, 2, 4)),
+    )
+    with pytest.raises(TypeError, match="LevelArg") as raised:
+        _rust.multigrid([level], np.eye(2), 1, 1, 1)  # ty: ignore[invalid-argument-type]
+    assert str(raised.value.__cause__) == 'unknown smoother "chebyshev"'
 
 
 def test_pcg_rejects_mixed_index_widths(

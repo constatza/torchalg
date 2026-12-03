@@ -13,6 +13,11 @@ use crate::error::NativeError;
 #[cfg(doc)]
 use crate::par::dense_dot;
 use crate::par::{LANES, ROW_MIN, entries, groups, with_width};
+use faer::Index;
+use faer::sparse::{SparseRowMatRef, SymbolicSparseRowMatRef};
+use rayon::prelude::*;
+use std::borrow::Cow;
+use std::ops::Range;
 
 /// Average stored entries per row up to which a product task takes [`ROW_MIN`] rows; the
 /// benchmark stencils (5 and 27 per row) stay below it.
@@ -22,11 +27,6 @@ const HEAVY_ROW: usize = 32;
 /// 5-20 scattered entries ran 0.73-0.94x with lanes and 27-40 ran 1.18-1.22x (n = 50 176,
 /// 4 threads), so the 5-entry lap2d and most aggregation rows keep one running sum.
 pub(crate) const LANED_ROW: usize = 24;
-use faer::Index;
-use faer::sparse::{SparseRowMatRef, SymbolicSparseRowMatRef};
-use rayon::prelude::*;
-use std::borrow::Cow;
-use std::ops::Range;
 
 /// The column order a caller needs within each row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

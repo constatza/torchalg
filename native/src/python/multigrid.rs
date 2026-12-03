@@ -3,28 +3,54 @@
 use super::{CsrArg, NarrowParts, frozen_self_copy, slice};
 use crate::csr::check;
 use crate::error::NativeError;
-use crate::gauss_seidel::{SweepOrder, SymmetricGaussSeidel};
+use crate::gauss_seidel::{GaussSeidel, NaturalGaussSeidel};
 use crate::multigrid::{
     Coarse, Composite, CompositeWorkspace, DenseTransfer, FineLevel, Gamma, Hierarchy, Inverse,
     Jacobi, Lu, Smoother, Transfer, Workspace,
 };
 use ndarray::Array2;
 use numpy::{IntoPyArray, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use pyo3::pybacked::PyBackedStr;
+use pyo3::types::PyTuple;
 use pyo3::{exceptions::PyValueError, prelude::*};
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// A level's smoother. Jacobi is tried first: a one-entry scale array would also
-/// convert to the forward/backward Gauss-Seidel tolerance.
-#[derive(FromPyObject)]
+/// A level's smoother, tagged by the `torchalg.utils.native` `Level*` class it exports:
+/// `(kind, *arguments)`.
 enum SmootherArg<'py> {
-    /// `(A, omega / diag(A))`: weighted Jacobi.
+    /// `("jacobi", A, omega / diag(A))`: weighted Jacobi.
     Jacobi(CsrArg<'py>, PyReadonlyArray1<'py, f64>),
-    /// `(A, zero_pivot_tol, order)`: symmetric Gauss-Seidel; `A`'s rows ascend and `order`
-    /// names its sweep order (`"natural"` or `"multicolor"`).
+    /// `("gauss_seidel", A, zero_pivot_tol, order)`: symmetric Gauss-Seidel; `A`'s rows
+    /// ascend and `order` names its sweep order (`"natural"` or `"multicolor"`).
     GaussSeidel(CsrArg<'py>, f64, String),
-    /// `(A, zero_pivot_tol)`: forward Gauss-Seidel pre-smoothing, backward post-smoothing,
-    /// in the natural order; `A`'s rows ascend.
+    /// `("forward_backward_gauss_seidel", A, zero_pivot_tol)`: forward Gauss-Seidel
+    /// pre-smoothing, backward post-smoothing, in the natural order; `A`'s rows ascend.
     ForwardBackwardGaussSeidel(CsrArg<'py>, f64),
+}
+
+impl<'py> FromPyObject<'_, 'py> for SmootherArg<'py> {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        let tuple = obj.cast::<PyTuple>()?;
+        let kind: PyBackedStr = tuple.get_item(0)?.extract()?;
+        let arguments = tuple.get_slice(1, tuple.len());
+        Ok(match &*kind {
+            "jacobi" => {
+                let (matrix, scale) = arguments.extract()?;
+                SmootherArg::Jacobi(matrix, scale)
+            }
+            "gauss_seidel" => {
+                let (matrix, zero_pivot_tol, order) = arguments.extract()?;
+                SmootherArg::GaussSeidel(matrix, zero_pivot_tol, order)
+            }
+            "forward_backward_gauss_seidel" => {
+                let (matrix, zero_pivot_tol) = arguments.extract()?;
+                SmootherArg::ForwardBackwardGaussSeidel(matrix, zero_pivot_tol)
+            }
+            other => return Err(PyValueError::new_err(format!("unknown smoother {other:?}"))),
+        })
+    }
 }
 
 impl SmootherArg<'_> {
@@ -35,37 +61,34 @@ impl SmootherArg<'_> {
             }
             SmootherArg::GaussSeidel(matrix, zero_pivot_tol, order) => {
                 let order = super::gauss_seidel::sweep_order(order)?;
-                Smoother::GaussSeidel(gauss_seidel(matrix, *zero_pivot_tol, order)?)
+                let NarrowParts {
+                    crow,
+                    col,
+                    values,
+                    shape: (n, _),
+                } = square(matrix)?;
+                let gs = GaussSeidel::with_order(n, crow, col, values, *zero_pivot_tol, order)?;
+                Smoother::GaussSeidel(gs)
             }
             SmootherArg::ForwardBackwardGaussSeidel(matrix, zero_pivot_tol) => {
-                let gs = gauss_seidel(matrix, *zero_pivot_tol, SweepOrder::Natural)?;
+                let NarrowParts {
+                    crow,
+                    col,
+                    values,
+                    shape: (n, _),
+                } = square(matrix)?;
+                let gs = NaturalGaussSeidel::new(n, crow, col, values, *zero_pivot_tol)?;
                 Smoother::ForwardBackwardGaussSeidel(gs)
             }
         })
     }
 }
 
-/// The square `matrix` prepared for Gauss-Seidel sweeps in `order`.
-fn gauss_seidel(
-    matrix: &CsrArg<'_>,
-    zero_pivot_tol: f64,
-    order: SweepOrder,
-) -> PyResult<SymmetricGaussSeidel<u32>> {
-    let NarrowParts {
-        crow,
-        col,
-        values,
-        shape: (n_rows, n_cols),
-    } = matrix.narrow_parts()?;
-    check("matrix columns", n_rows, n_cols)?;
-    Ok(SymmetricGaussSeidel::with_order(
-        n_rows,
-        crow,
-        col,
-        values,
-        zero_pivot_tol,
-        order,
-    )?)
+/// The `u32` parts of `matrix`, which must be square.
+fn square<'a>(matrix: &'a CsrArg<'_>) -> PyResult<NarrowParts<'a>> {
+    let parts = matrix.narrow_parts()?;
+    check("matrix columns", parts.shape.0, parts.shape.1)?;
+    Ok(parts)
 }
 
 /// A level's transfers: CSR `(P, R)` or one dense `(n, c)` basis `Phi` with `R = Phi^T`.

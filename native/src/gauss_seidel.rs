@@ -1,4 +1,5 @@
-//! Symmetric Gauss-Seidel on a prepared, validated CSR matrix.
+//! Gauss-Seidel sweeps on a prepared, validated CSR matrix: symmetric iterations and
+//! sweeps in one direction.
 //!
 //! One symmetric iteration is a forward sweep over the rows in ascending order then a
 //! backward sweep in descending order, each updating `x` in place. Row `i` splits its
@@ -16,11 +17,17 @@
 //! value for the whole call.
 //!
 //! The same prepared matrix also sweeps in one direction only
-//! ([`SymmetricGaussSeidel::sweep_into`]): each step is one forward or one backward sweep,
+//! ([`GaussSeidel::sweep_into`]): each step is one forward or one backward sweep,
 //! `x = (D + L)^{-1} (b - U x)` or `x = (D + U)^{-1} (b - L x)`, the torch
 //! `PreparedForwardBackwardGaussSeidel`'s triangular solves row by row. A sweep leaves its
 //! own half-row product behind, not the one the next sweep in the same direction reads, so
-//! each step after the first computes that product afresh.
+//! each step from a nonzero iterate first computes that product for every row, rows in
+//! parallel, as the torch path's product before its substitution; a step from zero skips
+//! it, as the torch path's first solve does.
+//!
+//! The row recurrence waits on the neighbour updated last; a sweep keeps that row's new
+//! value in a register and reads it from there, not back through `x`, and each direction,
+//! row order and product source has its own row loop.
 //!
 //! When both sweeps' dependency levels are wide (mean width at least
 //! [`LEVEL_WIDTH_MIN`]) and a pool of more than one thread runs the call, each sweep
@@ -59,7 +66,7 @@ use crate::trsv::Triangle;
 use faer::Index;
 use rayon::prelude::*;
 use std::borrow::Cow;
-use std::ops::Range;
+use std::ops::{Deref, Range};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -82,7 +89,7 @@ enum Pivot {
 }
 
 /// An owned, validated CSR matrix with its diagonal split and pivots resolved.
-pub struct SymmetricGaussSeidel<I: Index> {
+pub struct GaussSeidel<I: Index> {
     a: Csr<I>,
     /// Per row, the stored positions `start..lower_end` hold `j < i` and
     /// `upper_start..end` hold `j > i`; precomputed so a sweep never branches per entry.
@@ -95,6 +102,36 @@ pub struct SymmetricGaussSeidel<I: Index> {
     /// A test override of [`LEVEL_WIDTH_MIN`].
     #[cfg(test)]
     level_width_min: usize,
+}
+
+/// A [`GaussSeidel`] that sweeps in the natural order, which its only constructor fixes:
+/// the forward/backward cycle smoother
+/// ([`crate::multigrid::Smoother::ForwardBackwardGaussSeidel`]) takes one, since its torch
+/// twin sweeps only that order.
+pub struct NaturalGaussSeidel<I: Index>(GaussSeidel<I>);
+
+impl<I: Index> NaturalGaussSeidel<I> {
+    /// [`GaussSeidel::new`]: validates and copies the square matrix; its rows must ascend.
+    ///
+    /// # Errors
+    /// As [`GaussSeidel::new`].
+    pub fn new<'a>(
+        n: usize,
+        crow: impl Into<Cow<'a, [I]>>,
+        col: impl Into<Cow<'a, [I]>>,
+        values: &[f64],
+        zero_pivot_tol: f64,
+    ) -> Result<Self, NativeError> {
+        GaussSeidel::new(n, crow, col, values, zero_pivot_tol).map(Self)
+    }
+}
+
+impl<I: Index> Deref for NaturalGaussSeidel<I> {
+    type Target = GaussSeidel<I>;
+
+    fn deref(&self) -> &GaussSeidel<I> {
+        &self.0
+    }
 }
 
 /// The level schedules of the forward (strict lower) and backward (strict upper) sweeps.
@@ -152,7 +189,7 @@ fn inactive(active: Option<&[bool]>, row: usize) -> bool {
     active.is_some_and(|mask| !mask[row])
 }
 
-impl<I: Index> SymmetricGaussSeidel<I> {
+impl<I: Index> GaussSeidel<I> {
     /// Validates and copies the square matrix in the natural order; its rows must ascend.
     ///
     /// # Errors
@@ -323,7 +360,7 @@ impl<I: Index> SymmetricGaussSeidel<I> {
             return Ok(());
         }
         // `carried[i]` holds the half-row product the next sweep reuses: `upper_i` before a
-        // forward sweep, `lower_i` before a backward one (see `sweep`).
+        // forward sweep, `lower_i` before a backward one (see [`Exchanged`]).
         match start {
             Start::Current => self.carried_into(Sweep::Forward, x, carried),
             Start::Zero => {
@@ -332,18 +369,18 @@ impl<I: Index> SymmetricGaussSeidel<I> {
             }
         }
         for _ in 0..steps {
-            self.sweep(Sweep::Forward, rhs, x, carried, active);
-            self.sweep(Sweep::Backward, rhs, x, carried, active);
+            self.sweep_with(Sweep::Forward, rhs, x, Exchanged(carried), active);
+            self.sweep_with(Sweep::Backward, rhs, x, Exchanged(carried), active);
         }
         Ok(())
     }
 
     /// `steps` sweeps in `direction` in place on the column `x`: [`Self::smooth_into`]
-    /// with one sweep per step instead of a symmetric pair, and no scratch (see
-    /// [`Self::sweep_fresh`]).
+    /// with one sweep per step instead of a symmetric pair; `carried` is scratch of one
+    /// entry per row.
     ///
     /// # Errors
-    /// [`NativeError::Length`] when `rhs` or `x` do not have one entry per row.
+    /// [`NativeError::Length`] when `rhs`, `x` or `carried` do not have one entry per row.
     pub fn sweep_into(
         &self,
         direction: Sweep,
@@ -351,8 +388,10 @@ impl<I: Index> SymmetricGaussSeidel<I> {
         x: &mut [f64],
         start: Start,
         steps: usize,
+        carried: &mut [f64],
     ) -> Result<(), NativeError> {
         self.check_column(rhs, x, None)?;
+        check("carried", self.n(), carried.len())?;
         if levels::parallel()
             && let Some(levels) = self.levels()
         {
@@ -363,8 +402,18 @@ impl<I: Index> SymmetricGaussSeidel<I> {
         if start == Start::Zero {
             x.fill(0.0);
         }
-        for _ in 0..steps {
-            self.sweep_fresh(direction, rhs, x, None);
+        // Each step after a zero start sums its carried products first, rows in parallel,
+        // then sweeps with them, as the torch path's product before its substitution.
+        // Summed inline instead, the product lengthened the serial sweep (lap2d n = 50 176
+        // backward sweep, 1 thread: 360 against 325 us; 4 threads: 355 against 243).
+        for step in 0..steps {
+            match step_start(start, step) {
+                Start::Zero => self.sweep_with(direction, rhs, x, FromZero, None),
+                Start::Current => {
+                    self.carried_into(direction, x, carried);
+                    self.sweep_with(direction, rhs, x, Ahead(carried), None);
+                }
+            }
         }
         Ok(())
     }
@@ -437,7 +486,8 @@ impl<I: Index> SymmetricGaussSeidel<I> {
                         return;
                     }
                     let first = load(&carried[row]);
-                    let (fresh, value) = self.update(direction, row, rhs, first, |j| load(&xs[j]));
+                    let (fresh, value) =
+                        self.update(direction, row, rhs, first, |j| load(&xs[j]), None);
                     carried[row].store(fresh.to_bits(), Ordering::Relaxed);
                     xs[row].store(value.to_bits(), Ordering::Relaxed);
                 });
@@ -450,7 +500,7 @@ impl<I: Index> SymmetricGaussSeidel<I> {
     }
 
     /// Row `row`'s fresh half-row product for `direction` and its new value, given the
-    /// carried product `first` and `x` read through `x`.
+    /// carried product `first`, `x` read through `x` and the row updated `last`.
     fn update(
         &self,
         direction: Sweep,
@@ -458,8 +508,9 @@ impl<I: Index> SymmetricGaussSeidel<I> {
         rhs: &[f64],
         first: f64,
         x: impl Fn(usize) -> f64,
+        last: Option<Last>,
     ) -> (f64, f64) {
-        let fresh = self.part(direction.fresh(), row, x);
+        let fresh = self.near_part(direction.fresh(), row, x, last);
         let value = match self.pivots[row] {
             Pivot::Frozen => rhs[row] - first,
             Pivot::Scale(inverse) => ((rhs[row] - first) - fresh) * inverse,
@@ -476,80 +527,115 @@ impl<I: Index> SymmetricGaussSeidel<I> {
         }
     }
 
+    /// `sum_j a_ij x_j` over row `row`'s entries on `side`, as [`Self::near_part`] with no
+    /// row updated last.
+    fn part(&self, side: Side, row: usize, x: impl Fn(usize) -> f64) -> f64 {
+        self.near_part(side, row, x, None)
+    }
+
     /// `sum_j a_ij x_j` over row `row`'s entries on `side`. A half shorter than
     /// [`LANED_ROW`] keeps one running sum toward the diagonal, the lower half ascending and
     /// the upper half descending, so the neighbour a sweep updated last enters the last add
     /// and the row recurrence waits on one add, not on [`dot`]'s lane combine (lap2d n =
-    /// 50 176, 4 threads: 285 against 420 us per sweep, MKL's substitution 250). A longer
-    /// half sums over [`LANES`] partial sums in storage order ([`dot`]).
-    fn part(&self, side: Side, row: usize, x: impl Fn(usize) -> f64) -> f64 {
+    /// 50 176, 4 threads: 285 against 420 us per sweep, MKL's substitution 250). That
+    /// nearest entry reads its value from `last` when its column is the row updated last,
+    /// a register rather than the store just issued to `x`: the store-to-load forward was
+    /// a third of the recurrence (a standalone lap2d n = 50 176 forward sweep 230 -> 144
+    /// us, bitwise the same sum). A
+    /// longer half sums over [`LANES`] partial sums in storage order ([`dot`]).
+    fn near_part(
+        &self,
+        side: Side,
+        row: usize,
+        x: impl Fn(usize) -> f64,
+        last: Option<Last>,
+    ) -> f64 {
         let a = self.a.as_ref();
         let range = self.range(side, row);
         let (col, values) = (&a.structure().col()[range.clone()], &a.values()[range]);
         if col.len() >= LANED_ROW {
             return dot(col, values, x);
         }
-        let entries = col.iter().zip(values);
+        let len = col.len();
+        let (far, near) = match (side, len) {
+            (_, 0) => return 0.0,
+            (Side::Lower, _) => (0..len - 1, len - 1),
+            (Side::Upper, _) => (1..len, 0),
+        };
+        let entries = col[far.clone()].iter().zip(&values[far]);
         let add = |s: f64, (c, v): (&I, &f64)| s + v * x(c.zx());
-        match side {
+        let sum = match side {
             Side::Lower => entries.fold(0.0, add),
             Side::Upper => entries.rev().fold(0.0, add),
-        }
+        };
+        let c = col[near].zx();
+        let value = match last {
+            Some(last) if last.row == c => last.value,
+            _ => x(c),
+        };
+        sum + values[near] * value
     }
 
-    /// One sweep, computing only the half-row product whose columns it has updated.
-    ///
-    /// Forward row `i` reads `upper_i = Σ_{j>i} a_ij x_j` from `carried`: those rows last
-    /// changed in the previous backward sweep, which computed exactly this sum after
-    /// them. It computes `lower_i` over the rows it has just updated and leaves it in
-    /// `carried`, where the backward sweep finds it unchanged: rows `j < i` are updated
-    /// only after row `i` going backward. The backward sweep mirrors this, so each
-    /// iteration touches every stored entry once and each value equals a fresh product.
-    fn sweep(
+    /// One sweep in `direction` taking each row's carried product from `products`; a row
+    /// outside `active` keeps its value.
+    fn sweep_with(
         &self,
         direction: Sweep,
         rhs: &[f64],
         x: &mut [f64],
-        carried: &mut [f64],
+        products: impl Products,
         active: Option<&[bool]>,
     ) {
-        let visit = |row: usize| {
-            if inactive(active, row) {
-                return;
-            }
-            let (fresh, value) = self.update(direction, row, rhs, carried[row], |j| x[j]);
-            carried[row] = fresh;
-            x[row] = value;
+        let column = ColumnSweep {
+            gs: self,
+            rhs,
+            x,
+            products,
+            active,
         };
-        self.for_each_row(direction, visit);
+        self.sweep_rows(direction, column);
     }
 
-    /// One sweep computing both half-row products of each row as it visits it. The rows of
-    /// the carried half come later in the sweep order, so they still hold the sweep's start:
-    /// each value equals [`Self::sweep`] after a separate product pass, whose work here
-    /// fills the issue slots the row recurrence leaves idle.
-    fn sweep_fresh(&self, direction: Sweep, rhs: &[f64], x: &mut [f64], active: Option<&[bool]>) {
-        let visit = |row: usize| {
-            if inactive(active, row) {
-                return;
-            }
-            let first = self.part(direction.carried(), row, |j| x[j]);
-            x[row] = self.update(direction, row, rhs, first, |j| x[j]).1;
-        };
-        self.for_each_row(direction, visit);
-    }
-
-    /// Calls `visit` on every row in `direction`'s order, one at a time.
-    fn for_each_row(&self, direction: Sweep, visit: impl FnMut(usize)) {
+    /// Runs `body` over the rows of a sweep in `direction`: the one place a sweep's
+    /// direction and row order are chosen, each pair its own compiled [`RowLoop::run`].
+    fn sweep_rows(&self, direction: Sweep, body: impl RowLoop) {
         match (&self.sequence, direction) {
-            (Sequence::Natural(_), Sweep::Forward) => (0..self.n()).for_each(visit),
-            (Sequence::Natural(_), Sweep::Backward) => (0..self.n()).rev().for_each(visit),
+            (Sequence::Natural(_), Sweep::Forward) => body.run::<Ascending>(0..self.n()),
+            (Sequence::Natural(_), Sweep::Backward) => {
+                body.run::<Descending>((0..self.n()).rev());
+            }
             (Sequence::Colors(levels), Sweep::Forward) => {
-                levels.forward.rows().iter().copied().for_each(visit);
+                body.run::<Ascending>(levels.forward.rows().iter().copied());
             }
             (Sequence::Colors(levels), Sweep::Backward) => {
-                levels.backward.rows().iter().copied().for_each(visit);
+                body.run::<Descending>(levels.backward.rows().iter().copied());
             }
+        }
+    }
+
+    /// The row loop of [`ColumnSweep`], compiled once per direction, row order and product
+    /// source and kept out of line, its operands passed apart: with any of them chosen per
+    /// row, or the loops inlined into one caller, the sweep's state spilled to the stack
+    /// (lap2d n = 50 176 forward sweep 227-660 against 150 us).
+    #[inline(never)]
+    fn sweep_column<D: Toward>(
+        &self,
+        rows: impl Iterator<Item = usize>,
+        rhs: &[f64],
+        x: &mut [f64],
+        mut products: impl Products,
+        active: Option<&[bool]>,
+    ) {
+        let mut last = None;
+        for row in rows {
+            if inactive(active, row) {
+                continue;
+            }
+            let first = products.first(row);
+            let (fresh, value) = self.update(D::SWEEP, row, rhs, first, |j| x[j], last);
+            products.keep(row, fresh);
+            x[row] = value;
+            last = Some(Last { row, value });
         }
     }
 
@@ -588,25 +674,8 @@ impl<I: Index> SymmetricGaussSeidel<I> {
             }
         }
         for _ in 0..steps {
-            for direction in [Sweep::Forward, Sweep::Backward] {
-                let mut visit = |row: usize| {
-                    for (s, w) in groups(k) {
-                        with_width!(w, W => {
-                            let at = row * k + s;
-                            let (fresh, value) = self.update_group::<W>(
-                                direction,
-                                row,
-                                entries(rhs, at),
-                                entries(carried, at),
-                                |c| entries(x, c * k + s),
-                            );
-                            carried[at..at + W].copy_from_slice(&fresh);
-                            x[at..at + W].copy_from_slice(&value);
-                        });
-                    }
-                };
-                self.for_each_row(direction, &mut visit);
-            }
+            self.sweep_block(Sweep::Forward, rhs, x, k, carried);
+            self.sweep_block(Sweep::Backward, rhs, x, k, carried);
         }
         Ok(())
     }
@@ -615,7 +684,8 @@ impl<I: Index> SymmetricGaussSeidel<I> {
     /// column `j` is bitwise the one-column sweep of `rhs[:, j]`.
     ///
     /// # Errors
-    /// [`NativeError::Length`] when `rhs` or `x` do not have `n * k` entries.
+    /// [`NativeError::Length`] when `rhs`, `x` or `carried` do not have `n * k` entries.
+    #[allow(clippy::too_many_arguments)] // `sweep_into`'s operands plus the block width
     pub fn sweep_block_into(
         &self,
         direction: Sweep,
@@ -624,8 +694,10 @@ impl<I: Index> SymmetricGaussSeidel<I> {
         k: usize,
         start: Start,
         steps: usize,
+        carried: &mut [f64],
     ) -> Result<(), NativeError> {
         self.check_block(rhs, x, k)?;
+        check("carried", self.n().saturating_mul(k), carried.len())?;
         if k == 0 {
             return Ok(());
         }
@@ -638,9 +710,13 @@ impl<I: Index> SymmetricGaussSeidel<I> {
         }
         if start == Start::Zero {
             x.fill(0.0);
+            carried.fill(0.0);
         }
-        for _ in 0..steps {
-            self.sweep_block_fresh(direction, rhs, x, k);
+        for step in 0..steps {
+            if step_start(start, step) == Start::Current {
+                self.carried_block_into(direction, x, k, carried);
+            }
+            self.sweep_block(direction, rhs, x, k, carried);
         }
         Ok(())
     }
@@ -652,25 +728,24 @@ impl<I: Index> SymmetricGaussSeidel<I> {
         check("x", len, x.len())
     }
 
-    /// [`Self::sweep_fresh`] on a row-major `(n, k)` block.
-    fn sweep_block_fresh(&self, direction: Sweep, rhs: &[f64], x: &mut [f64], k: usize) {
-        let visit = |row: usize| {
-            for (s, w) in groups(k) {
-                with_width!(w, W => {
-                    let at = row * k + s;
-                    let first = self.part_group::<W>(direction.carried(), row, |c| entries(x, c * k + s));
-                    let (_, value) = self.update_group::<W>(
-                        direction,
-                        row,
-                        entries(rhs, at),
-                        first,
-                        |c| entries(x, c * k + s),
-                    );
-                    x[at..at + W].copy_from_slice(&value);
-                });
-            }
+    /// [`Self::sweep_with`] on a row-major `(n, k)` block, each row's carried products
+    /// replaced by its fresh ones.
+    fn sweep_block(
+        &self,
+        direction: Sweep,
+        rhs: &[f64],
+        x: &mut [f64],
+        k: usize,
+        carried: &mut [f64],
+    ) {
+        let block = BlockSweep {
+            gs: self,
+            rhs,
+            x,
+            k,
+            carried,
         };
-        self.for_each_row(direction, visit);
+        self.sweep_rows(direction, block);
     }
 
     /// [`Self::iterate_block`] level by level on atomic copies, as
@@ -689,9 +764,9 @@ impl<I: Index> SymmetricGaussSeidel<I> {
         let shared = |v: f64| AtomicU64::new(v.to_bits());
         let load = |v: &AtomicU64| f64::from_bits(v.load(Ordering::Relaxed));
         let first = iteration.first();
-        let mut upper = vec![0.0; x.len()];
+        let mut products = vec![0.0; x.len()];
         if start == Start::Current {
-            self.carried_block_into(first, x, k, &mut upper);
+            self.carried_block_into(first, x, k, &mut products);
         } else {
             x.fill(0.0);
         }
@@ -701,7 +776,7 @@ impl<I: Index> SymmetricGaussSeidel<I> {
                 .map(|&e| shared(e))
                 .collect()
         };
-        let (xs, carried) = (atomic(x), atomic(&upper));
+        let (xs, carried) = (atomic(x), atomic(&products));
         for step in 0..steps {
             if step > 0 && iteration.refreshes() {
                 carried
@@ -871,13 +946,168 @@ fn colored<I: Index>(a: &Csr<I>) -> (Csr<I>, Sequence, Vec<usize>) {
     (sorted, Sequence::Colors(Levels { forward, backward }), rank)
 }
 
-/// Where [`SymmetricGaussSeidel::smooth_into`] starts.
+/// Where a run of sweeps starts: [`GaussSeidel::smooth_into`], [`GaussSeidel::sweep_into`]
+/// and their block forms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Start {
-    /// From zero, which skips the first `U x` product.
+    /// From zero, which skips the first step's carried product (`U x` before a forward
+    /// sweep, `L x` before a backward one).
     Zero,
     /// From the values already in `x`.
     Current,
+}
+
+/// The row a sweep updated last and its new value, which the next row's nearest neighbour
+/// reads (see [`GaussSeidel::near_part`]).
+#[derive(Clone, Copy)]
+struct Last {
+    row: usize,
+    value: f64,
+}
+
+/// A [`Sweep`] fixed by type, so each direction's row loop is its own code.
+trait Toward {
+    const SWEEP: Sweep;
+}
+
+/// [`Sweep::Forward`] as a type.
+enum Ascending {}
+
+impl Toward for Ascending {
+    const SWEEP: Sweep = Sweep::Forward;
+}
+
+/// [`Sweep::Backward`] as a type.
+enum Descending {}
+
+impl Toward for Descending {
+    const SWEEP: Sweep = Sweep::Backward;
+}
+
+/// A sweep's row loop, run by [`GaussSeidel::sweep_rows`] over the rows in the order of
+/// the direction `D`.
+trait RowLoop {
+    fn run<D: Toward>(self, rows: impl Iterator<Item = usize>);
+}
+
+/// One column's sweep, each row's carried product from `products`; a row outside
+/// `active` keeps its value.
+struct ColumnSweep<'a, I: Index, P> {
+    gs: &'a GaussSeidel<I>,
+    rhs: &'a [f64],
+    x: &'a mut [f64],
+    products: P,
+    active: Option<&'a [bool]>,
+}
+
+impl<I: Index, P: Products> RowLoop for ColumnSweep<'_, I, P> {
+    fn run<D: Toward>(self, rows: impl Iterator<Item = usize>) {
+        let Self {
+            gs,
+            rhs,
+            x,
+            products,
+            active,
+        } = self;
+        gs.sweep_column::<D>(rows, rhs, x, products, active);
+    }
+}
+
+/// A row-major `(n, k)` block's sweep, each row's carried products in `carried` replaced
+/// by its fresh ones.
+struct BlockSweep<'a, I: Index> {
+    gs: &'a GaussSeidel<I>,
+    rhs: &'a [f64],
+    x: &'a mut [f64],
+    k: usize,
+    carried: &'a mut [f64],
+}
+
+impl<I: Index> RowLoop for BlockSweep<'_, I> {
+    /// Kept out of line as [`GaussSeidel::sweep_column`]: inlined, the block sweep ran
+    /// 1.04-1.14x slower (lap2d and box3d levels, `k = 4`).
+    #[inline(never)]
+    fn run<D: Toward>(self, rows: impl Iterator<Item = usize>) {
+        let Self {
+            gs,
+            rhs,
+            x,
+            k,
+            carried,
+        } = self;
+        for row in rows {
+            for (s, w) in groups(k) {
+                with_width!(w, W => {
+                    let at = row * k + s;
+                    let (fresh, value) = gs.update_group::<W>(
+                        D::SWEEP,
+                        row,
+                        entries(rhs, at),
+                        entries(carried, at),
+                        |c| entries(x, c * k + s),
+                    );
+                    carried[at..at + W].copy_from_slice(&fresh);
+                    x[at..at + W].copy_from_slice(&value);
+                });
+            }
+        }
+    }
+}
+
+/// Where a sweep finds each row's carried half-row product and what it does with the fresh
+/// one; each source is its own type, so each gets its own row loop.
+trait Products {
+    /// Row `row`'s carried product.
+    fn first(&self, row: usize) -> f64;
+
+    /// Takes row `row`'s fresh product once the row is updated.
+    fn keep(&mut self, _row: usize, _fresh: f64) {}
+}
+
+/// The sweep starts from zero: every carried product is zero, so none is summed.
+struct FromZero;
+
+impl Products for FromZero {
+    fn first(&self, _: usize) -> f64 {
+        0.0
+    }
+}
+
+/// Summed for every row before the sweep, one entry per row.
+struct Ahead<'a>(&'a [f64]);
+
+impl Products for Ahead<'_> {
+    fn first(&self, row: usize) -> f64 {
+        self.0[row]
+    }
+}
+
+/// Left by the previous sweep of a symmetric iteration, each replaced by the row's fresh
+/// product for the next one, so a sweep computes only the half-row product whose columns
+/// it has updated.
+///
+/// Forward row `i` reads `upper_i = Σ_{j>i} a_ij x_j`: those rows last changed in the
+/// previous backward sweep, which computed exactly this sum after them. It computes
+/// `lower_i` over the rows it has just updated and leaves it here, where the backward sweep
+/// finds it unchanged: rows `j < i` are updated only after row `i` going backward. The
+/// backward sweep mirrors this, so each iteration touches every stored entry once and each
+/// value equals a fresh product.
+struct Exchanged<'a>(&'a mut [f64]);
+
+impl Products for Exchanged<'_> {
+    fn first(&self, row: usize) -> f64 {
+        self.0[row]
+    }
+
+    fn keep(&mut self, row: usize, fresh: f64) {
+        self.0[row] = fresh;
+    }
+}
+
+/// Where step `step` of a run that began at `start` starts: only the first step can start
+/// from zero, and it skips the carried product, a sum over zeros.
+fn step_start(start: Start, step: usize) -> Start {
+    if step == 0 { start } else { Start::Current }
 }
 
 /// Which way a sweep runs through the rows.
@@ -953,8 +1183,8 @@ mod tests {
     const TOL: f64 = 1e-14;
 
     // A = [[4, -1, 0], [-1, 4, -1], [0, -1, 4]].
-    fn tridiagonal() -> SymmetricGaussSeidel<u32> {
-        SymmetricGaussSeidel::new(
+    fn tridiagonal() -> GaussSeidel<u32> {
+        GaussSeidel::new(
             3,
             &[0, 2, 5, 7],
             &[0, 1, 0, 1, 2, 1, 2],
@@ -999,7 +1229,7 @@ mod tests {
     #[test]
     fn zero_pivot_row_freezes_to_its_target() {
         // Row 1's diagonal is zero: forward x1 = b1 - upper = 1 - (-1)(0) = 1.
-        let gs = SymmetricGaussSeidel::<u32>::new(
+        let gs = GaussSeidel::<u32>::new(
             3,
             &[0, 2, 5, 7],
             &[0, 1, 0, 1, 2, 1, 2],
@@ -1016,15 +1246,14 @@ mod tests {
 
     #[test]
     fn missing_diagonal_is_a_zero_pivot() {
-        let gs =
-            SymmetricGaussSeidel::<u32>::new(2, &[0, 1, 2], &[1, 1], &[1.0, 2.0], TOL).unwrap();
+        let gs = GaussSeidel::<u32>::new(2, &[0, 1, 2], &[1, 1], &[1.0, 2.0], TOL).unwrap();
         assert!(gs.pivots.contains(&Pivot::Frozen));
     }
 
     /// The textbook sweeps of `iteration`: both half-row products computed fresh for every
     /// row.
     fn naive(
-        gs: &SymmetricGaussSeidel<u32>,
+        gs: &GaussSeidel<u32>,
         iteration: Iteration,
         rhs: &[f64],
         x: &mut [f64],
@@ -1064,7 +1293,7 @@ mod tests {
         let values = [
             5.1, -1.3, 0.7, -0.9, 4.3, -1.1, 0.6, 0.0, -2.2, 0.4, 3.9, -0.8, -1.7, 6.2,
         ];
-        let gs = SymmetricGaussSeidel::<u32>::new(5, &crow, &col, &values, TOL).unwrap();
+        let gs = GaussSeidel::<u32>::new(5, &crow, &col, &values, TOL).unwrap();
         let rhs = [1.0, -2.0, 0.5, 3.0, -1.5];
         let start = [0.3, -0.7, 1.1, 0.2, -0.4];
         let active = [true, true, true, false, true];
@@ -1101,10 +1330,39 @@ mod tests {
             (Sweep::Backward, [21.0 / 64.0, 5.0 / 16.0, 1.0 / 4.0]),
         ] {
             let mut x = [f64::NAN; 3];
-            gs.sweep_into(direction, &[1.0; 3], &mut x, Start::Zero, 1)
+            gs.sweep_into(direction, &[1.0; 3], &mut x, Start::Zero, 1, &mut [0.0; 3])
                 .unwrap();
             assert_close(&x, &want);
         }
+    }
+
+    /// Half-bandwidth of [`banded`]: its interior halves of 27 entries reach [`LANED_ROW`]
+    /// and leave a lane tail (27 is not a multiple of [`LANES`]).
+    const BAND: usize = 27;
+
+    /// A seeded nonsymmetric band matrix of 80 rows with [`BAND`] neighbours on each side,
+    /// so a sweep runs both the laned and the running-sum half rows; every level schedule
+    /// kept.
+    fn banded() -> GaussSeidel<u32> {
+        let n = 80;
+        let noise = seeded(n * (2 * BAND + 1), 8);
+        let (mut crow, mut col, mut values) = (vec![0_u32], Vec::new(), Vec::new());
+        for row in 0..n {
+            for c in row.saturating_sub(BAND)..(row + BAND + 1).min(n) {
+                col.push(u32::try_from(c).unwrap());
+                let v = noise[values.len()];
+                values.push(if c == row { 60.0 + v } else { v - 0.5 });
+            }
+            crow.push(u32::try_from(col.len()).unwrap());
+        }
+        let mut gs = GaussSeidel::new(n, &crow, &col, &values, TOL).unwrap();
+        gs.level_width_min = 0;
+        let half = gs.range(Side::Lower, n / 2).len();
+        assert!(
+            half >= LANED_ROW && half % LANES != 0,
+            "half of {half} entries"
+        );
+        gs
     }
 
     #[test]
@@ -1115,27 +1373,34 @@ mod tests {
         let values = [
             5.1, -1.3, 0.7, -0.9, 4.3, -1.1, 0.6, 0.0, -2.2, 0.4, 3.9, -0.8, -1.7, 6.2,
         ];
-        let gs = SymmetricGaussSeidel::<u32>::new(5, &crow, &col, &values, TOL).unwrap();
-        let rhs = [1.0, -2.0, 0.5, 3.0, -1.5];
-        let start = [0.3, -0.7, 1.1, 0.2, -0.4];
-        for (direction, from) in DIRECTIONAL {
-            let mut want = if from == Start::Zero { [0.0; 5] } else { start };
-            let iteration = Iteration::Directional(direction);
-            naive(&gs, iteration, &rhs, &mut want, 3, &[true; 5]);
-            let mut got = start;
-            gs.sweep_into(direction, &rhs, &mut got, from, 3).unwrap();
-            assert_eq!(got, want, "{direction:?}, {from:?}");
+        let small = GaussSeidel::<u32>::new(5, &crow, &col, &values, TOL).unwrap();
+        for gs in [small, banded()] {
+            let n = gs.n();
+            let (rhs, start) = (seeded(n, 4), seeded(n, 5));
+            for (direction, from) in DIRECTIONAL {
+                let mut want = if from == Start::Zero {
+                    vec![0.0; n]
+                } else {
+                    start.clone()
+                };
+                let iteration = Iteration::Directional(direction);
+                naive(&gs, iteration, &rhs, &mut want, 3, &vec![true; n]);
+                let mut got = start.clone();
+                gs.sweep_into(direction, &rhs, &mut got, from, 3, &mut vec![0.0; n])
+                    .unwrap();
+                assert_eq!(bits(&got), bits(&want), "n {n}, {direction:?}, {from:?}");
+            }
         }
     }
 
     /// The seeded 40 x 30 grid, its row 17 a zero pivot, every level schedule kept.
-    fn gated_grid() -> SymmetricGaussSeidel<u32> {
+    fn gated_grid() -> GaussSeidel<u32> {
         let (crow, col, mut values) = grid(40, 30, 3);
         let diagonal = (crow[17]..crow[18])
             .find(|&p| col[p as usize] == 17)
             .unwrap();
         values[diagonal as usize] = 0.0;
-        let mut gs = SymmetricGaussSeidel::new(1200, &crow, &col, &values, TOL).unwrap();
+        let mut gs = GaussSeidel::new(1200, &crow, &col, &values, TOL).unwrap();
         gs.level_width_min = 0;
         gs
     }
@@ -1164,7 +1429,7 @@ mod tests {
 
     /// Three steps of `iteration` on the column `x` through its public entry point.
     fn iterate(
-        gs: &SymmetricGaussSeidel<u32>,
+        gs: &GaussSeidel<u32>,
         iteration: Iteration,
         rhs: &[f64],
         x: &mut [f64],
@@ -1175,7 +1440,7 @@ mod tests {
             Iteration::Symmetric => gs.smooth_into(rhs, x, from, 3, active, &mut vec![0.0; gs.n()]),
             Iteration::Directional(direction) => {
                 assert!(active.is_none(), "directional sweeps take no mask");
-                gs.sweep_into(direction, rhs, x, from, 3)
+                gs.sweep_into(direction, rhs, x, from, 3, &mut vec![0.0; gs.n()])
             }
         }
         .unwrap();
@@ -1188,19 +1453,21 @@ mod tests {
 
     #[test]
     fn block_sweeps_equal_one_column_sweeps_bitwise() {
-        // The gated grid takes the level path on pools of more than one thread.
-        let gs = gated_grid();
-        let n = gs.n();
+        // Both fixtures take the level path on pools of more than one thread.
         let symmetric = [Start::Zero, Start::Current].map(|from| (Iteration::Symmetric, from));
         let directional = DIRECTIONAL.map(|(d, from)| (Iteration::Directional(d), from));
-        for k in [1, 3, 8, 11] {
+        for (gs, k) in [gated_grid(), banded()]
+            .iter()
+            .flat_map(|gs| [1, 3, 8, 11].map(|k| (gs, k)))
+        {
+            let n = gs.n();
             let (rhs, start) = (seeded(n * k, 6), seeded(n * k, 7));
             for (iteration, from) in symmetric.into_iter().chain(directional) {
                 let want: Vec<Vec<u64>> = (0..k)
                     .map(|j| {
                         let mut x = column(&start, k, j);
                         let b = column(&rhs, k, j);
-                        iterate(&gs, iteration, &b, &mut x, from, None);
+                        iterate(gs, iteration, &b, &mut x, from, None);
                         bits(&x)
                     })
                     .collect();
@@ -1212,13 +1479,14 @@ mod tests {
                             gs.smooth_block_into(&rhs, &mut x, k, from, 3, &mut carried)
                         }
                         Iteration::Directional(d) => {
-                            gs.sweep_block_into(d, &rhs, &mut x, k, from, 3)
+                            gs.sweep_block_into(d, &rhs, &mut x, k, from, 3, &mut carried)
                         }
                     }
                     .unwrap();
                     for (j, want) in want.iter().enumerate() {
                         let got = bits(&column(&x, k, j));
-                        let case = format!("k {k}, {iteration:?}, {from:?}, {threads} threads");
+                        let case =
+                            format!("n {n}, k {k}, {iteration:?}, {from:?}, {threads} threads");
                         assert_eq!(&got, want, "{case}, column {j}");
                     }
                 });
@@ -1242,22 +1510,15 @@ mod tests {
     #[test]
     fn narrow_levels_keep_the_row_sweep() {
         let (crow, col, values) = grid(40, 30, 3);
-        let gs = SymmetricGaussSeidel::new(1200, &crow, &col, &values, TOL).unwrap();
+        let gs = GaussSeidel::new(1200, &crow, &col, &values, TOL).unwrap();
         assert!(gs.levels().is_none());
     }
 
     /// The seeded nonsymmetric 40 x 30 grid, swept by colour.
-    fn multicolor_grid() -> (SymmetricGaussSeidel<u32>, Csr) {
+    fn multicolor_grid() -> (GaussSeidel<u32>, Csr) {
         let (crow, col, values) = grid(40, 30, 3);
-        let gs = SymmetricGaussSeidel::with_order(
-            1200,
-            &crow,
-            &col,
-            &values,
-            TOL,
-            SweepOrder::Multicolor,
-        )
-        .unwrap();
+        let gs = GaussSeidel::with_order(1200, &crow, &col, &values, TOL, SweepOrder::Multicolor)
+            .unwrap();
         let a = Csr::new((1200, 1200), &crow, &col, &values, Order::Sorted).unwrap();
         (gs, a)
     }
@@ -1305,9 +1566,9 @@ mod tests {
     }
 
     /// The seeded grid in the natural order, every pivot nonzero.
-    fn gated_grid_values() -> SymmetricGaussSeidel<u32> {
+    fn gated_grid_values() -> GaussSeidel<u32> {
         let (crow, col, values) = grid(40, 30, 3);
-        SymmetricGaussSeidel::new(1200, &crow, &col, &values, TOL).unwrap()
+        GaussSeidel::new(1200, &crow, &col, &values, TOL).unwrap()
     }
 
     #[test]

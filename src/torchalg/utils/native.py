@@ -855,14 +855,15 @@ def _coarse_arg(
 
 def _smoother_arg(
     smoother: LevelGaussSeidel | LevelForwardBackwardGaussSeidel | LevelJacobi,
-) -> tuple[_CsrArg, NDArray[Any]] | tuple[_CsrArg, float, SweepOrder] | tuple[_CsrArg, float]:
+) -> _rust.MultigridSmoother:
+    # The extension tells the smoothers apart by the leading kind, one per ``Level*`` class.
     match smoother:
         case LevelJacobi(matrix=matrix, scale=scale):
-            return _csr(matrix), _view(scale)
+            return "jacobi", _csr(matrix), _view(scale)
         case LevelGaussSeidel(matrix=matrix, zero_pivot_tol=zero_pivot_tol, order=order):
-            return _csr(matrix), zero_pivot_tol, order
+            return "gauss_seidel", _csr(matrix), zero_pivot_tol, order
         case LevelForwardBackwardGaussSeidel(matrix=matrix, zero_pivot_tol=zero_pivot_tol):
-            return _csr(matrix), zero_pivot_tol
+            return "forward_backward_gauss_seidel", _csr(matrix), zero_pivot_tol
 
 
 def _transfer_arg(

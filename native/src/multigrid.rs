@@ -36,7 +36,7 @@
 
 use crate::csr::{Csr, CsrRef, check};
 use crate::error::NativeError;
-use crate::gauss_seidel::{Start, Sweep, SymmetricGaussSeidel};
+use crate::gauss_seidel::{GaussSeidel, NaturalGaussSeidel, Start, Sweep};
 use crate::par::{
     DOT_CHUNK, ROW_MIN, block_row_min, chunks, dense_dot, dot_group, dot_with, entries, groups,
     with_width,
@@ -135,12 +135,13 @@ impl Jacobi {
 pub enum Smoother {
     /// Symmetric Gauss-Seidel: the core the standalone smoother runs, so the cycle's
     /// sweeps equal the torch cycle's bitwise.
-    GaussSeidel(SymmetricGaussSeidel<u32>),
+    GaussSeidel(GaussSeidel<u32>),
     /// Forward sweeps pre-smoothing from zero, backward sweeps post-smoothing (TOMS 2018
     /// Section 7), on the same core swept one direction at a time: the torch
     /// `PreparedForwardBackwardGaussSeidel`, which binds the forward direction to
-    /// `smooth_from_zero` and the backward one to `smooth`, as [`Start`] does here.
-    ForwardBackwardGaussSeidel(SymmetricGaussSeidel<u32>),
+    /// `smooth_from_zero` and the backward one to `smooth`, as [`Start`] does here. The
+    /// torch twin sweeps only the natural order, so the core is a [`NaturalGaussSeidel`].
+    ForwardBackwardGaussSeidel(NaturalGaussSeidel<u32>),
     /// Weighted Jacobi.
     Jacobi(Jacobi),
 }
@@ -314,7 +315,8 @@ impl FineLevel {
     /// The level matrix.
     fn a(&self) -> CsrRef<'_> {
         match &self.smoother {
-            Smoother::GaussSeidel(gs) | Smoother::ForwardBackwardGaussSeidel(gs) => gs.matrix(),
+            Smoother::GaussSeidel(gs) => gs.matrix(),
+            Smoother::ForwardBackwardGaussSeidel(gs) => gs.matrix(),
             Smoother::Jacobi(jacobi) => jacobi.a.as_ref(),
         }
     }
@@ -342,10 +344,10 @@ impl FineLevel {
                 gs.smooth_block_into(rhs, x, k, start, steps, carried)
             }
             (Smoother::ForwardBackwardGaussSeidel(gs), 1) => {
-                gs.sweep_into(pre_or_post(start), rhs, x, start, steps)
+                gs.sweep_into(pre_or_post(start), rhs, x, start, steps, carried)
             }
             (Smoother::ForwardBackwardGaussSeidel(gs), _) => {
-                gs.sweep_block_into(pre_or_post(start), rhs, x, k, start, steps)
+                gs.sweep_block_into(pre_or_post(start), rhs, x, k, start, steps, carried)
             }
             (Smoother::Jacobi(jacobi), _) => {
                 jacobi.smooth(rhs, x, k, start, steps, carried);
@@ -447,6 +449,10 @@ impl Lu {
     /// `getrs`. Row dots over the whole `n`-wide factors on one thread held a 1882-row
     /// solve to 1.99 against LAPACK's 1.16 ms.
     fn substitute(&self, b: &mut [f64], k: usize) {
+        // An empty block has no rows to solve; `par_chunks_mut(0)` would panic.
+        if k == 0 {
+            return;
+        }
         let min_len = (DOT_CHUNK / (SUBSTITUTION_BLOCK * k)).max(1);
         for block in &self.blocks {
             let (j0, w) = (block.start, block.width);
@@ -1140,9 +1146,9 @@ pub(crate) mod testing {
     use crate::csr::Order;
 
     /// The Gauss-Seidel smoother of `tridiag(-1, 2, -1)` of size `n`.
-    fn laplacian(n: usize) -> SymmetricGaussSeidel<u32> {
+    fn laplacian(n: usize) -> GaussSeidel<u32> {
         let (crow, col, values) = crate::testing::laplacian(n).into_parts();
-        SymmetricGaussSeidel::new(n, crow, col, &values, 1e-14).unwrap()
+        GaussSeidel::new(n, crow, col, &values, 1e-14).unwrap()
     }
 
     /// Weighted Jacobi with `omega = 2 / 3` on `tridiag(-1, 2, -1)` of size `n`.
@@ -1206,7 +1212,9 @@ pub(crate) mod testing {
             Kind::GaussSeidelDense => (Smoother::GaussSeidel(laplacian(n)), dense()),
             Kind::JacobiDense => (Smoother::Jacobi(jacobi(n)), dense()),
             Kind::ForwardBackwardSparse => {
-                (Smoother::ForwardBackwardGaussSeidel(laplacian(n)), sparse())
+                let (crow, col, values) = crate::testing::laplacian(n).into_parts();
+                let gs = NaturalGaussSeidel::new(n, crow, col, &values, 1e-14).unwrap();
+                (Smoother::ForwardBackwardGaussSeidel(gs), sparse())
             }
         };
         FineLevel::new(smoother, transfer)
@@ -1302,8 +1310,8 @@ mod tests {
     const COL: [u32; 10] = [0, 1, 0, 1, 2, 1, 2, 3, 2, 3];
     const VALUES: [f64; 10] = [2.0, -1.0, -1.0, 2.0, -1.0, -1.0, 2.0, -1.0, -1.0, 2.0];
 
-    fn gauss_seidel() -> SymmetricGaussSeidel<u32> {
-        SymmetricGaussSeidel::new(4, &CROW, &COL, &VALUES, TOL).unwrap()
+    fn gauss_seidel() -> GaussSeidel<u32> {
+        GaussSeidel::new(4, &CROW, &COL, &VALUES, TOL).unwrap()
     }
 
     fn csr(shape: (usize, usize), crow: &[u32], col: &[u32], values: &[f64]) -> Csr {
@@ -1416,6 +1424,8 @@ mod tests {
                 assert_eq!(bits(&got), bits(&one), "k {k}, column {j}");
             }
         }
+        // An empty block is a no-op, not a zero-width chunking panic.
+        lu.solve_block_into(&[], &mut [], 0);
     }
 
     #[test]
@@ -1686,8 +1696,15 @@ mod tests {
                     None => (Sweep::Forward, Start::Zero, vec![0.0; rhs.len()]),
                     Some(x) => (Sweep::Backward, Start::Current, x.to_vec()),
                 };
-                gs.sweep_into(direction, rhs, &mut out, start, steps)
-                    .unwrap();
+                gs.sweep_into(
+                    direction,
+                    rhs,
+                    &mut out,
+                    start,
+                    steps,
+                    &mut vec![0.0; rhs.len()],
+                )
+                .unwrap();
                 out
             }
             Smoother::Jacobi(jacobi) => torch_jacobi(jacobi, rhs, x, steps),

@@ -3,7 +3,7 @@
 use super::{Handle, IndexPair, Indices, frozen_self_copy, prepare, slice, with_handle, with_pair};
 use crate::coloring;
 use crate::error::NativeError;
-use crate::gauss_seidel::{SweepOrder, SymmetricGaussSeidel};
+use crate::gauss_seidel::{GaussSeidel as Sweeps, SweepOrder};
 use crate::par::install;
 use ndarray::{Array2, ArrayView1};
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
@@ -13,7 +13,7 @@ use std::borrow::Cow;
 /// A validated, immutable CSR matrix that applies symmetric Gauss-Seidel sweeps.
 #[pyclass(frozen, name = "GaussSeidel", module = "torchalg._rust")]
 pub struct GaussSeidel {
-    handle: Handle<SymmetricGaussSeidel<u32>, SymmetricGaussSeidel<u64>>,
+    handle: Handle<Sweeps<u32>, Sweeps<u64>>,
 }
 
 frozen_self_copy! {
@@ -98,7 +98,7 @@ fn gauss_seidel(
 ) -> PyResult<GaussSeidel> {
     let v = slice("values", &values)?;
     let order = sweep_order(order)?;
-    let handle = prepare!(&crow, &col, n, |r, c| SymmetricGaussSeidel::with_order(
+    let handle = prepare!(&crow, &col, n, |r, c| Sweeps::with_order(
         n,
         r,
         c,
