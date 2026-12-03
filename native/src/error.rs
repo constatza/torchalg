@@ -118,6 +118,12 @@ pub enum NativeError {
         /// Vertices still active.
         active: usize,
     },
+    /// A composite's application order is empty or names a component it does not hold.
+    #[error("composite order entry {position} is missing or names no component")]
+    CompositeOrder {
+        /// First offending entry.
+        position: usize,
+    },
     /// IC(0) met a non-positive pivot; `row` is the first in dependency-level order.
     #[error("IC(0) breakdown at row {row}: pivot {pivot} is non-positive")]
     Ic0Breakdown {

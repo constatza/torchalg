@@ -13,7 +13,7 @@ from collections.abc import Callable
 import pytest
 import torch
 
-from torchalg import LoopPolicy, flexible_cg
+from torchalg import flexible_cg
 from torchalg.multigrid import (
     KCycle,
     MultigridCoarsestLevel,
@@ -424,8 +424,6 @@ def test_toms2018_preset_solves_with_fcg1_to_the_paper_tolerance(
         m_max=TOMS2018_KRYLOV.fcg_window,
         rtol=TOMS2018_KRYLOV.rtol,
         maxiter=TOMS2018_KRYLOV.maxiter,
-        # A BootCMatch composite has no native form yet.
-        loop=LoopPolicy.TORCH,
     )
 
     assert info.converged

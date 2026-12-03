@@ -13,7 +13,7 @@ from collections.abc import Callable
 import pytest
 import torch
 
-from torchalg import LoopPolicy, pcg
+from torchalg import pcg
 from torchalg.multigrid.bootcmatch_setup import toms_max_coarse
 from torchalg.preconditioners.implementations.amg.bootcmatch import (
     BootCMatchPreconditioner as DenseBootCMatchPreconditioner,
@@ -44,8 +44,6 @@ def test_pcg_converges_with_bootcmatch_preconditioner(
         preconditioner=preconditioner,
         rtol=1e-8,
         maxiter=200,
-        # A BootCMatch composite has no native form yet.
-        loop=LoopPolicy.TORCH,
     )
 
     assert info.converged

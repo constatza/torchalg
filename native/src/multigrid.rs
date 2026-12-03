@@ -14,6 +14,9 @@
 //! It transfers through CSR `P` and `R` ([`Transfer::Sparse`]) or one dense basis `Phi`
 //! ([`Transfer::Dense`], POD2G).
 //!
+//! A [`Composite`] (`BootCMatch`) applies several hierarchies over one matrix in sequence,
+//! each cycle on the residual the previous ones left, in one call.
+//!
 //! # References
 //!
 //! - Briggs, W. L., Henson, V. E., and `McCormick`, S. F. (2000). *A Multigrid Tutorial*
@@ -25,8 +28,11 @@
 use crate::csr::{Csr, CsrRef, check};
 use crate::error::NativeError;
 use crate::gauss_seidel::{Start, SymmetricGaussSeidel};
-use crate::par::{DOT_CHUNK, block_row_min, dense_dot, dot_group, entries, groups, with_width};
+use crate::par::{
+    DOT_CHUNK, ROW_MIN, block_row_min, dense_dot, dot_group, entries, groups, with_width,
+};
 use rayon::prelude::*;
+use std::sync::Arc;
 
 /// Weighted Jacobi on one level, a literal port of `PreparedJacobi`: a sweep is
 /// `x + scale * (rhs - A x)` with `scale = omega / diag(A)` (0 on a near-zero diagonal),
@@ -687,6 +693,154 @@ impl Hierarchy {
     }
 }
 
+/// A composite of hierarchies over one matrix `A`, a literal port of the torch
+/// `BootCMatchPreconditioner.apply`: from `x = 0`, each component cycle of the application
+/// order in turn adds its cycle of the current residual, `x = x + cycle_j(rhs - A x)`.
+///
+/// The first visit's product is on the zero iterate, so it applies the first cycle to
+/// `rhs` itself: the torch path's `rhs - A 0` and `0 + c` are those values exactly.
+/// Components are shared ([`Arc`]) with the handles they were compiled into, and one
+/// may appear more than once in the order (the symmetrized `B_0 .. B_{r-1} .. B_0`).
+pub struct Composite {
+    a: Csr,
+    components: Vec<Arc<Hierarchy>>,
+    first: usize,
+    rest: Vec<usize>,
+}
+
+/// The scratch of one composite apply: one [`Workspace`] per component, the residual and
+/// the correction.
+pub struct CompositeWorkspace {
+    parts: Vec<Workspace>,
+    residual: Vec<f64>,
+    correction: Vec<f64>,
+}
+
+impl Composite {
+    /// Checks that `a` is square, every component's finest level has its rows, and
+    /// `order` is non-empty and names components only.
+    ///
+    /// # Errors
+    /// [`NativeError::Length`] on a dimension mismatch; [`NativeError::CompositeOrder`] at
+    /// the first order entry that is missing or names no component.
+    pub fn new(
+        a: Csr,
+        components: Vec<Arc<Hierarchy>>,
+        order: &[usize],
+    ) -> Result<Self, NativeError> {
+        let n = a.as_ref().n_rows();
+        check("composite matrix columns", n, a.as_ref().n_cols())?;
+        for component in &components {
+            check("composite component rows", n, component.n())?;
+        }
+        if let Some(position) = order.iter().position(|&j| j >= components.len()) {
+            return Err(NativeError::CompositeOrder { position });
+        }
+        let (&first, rest) = order
+            .split_first()
+            .ok_or(NativeError::CompositeOrder { position: 0 })?;
+        Ok(Self {
+            a,
+            components,
+            first,
+            rest: rest.to_vec(),
+        })
+    }
+
+    /// Rows of `A`.
+    #[must_use]
+    pub fn n(&self) -> usize {
+        self.a.as_ref().n_rows()
+    }
+
+    /// The scratch [`Self::apply_into`] needs.
+    #[must_use]
+    pub fn workspace(&self) -> CompositeWorkspace {
+        self.block_workspace(1)
+    }
+
+    /// The scratch [`Self::apply_block_into`] needs for `k`-column blocks.
+    #[must_use]
+    pub fn block_workspace(&self, k: usize) -> CompositeWorkspace {
+        CompositeWorkspace {
+            parts: self
+                .components
+                .iter()
+                .map(|component| component.block_workspace(k))
+                .collect(),
+            residual: vec![0.0; self.n() * k],
+            correction: vec![0.0; self.n() * k],
+        }
+    }
+
+    /// One composite apply from the zero guess into `out`.
+    ///
+    /// # Errors
+    /// As [`Self::apply_block_into`] with `k = 1`.
+    pub fn apply_into(
+        &self,
+        work: &mut CompositeWorkspace,
+        rhs: &[f64],
+        out: &mut [f64],
+    ) -> Result<(), NativeError> {
+        self.apply_block_into(work, rhs, out, 1)
+    }
+
+    /// One composite apply on a row-major `(n, k)` block; column `j` of `out` is bitwise
+    /// the one-column apply of column `j` of `rhs`, as every component cycle's is.
+    ///
+    /// # Errors
+    /// [`NativeError::Length`] when `rhs` or `out` does not have `n * k` entries, or
+    /// `work` was built for another composite or block width.
+    pub fn apply_block_into(
+        &self,
+        work: &mut CompositeWorkspace,
+        rhs: &[f64],
+        out: &mut [f64],
+        k: usize,
+    ) -> Result<(), NativeError> {
+        let len = self.n().saturating_mul(k);
+        check("rhs", len, rhs.len())?;
+        check("out", len, out.len())?;
+        check("workspace rows", len, work.residual.len())?;
+        check(
+            "workspace components",
+            self.components.len(),
+            work.parts.len(),
+        )?;
+        let CompositeWorkspace {
+            parts,
+            residual,
+            correction,
+        } = work;
+        self.components[self.first].apply_block_into(&mut parts[self.first], rhs, out, k)?;
+        let a = self.a.as_ref();
+        for &j in &self.rest {
+            if k == 1 {
+                a.residual_into(rhs, out, residual);
+            } else {
+                a.residual_block_into(rhs, out, k, residual);
+            }
+            self.components[j].apply_block_into(&mut parts[j], residual, correction, k)?;
+            out.par_iter_mut()
+                .zip(&*correction)
+                .with_min_len(ROW_MIN)
+                .for_each(|(x, c)| *x += c);
+        }
+        Ok(())
+    }
+
+    /// [`Self::apply_block_into`] into a new block.
+    ///
+    /// # Errors
+    /// [`NativeError::Length`] when `rhs` does not have `n * k` entries.
+    pub fn apply_block(&self, rhs: &[f64], k: usize) -> Result<Vec<f64>, NativeError> {
+        let mut out = vec![0.0; self.n().saturating_mul(k)];
+        self.apply_block_into(&mut self.block_workspace(k), rhs, &mut out, k)?;
+        Ok(out)
+    }
+}
+
 /// Hierarchies for tests across the crate.
 #[cfg(test)]
 pub(crate) mod testing {
@@ -810,6 +964,17 @@ pub(crate) mod testing {
             .map(|(size, kind)| level(size, kind))
             .collect();
         Hierarchy::new(levels, coarsest, gamma, 1, 2).unwrap()
+    }
+
+    /// A symmetrized composite `B_0, B_1, B_0` over `tridiag(-1, 2, -1)` of size `n`: a
+    /// Gauss-Seidel V-cycle with the coarse LU and a W-cycle with the inverse, so that PCG
+    /// still converges on it.
+    pub(crate) fn composite(n: usize) -> Composite {
+        let components = vec![
+            Arc::new(three_level(n, Gamma::V, Dense::Lu)),
+            Arc::new(three_level(n, Gamma::W, Dense::Inverse)),
+        ];
+        Composite::new(crate::testing::laplacian(n), components, &[0, 1, 0]).unwrap()
     }
 }
 
@@ -1279,6 +1444,97 @@ mod tests {
         assert!(matches!(
             h.apply_into(&mut h.workspace(), &[1.0; 4], &mut short),
             Err(NativeError::Length { what: "out", .. })
+        ));
+    }
+
+    /// The torch composite literally: `x = x + cycle_j(rhs - A x)` from `x = 0`, the first
+    /// product included, through allocating applies.
+    fn reference_composite(c: &Composite, rhs: &[f64]) -> Vec<f64> {
+        let mut x = vec![0.0; rhs.len()];
+        for &j in std::iter::once(&c.first).chain(&c.rest) {
+            let correction = c.components[j]
+                .apply(&c.a.as_ref().residual(rhs, &x))
+                .unwrap();
+            x = x.iter().zip(&correction).map(|(x, e)| x + e).collect();
+        }
+        x
+    }
+
+    #[test]
+    fn composite_equals_the_unfused_composite_bitwise() {
+        let n = 3 * DOT_CHUNK + 5;
+        let c = testing::composite(n);
+        let rhs = crate::testing::seeded(n, 12);
+        let want = bits(&reference_composite(&c, &rhs));
+        let mut work = c.workspace();
+        for threads in [1, 3, 7] {
+            let got = on_pool(threads, || {
+                let mut out = vec![f64::NAN; n];
+                // Twice through one workspace: a stale workspace must not leak in.
+                c.apply_into(&mut work, &rhs, &mut out).unwrap();
+                c.apply_into(&mut work, &rhs, &mut out).unwrap();
+                out
+            });
+            assert_eq!(bits(&got), want, "{threads} threads");
+        }
+    }
+
+    #[test]
+    fn composite_block_columns_equal_one_column_applies_bitwise() {
+        let n = 3 * DOT_CHUNK + 5;
+        let c = testing::composite(n);
+        for k in [1, 3, 9] {
+            let rhs = crate::testing::seeded(n * k, 13);
+            let want: Vec<Vec<u64>> = (0..k)
+                .map(|j| {
+                    let column: Vec<f64> = rhs.iter().skip(j).step_by(k).copied().collect();
+                    bits(&c.apply_block(&column, 1).unwrap())
+                })
+                .collect();
+            let mut work = c.block_workspace(k);
+            for threads in [1, 3, 7] {
+                let got = on_pool(threads, || {
+                    let mut out = vec![f64::NAN; n * k];
+                    c.apply_block_into(&mut work, &rhs, &mut out, k).unwrap();
+                    out
+                });
+                for (j, want) in want.iter().enumerate() {
+                    let column: Vec<f64> = got.iter().skip(j).step_by(k).copied().collect();
+                    assert_eq!(&bits(&column), want, "k {k}, column {j}, {threads} threads");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn composite_rejects_bad_orders_sizes_and_workspaces() {
+        let component = || Arc::new(testing::three_level(64, Gamma::V, Dense::Lu));
+        let a = || crate::testing::laplacian(64);
+        for (order, position) in [(&[][..], 0), (&[0, 1][..], 1)] {
+            assert!(matches!(
+                Composite::new(a(), vec![component()], order),
+                Err(NativeError::CompositeOrder { position: p }) if p == position
+            ));
+        }
+        assert!(matches!(
+            Composite::new(crate::testing::laplacian(65), vec![component()], &[0]),
+            Err(NativeError::Length {
+                what: "composite component rows",
+                ..
+            })
+        ));
+        let c = Composite::new(a(), vec![component()], &[0, 0]).unwrap();
+        let mut out = [0.0; 64];
+        assert!(matches!(
+            c.apply_into(&mut c.block_workspace(2), &[1.0; 64], &mut out),
+            Err(NativeError::Length {
+                what: "workspace rows",
+                ..
+            })
+        ));
+        assert!(matches!(
+            c.apply_into(&mut c.workspace(), &[1.0; 63], &mut out),
+            Err(NativeError::Length { what: "rhs", .. })
         ));
     }
 

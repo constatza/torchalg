@@ -345,9 +345,19 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   matrices and transfers whose indices fit 32 bits (`utils.native.csr_operand`
   narrows int64) or a float64 dense basis transfer (`DenseTransferOperator`, POD2G), the
   native Gauss-Seidel or the weighted-Jacobi smoother (`PreparedJacobi`'s matrix and
-  `omega / diag`), and the dense LU or (pseudo-)inverse coarse solve. BootCMatch exports each
-  hierarchy of its composite; the residual products between them stay torch, and its
-  setup, which applies the composite, runs the compiled cycles too. `apply` then runs one extension call per
+  `omega / diag`), and the dense LU or (pseudo-)inverse coarse solve. BootCMatch compiles each
+  hierarchy of its composite, then the composite over them
+  (`_native_cycle.compile_native_composite`, a `NativeCycle` over the `MultigridComposite` handle, `utils.native.multigrid_composite`):
+  one extension call sweeps the cycles in `composite_order`, each on `r - A x` with its
+  own `A` copy, the first visit on `r` itself (the torch path's product on the zero
+  iterate gives those values exactly). Its `cycle_form()` is `Compiled(NativeCycle)`
+  only when every hierarchy compiled; one `Refused` hierarchy (a K-cycle) makes the
+  composite `Refused`, never half native; otherwise it is the hierarchies' `TorchCycle`.
+  Its setup, which applies its own composite, runs a separate cycle built with
+  `keep_torch_cycle` (`_build_setup_cycle`; the solve cycle then `prepare`s the returned
+  hierarchies), so the hierarchies are bitwise the torch path's for any number of them
+  and only the solve-time composite is native; a K-cycle BootCMatch therefore sets up and
+  refuses (`NO_EXPORT`) at solve. `apply` then runs one extension call per
   float64 `(n,)` column or `(n, k)` block; a block runs one k-wide
   cycle that reads every level matrix, sweep, transfer and coarse factor once for all
   columns (column groups of 8 on stack accumulators), with column `j` bitwise the
@@ -382,12 +392,14 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   hands the `Compiled` form to `_native_pcg.preconditioner_export`, which matches the form
   exhaustively and takes the `NativeCycle`'s
   `native_pcg_preconditioner()` (`utils.native.PcgMultigrid`), so a whole PCG solve is
-  one extension call. BootCMatch's composite does not. A move (`.to`) turns every form into
+  one extension call; BootCMatch's `cycle_form` hands its `Compiled(NativeCycle)` the
+  same way (one apply within rel 1e-12 of the torch composite, identical PCG iterations,
+  `tests/native/test_bootcmatch_composite_parity.py`). A move (`.to`) turns every form into
   `Undecided` (`CycleForm.moved_to`), and so does pickling a `Compiled` one (it pickles as
   `Undecided`); `apply`, `form` and the native loops reject `Undecided`
   (`HierarchyNotPreparedError`), and `AMGPreconditioner` (`_apply`, `__setstate__`) and
-  BootCMatch (`_apply`, and `__setstate__` for the sparse class) hand the moved or loaded
-  levels straight back to `cycle.prepare`, which
+  BootCMatch (`_apply`, and `__setstate__` for the sparse class, which then compiles the
+  composite again) hand the moved or loaded levels straight back to `cycle.prepare`, which
   decides the form again without rebuilding a level: a placement round trip
   (cpu, cuda, cpu), `.double()` of a float32-moved preconditioner or a pickle load lands
   on the contract compiled. A cycle applies a compiled cycle only of its own gamma and

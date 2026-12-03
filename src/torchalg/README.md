@@ -159,7 +159,7 @@ for the other.
 - `NATIVE`: native for any operator, or raises `NativeLoopUnavailable(reason)`; FCG raises
   `DIRECTION_STRATEGY`, since no native FCG loop exists.
 - `TORCH`: torch for any operator. The explicit choice for a solve the native loop does not
-  serve, such as a non-combined stopping test or a BootCMatch composite.
+  serve, such as a non-combined stopping test.
 
 No refusal on the native contract reruns in torch: it is an error the caller sees.
 `utils.native.unless_eligible` kernels run the torch path for non-contract operands
@@ -208,7 +208,8 @@ as `b` in float64 on its device, a float64 CSR matrix whose indices
 fit 32 bits on a device in `NATIVE_PCG_BY_DEVICE` (`"cpu"`), and a preconditioner that
 exports a `utils.native.PcgPreconditioner` (`Identity`; sparse Jacobi, IC(0), ILU(0)
 and incomplete Cholesky through `native_pcg_preconditioner()`; an `AMGPreconditioner`
-whose `cycle_form()` is `Compiled(NativeCycle)`, the `HasCycleForm` hop, matched
+or a `BootCMatchPreconditioner` whose `cycle_form()` is `Compiled(NativeCycle)` (a hierarchy's
+handle or BootCMatch's composite handle), the `HasCycleForm` hop, matched
 exhaustively: a `Refused` form is `NO_EXPORT`, a `TorchCycle` one, by its `TorchCycleCause`: `OFF_CONTRACT` (set up off the
 contract) is `PRECONDITIONER_OFF_CONTRACT`, `KEPT` (`keep_torch_cycle`) is `TORCH_CYCLE_KEPT`). The extension runs
 the whole loop in one call with the same recurrence, stopping threshold and

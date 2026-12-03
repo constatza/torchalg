@@ -12,8 +12,10 @@ Gauss-Seidel smoother (``NativeSymmetricGaussSeidel``) or weighted Jacobi
 (``PreparedJacobi``), and the dense LU or (pseudo-)inverse coarse solve (``Compiled``). One
 level that does not export makes the whole hierarchy ``Refused``, checked before anything
 is narrowed or copied: a solve on the native contract refuses the native loop and an apply
-on a float64 CPU right-hand side raises. BootCMatch exports each hierarchy of its
-composite; the products between them stay torch.
+on a float64 CPU right-hand side raises. BootCMatch compiles each hierarchy of its
+composite, then the composite itself over them (``compile_native_composite``,
+a ``NativeCycle`` over the composite handle): its residual products and corrections run in the
+same call.
 
 Weighted-Jacobi levels export so that every AMG runs inside the native PCG loop like
 IC(0). Their sweeps are products, and MKL's single-threaded CSR product is about 1.5x
@@ -30,7 +32,7 @@ recurrence on either path, gain the launches the torch cycle spends around them:
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -50,11 +52,17 @@ from .transfer import SparseTransferOperator
 if TYPE_CHECKING:
     from torchalg.multigrid import CycleShape
     from torchalg.multigrid.hierarchy import PreparedLevels
+    from torchalg.multigrid.protocols import CompiledCycle
 
 
 @dataclass(frozen=True, slots=True)
 class NativeCycle:
-    """A V- or W-cycle whose every level runs in the extension, one call per apply.
+    """A V- or W-cycle, or BootCMatch's composite of them, run in the extension, one call per apply.
+
+    ``handle`` is a ``Multigrid`` (every level of one hierarchy) or the ``MultigridComposite``
+    over several hierarchies' handles: from ``x = 0`` each cycle of the application order adds
+    its cycle of ``rhs - A x`` (the first visit's product is on the zero iterate, so it
+    cycles ``rhs`` itself: the same values), the residuals and corrections in the same call.
 
     Equal to the torch cycle to rounding: the same sweeps in each level's order
     (``NativeSymmetricGaussSeidel.order``, natural or multicolour; the very core
@@ -66,6 +74,10 @@ class NativeCycle:
     column ``j`` is bitwise the one-column cycle of ``rhs[:, j]``.
 
     Cost:
+        Composite handle: the ``s`` cycles' Cost below plus ``s - 1`` residuals ``rhs - A x``
+        (``2z`` each) and corrections (``n`` each), ``L = 1`` and ``S = 0`` per apply instead
+        of the torch composite's ``s`` products and launches per cycle.
+
         Apply, per column, in ``VCycle``'s notation with ``NativeSymmetricGaussSeidel``'s
         sweeps: ``W = sum_l [(a + b)(2z_l + 2n_l) + (z_l - n_l) + 2z_l + n_l + 4p_l + n_l]
         + 2c^2`` (sweeps, ``U x`` once for the post-smoothing, residual, both transfers,
@@ -78,11 +90,12 @@ class NativeCycle:
 
     Attributes:
         shape (CycleShape): The cycle compiled.
-        handle (native.Multigrid): The extension's copy of every level.
+        handle (native.Multigrid | native.MultigridComposite): The extension's copy of every
+            level, or the composite over the components' handles and its copy of ``A``.
     """
 
     shape: CycleShape
-    handle: native.Multigrid
+    handle: native.Multigrid | native.MultigridComposite
 
     def takes(self, rhs: torch.Tensor) -> bool:
         """Whether ``rhs`` is a float64 CPU column ``(n,)`` or block ``(n, k)``.
@@ -205,6 +218,34 @@ def compile_native_cycle(levels: PreparedLevels, shape: CycleShape) -> Compiled 
         return Refused()
     handle = native.multigrid(exported, coarse, shape.gamma, shape.n_pre, shape.n_post)
     return Compiled(NativeCycle(shape, handle))
+
+
+def compile_native_composite(
+    matrix: torch.Tensor, cycles: Sequence[CompiledCycle], order: Sequence[int]
+) -> Compiled | Refused:
+    """Compile the composite of ``cycles`` over ``matrix`` in ``order``, or refuse it.
+
+    Args:
+        matrix (torch.Tensor): The finest matrix every cycle was compiled over.
+        cycles (Sequence[CompiledCycle]): Each hierarchy's compiled cycle, ``B_0 .. B_{r-1}``.
+        order (Sequence[int]): Application order, indices into ``cycles``.
+
+    Returns:
+        Compiled | Refused: ``Compiled`` with the composite ``NativeCycle``; ``Refused`` when a
+            cycle is not a one-hierarchy ``NativeCycle`` (another backend compiled it) or ``matrix`` does
+            not export.
+    """
+    natives: list[NativeCycle] = []
+    handles: list[native.Multigrid] = []
+    for cycle in cycles:
+        if isinstance(cycle, NativeCycle) and isinstance(cycle.handle, native.Multigrid):
+            natives.append(cycle)
+            handles.append(cycle.handle)
+    exported = native.csr_operand(matrix)
+    if not natives or len(natives) < len(cycles) or exported is None:
+        return Refused()
+    handle = native.multigrid_composite(exported, handles, order)
+    return Compiled(NativeCycle(natives[0].shape, handle))
 
 
 register_cycle_export("cpu", compile_native_cycle)

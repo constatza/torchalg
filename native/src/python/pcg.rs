@@ -1,6 +1,6 @@
 //! Bindings for the whole PCG loop.
 
-use super::multigrid::Multigrid;
+use super::multigrid::{Multigrid, MultigridComposite};
 use super::trsv::TriangularSolver;
 use super::{CsrArg, slice};
 use crate::csr::check;
@@ -25,6 +25,8 @@ enum PreconditionerArg<'py> {
     Triangular(Bound<'py, TriangularSolver>, Bound<'py, TriangularSolver>),
     /// A compiled multigrid cycle.
     Multigrid(Bound<'py, Multigrid>),
+    /// A compiled composite of multigrid cycles.
+    Composite(Bound<'py, MultigridComposite>),
 }
 
 /// The loop's outcome as Python sees it: the final vectors, the per-iteration histories
@@ -157,6 +159,9 @@ fn preconditioner_of<'a>(arg: Option<&'a PreconditionerArg<'_>>) -> PyResult<Pre
         },
         Some(PreconditionerArg::Multigrid(handle)) => {
             Preconditioner::Multigrid(handle.get().hierarchy())
+        }
+        Some(PreconditionerArg::Composite(handle)) => {
+            Preconditioner::Composite(handle.get().composite())
         }
     })
 }

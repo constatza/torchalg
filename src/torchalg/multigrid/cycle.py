@@ -197,7 +197,7 @@ def _form_of(hierarchy: PreparedHierarchy, shape: CycleShape | None) -> DecidedF
             assert_never(unreachable)
 
 
-def _compiled_for(form: DecidedForm, rhs: torch.Tensor) -> CompiledCycle | None:
+def compiled_for(form: DecidedForm, rhs: torch.Tensor) -> CompiledCycle | None:
     """The compiled cycle that runs ``rhs``, or ``None`` for the torch recursion.
 
     ``CompiledCycle.takes`` is the one test of whether this use runs native: it refuses an
@@ -353,7 +353,7 @@ class VCycle:
         """
         prepared = _require_prepared(hierarchy)
         reject_autograd(rhs)
-        compiled = _compiled_for(_form_of(prepared, self._shape), rhs)
+        compiled = compiled_for(_form_of(prepared, self._shape), rhs)
         if compiled is not None:
             return compiled(rhs)
         return self._vcycle(prepared, rhs, level_idx=0)
@@ -515,7 +515,7 @@ class WCycle:
         """
         prepared = _require_prepared(hierarchy)
         reject_autograd(rhs)
-        compiled = _compiled_for(_form_of(prepared, self._shape), rhs)
+        compiled = compiled_for(_form_of(prepared, self._shape), rhs)
         if compiled is not None:
             return compiled(rhs)
         return self._wcycle(prepared, rhs, level_idx=0)
@@ -671,7 +671,7 @@ class KCycle:
         """
         prepared = _require_prepared(hierarchy)
         reject_autograd(rhs)
-        _compiled_for(self.form(prepared), rhs)
+        compiled_for(self.form(prepared), rhs)
         return self._cycle(prepared, rhs, 0)
 
     def _cycle(

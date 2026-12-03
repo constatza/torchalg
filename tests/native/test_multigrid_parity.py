@@ -362,12 +362,8 @@ def torch_prebuilt(prebuilt: Prebuilt, matrix: torch.Tensor) -> MatrixSetupPreco
 def test_prebuilt_pcg_loop_export(
     native_prebuilt: MatrixSetupPreconditioner, torch_prebuilt: MatrixSetupPreconditioner
 ) -> None:
-    """Single-hierarchy presets run in the native PCG loop; BootCMatch's composite does not."""
-    export = _native_pcg.preconditioner_export(native_prebuilt)
-    if isinstance(native_prebuilt, BootCMatchPreconditioner):
-        assert export is RefusalReason.NO_EXPORT
-    else:
-        assert isinstance(export, native.PcgMultigrid)
+    """Every prebuilt preset runs in the native PCG loop, BootCMatch's composite included."""
+    assert isinstance(_native_pcg.preconditioner_export(native_prebuilt), native.PcgMultigrid)
     assert isinstance(_native_pcg.preconditioner_export(torch_prebuilt), RefusalReason)
 
 
@@ -403,10 +399,7 @@ def test_prebuilt_solver_iterations_identical(
         )
         return info.iterations
 
-    # A composite with no single compiled cycle (BootCMatch) has no native loop form.
-    export = _native_pcg.preconditioner_export(native_prebuilt)
-    native_loop = LoopPolicy.TORCH if isinstance(export, RefusalReason) else loop
-    assert iterations(native_prebuilt, native_loop) == iterations(torch_prebuilt, LoopPolicy.TORCH)
+    assert iterations(native_prebuilt, loop) == iterations(torch_prebuilt, LoopPolicy.TORCH)
 
 
 def test_jacobi_prebuilt_apply_matches_the_torch_cycle(

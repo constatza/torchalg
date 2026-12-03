@@ -11,21 +11,39 @@ from storage format, not a different algorithm: this tree's own
 ``_presets.prebuilt_cycle``/``smoothers.resolve_jacobi_default`` (sparse
 Jacobi default, ``dense_lu_coarse_solver`` coarse solver) in place of
 the dense tree's equivalents.
+
+On the native contract the composite compiles once every hierarchy has (``cycle_form``
+``Compiled(NativeCycle)`` over the composite handle, ``_native_cycle.compile_native_composite``): one extension
+call sweeps the cycles in ``composite_order``, so PCG and the batched loop apply it
+natively. One hierarchy that is ``Refused`` (a K-cycle, which has no native form yet)
+refuses the whole composite, never a half-native one; off the contract the torch
+composite runs.
 """
 
 from __future__ import annotations
 
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, assert_never
 
 import torch
 from torch import nn
 
-from torchalg.multigrid import KCycle, PreparedHierarchy
+from torchalg.multigrid import KCycle, PreparedHierarchy, keep_torch_cycle
 from torchalg.multigrid.bootcmatch_setup import BootCMatchSetup
+from torchalg.multigrid.cycle import compiled_for
+from torchalg.multigrid.hierarchy import (
+    Compiled,
+    CycleForm,
+    DecidedForm,
+    Refused,
+    TorchCycle,
+    Undecided,
+)
+from torchalg.multigrid.protocols import CompilesCycle
 from torchalg.preconditioners.base import (
     MatrixSetupPreconditioner,
     PreconditionerContext,
+    PreconditionerNotReadyError,
 )
 from torchalg.utils.bootcmatch_options import (
     TOMS_MAX_LEVELS,
@@ -35,7 +53,9 @@ from torchalg.utils.bootcmatch_options import (
     SolveCycle,
 )
 from torchalg.utils.device import moved_to
+from torchalg.utils.grad_mode import reject_autograd
 
+from ._native_cycle import compile_native_composite
 from ._presets import prebuilt_cycle, seeded_draw
 from .bootcmatch_coarsening import BootCMatchCoarsening
 from .coarse_solve import dense_lu_coarse_solver
@@ -46,7 +66,7 @@ if TYPE_CHECKING:
     from typing import Self
 
     from torchalg.multigrid.coarse_solve import CoarseSolverFactory
-    from torchalg.multigrid.protocols import MultigridCycle, MultigridSmoother
+    from torchalg.multigrid.protocols import CompiledCycle, MultigridCycle, MultigridSmoother
 
 __all__ = ["BootCMatchPreconditioner", "toms2018_preconditioner"]
 
@@ -182,11 +202,20 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
             coarse_solver,
         )
         self.placement = self._cycle.placement
+        # The bootstrap's power iteration applies cycles whose rounding picks the later
+        # hierarchies, so it runs the torch cycle and only the solve-time composite is native.
+        setup_cycle = _build_setup_cycle(
+            solve_cycle,
+            resolve_jacobi_default(smoother, smoother_omega),
+            n_pre,
+            n_post,
+            coarse_solver,
+        )
         self._bootcmatch_setup = BootCMatchSetup(
             coarsening_factory=partial(
                 BootCMatchCoarsening, matching_sweeps=matching_sweeps, weights=matching_weights
             ),
-            cycle=self._cycle,
+            cycle=setup_cycle,
             draw=draw if draw is not None else seeded_draw(seed),
             max_levels=max_levels,
             max_coarse=max_coarse,
@@ -196,6 +225,7 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
             coarse_size_rule=coarse_size_rule,
         )
         self._hierarchies: tuple[PreparedHierarchy, ...] = ()
+        self._form: CycleForm = Undecided()
         self._matrix: torch.Tensor
         self.register_buffer("_matrix", None)
 
@@ -213,9 +243,42 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
         Returns:
             Self: This preconditioner, now ready for ``apply()``.
         """
-        self._hierarchies = self._bootcmatch_setup.run(matrix)
+        self._hierarchies = tuple(
+            self._cycle.prepare(hierarchy) for hierarchy in self._bootcmatch_setup.run(matrix)
+        )
         self._matrix = matrix
+        self._form = self._composite_form()
         return self
+
+    def _composite_form(self) -> DecidedForm:
+        """The composite's form, decided from its hierarchies' forms.
+
+        ``Refused`` when any hierarchy is (or the cycle exposes no form); ``Compiled`` when
+        every hierarchy compiled and the composite over them does; otherwise the first
+        hierarchy's ``TorchCycle``.
+
+        Returns:
+            DecidedForm: How ``apply`` and the native loops run the composite.
+        """
+        if not isinstance(self._cycle, CompilesCycle):
+            return Refused()
+        forms = [self._cycle.form(hierarchy) for hierarchy in self._hierarchies]
+        compiled: list[CompiledCycle] = []
+        torch_form: TorchCycle | None = None
+        for form in forms:
+            match form:
+                case Refused():
+                    return Refused()
+                case Compiled(cycle=cycle):
+                    compiled.append(cycle)
+                case TorchCycle():
+                    torch_form = torch_form or form
+                case unreachable:
+                    assert_never(unreachable)
+        if torch_form is not None:
+            return torch_form
+        order = _application_order(tuple(range(len(forms))), self._composite_order)
+        return compile_native_composite(self._matrix, compiled, order)
 
     @property
     def is_ready(self) -> bool:
@@ -246,6 +309,7 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
         if before is not None and (self._matrix.device, self._matrix.dtype) != before:
             moved = moved_to(self._hierarchies, self._matrix.device, self._matrix.dtype)
             self._hierarchies = tuple(self._cycle.prepare(hierarchy) for hierarchy in moved)
+            self._form = self._composite_form()
         return result
 
     def __setstate__(self, state: dict[str, object]) -> None:
@@ -259,6 +323,7 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
         """
         super().__setstate__(state)
         self._hierarchies = tuple(self._cycle.prepare(hierarchy) for hierarchy in self._hierarchies)
+        self._form = self._composite_form() if self.is_ready else Undecided()
 
     @property
     def hierarchies(self) -> tuple[PreparedHierarchy, ...]:
@@ -268,6 +333,23 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
             tuple[PreparedHierarchy, ...]: ``B_0, B_1, ..., B_{r-1}``.
         """
         return self._hierarchies
+
+    def cycle_form(self) -> DecidedForm:
+        """How ``apply`` runs, for a solver loop to apply the compiled composite directly.
+
+        Returns:
+            DecidedForm: ``Compiled(NativeCycle)``, ``TorchCycle`` or ``Refused``.
+
+        Raises:
+            PreconditionerNotReadyError: If ``setup()`` has not been called.
+        """
+        match self._form:
+            case Undecided():
+                raise PreconditionerNotReadyError(
+                    f"{type(self).__name__}.setup() must be called before cycle_form()."
+                )
+            case Compiled() | TorchCycle() | Refused() as form:
+                return form
 
     @property
     def requires_flexible_cg(self) -> bool:
@@ -294,7 +376,15 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
         Returns:
             torch.Tensor: Approximate solution to ``A z = r`` from sweeping
             every cycle of the composite order once, multiplicative-Schwarz style.
+
+        Raises:
+            NativeLoopUnavailable: ``NO_EXPORT`` when the composite is ``Refused`` and
+                ``residual`` is float64 on the CPU.
         """
+        reject_autograd(residual)
+        compiled = compiled_for(self.cycle_form(), residual)
+        if compiled is not None:
+            return compiled(residual)
         x = torch.zeros_like(residual)
         for hierarchy in _application_order(self._hierarchies, self._composite_order):
             x = x + self._cycle.apply(hierarchy, residual - self._matrix @ x)
@@ -335,17 +425,53 @@ def _build_cycle(
             return KCycle(smoother, n_pre, n_post, coarse_solver_factory=coarse_solver)
 
 
-def _application_order(
-    hierarchies: tuple[PreparedHierarchy, ...], order: CompositeOrder
-) -> tuple[PreparedHierarchy, ...]:
-    """The hierarchies in the order one composite application visits them.
+def _build_setup_cycle(
+    solve_cycle: SolveCycle,
+    smoother: MultigridSmoother,
+    n_pre: int,
+    n_post: int,
+    coarse_solver: CoarseSolverFactory,
+) -> MultigridCycle:
+    """The cycle of the same kind as ``_build_cycle``'s that always runs the torch recursion.
 
     Args:
-        hierarchies (tuple[PreparedHierarchy, ...]): ``B_0, ..., B_{r-1}``.
+        solve_cycle (SolveCycle): Cycle kind.
+        smoother (MultigridSmoother): Smoother of every non-coarsest level.
+        n_pre (int): Pre-smoothing steps.
+        n_post (int): Post-smoothing steps.
+        coarse_solver (CoarseSolverFactory): Coarsest-level solve.
+
+    Returns:
+        MultigridCycle: The cycle, built with ``keep_torch_cycle``.
+    """
+    match solve_cycle:
+        case SolveCycle.V_CYCLE:
+            return prebuilt_cycle(
+                smoother,
+                n_pre,
+                n_post,
+                coarse_solver_factory=coarse_solver,
+                export=keep_torch_cycle,
+            )
+        case SolveCycle.K_CYCLE:
+            return KCycle(
+                smoother,
+                n_pre,
+                n_post,
+                coarse_solver_factory=coarse_solver,
+                export=keep_torch_cycle,
+            )
+
+
+def _application_order[T](hierarchies: tuple[T, ...], order: CompositeOrder) -> tuple[T, ...]:
+    """The hierarchies (or their indices) in the order one composite application visits them.
+
+    Args:
+        hierarchies (tuple[T, ...]): ``B_0, ..., B_{r-1}``.
         order (CompositeOrder): Composite order.
 
     Returns:
-        tuple[PreparedHierarchy, ...]: ``B_0 .. B_{r-1}``, or ``B_0 .. B_{r-1} .. B_0``.
+        tuple[T, ...]: ``B_0 .. B_{r-1}``, or ``B_0 .. B_{r-1} .. B_0``.
     """
     match order:
         case CompositeOrder.MULTIPLICATIVE:

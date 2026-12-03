@@ -31,6 +31,9 @@ fn apply(m: &Preconditioner<'_>, r: &[f64], w: &mut [f64]) {
             backward.substitute(w).unwrap();
         }
         Preconditioner::Multigrid(hierarchy) => w.copy_from_slice(&hierarchy.apply(r).unwrap()),
+        Preconditioner::Composite(composite) => {
+            w.copy_from_slice(&composite.apply_block(r, 1).unwrap());
+        }
     }
 }
 

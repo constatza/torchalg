@@ -50,7 +50,7 @@
 
 use crate::csr::{CsrRef, check};
 use crate::error::NativeError;
-use crate::multigrid::{Hierarchy, Workspace};
+use crate::multigrid::{Composite, CompositeWorkspace, Hierarchy, Workspace};
 use crate::par::{
     Block, DOT_CHUNK, ROW_MIN, Slots, block_dot_chunk, block_partials, block_pass, block_row_min,
     chunk, chunks, column_sums, dense_dot, dot_with, pass, serial, sum,
@@ -117,6 +117,8 @@ pub enum Preconditioner<'a> {
     },
     /// `w = cycle(r)`: one multigrid cycle from the zero guess.
     Multigrid(&'a Hierarchy),
+    /// `w = composite(r)`: one sweep of a composite's cycles from the zero guess.
+    Composite(&'a Composite),
 }
 
 impl<'a> Preconditioner<'a> {
@@ -141,6 +143,7 @@ impl<'a> Preconditioner<'a> {
                 check("backward rows", n, backward.n())
             }
             Preconditioner::Multigrid(hierarchy) => check("multigrid rows", n, hierarchy.n()),
+            Preconditioner::Composite(composite) => check("composite rows", n, composite.n()),
         }
     }
 
@@ -160,6 +163,10 @@ impl<'a> Preconditioner<'a> {
             Preconditioner::Multigrid(hierarchy) => Stage::Multigrid {
                 hierarchy,
                 work: hierarchy.workspace(),
+            },
+            Preconditioner::Composite(composite) => Stage::Composite {
+                composite,
+                work: composite.workspace(),
             },
         }
     }
@@ -226,6 +233,11 @@ enum Stage<'a> {
         hierarchy: &'a Hierarchy,
         work: Workspace,
     },
+    /// One composite sweep at the start of each iteration, through one workspace.
+    Composite {
+        composite: &'a Composite,
+        work: CompositeWorkspace,
+    },
 }
 
 impl Stage<'_> {
@@ -245,6 +257,7 @@ impl Stage<'_> {
                 backward.substitute(w)?;
             }
             Stage::Multigrid { hierarchy, work } => hierarchy.apply_into(work, r, w)?,
+            Stage::Composite { composite, work } => composite.apply_into(work, r, w)?,
         }
         Ok(dot_with(r, w, partials))
     }
@@ -262,7 +275,9 @@ impl Stage<'_> {
                 std::mem::swap(w, w_next);
                 Ok(sum(rw))
             }
-            Stage::Triangular { .. } | Stage::Multigrid { .. } => self.apply(r, w, partials),
+            Stage::Triangular { .. } | Stage::Multigrid { .. } | Stage::Composite { .. } => {
+                self.apply(r, w, partials)
+            }
         }
     }
 }
@@ -447,7 +462,9 @@ fn update(
 ) -> f64 {
     match stage {
         Stage::Ahead { m, w_next, rw } => update_ahead(*m, (w_next, rw), alpha, xr, dq, rr),
-        Stage::Triangular { .. } | Stage::Multigrid { .. } => update_plain(alpha, xr, dq, rr),
+        Stage::Triangular { .. } | Stage::Multigrid { .. } | Stage::Composite { .. } => {
+            update_plain(alpha, xr, dq, rr)
+        }
     }
 }
 
@@ -745,6 +762,11 @@ enum BlockStage<'a> {
         hierarchy: &'a Hierarchy,
         work: Workspace,
     },
+    /// One k-wide composite sweep at the start of each iteration, through one workspace.
+    Composite {
+        composite: &'a Composite,
+        work: CompositeWorkspace,
+    },
 }
 
 impl Pointwise<'_> {
@@ -782,6 +804,10 @@ impl<'a> Preconditioner<'a> {
                 hierarchy,
                 work: hierarchy.block_workspace(k),
             },
+            Preconditioner::Composite(composite) => BlockStage::Composite {
+                composite,
+                work: composite.block_workspace(k),
+            },
         }
     }
 }
@@ -811,6 +837,9 @@ impl BlockStage<'_> {
             }
             BlockStage::Multigrid { hierarchy, work } => {
                 hierarchy.apply_block_into(work, r, w, k)?;
+            }
+            BlockStage::Composite { composite, work } => {
+                composite.apply_block_into(work, r, w, k)?;
             }
         }
         block_pass(
@@ -845,9 +874,9 @@ impl BlockStage<'_> {
                 column_sums(pending, k, rw);
                 Ok(())
             }
-            BlockStage::Triangular { .. } | BlockStage::Multigrid { .. } => {
-                self.apply(r, w, k, partials, rw)
-            }
+            BlockStage::Triangular { .. }
+            | BlockStage::Multigrid { .. }
+            | BlockStage::Composite { .. } => self.apply(r, w, k, partials, rw),
         }
     }
 }
@@ -980,7 +1009,9 @@ fn block_update(
                 block_dot_chunk(r, w, k, p);
             });
         }
-        BlockStage::Triangular { .. } | BlockStage::Multigrid { .. } => {
+        BlockStage::Triangular { .. }
+        | BlockStage::Multigrid { .. }
+        | BlockStage::Composite { .. } => {
             step(x, r, d, q);
         }
     }
@@ -996,7 +1027,7 @@ mod tests {
 
     use super::*;
     use crate::csr::{Csr, Order};
-    use crate::multigrid::testing::{Dense, three_level};
+    use crate::multigrid::testing::{Dense, composite, three_level};
     use crate::multigrid::{Coarse, Gamma, Inverse};
     use crate::par::{dot, norm};
     use crate::testing::{bits, each_pool, laplacian, on_pool};
@@ -1285,6 +1316,7 @@ mod tests {
         inv_diag: Vec<f64>,
         triangles: (Triangular<u32>, Triangular<u32>),
         hierarchy: Hierarchy,
+        composite: Composite,
     }
 
     impl Problem {
@@ -1296,10 +1328,11 @@ mod tests {
                 inv_diag: (0..n).map(|i| 0.4 + 0.1 * (i % 3) as f64).collect(),
                 triangles: laplacian_triangles(n),
                 hierarchy: three_level(n, Gamma::V, Dense::Lu),
+                composite: composite(n),
             }
         }
 
-        fn preconditioners(&self) -> [(&'static str, Preconditioner<'_>); 4] {
+        fn preconditioners(&self) -> [(&'static str, Preconditioner<'_>); 5] {
             let (forward, backward) = &self.triangles;
             [
                 ("identity", Preconditioner::Identity),
@@ -1309,6 +1342,7 @@ mod tests {
                     Preconditioner::Triangular { forward, backward },
                 ),
                 ("multigrid", Preconditioner::Multigrid(&self.hierarchy)),
+                ("composite", Preconditioner::Composite(&self.composite)),
             ]
         }
 

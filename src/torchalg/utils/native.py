@@ -51,6 +51,9 @@ each row's columns as stored (``"stored"``)."""
 Multigrid = _rust.Multigrid
 """A validated, immutable native multigrid hierarchy; ``deepcopy`` shares it."""
 
+MultigridComposite = _rust.MultigridComposite
+"""BootCMatch's composite over ``Multigrid`` handles and its own copy of ``A``; immutable."""
+
 
 @dataclass(frozen=True, slots=True)
 class LevelGaussSeidel:
@@ -890,11 +893,34 @@ def multigrid(
     )
 
 
-def multigrid_apply(handle: Multigrid, rhs: torch.Tensor) -> torch.Tensor:
+def multigrid_composite(
+    matrix: torch.Tensor, components: Sequence[Multigrid], order: Sequence[int]
+) -> MultigridComposite:
+    """Native composite that applies ``components[j]`` for each ``j`` of ``order`` in turn.
+
+    From ``x = 0`` each visit adds its cycle of the current residual,
+    ``x = x + cycle_j(rhs - A x)``, as ``BootCMatchPreconditioner.apply`` does.
+
+    Args:
+        matrix: Square float64 CSR ``A``, the finest matrix of every component.
+        components: Compiled hierarchies over ``A``, shared with the composite.
+        order: Application order, indices into ``components``, at least one.
+
+    Returns:
+        MultigridComposite: A handle over its own copy of ``A`` and the components.
+
+    Raises:
+        ValueError: If the CSR is invalid, a component has another size, or ``order`` is
+            empty or names no component.
+    """
+    return _rust.multigrid_composite(_csr(matrix), list(components), list(order))
+
+
+def multigrid_apply(handle: Multigrid | MultigridComposite, rhs: torch.Tensor) -> torch.Tensor:
     """One cycle of ``handle`` from the zero guess, on ``torch.get_num_threads()`` threads.
 
     Args:
-        handle: Handle from ``multigrid``.
+        handle: Handle from ``multigrid`` or ``multigrid_composite``.
         rhs: float64 right-hand side, shape ``(n,)``, or a block of ``k`` columns,
             shape ``(n, k)``, each column bitwise its own one-column cycle.
 
@@ -926,9 +952,9 @@ class PcgTriangularPair:
 
 @dataclass(frozen=True, slots=True)
 class PcgMultigrid:
-    """``w = cycle(r)``: one cycle of a compiled hierarchy from the zero guess."""
+    """``w = cycle(r)``: one cycle of a compiled hierarchy or composite from the zero guess."""
 
-    handle: Multigrid
+    handle: Multigrid | MultigridComposite
 
 
 type PcgPreconditioner = PcgIdentity | PcgJacobi | PcgTriangularPair | PcgMultigrid
@@ -979,7 +1005,9 @@ class PcgRun:
 
 def _pcg_preconditioner_arg(
     preconditioner: PcgPreconditioner,
-) -> NDArray[Any] | tuple[TriangularSolver, TriangularSolver] | Multigrid | None:
+) -> (
+    NDArray[Any] | tuple[TriangularSolver, TriangularSolver] | Multigrid | MultigridComposite | None
+):
     match preconditioner:
         case PcgIdentity():
             return None

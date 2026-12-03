@@ -155,8 +155,7 @@ def _outcome(preset: str, matrix: torch.Tensor, rhs: torch.Tensor) -> Outcome:
         preconditioner.setup(matrix)
     except ValueError as error:
         return str(error)
-    # The torch loop for every preset: a BootCMatch composite has no native PCG export, and
-    # the rows under test are the setup kernels, not the loop.
+    # The torch loop for every preset: the rows under test are the setup kernels, not the loop.
     _, info = pcg(
         matrix,
         rhs,

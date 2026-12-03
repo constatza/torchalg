@@ -5,11 +5,13 @@ use crate::csr::check;
 use crate::error::NativeError;
 use crate::gauss_seidel::SymmetricGaussSeidel;
 use crate::multigrid::{
-    Coarse, DenseTransfer, FineLevel, Gamma, Hierarchy, Inverse, Jacobi, Lu, Smoother, Transfer,
+    Coarse, Composite, DenseTransfer, FineLevel, Gamma, Hierarchy, Inverse, Jacobi, Lu, Smoother,
+    Transfer,
 };
 use ndarray::Array2;
 use numpy::{IntoPyArray, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::{exceptions::PyValueError, prelude::*};
+use std::sync::Arc;
 
 /// A level's smoother. Jacobi is tried first: a one-entry scale array would also
 /// convert to a float.
@@ -85,7 +87,8 @@ impl LevelArg<'_> {
 /// A validated, immutable multigrid hierarchy that applies one cycle per call.
 #[pyclass(frozen, name = "Multigrid", module = "torchalg._rust")]
 pub struct Multigrid {
-    hierarchy: Hierarchy,
+    /// Shared with every composite built over this handle.
+    hierarchy: Arc<Hierarchy>,
 }
 
 impl Multigrid {
@@ -101,6 +104,35 @@ enum RhsArg<'py> {
     Block(PyReadonlyArray2<'py, f64>),
 }
 
+/// `apply_block(rhs, k)` on `rhs` as a `k = 1` column or a C-contiguous `(n, k)` block, on
+/// the shared pool of `threads` threads; the result has `rhs`'s shape.
+fn apply_rhs<'py>(
+    py: Python<'py>,
+    rhs: RhsArg<'py>,
+    threads: usize,
+    apply_block: impl Fn(&[f64], usize) -> Result<Vec<f64>, NativeError> + Send + Sync,
+) -> PyResult<Bound<'py, PyAny>> {
+    let threads = super::threads(threads)?;
+    match rhs {
+        RhsArg::Column(rhs) => {
+            let b = slice("rhs", &rhs)?;
+            let x = py.detach(|| crate::par::install(threads, || apply_block(b, 1)))?;
+            Ok(x.into_pyarray(py).into_any())
+        }
+        RhsArg::Block(rhs) => {
+            let (n, k) = (rhs.shape()[0], rhs.shape()[1]);
+            // `as_slice` also accepts Fortran order, which is not the row-major block.
+            if !rhs.is_c_contiguous() {
+                return Err(NativeError::NotContiguous { what: "rhs" }.into());
+            }
+            let b = slice("rhs", &rhs)?;
+            let x = py.detach(|| crate::par::install(threads, || apply_block(b, k)))?;
+            let x = Array2::from_shape_vec((n, k), x).expect("the apply keeps n * k entries");
+            Ok(x.into_pyarray(py).into_any())
+        }
+    }
+}
+
 frozen_self_copy! {
 impl Multigrid {
     /// One cycle from the zero guess for a float64 `(n,)` column or C-contiguous `(n, k)`
@@ -111,27 +143,34 @@ impl Multigrid {
         rhs: RhsArg<'py>,
         threads: usize,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let threads = super::threads(threads)?;
-        match rhs {
-            RhsArg::Column(rhs) => {
-                let b = slice("rhs", &rhs)?;
-                let x = py.detach(|| crate::par::install(threads, || self.hierarchy.apply(b)))?;
-                Ok(x.into_pyarray(py).into_any())
-            }
-            RhsArg::Block(rhs) => {
-                let (n, k) = (rhs.shape()[0], rhs.shape()[1]);
-                // `as_slice` also accepts Fortran order, which is not the row-major block.
-                if !rhs.is_c_contiguous() {
-                    return Err(NativeError::NotContiguous { what: "rhs" }.into());
-                }
-                let b = slice("rhs", &rhs)?;
-                let x = py.detach(|| {
-                    crate::par::install(threads, || self.hierarchy.apply_block(b, k))
-                })?;
-                let x = Array2::from_shape_vec((n, k), x).expect("the cycle keeps n * k entries");
-                Ok(x.into_pyarray(py).into_any())
-            }
-        }
+        apply_rhs(py, rhs, threads, |b, k| self.hierarchy.apply_block(b, k))
+    }
+}
+}
+
+/// A validated, immutable composite of multigrid hierarchies (`BootCMatch`).
+#[pyclass(frozen, name = "MultigridComposite", module = "torchalg._rust")]
+pub struct MultigridComposite {
+    composite: Composite,
+}
+
+impl MultigridComposite {
+    pub(super) fn composite(&self) -> &Composite {
+        &self.composite
+    }
+}
+
+frozen_self_copy! {
+impl MultigridComposite {
+    /// One composite apply from the zero guess for a float64 `(n,)` column or C-contiguous
+    /// `(n, k)` block, on the shared pool of `threads` threads; the result has `rhs`'s shape.
+    fn apply<'py>(
+        &self,
+        py: Python<'py>,
+        rhs: RhsArg<'py>,
+        threads: usize,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        apply_rhs(py, rhs, threads, |b, k| self.composite.apply_block(b, k))
     }
 }
 }
@@ -191,10 +230,33 @@ fn multigrid(
         .map(LevelArg::owned)
         .collect::<Result<Vec<_>, _>>()?;
     let hierarchy = Hierarchy::new(fine, coarse.owned()?, gamma, n_pre, n_post)?;
-    Ok(Multigrid { hierarchy })
+    Ok(Multigrid {
+        hierarchy: Arc::new(hierarchy),
+    })
+}
+
+/// Builds a composite over the square CSR `matrix` that applies `components[j]` for each
+/// `j` of `order` in turn, each on the residual the previous ones left.
+///
+/// Raises `ValueError` on a CSR violation, a component of another size, or an empty
+/// `order` or one naming no component.
+#[pyfunction]
+fn multigrid_composite(
+    matrix: CsrArg<'_>,
+    components: Vec<Bound<'_, Multigrid>>,
+    order: Vec<usize>,
+) -> PyResult<MultigridComposite> {
+    let components = components
+        .iter()
+        .map(|handle| Arc::clone(&handle.get().hierarchy))
+        .collect();
+    let composite = Composite::new(matrix.owned()?, components, &order)?;
+    Ok(MultigridComposite { composite })
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Multigrid>()?;
-    m.add_function(wrap_pyfunction!(multigrid, m)?)
+    m.add_class::<MultigridComposite>()?;
+    m.add_function(wrap_pyfunction!(multigrid, m)?)?;
+    m.add_function(wrap_pyfunction!(multigrid_composite, m)?)
 }

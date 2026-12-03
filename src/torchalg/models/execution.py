@@ -27,7 +27,7 @@ class NativeApply(StrEnum):
     TRIANGULAR = "triangular"
     """A forward and a backward substitution (IC(0), ILU(0), incomplete Cholesky)."""
     CYCLE = "cycle"
-    """One compiled multigrid cycle."""
+    """One compiled multigrid cycle, or BootCMatch's compiled composite of them."""
 
 
 class DesignatedReason(StrEnum):

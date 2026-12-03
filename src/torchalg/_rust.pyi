@@ -234,11 +234,28 @@ def multigrid(
 ) -> Multigrid:
     """Return a V- (``gamma`` 1) or W-cycle (``gamma`` 2) over ``levels``, finest first."""
 
+class MultigridComposite:
+    """Validated, immutable composite of multigrid hierarchies over one matrix (BootCMatch)."""
+
+    def apply(self, rhs: NDArray[np.float64], threads: int) -> NDArray[np.float64]:
+        """Return one composite apply from the zero guess for a ``(n,)`` column or C-contiguous ``(n, k)`` block on ``threads`` threads."""
+    def __deepcopy__(self, memo: object) -> Self: ...
+    def __copy__(self) -> Self: ...
+
+def multigrid_composite(
+    matrix: CsrArg, components: list[Multigrid], order: list[int]
+) -> MultigridComposite:
+    """Return a composite applying ``components[j]`` for each ``j`` of ``order`` in turn, each on ``rhs - A x``."""
+
 type PcgPreconditionerArg = (
-    NDArray[np.float64] | tuple[TriangularSolver, TriangularSolver] | Multigrid | None
+    NDArray[np.float64]
+    | tuple[TriangularSolver, TriangularSolver]
+    | Multigrid
+    | MultigridComposite
+    | None
 )
 """Jacobi's inverse diagonal, a ``(forward, backward)`` substitution pair, a compiled
-multigrid cycle, or the identity."""
+multigrid cycle or composite, or the identity."""
 
 type F64 = NDArray[np.float64]
 

@@ -72,6 +72,7 @@ impl From<NativeError> for PyErr {
             | NativeError::MatchingStalled { .. }
             | NativeError::Dimension { .. }
             | NativeError::NotContiguous { .. }
+            | NativeError::CompositeOrder { .. }
             | NativeError::IndexOverflow => PyValueError::new_err(e.to_string()),
         }
     }
