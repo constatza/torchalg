@@ -200,7 +200,8 @@ def projection_rounding_scale(matrix: torch.Tensor, basis: torch.Tensor) -> torc
     Cost:
         ``z = nnz(A)`` (``n^2`` dense), ``k`` basis columns: ``W = z + 2nk`` (absolute row sums
         and the column norms), ``Q = O(V (z + nk))``, ``D = O(log n)``, ``L = O(1)``,
-        ``S = 0`` (the scale stays on the device).
+        ``S = 0`` (the scale stays on the device). Memory: the dense row sums are a reduction
+        with no ``|A|`` copy; a CSR matrix copies its ``nnz`` values once for ``|A|``.
 
     Args:
         matrix (torch.Tensor): ``A``, strided or sparse CSR, shape ``(n, n)``.
@@ -209,7 +210,11 @@ def projection_rounding_scale(matrix: torch.Tensor, basis: torch.Tensor) -> torc
     Returns:
         torch.Tensor: The scale, a 0-dim tensor on ``basis``'s device.
     """
-    row_sums = matrix.abs() @ torch.ones(matrix.shape[1], dtype=matrix.dtype, device=matrix.device)
+    if matrix.layout == torch.sparse_csr:
+        ones = torch.ones(matrix.shape[1], dtype=matrix.dtype, device=matrix.device)
+        row_sums = matrix.abs() @ ones
+    else:
+        row_sums = torch.linalg.vector_norm(matrix, ord=1, dim=1)
     return row_sums.amax() * torch.linalg.vector_norm(basis, dim=0).amax().square()
 
 

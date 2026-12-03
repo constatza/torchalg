@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from torchalg.utils.pod_basis import compute_pod_basis
+from torchalg.utils.pod_basis import DEFAULT_BASIS_ROUTE, BasisRoute, compute_pod_basis
 
 from ..amg.amg import AMGPreconditioner
 from ..amg.cycle import VCycle
@@ -25,6 +25,7 @@ def pod2g_preconditioner(
     n_pre: int = 2,
     n_post: int = 2,
     smoother: MultigridSmoother | None = None,
+    route: BasisRoute = DEFAULT_BASIS_ROUTE,
 ) -> AMGPreconditioner:
     """Build a POD-2G preconditioner (Nikolopoulos et al. 2024, §3.3-3.4).
 
@@ -111,6 +112,7 @@ def pod2g_preconditioner(
         smoother (MultigridSmoother | None): Explicit solve-time smoother.
             ``None`` selects weighted Jacobi. When supplied,
             ``smoother_omega`` must remain ``None``.
+        route (BasisRoute): Route that computes the POD basis (see ``compute_pod_basis``).
 
     Returns:
         AMGPreconditioner: Wired with POD coarsening and a V-cycle; call
@@ -127,7 +129,7 @@ def pod2g_preconditioner(
           arXiv:2207.02543, 2022).
     """
     return AMGPreconditioner(
-        coarsening=PODCoarseningStrategy(compute_pod_basis(snapshots, rank)),
+        coarsening=PODCoarseningStrategy(compute_pod_basis(snapshots, rank, route=route)),
         cycle=VCycle(
             resolve_jacobi_default(smoother, smoother_omega),
             n_pre=n_pre,

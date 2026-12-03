@@ -1,36 +1,77 @@
-"""POD basis construction (eigenproblem of the smaller Gram matrix, thin-SVD fallback)."""
+"""POD and Ritz basis construction, each computed by one explicit route (SVD or Gram)."""
 
 from __future__ import annotations
 
-import math
-import warnings
 from collections.abc import Callable
+from enum import StrEnum
+from typing import assert_never
 
 import torch
 
 from torchalg.utils.validation import is_symmetric_within_rounding, projection_rounding_scale
 
-# Judgement call: bounds the orthonormality error of the Gram route; looser inputs fall back to
-# the SVD. Same subspace and mode count as the SVD route to 1 - 1.6e-13 on the benchmark cases.
+
+class BasisRoute(StrEnum):
+    """How a basis of the snapshot span is computed. A call runs one route only.
+
+    ``SVD``: the thin SVD of the snapshots, truncated at the cutoff. It never squares the
+    condition number of ``S``, so it is the accuracy reference. Cost: the most flops and the
+    deepest chain of the three (``6 K k^2 + 20 k^3`` for POD).
+
+    ``GRAM``: the eigendecomposition of the smaller Gram matrix, back-projected, then one
+    Cholesky-QR pass. The columns are orthonormal to about ``eps``. Cost: the Gram product,
+    ``eigh``, and the Cholesky-QR (``3 n r^2 + r^3 / 3``) on top. Accuracy: the Gram
+    eigenvalues are accurate only to ``eps * lambda_max``, so a selected mode with
+    ``lambda_k / lambda_1 = q`` is refused below ``eps / 1e-10``; the Cholesky-QR pass removes
+    the ``eps / q`` loss of the eigenvectors. Measured in the basis-route study: the largest
+    loss of orthonormality is 5.1e-14 over its 48 deflation cells, the full span included.
+
+    ``GRAM_UNORTHOGONALIZED``: the same Gram eigenproblem and back-projection with no
+    Cholesky-QR. It is the cheapest route. Its columns carry an error of about ``eps / q``, so
+    they are not orthonormal. POD refuses it under the same guard as ``GRAM``. The Ritz trial
+    space has floor ``_GRAM_MIN_SIGMA_RATIO`` and its Rayleigh-Ritz vectors are not orthonormal
+    (see ``compute_ritz_basis``).
+    """
+
+    SVD = "svd"
+    GRAM = "gram"
+    GRAM_UNORTHOGONALIZED = "gram_unorthogonalized"
+
+
+DEFAULT_BASIS_ROUTE = BasisRoute.SVD
+"""Route used when a caller names none. A timing study sets the final default; change it here."""
+
 _GRAM_ORTHOGONALITY_TOLERANCE = 1e-10
-"""Largest loss of orthonormality accepted from the Gram route.
+"""Largest loss of orthonormality accepted from the Gram route's POD basis.
 
 An eigenvalue of the smaller Gram matrix ``G`` (``S S^T`` or ``S^T S``) is only accurate to
 ``eps * lambda_max``, so a mode with ``lambda_k / lambda_max = q`` has subspace error (and,
 after the back-projection of the ``S S^T`` case, orthonormality error) about ``eps / q``. The
-Gram route is used only when that stays below this bound; otherwise the SVD runs.
+POD Gram route refuses a selection whose smallest mode exceeds this bound; it never falls
+back to the SVD.
 """
 
-_GRAM_RESOLVED_SIGMA_RATIO = math.sqrt(
-    torch.finfo(torch.float64).eps / _GRAM_ORTHOGONALITY_TOLERANCE
-)
-"""Smallest ``sigma_i / sigma_1`` the Gram route resolves in float64 (about ``1.49e-3``).
+_GRAM_MIN_SIGMA_RATIO = 1e-7
+"""Smallest ``sigma_i / sigma_1`` the Gram Ritz routes keep in their trial space.
 
-The Gram eigenvalues ``lambda_i = sigma_i^2`` carry an absolute error of about ``eps * sigma_1^2``.
-Back-projecting the ``S S^T`` eigenvectors loses orthogonality by about ``eps * (sigma_1 /
-sigma_i)^2``. With the ``_GRAM_ORTHOGONALITY_TOLERANCE`` guard, a mode is therefore trusted down
-to this ratio in float64: ``sqrt(eps / 1e-10)``.
+Shared by ``GRAM`` and ``GRAM_UNORTHOGONALIZED``. At this ratio the eigenvalue ratio is
+``lambda_i / lambda_1 = 1e-14``, about ``45 eps``: the back-projected direction then carries an
+error of about ``eps / 1e-14 = 0.02``. ``GRAM`` absorbs that with one ``_cholesky_qr`` step.
+``GRAM_UNORTHOGONALIZED`` keeps it, and the floor is what bounds that loss: at ``1e-8`` the
+measured loss reaches 4 and deflated PCG loses up to 312 iterations. Below ``sqrt(eps)``, about
+``1.5e-8``, the Gram eigenvalues are rounding noise and ``Q^T Q`` loses definiteness.
 """
+
+
+def _span_relative_tolerance(snapshots: torch.Tensor) -> float:
+    """``sigma_i / sigma_1`` at or below which a snapshot direction counts as rounding.
+
+    ``max(N, n) eps``, the default ``rtol`` of ``torch.linalg.matrix_rank``: the singular
+    values of an exactly rank-deficient ``S`` computed in floating point are of that size
+    relative to ``sigma_1``, so the cutoff drops them and keeps every direction the data
+    resolves.
+    """
+    return max(snapshots.shape) * torch.finfo(snapshots.dtype).eps
 
 
 def _resolve_rank(singular_values: torch.Tensor, rank: float, max_rank: int) -> int:
@@ -49,7 +90,7 @@ def _resolve_rank(singular_values: torch.Tensor, rank: float, max_rank: int) -> 
         int: Resolved mode count, clamped to ``max_rank``.
 
     Raises:
-        ValueError: If ``rank`` is a float outside (0, 1], or an int
+        ValueError: If ``rank`` is a float outside (0, 1], or an int below 1 or
             exceeding ``max_rank``.
     """
     if isinstance(rank, float):
@@ -63,6 +104,8 @@ def _resolve_rank(singular_values: torch.Tensor, rank: float, max_rank: int) -> 
         resolved = int((cumulative < rank).sum().item()) + 1
         return min(resolved, max_rank)
 
+    if rank < 1:
+        raise ValueError(f"rank must be at least 1, got {rank}")
     if rank > max_rank:
         raise ValueError(f"rank ({rank}) cannot exceed min(n_samples, n_dofs) ({max_rank})")
     return rank
@@ -72,28 +115,79 @@ type _ModeCount = Callable[[torch.Tensor], int]
 """Number of modes to keep, from the descending singular values of the snapshots."""
 
 
-def _gram_basis(snapshots: torch.Tensor, mode_count: _ModeCount) -> torch.Tensor | None:
-    """POD basis from the eigendecomposition of the smaller Gram matrix, if accurate enough.
+def _gram_eigenpairs(snapshots: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Eigenpairs of the smaller Gram matrix, as ``sigma^2`` and their eigenvectors.
 
-    ``N <= n``: ``eigh(S S^T)`` (``N x N``) gives the left singular vectors ``u_i`` and
-    ``sigma_i^2``; the modes are back-projected, ``phi_i = S^T u_i / sigma_i``. ``N > n``:
-    ``eigh(S^T S)`` (``n x n``) gives the right singular vectors, which are the modes
-    themselves, so nothing is back-projected.
+    ``N <= n``: ``eigh(S S^T)`` (``N x N``), whose eigenvectors are the left singular vectors.
+    ``N > n``: ``eigh(S^T S)`` (``n x n``), whose eigenvectors are the right singular vectors,
+    which are the modes themselves.
 
     Cost:
-        ``N`` = snapshots, ``n`` = dofs, ``m = min(N, n)``, ``M = max(N, n)``, ``r`` =
-        retained modes, ``V = 8`` bytes per ``float64``. ``W = 2 M m^2`` (Gram GEMM, one
-        multiply-add per term; using the symmetry of the Gram matrix would halve it)
-        ``+ ~9 m^3`` (``eigh`` with eigenvectors) ``+ 2 n N r`` (back-projection, ``N <= n``
-        only), against ``~6 M m^2 + 20 m^3`` for the thin SVD (R-SVD with thin ``U``,
-        ``Sigma`` and ``V``): about a third of its flops when ``M >> m`` and ``11/26``
-        (about 0.4) at ``N = n``. ``Q = O(V (n N + m^2))`` (the snapshots are read by the
-        Gram product and, for ``N <= n``, by the back-projection; ``G`` and its
-        eigenvectors move through ``eigh``). ``D = O(m)``: the tridiagonalization in
-        ``eigh`` is a chain of about a third the length of the SVD's bidiagonalization
-        chain (``~60 m``), plus ``ceil(log2 M) + 1`` per GEMM. ``L = O(1)`` (a few
-        library calls against one for the SVD) and ``S = O(1)`` (the rank resolution and
-        the accuracy test each read one value).
+        ``N`` = snapshots, ``n`` = dofs, ``m = min(N, n)``, ``M = max(N, n)``, ``V = 8`` bytes
+        per ``float64``. ``W = 2 M m^2`` (Gram GEMM, one multiply-add per term; using the
+        symmetry of the Gram matrix would halve it) ``+ ~9 m^3`` (``eigh`` with eigenvectors).
+        ``Q = O(V (n N + m^2))``. ``D = O(m)``: the tridiagonalization in ``eigh`` is a chain
+        of about a third the length of the SVD's bidiagonalization chain, plus
+        ``ceil(log2 M) + 1`` per GEMM. ``L = O(1)`` and ``S = O(1)``.
+
+    Args:
+        snapshots (torch.Tensor): Snapshot matrix, shape ``(N, n)``.
+
+    Returns:
+        tuple[torch.Tensor, torch.Tensor]: ``sigma^2`` in descending order, shape ``(m,)``, and
+            the matching eigenvectors as columns, shape ``(m, m)``.
+
+    Raises:
+        ValueError: If the dtype is too coarse for the Gram matrix (its eigenvalues would
+            carry an error above ``_GRAM_ORTHOGONALITY_TOLERANCE``, float32 included).
+    """
+    if torch.finfo(snapshots.dtype).eps >= _GRAM_ORTHOGONALITY_TOLERANCE:
+        raise ValueError(
+            f"The Gram routes (BasisRoute.GRAM, BasisRoute.GRAM_UNORTHOGONALIZED) cannot resolve {snapshots.dtype} snapshots (eps is not below "
+            f"{_GRAM_ORTHOGONALITY_TOLERANCE:g}); use BasisRoute.SVD"
+        )
+    n_samples, n_dofs = snapshots.shape
+    gram = snapshots @ snapshots.mT if n_samples <= n_dofs else snapshots.mT @ snapshots
+    eigenvalues, eigenvectors = torch.linalg.eigh(gram)  # ascending
+    return eigenvalues.flip(0).clamp_min(0.0), eigenvectors.flip(1)
+
+
+def _gram_modes(
+    snapshots: torch.Tensor, energy: torch.Tensor, vectors: torch.Tensor, count: int
+) -> torch.Tensor:
+    """The leading ``count`` Gram eigenvectors as an ``(n, count)`` basis of span(S).
+
+    ``N <= n``: each eigenvector ``u_i`` back-projects to ``phi_i = S^T u_i / sigma_i``. ``N > n``:
+    the eigenvectors are the modes already. Columns are orthonormal only to the Gram accuracy
+    ``eps / q``, where ``q`` is the eigenvalue ratio of the last kept mode.
+
+    Cost:
+        ``2 n N count`` flops for the back-projection when ``N <= n``; no flops otherwise.
+
+    Args:
+        snapshots (torch.Tensor): Snapshot matrix, shape ``(N, n)``.
+        energy (torch.Tensor): Descending ``sigma^2`` from ``_gram_eigenpairs``.
+        vectors (torch.Tensor): Matching eigenvectors from ``_gram_eigenpairs``.
+        count (int): Number of modes to keep.
+
+    Returns:
+        torch.Tensor: Basis ``(n, count)``, contiguous.
+    """
+    leading = vectors[:, :count]
+    if snapshots.shape[0] > snapshots.shape[1]:
+        return leading.contiguous()
+    # Scale the (N, k) factor, not the (n, k) result: u_i / sigma_i, then project onto S.
+    scaled = leading / energy[:count].sqrt()
+    return (snapshots.mT @ scaled).contiguous()
+
+
+def _gram_basis(snapshots: torch.Tensor, mode_count: _ModeCount) -> torch.Tensor:
+    """POD basis from the Gram eigenproblem, refused when its modes are too small to trust.
+
+    Cost:
+        ``W = 2 M m^2 + 9 m^3 + 2 n N r`` (``N <= n``), with ``M``, ``m``, ``N``, ``n`` as in
+        ``_gram_eigenpairs``. ``Q`` and ``D`` as there; ``L = O(1)``, ``S = O(1)`` (the rank
+        resolution and the accuracy test each read one value).
         Roofline: the Gram GEMM has ``W/Q`` of about ``m / 16`` flops per byte, so it is
         compute-bound from ``m`` of a few tens; the back-projection is memory-bound.
         Work-depth: ``W/D`` is large in the GEMMs and lowest in ``eigh``'s chain, which
@@ -104,25 +198,74 @@ def _gram_basis(snapshots: torch.Tensor, mode_count: _ModeCount) -> torch.Tensor
         mode_count (Callable[[torch.Tensor], int]): Modes kept, from the singular values.
 
     Returns:
-        torch.Tensor | None: Basis ``(n, k)`` spanning the same subspace the thin SVD gives,
-            or ``None`` when the selected modes are too small relative to the leading one
-            (or the snapshots are zero or non-finite) for squared conditioning to be safe.
+        torch.Tensor: Basis ``(n, k)`` spanning the leading modes, with orthonormal columns
+            to the Gram accuracy.
+
+    Raises:
+        ValueError: If the last selected mode is too small relative to the leading one for
+            squared conditioning to be safe (or the snapshots are zero or non-finite). The
+            message names ``BasisRoute.SVD``, the route that never squares the conditioning.
     """
-    n_samples, n_dofs = snapshots.shape
-    samples_side = n_samples <= n_dofs
-    gram = snapshots @ snapshots.mT if samples_side else snapshots.mT @ snapshots
-    eigenvalues, eigenvectors = torch.linalg.eigh(gram)  # ascending
-    energy = eigenvalues.flip(0).clamp_min(0.0)  # sigma^2, descending
+    energy, vectors = _gram_eigenpairs(snapshots)
     resolved_rank = mode_count(energy.sqrt())
     smallest_ratio = torch.finfo(snapshots.dtype).eps / _GRAM_ORTHOGONALITY_TOLERANCE
     if not energy[resolved_rank - 1] > smallest_ratio * energy[0]:
-        return None
-    leading = eigenvectors.flip(1)[:, :resolved_rank]
-    if not samples_side:
-        return leading.contiguous()  # (n, k): right singular vectors, orthonormal columns
-    # Scale the (N, k) factor, not the (n, k) result: u_i / sigma_i, then project onto S.
-    scaled = leading / energy[:resolved_rank].sqrt()
-    return (snapshots.mT @ scaled).contiguous()  # (n, k), orthonormal columns
+        raise ValueError(
+            "The Gram routes (BasisRoute.GRAM, BasisRoute.GRAM_UNORTHOGONALIZED): the selected modes are too small for the Gram eigenproblem's "
+            f"squared conditioning in {snapshots.dtype} (or the snapshots are zero or "
+            "non-finite); use BasisRoute.SVD"
+        )
+    return _gram_modes(snapshots, energy, vectors, resolved_rank)
+
+
+def _cholesky_qr(q: torch.Tensor) -> torch.Tensor:
+    """One Cholesky-QR pass: ``Q R^-1`` with ``R`` the upper Cholesky factor of ``Q^T Q``.
+
+    For a nearly orthonormal ``Q`` (``||Q^T Q - I||`` well below one) the result has orthonormal
+    columns to about ``eps`` and spans the same space. Raises rather than falls back when
+    ``Q^T Q`` is not positive definite, i.e. the columns are numerically dependent.
+
+    Cost:
+        ``W = 2 n r^2`` (``Q^T Q``) ``+ r^3 / 3`` (Cholesky) ``+ n r^2`` (triangular solve);
+        ``D = O(r)`` (the Cholesky chain), ``L = 2`` library calls, ``S = 1`` (the Cholesky
+        failure check, a host read).
+
+    Args:
+        q (torch.Tensor): Basis ``(n, r)``.
+
+    Returns:
+        torch.Tensor: Basis ``(n, r)`` with orthonormal columns, contiguous.
+
+    Raises:
+        torch.linalg.LinAlgError: If ``Q^T Q`` is not positive definite.
+    """
+    upper = torch.linalg.cholesky(q.mT @ q, upper=True)
+    return torch.linalg.solve_triangular(upper, q, upper=True, left=False).contiguous()
+
+
+def _gram_unorthogonalized_ritz_basis(
+    snapshots: torch.Tensor, mode_count: _ModeCount
+) -> torch.Tensor:
+    """Ritz trial directions from the Gram eigenproblem, without re-orthonormalisation.
+
+    Each column is a combination of snapshots, so the span is exact. The columns are not
+    orthonormal: they carry the ``eps / q`` loss of the Gram eigenvectors, where ``q`` is the
+    eigenvalue ratio of the last kept direction (about ``0.02`` at the floor).
+
+    Cost:
+        ``W = 2 M m^2 + 9 m^3`` (``_gram_eigenpairs``) ``+ 2 n N r`` (back-projection, ``N <= n``).
+        ``Q = O(V (n N + m^2))``, ``D = O(m)`` (the ``eigh`` chain), ``L = O(1)``, ``S = O(1)``.
+
+    Args:
+        snapshots (torch.Tensor): Snapshot ensemble, shape ``(N, n)``.
+        mode_count (Callable[[torch.Tensor], int]): Directions kept, from the singular values.
+
+    Returns:
+        torch.Tensor: Basis ``(n, r)`` with full column rank inside span(S), not orthonormal.
+    """
+    energy, vectors = _gram_eigenpairs(snapshots)
+    count = mode_count(energy.sqrt())
+    return _gram_modes(snapshots, energy, vectors, count)
 
 
 def _svd_basis(snapshots: torch.Tensor, mode_count: _ModeCount) -> torch.Tensor:
@@ -144,31 +287,61 @@ def _svd_basis(snapshots: torch.Tensor, mode_count: _ModeCount) -> torch.Tensor:
     return u[:, :resolved_rank].contiguous()  # (n, r), orthonormal columns
 
 
-def _euclidean_basis(snapshots: torch.Tensor, mode_count: _ModeCount) -> torch.Tensor:
-    """Leading Euclidean modes: the Gram route when accurate enough, else the thin SVD.
+def _euclidean_basis(
+    snapshots: torch.Tensor, mode_count: _ModeCount, route: BasisRoute
+) -> torch.Tensor:
+    """Leading Euclidean modes by the named route; no route runs a second time.
 
     Args:
         snapshots (torch.Tensor): Snapshot matrix, shape ``(N, n)``.
         mode_count (Callable[[torch.Tensor], int]): Modes kept, from the singular values.
+        route (BasisRoute): The one route to run.
 
     Returns:
         torch.Tensor: Basis ``(n, k)`` with orthonormal columns.
     """
-    # Below this precision the guard can never pass (eps / tolerance >= 1), so the
-    # SVD is the only route and no Gram attempt or warning is spent on it.
-    if torch.finfo(snapshots.dtype).eps >= _GRAM_ORTHOGONALITY_TOLERANCE:
-        return _svd_basis(snapshots, mode_count)
-    gram_basis = _gram_basis(snapshots, mode_count)
-    if gram_basis is not None:
-        return gram_basis
-    warnings.warn(
-        "POD basis: the selected modes are too small for the Gram eigenproblem's "
-        f"squared conditioning in {snapshots.dtype} (or the snapshots are zero or "
-        "non-finite); falls back to the thin SVD",
-        RuntimeWarning,
-        stacklevel=3,
-    )
-    return _svd_basis(snapshots, mode_count)
+    match route:
+        case BasisRoute.SVD:
+            return _svd_basis(snapshots, mode_count)
+        case BasisRoute.GRAM:
+            return _cholesky_qr(_gram_basis(snapshots, mode_count))
+        case BasisRoute.GRAM_UNORTHOGONALIZED:
+            return _gram_basis(snapshots, mode_count)
+        case _:
+            assert_never(route)
+
+
+def _sigma_ratio_floor(route: BasisRoute, snapshots: torch.Tensor) -> float:
+    """Smallest ``sigma_i / sigma_1`` a Ritz trial space of this route may keep."""
+    match route:
+        case BasisRoute.SVD:
+            return _span_relative_tolerance(snapshots)
+        case BasisRoute.GRAM | BasisRoute.GRAM_UNORTHOGONALIZED:
+            return _GRAM_MIN_SIGMA_RATIO
+        case _:
+            assert_never(route)
+
+
+def _ritz_trial_basis(
+    snapshots: torch.Tensor, route: BasisRoute, min_sigma_ratio: float
+) -> torch.Tensor:
+    """Directions of span(S) above ``min_sigma_ratio``, by one route.
+
+    Orthonormal for ``SVD`` and ``GRAM``; for ``GRAM_UNORTHOGONALIZED`` only full column rank.
+    """
+
+    def mode_count(sigma: torch.Tensor) -> int:
+        return int((sigma > min_sigma_ratio * sigma[0]).sum()) if sigma[0] > 0.0 else 0
+
+    match route:
+        case BasisRoute.SVD:
+            return _svd_basis(snapshots, mode_count)
+        case BasisRoute.GRAM:
+            return _cholesky_qr(_gram_unorthogonalized_ritz_basis(snapshots, mode_count))
+        case BasisRoute.GRAM_UNORTHOGONALIZED:
+            return _gram_unorthogonalized_ritz_basis(snapshots, mode_count)
+        case _:
+            assert_never(route)
 
 
 def compute_pod_basis(
@@ -177,25 +350,34 @@ def compute_pod_basis(
     dtype: torch.dtype | None = None,
     row_scales: torch.Tensor | None = None,
     inner_product: torch.Tensor | None = None,
+    route: BasisRoute = DEFAULT_BASIS_ROUTE,
 ) -> torch.Tensor:
     """Build a truncated POD basis from a snapshot ensemble (snapshot method).
 
     Implements the reduced-basis construction of Nikolopoulos et al. (2024),
-    §3.3, eq. 26-27. The unweighted basis eigendecomposes the smaller of the two
-    Gram matrices, for every shape: ``S S^T`` (``n_samples x n_samples``, the
-    snapshot method, eigenvectors projected back through ``S``) when
-    ``n_samples <= n_dofs``, and ``S^T S`` (``n_dofs x n_dofs``, whose eigenvectors
-    are the modes) otherwise. That is a third to 0.4 of the flops of the thin SVD
-    of ``S`` (which computes all ``min(n_samples, n_dofs)`` triplets although only
-    the leading ``r`` are kept) and 3 times shallower, but it squares the condition
-    number of ``S``: an eigenvalue is only accurate to ``eps * lambda_max``. The
-    Gram result is therefore kept only when the selected modes keep a subspace
-    error below ``1e-10`` (smallest selected ``sigma_r^2 / sigma_1^2 > eps /
-    1e-10``); otherwise a ``RuntimeWarning`` is emitted and ``torch.linalg.svd``
-    computes the same modes without forming a Gram matrix, after the Gram attempt.
-    In float32 the bound can never hold, so the SVD runs directly, without a warning.
-    Both routes span the same subspace and select the same mode count to rounding; only
-    the signs and the basis of a degenerate (repeated-``sigma``) eigenspace may differ.
+    §3.3, eq. 26-27. The unweighted basis is computed by exactly one route, named by
+    ``route`` and never mixed with the other:
+
+    - ``BasisRoute.SVD`` (default): the thin SVD of ``S``, which computes all
+      ``min(n_samples, n_dofs)`` triplets although only the leading ``r`` are kept. It never
+      squares the condition number of ``S``.
+    - ``BasisRoute.GRAM``: the eigendecomposition of the smaller Gram matrix, ``S S^T`` when
+      ``n_samples <= n_dofs`` and ``S^T S`` otherwise, followed by one Cholesky-QR pass that
+      makes the columns orthonormal to about ``eps``. That is a third to 0.4 of the flops of
+      the SVD and about three times shallower, but it squares the condition number: an
+      eigenvalue is accurate only to ``eps * lambda_max``. The selected modes must keep the
+      smallest ``sigma_r^2 / sigma_1^2`` above ``eps / 1e-10`` (``_GRAM_ORTHOGONALITY_TOLERANCE``),
+      otherwise a ``ValueError`` names ``BasisRoute.SVD``. Float32 is always refused, since the
+      bound cannot hold there. A refusal never falls back to the SVD.
+    - ``BasisRoute.GRAM_UNORTHOGONALIZED``: the same Gram eigenproblem and guard without the
+      Cholesky-QR pass. Cheapest of the three; its columns carry an error of about ``eps / q``
+      (``q`` the eigenvalue ratio of the last kept mode), so they are orthonormal only to the
+      Gram accuracy.
+
+    All routes span the same subspace and select the same mode count to rounding; only the
+    signs and the basis of a degenerate (repeated-``sigma``) eigenspace may differ. The
+    weighted basis (``inner_product``) always uses its own thin QR and small SVD, so ``route``
+    applies to the unweighted basis only.
 
     Unlike the reference (``neuralls.domain.solver``), this port has no
     numpy in/out boundary: ``torch.linalg.svd`` was always an internal
@@ -219,14 +401,15 @@ def compute_pod_basis(
 
     Cost:
         ``N`` = ``n_samples``, ``n`` = ``n_dofs``, ``k`` = ``min(N, n)``, ``K`` =
-        ``max(N, n)``, ``r`` = retained modes. Unweighted, Gram route (well-conditioned):
-        ``W ~ 2 K k^2 + 9 k^3``, plus ``2 n N r`` for the back-projection when ``N <= n``
-        (see ``_gram_basis`` for ``Q``, ``D``, ``L``, ``S`` and the roofline). SVD fallback,
-        paid on top of the Gram attempt: ``W ~ 6 K k^2 + 20 k^3``, ``Q = O(V (n N + k^2))``
-        with ``V = 8`` bytes per ``float64``, ``D`` about ``60 k`` (the bidiagonalization
-        chain), ``L = 1``, ``S = O(1)``. Weighted (``inner_product``):
-        ``W = O(n k^2 + k nnz(W))``, ``D = O(k)`` (the thin QR and the ``k x k``
-        factorizations are chains over ``k``).
+        ``max(N, n)``, ``r`` = retained modes. Unweighted, SVD route: ``W ~ 6 K k^2 + 20 k^3``,
+        ``Q = O(V (n N + k^2))`` with ``V = 8`` bytes per ``float64``, ``D`` about ``60 k``
+        (the bidiagonalization chain), ``L = 1``, ``S = O(1)``. Unweighted, Gram route:
+        ``W ~ 2 K k^2 + 9 k^3``, plus ``2 n N r`` for the back-projection when ``N <= n``,
+        plus ``3 n r^2 + r^3 / 3`` for the Cholesky-QR pass (``L = 2``, ``S = 1``), see
+        ``_gram_basis`` for ``Q``, ``D`` and the roofline. The unorthogonalized Gram route
+        is the same without the Cholesky-QR term. Weighted
+        (``inner_product``): ``W = O(n k^2 + k nnz(W))``, ``D = O(k)`` (the thin QR and the
+        ``k x k`` factorizations are chains over ``k``).
         Roofline: ``W/Q`` is large for every route (``O(k)`` flops per byte), so the fit is
         compute-bound; the flop count, not the traffic, is the cost. Fitting is offline,
         once per family of matrices, and is the dominant offline flop term when ``k`` is
@@ -272,16 +455,21 @@ def compute_pod_basis(
             and so an energy-threshold ``rank``, are those of the weighted problem, so a
             threshold tuned for the Euclidean basis does not carry over. ``None``
             (default) keeps the Euclidean basis exactly.
+        route (BasisRoute): Route of the unweighted basis; ignored when ``inner_product`` is
+            given. Defaults to ``DEFAULT_BASIS_ROUTE``.
 
     Returns:
         torch.Tensor: POD basis Phi_r, shape (n_dofs, r), in the resolved
-            dtype, on the same device as ``snapshots``.
+            dtype, on the same device as ``snapshots``. Orthonormal columns for ``SVD`` and
+            ``GRAM``; for ``GRAM_UNORTHOGONALIZED`` orthonormal only to the Gram accuracy.
 
     Raises:
         ValueError: If ``rank`` is a float outside (0, 1], an int exceeding
             ``min(n_samples, n_dofs)``, ``row_scales`` has a length other
-            than ``n_samples``, or ``inner_product`` is not an ``(n_dofs, n_dofs)``
-            strided or sparse-CSR matrix that is symmetric on the snapshot span.
+            than ``n_samples``, ``inner_product`` is not an ``(n_dofs, n_dofs)``
+            strided or sparse-CSR matrix that is symmetric on the snapshot span, or
+            ``route`` is ``BasisRoute.GRAM`` and the Gram route cannot resolve the snapshots
+            (its message names ``BasisRoute.SVD``).
         torch.linalg.LinAlgError: If ``inner_product`` is not positive definite on
             the snapshot span.
 
@@ -305,7 +493,7 @@ def compute_pod_basis(
         snapshots_t = snapshots_t * row_scales.to(dtype=snapshots_t.dtype).unsqueeze(-1)
 
     if inner_product is None:
-        return _euclidean_basis(snapshots_t, lambda s: _resolve_rank(s, rank, max_rank))
+        return _euclidean_basis(snapshots_t, lambda s: _resolve_rank(s, rank, max_rank), route)
 
     if inner_product.layout not in (torch.strided, torch.sparse_csr):
         raise ValueError(
@@ -320,7 +508,7 @@ def compute_pod_basis(
     q, r = torch.linalg.qr(snapshots_t.mT)  # S^T = Q R; Q: (n_dofs, k), R: (k, n_samples)
     projected = q.mT @ (weight @ q)  # B = Q^T W Q, (k, k)
     # Cholesky reads only the lower triangle, so an asymmetric W would be accepted silently.
-    if not torch.allclose(projected, projected.mT):
+    if not is_symmetric_within_rounding(projected, projection_rounding_scale(weight, q)):
         raise ValueError("inner_product must be symmetric")
     factor = torch.linalg.cholesky(projected)  # B = C C^T
     _, s, zh = torch.linalg.svd(r.mT @ factor, full_matrices=False)  # R^T C = U S Z^T
@@ -331,47 +519,87 @@ def compute_pod_basis(
     return (q @ coefficients).contiguous()  # (n_dofs, r)
 
 
-def compute_ritz_basis(snapshots: torch.Tensor, matrix: torch.Tensor, rank: int) -> torch.Tensor:
-    """Ritz basis: the ``rank`` smallest Ritz vectors of ``matrix`` on the trial space.
+def compute_ritz_basis(
+    snapshots: torch.Tensor,
+    matrix: torch.Tensor,
+    rank: int,
+    route: BasisRoute = DEFAULT_BASIS_ROUTE,
+    min_sigma_ratio: float | None = None,
+) -> torch.Tensor:
+    """Ritz basis: the ``rank`` smallest Ritz vectors of ``matrix`` on the snapshot trial space.
 
-    The trial space is the set of leading POD modes the Gram route resolves: the modes with
-    ``sigma_i / sigma_1 > _GRAM_RESOLVED_SIGMA_RATIO``, orthonormalised by ``_euclidean_basis``.
-    Each dropped direction carries less than about ``2e-6`` of the leading snapshot energy, and
-    these directions are high-frequency, which the smallest Ritz pairs do not use. Iwashita
-    (2023) keeps every non-dependent direction by Gram-Schmidt; this keeps only the resolved
-    ones, because a direction below the cutoff cannot be orthonormalised to the Gram route's
-    accuracy. Duplicated or zero rows add no direction outside ``span(S)``.
+    The trial space is the leading orthonormal directions of span(S) whose singular value
+    exceeds ``min_sigma_ratio`` times the leading one, ``sigma_i / sigma_1 > min_sigma_ratio``.
+    A caller sets the cutoff; ``None`` takes the route's floor, the smallest value that route
+    resolves. The route runs alone and each has its own trial space:
+
+    - ``BasisRoute.SVD``: the thin SVD of ``S``. Floor ``max(N, n) eps``, the rounding level
+      of the singular values of an exactly rank-deficient ``S``, so the cutoff keeps every
+      direction the data resolves. Duplicated or zero rows add no direction outside span(S).
+    - ``BasisRoute.GRAM``: the eigenvectors of the smaller Gram matrix, back-projected and
+      re-orthonormalised by one Cholesky-QR pass. Floor ``_GRAM_MIN_SIGMA_RATIO`` (``1e-7``).
+      Each column is a combination of snapshots, so the span is exact; the re-orthonormalisation
+      removes the ``eps / q`` loss of the Gram eigenvectors. The span error also scales with
+      the gap ``sigma_k - sigma_{k+1}`` of the kept modes, not only with ``sigma_k / sigma_1``.
+    - ``BasisRoute.GRAM_UNORTHOGONALIZED``: the same back-projected Gram eigenvectors with no
+      Cholesky-QR pass. Same floor and span. The columns are not orthonormal: their Gram matrix
+      deviates from the identity by about ``eps / q``: measured ``1.8e-3`` at the floor on the
+      graded set (``GRAM``: ``4e-15``), and the trial space has full column rank only. Below the
+      floor, at ``1e-8``, the measured deviation reaches 4 and deflated PCG loses up to 312
+      iterations, so the floor is not lowered for this route.
+
+    Raising ``min_sigma_ratio`` drops the weakest directions, trading trial dimension for a
+    smaller, better-resolved basis; the route floors bound how far the cutoff can go down.
 
     The projected matrix ``H = Q^T A Q`` is eigendecomposed and the eigenvectors ``Y_c`` of its
-    ``rank`` smallest eigenvalues are kept: ``Z = Q Y_c``. ``Z`` has orthonormal columns and
-    ``Z^T A Z`` is diagonal with the Ritz values. Where POD keeps the directions of largest
-    snapshot energy, this keeps the snapshot-space approximations of the lowest eigenmodes of
-    ``A``, the modes a coarse space or a deflation space must hold (Iwashita 2023). When the
-    snapshots resolve the whole space the result is the ``rank`` smallest eigenvectors of ``A``.
+    ``rank`` smallest eigenvalues are kept: ``Z = Q Y_c``. Where POD keeps the directions of
+    largest snapshot energy, this keeps the snapshot-space approximations of the lowest
+    eigenmodes of ``A``, the modes a coarse space or a deflation space must hold (Iwashita
+    2023). When the snapshots span the whole space the result is the ``rank`` smallest
+    eigenvectors of ``A``.
+
+    For ``SVD`` and ``GRAM``, ``Q`` is orthonormal, so ``Z`` has orthonormal columns and
+    ``Z^T A Z`` is diagonal with the Ritz values. For ``GRAM_UNORTHOGONALIZED``, ``Q`` is not
+    orthonormal and ``H`` is still ``Q^T A Q`` with no ``Q^T Q`` correction. ``Z`` then spans a
+    subspace of span(S) with full column rank, but its columns are not orthonormal and
+    ``Z^T A Z`` is only approximately diagonal. The route is kept because it matched the
+    iteration counts of ``GRAM`` on every measured cell.
 
     Cost:
-        ``N`` snapshots, ``n`` dofs, ``z = nnz(A)`` (``n^2`` dense), ``r`` = trial dimension
-        (the resolved POD modes, ``r <= min(N, n)``), ``c = rank``, ``V = 8`` bytes per
-        ``float64``, ``N <= n``. Gram route (``S S^T``): ``W = 2nN^2 + 9N^3`` (the Gram product
-        and its ``eigh``) ``+ 2nNr`` (back-projection) ``+ 2zr + 2nr^2`` (``A Q`` and
-        ``Q^T (A Q)``) ``+ 9r^3`` (``eigh``) ``+ 2nrc`` (``Q Y_c``); ``Q = O(V (nN + z))``,
-        ``D = O(N)`` (the ``eigh`` tridiagonalisation chains), ``L = O(1)`` and ``S = O(1)``
-        (the trial dimension is read once).
+        ``N`` snapshots, ``n`` dofs, ``z = nnz(A)`` (``n^2`` dense), ``K = max(N, n)``,
+        ``m = min(N, n)``, ``r`` = trial dimension (``r <= m``), ``c = rank``, ``V = 8`` bytes
+        per ``float64``. Common to all routes after the basis: ``W = 2 z r + 2 n r^2``
+        (``A Q`` and ``Q^T (A Q)``) ``+ 9 r^3`` (``eigh``) ``+ 2 n r c`` (``Q Y_c``);
+        ``D = O(r)`` for the ``eigh`` chain; ``L = O(1)``; ``S = O(1)`` (the trial dimension
+        is read once).
+        SVD route basis: ``W = 6 K m^2 + 20 m^3``, ``Q = O(V (n N + m^2))``, ``D`` about ``60 m``.
+        Gram-family basis: ``W = 2 K m^2 + 9 m^3`` (Gram product and ``eigh``) ``+ 2 n N r``
+        (back-projection, ``N <= n`` only); ``Q = O(V (n N + m^2))``, ``D = O(m)`` (the ``eigh``
+        chain). ``GRAM`` adds ``2 n r^2 + r^3 / 3`` (Cholesky-QR, see ``_cholesky_qr``) and an
+        ``O(r)`` Cholesky chain; ``GRAM_UNORTHOGONALIZED`` adds nothing.
 
     Args:
         snapshots (torch.Tensor): Snapshot ensemble, shape ``(N, n)``; any row rank.
         matrix (torch.Tensor): SPD matrix ``A``, strided or sparse CSR, shape ``(n, n)``.
             Cast to the snapshots' dtype and device.
         rank (int): Number of Ritz vectors kept, ``1 <= rank <= dim`` of the trial space.
+        route (BasisRoute): Route of the trial basis. Defaults to ``DEFAULT_BASIS_ROUTE``.
+        min_sigma_ratio (float | None): Trial-space cutoff on ``sigma_i / sigma_1``, in
+            ``[floor, 1)`` for the route's floor. ``None`` uses the floor.
 
     Returns:
-        torch.Tensor: ``Z``, shape ``(n, rank)``, orthonormal columns inside span(S),
-            ordered by ascending Ritz value.
+        torch.Tensor: ``Z``, shape ``(n, rank)``, ordered by ascending Ritz value. For ``SVD``
+            and ``GRAM`` the columns are orthonormal inside span(S); for
+            ``GRAM_UNORTHOGONALIZED`` they have full column rank inside span(S) but are not
+            orthonormal (see above).
 
     Raises:
         ValueError: If ``rank`` is outside ``[1, min(N, n)]``, the snapshots are zero or
-            non-finite, ``rank`` exceeds the trial space dimension, or ``matrix`` is not
-            symmetric on the trial space.
+            non-finite, ``min_sigma_ratio`` is outside the route's ``[floor, 1)``, ``rank``
+            exceeds the trial space dimension, ``matrix`` is not symmetric on the trial space,
+            or a Gram route cannot take the snapshot dtype.
+        torch.linalg.LinAlgError: If the ``GRAM`` route's Cholesky-QR finds the trial columns
+            dependent.
 
     References:
         - Iwashita (2023): Ritz selection of a data-driven coarse space.
@@ -383,11 +611,16 @@ def compute_ritz_basis(snapshots: torch.Tensor, matrix: torch.Tensor, rank: int)
         raise ValueError(f"rank must be in [1, min(n_samples, n_dofs)={max_rank}], got {rank}")
     if not bool(torch.isfinite(snapshots).all()) or not bool(snapshots.any()):
         raise ValueError("snapshots are zero or non-finite")
+    floor = _sigma_ratio_floor(route, snapshots)
+    if min_sigma_ratio is None:
+        min_sigma_ratio = floor
+    elif not floor <= min_sigma_ratio < 1.0:
+        raise ValueError(
+            f"min_sigma_ratio must be in [{floor:.3g}, 1) for BasisRoute.{route.name}, "
+            f"got {min_sigma_ratio}"
+        )
     matrix = matrix.to(device=snapshots.device, dtype=snapshots.dtype)
-    orthonormal = _euclidean_basis(
-        snapshots,
-        lambda s: int((s > _GRAM_RESOLVED_SIGMA_RATIO * s[0]).sum()) if s[0] > 0.0 else 0,
-    )  # (n, r)
+    orthonormal = _ritz_trial_basis(snapshots, route, min_sigma_ratio)  # (n, r)
     trial_dimension = orthonormal.shape[1]
     if rank > trial_dimension:
         raise ValueError(f"rank ({rank}) exceeds the trial space dimension ({trial_dimension})")

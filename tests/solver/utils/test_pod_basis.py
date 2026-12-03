@@ -17,10 +17,59 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 
-from torchalg.utils.pod_basis import _svd_basis, compute_pod_basis, compute_ritz_basis
+from torchalg.utils.pod_basis import (
+    _GRAM_MIN_SIGMA_RATIO,
+    DEFAULT_BASIS_ROUTE,
+    BasisRoute,
+    _svd_basis,
+    compute_pod_basis,
+    compute_ritz_basis,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+MILD_SAMPLES = 40
+"""Snapshot count of the well-conditioned Gram fixtures (their dofs are 200)."""
+UNORTHOGONALIZED_ATOL = 1e-12
+"""Absolute tolerance of the unorthogonalized Gram modes against a dense ``eigh`` oracle.
+
+Measured: the largest deviation from the dense ``eigh`` oracle is 9.7e-17 on this spectrum. The
+route's own loss at the 10th mode, ``eps / q`` with ``q = 0.8**18 = 1.8e-2``, is about 1.2e-14.
+``1e-12`` keeps a margin of 1e4 over the measurement."""
+
+
+@pytest.fixture
+def mild_spectrum() -> list[float]:
+    """Geometric singular values ``0.8**i``: the Gram route's accuracy bound holds."""
+    return [0.8**i for i in range(MILD_SAMPLES)]
+
+
+@pytest.fixture
+def mild_snapshots(
+    snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+    mild_spectrum: list[float],
+) -> torch.Tensor:
+    """``MILD_SAMPLES`` snapshots of ``mild_spectrum``."""
+    return snapshots_with_spectrum(mild_spectrum, MILD_SAMPLES)
+
+
+@pytest.fixture
+def ill_spectrum() -> list[float]:
+    """Singular values spread over eight decades: past the Gram route's accuracy limit."""
+    return [10.0 ** (-8 * i / (MILD_SAMPLES - 1)) for i in range(MILD_SAMPLES)]
+
+
+@pytest.fixture
+def gap_spectrum() -> list[float]:
+    """Ten resolved modes, then a rounding-level tail: a large gap above the truncation."""
+    return [0.5**i for i in range(10)] + [1e-9] * 30
+
+
+@pytest.fixture
+def rank_deficient_spectrum() -> list[float]:
+    """Exactly eight nonzero singular values."""
+    return [1.0 - 0.1 * i for i in range(8)]
 
 
 class TestComputePodBasis:
@@ -51,6 +100,11 @@ class TestComputePodBasis:
         """rank > n_samples must raise ValueError."""
         with pytest.raises(ValueError, match="rank"):
             compute_pod_basis(poisson_snapshots, rank=poisson_snapshots.shape[0] + 1)
+
+    def test_integer_rank_below_one_raises(self, poisson_snapshots: torch.Tensor) -> None:
+        """A zero or negative mode count must raise, not return an empty basis."""
+        with pytest.raises(ValueError, match="at least 1"):
+            compute_pod_basis(poisson_snapshots, rank=0)
 
     def test_dtype_preserved_float32(self, poisson_snapshots: torch.Tensor) -> None:
         """float32 input must produce a float32 basis (no silent upcast)."""
@@ -176,42 +230,72 @@ def _gram_route_subspace_error_bound(spectrum: list[float], selected: int) -> fl
     return eps * (spectrum[0] / spectrum[selected - 1]) ** 2
 
 
-FALLBACK_WARNING = "falls back to the thin SVD"
-
-
 class TestGramRoute:
-    """The unweighted fit works in the smaller Gram matrix and falls back to the SVD."""
+    """``BasisRoute.GRAM`` solves the Gram eigenproblem and refuses inputs it cannot trust."""
 
     @pytest.mark.parametrize("rank", [10, 0.999, 0.99999])
     def test_well_conditioned_matches_svd_without_calling_svd(
         self,
-        snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+        mild_snapshots: torch.Tensor,
+        mild_spectrum: list[float],
         forbid_svd: Callable[..., tuple[torch.Tensor, ...]],
         rank: float,
     ) -> None:
         """Mild decay: same subspace, same selected k, and no SVD is computed."""
-        spectrum = [0.8**i for i in range(40)]
-        snapshots = snapshots_with_spectrum(spectrum, 40)
-        basis = compute_pod_basis(snapshots, rank)
-        reference = _svd_reference(snapshots, rank, svd=forbid_svd)
+        basis = compute_pod_basis(mild_snapshots, rank, route=BasisRoute.GRAM)
+        reference = _svd_reference(mild_snapshots, rank, svd=forbid_svd)
         assert basis.shape == reference.shape
-        bound = _gram_route_subspace_error_bound(spectrum, basis.shape[1])
+        bound = _gram_route_subspace_error_bound(mild_spectrum, basis.shape[1])
         assert 1.0 - _min_principal_cosine(basis, reference) <= bound
         torch.testing.assert_close(
             basis.T @ basis, torch.eye(basis.shape[1], dtype=basis.dtype), atol=1e-10, rtol=0.0
         )
 
-    @pytest.mark.parametrize("rank", [30, 40, 0.9999999999])
-    def test_ill_conditioned_falls_back_to_svd(
+    @pytest.mark.parametrize("route", [BasisRoute.GRAM, BasisRoute.GRAM_UNORTHOGONALIZED])
+    def test_ill_conditioned_raises_and_names_the_svd_route(
         self,
         snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+        ill_spectrum: list[float],
+        route: BasisRoute,
+    ) -> None:
+        """Modes past the Gram matrix's accuracy limit are refused: no silent or warned fallback."""
+        snapshots = snapshots_with_spectrum(ill_spectrum, MILD_SAMPLES)
+        with pytest.raises(ValueError, match=r"BasisRoute\.SVD"):
+            compute_pod_basis(snapshots, 30, route=route)
+
+    def test_gram_route_output_is_orthonormal(self, mild_snapshots: torch.Tensor) -> None:
+        """The Cholesky-QR pass takes the Gram modes to orthonormal columns to rounding."""
+        basis = compute_pod_basis(mild_snapshots, 10, route=BasisRoute.GRAM)
+        gram = basis.mT @ basis
+        assert torch.linalg.matrix_norm(gram - torch.eye(10, dtype=basis.dtype), ord=2) <= 1e-13
+
+    def test_unorthogonalized_gram_route_matches_dense_eigh_oracle(
+        self, mild_snapshots: torch.Tensor
+    ) -> None:
+        """``GRAM_UNORTHOGONALIZED`` equals the dense ``eigh`` of ``S S^T``, back-projected.
+
+        The oracle shares no helper with the route: ``N <= n`` here, so the smaller Gram matrix
+        is ``S S^T``; its top eigenvectors ``u_i`` (ascending ``eigh``, reversed) give the modes
+        ``S^T u_i / sigma_i``. Compared up to each column's sign.
+        """
+        eigenvalues, eigenvectors = torch.linalg.eigh(mild_snapshots @ mild_snapshots.T)
+        leading = eigenvectors[:, -10:].flip(1)
+        sigma = eigenvalues[-10:].flip(0).sqrt()
+        expected = (mild_snapshots.T @ leading) / sigma
+        basis = compute_pod_basis(mild_snapshots, 10, route=BasisRoute.GRAM_UNORTHOGONALIZED)
+        signs = torch.sign((basis * expected).sum(dim=0))
+        torch.testing.assert_close(basis, expected * signs, atol=UNORTHOGONALIZED_ATOL, rtol=0.0)
+
+    @pytest.mark.parametrize("rank", [30, 40, 0.9999999999])
+    def test_ill_conditioned_svd_route_takes_the_modes(
+        self,
+        snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+        ill_spectrum: list[float],
         rank: float,
     ) -> None:
-        """Modes past the Gram matrix's accuracy limit are taken from the SVD instead."""
-        spectrum = [10.0 ** (-8 * i / 39) for i in range(40)]
-        snapshots = snapshots_with_spectrum(spectrum, 40)
-        with pytest.warns(RuntimeWarning, match=FALLBACK_WARNING):
-            basis = compute_pod_basis(snapshots, rank)
+        """The same input the Gram route refuses is served by the SVD route."""
+        snapshots = snapshots_with_spectrum(ill_spectrum, MILD_SAMPLES)
+        basis = compute_pod_basis(snapshots, rank, route=BasisRoute.SVD)
         reference = _svd_reference(snapshots, rank)
         assert basis.shape == reference.shape
         assert _min_principal_cosine(basis, reference) >= SAME_SUBSPACE
@@ -219,23 +303,24 @@ class TestGramRoute:
     def test_ill_conditioned_energy_truncation_stays_on_gram_route(
         self,
         snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+        gap_spectrum: list[float],
         forbid_svd: Callable[..., tuple[torch.Tensor, ...]],
     ) -> None:
-        """A large singular-value gap truncated above it is accurate: no fallback needed."""
-        spectrum = [0.5**i for i in range(10)] + [1e-9] * 30
-        snapshots = snapshots_with_spectrum(spectrum, 40)
-        basis = compute_pod_basis(snapshots, 0.9999)
+        """A large singular-value gap truncated above it is accurate: the Gram route accepts it."""
+        snapshots = snapshots_with_spectrum(gap_spectrum, MILD_SAMPLES)
+        basis = compute_pod_basis(snapshots, 0.9999, route=BasisRoute.GRAM)
         assert basis.shape[1] <= 10
 
     @pytest.mark.parametrize("rank", [8, 12, 1.0])
-    def test_rank_deficient_matches_svd(
+    def test_rank_deficient_svd_route_matches_reference(
         self,
         snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+        rank_deficient_spectrum: list[float],
         rank: float,
     ) -> None:
         """Exactly 8 nonzero modes: a count beyond 8 needs the SVD's null-space vectors."""
-        snapshots = snapshots_with_spectrum([1.0 - 0.1 * i for i in range(8)], 20)
-        basis = compute_pod_basis(snapshots, rank)
+        snapshots = snapshots_with_spectrum(rank_deficient_spectrum, 20)
+        basis = compute_pod_basis(snapshots, rank, route=BasisRoute.SVD)
         reference = _svd_reference(snapshots, rank)
         assert basis.shape == reference.shape
         assert _min_principal_cosine(basis[:, :8], reference[:, :8]) >= SAME_SUBSPACE
@@ -248,6 +333,7 @@ class TestGramRoute:
     def test_more_samples_than_dofs_matches_svd(
         self,
         snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+        mild_spectrum: list[float],
         forbid_svd: Callable[..., tuple[torch.Tensor, ...]],
         n_samples: int,
         rank: float,
@@ -257,13 +343,12 @@ class TestGramRoute:
         Same subspace and the same retained singular values (``||S phi_i||``) as the
         thin SVD, to the Gram route's documented accuracy.
         """
-        spectrum = [0.8**i for i in range(40)]
-        snapshots = snapshots_with_spectrum(spectrum, n_samples)
-        basis = compute_pod_basis(snapshots, rank)
+        snapshots = snapshots_with_spectrum(mild_spectrum, n_samples)
+        basis = compute_pod_basis(snapshots, rank, route=BasisRoute.GRAM)
         _, singular_values, _ = forbid_svd(snapshots, full_matrices=False)
         reference = _svd_reference(snapshots, rank, svd=forbid_svd)
         assert basis.shape == reference.shape
-        bound = _gram_route_subspace_error_bound(spectrum, basis.shape[1])
+        bound = _gram_route_subspace_error_bound(mild_spectrum, basis.shape[1])
         assert 1.0 - _min_principal_cosine(basis, reference) <= bound
         retained = torch.linalg.vector_norm(snapshots @ basis, dim=0)
         torch.testing.assert_close(
@@ -273,29 +358,84 @@ class TestGramRoute:
             basis.T @ basis, torch.eye(basis.shape[1], dtype=basis.dtype), atol=1e-10, rtol=0.0
         )
 
-    def test_ill_conditioned_more_samples_than_dofs_falls_back_and_warns(
-        self, snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor]
+    @pytest.mark.parametrize("route", [BasisRoute.GRAM, BasisRoute.GRAM_UNORTHOGONALIZED])
+    def test_ill_conditioned_more_samples_than_dofs_raises(
+        self,
+        snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+        ill_spectrum: list[float],
+        route: BasisRoute,
     ) -> None:
-        """``N > n_dofs`` uses the same accuracy guard: too-small modes take the SVD, loudly."""
-        spectrum = [10.0 ** (-8 * i / 39) for i in range(40)]
-        snapshots = snapshots_with_spectrum(spectrum, 300)
-        with pytest.warns(RuntimeWarning, match=FALLBACK_WARNING):
-            basis = compute_pod_basis(snapshots, 30)
-        reference = _svd_reference(snapshots, 30)
-        assert basis.shape == reference.shape
-        assert _min_principal_cosine(basis, reference) >= SAME_SUBSPACE
+        """``N > n_dofs`` uses the same accuracy guard; the refusal names the route that ran."""
+        snapshots = snapshots_with_spectrum(ill_spectrum, 300)
+        with pytest.raises(ValueError, match=r"BasisRoute\.SVD") as refusal:
+            compute_pod_basis(snapshots, 30, route=route)
+        assert f"BasisRoute.{route.name}" in str(refusal.value)
 
-    def test_float32_never_trusts_the_gram_matrix(
-        self, snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor]
+    @pytest.mark.parametrize("route", [BasisRoute.GRAM, BasisRoute.GRAM_UNORTHOGONALIZED])
+    def test_float32_gram_routes_are_refused(
+        self, mild_snapshots: torch.Tensor, route: BasisRoute
     ) -> None:
-        """float32 can never pass the Gram guard, so the SVD runs directly, silently; dtype is kept."""
-        snapshots = snapshots_with_spectrum([0.8**i for i in range(40)], 40).to(torch.float32)
+        """float32 can never pass the Gram guard, so both Gram routes are refused up front."""
+        snapshots = mild_snapshots.to(torch.float32)
+        with pytest.raises(ValueError, match=r"BasisRoute\.SVD"):
+            compute_pod_basis(snapshots, 10, route=route)
+
+    def test_float32_svd_route_keeps_dtype(self, mild_snapshots: torch.Tensor) -> None:
+        snapshots = mild_snapshots.to(torch.float32)
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            basis = compute_pod_basis(snapshots, 10)
+            basis = compute_pod_basis(snapshots, 10, route=BasisRoute.SVD)
         assert basis.dtype == torch.float32
         reference = _svd_reference(snapshots, 10)
         assert _min_principal_cosine(basis, reference) >= 1.0 - 1e-5
+
+
+class TestRouteDispatch:
+    """Each route runs its own helper and nothing else: no mixed scheme."""
+
+    @pytest.mark.parametrize(
+        ("route", "calls"),
+        [
+            (BasisRoute.SVD, ["_svd_basis"]),
+            (BasisRoute.GRAM, ["_gram_basis", "_cholesky_qr"]),
+            (BasisRoute.GRAM_UNORTHOGONALIZED, ["_gram_basis"]),
+        ],
+    )
+    def test_pod_route_calls_only_its_path(
+        self,
+        pod_route_calls: list[str],
+        mild_snapshots: torch.Tensor,
+        route: BasisRoute,
+        calls: list[str],
+    ) -> None:
+        compute_pod_basis(mild_snapshots, 10, route=route)
+        assert pod_route_calls == calls
+
+    def test_default_pod_route_is_svd(
+        self, pod_route_calls: list[str], poisson_snapshots: torch.Tensor
+    ) -> None:
+        assert DEFAULT_BASIS_ROUTE is BasisRoute.SVD
+        compute_pod_basis(poisson_snapshots, rank=5)
+        assert pod_route_calls == ["_svd_basis"]
+
+    @pytest.mark.parametrize(
+        ("route", "calls"),
+        [
+            (BasisRoute.SVD, ["_svd_basis"]),
+            (BasisRoute.GRAM, ["_gram_unorthogonalized_ritz_basis", "_cholesky_qr"]),
+            (BasisRoute.GRAM_UNORTHOGONALIZED, ["_gram_unorthogonalized_ritz_basis"]),
+        ],
+    )
+    def test_ritz_route_calls_only_its_path(
+        self,
+        pod_route_calls: list[str],
+        resolved_spectrum_snapshots: torch.Tensor,
+        poisson_200: torch.Tensor,
+        route: BasisRoute,
+        calls: list[str],
+    ) -> None:
+        compute_ritz_basis(resolved_spectrum_snapshots, poisson_200, rank=3, route=route)
+        assert pod_route_calls == calls
 
 
 class TestSvdBasisLayout:
@@ -508,22 +648,25 @@ class TestComputeRitzBasis:
     def test_graded_snapshots_stay_in_resolved_span(
         self, graded_snapshots: torch.Tensor, poisson_200: torch.Tensor
     ) -> None:
-        """Modes with ``sigma / sigma_1`` above 1.49e-3 span the trial space.
+        """Modes with ``sigma / sigma_1`` above ``1e-3`` span the trial space.
 
         The spectrum is ``[1, 0.1, 1e-2, 5e-3, 1e-4, 1e-8]``: the first four pass the cutoff,
         the 1e-4 and 1e-8 directions do not and must not reach the Ritz vectors.
         """
-        basis = compute_ritz_basis(graded_snapshots, poisson_200, rank=3)
+        basis = compute_ritz_basis(graded_snapshots, poisson_200, rank=3, min_sigma_ratio=1e-3)
         _, _, vh = torch.linalg.svd(graded_snapshots, full_matrices=False)
         resolved = vh[:4].T
         assert torch.linalg.norm(basis - resolved @ (resolved.T @ basis)) < 1e-10
 
+    @pytest.mark.parametrize("route", list(BasisRoute))
     def test_rank_above_trial_dimension_is_rejected(
-        self, trial_limited_snapshots: torch.Tensor, poisson_200: torch.Tensor
+        self, trial_limited_snapshots: torch.Tensor, poisson_200: torch.Tensor, route: BasisRoute
     ) -> None:
-        """Only the three modes above the cutoff form the trial space, so rank 4 is refused."""
+        """Only the three modes above ``1e-3`` form the trial space, so rank 4 is refused."""
         with pytest.raises(ValueError, match="trial space dimension"):
-            compute_ritz_basis(trial_limited_snapshots, poisson_200, rank=4)
+            compute_ritz_basis(
+                trial_limited_snapshots, poisson_200, rank=4, route=route, min_sigma_ratio=1e-3
+            )
 
     def test_resolved_snapshots_match_full_span_oracle(
         self, resolved_spectrum_snapshots: torch.Tensor, poisson_200: torch.Tensor
@@ -594,9 +737,179 @@ class TestComputeRitzBasis:
         poisson_200: torch.Tensor,
     ) -> None:
         """Float32 snapshots with a float64 matrix: the result is float32 and matches the oracle."""
-        oracle = compute_ritz_basis(graded_snapshots, poisson_200, rank=3)
-        basis = compute_ritz_basis(graded_float32_snapshots, poisson_200, rank=3)
+        oracle = compute_ritz_basis(graded_snapshots, poisson_200, rank=3, min_sigma_ratio=1e-3)
+        basis = compute_ritz_basis(
+            graded_float32_snapshots, poisson_200, rank=3, min_sigma_ratio=1e-3
+        )
         assert basis.dtype == torch.float32
         torch.testing.assert_close(
             _projector(basis.double()), _projector(oracle), atol=1e-4, rtol=0.0
         )
+
+
+def _trial_dimension(snapshots: torch.Tensor, min_sigma_ratio: float) -> int:
+    """Modes with ``sigma_i / sigma_1 > min_sigma_ratio``, from the thin SVD."""
+    sigma = torch.linalg.svdvals(snapshots)
+    return int((sigma > min_sigma_ratio * sigma[0]).sum())
+
+
+def _subspace_distance(a: torch.Tensor, b: torch.Tensor) -> float:
+    """Sine of the largest principal angle between span(a) and span(b), both orthonormal."""
+    return float(torch.linalg.matrix_norm(a - b @ (b.mT @ a), ord=2))
+
+
+OLD_GRAM_CUT = 1.49e-3
+"""The ``sigma_i / sigma_1`` below which the previous Gram-based Ritz trial space dropped modes."""
+
+FLOOR_SUBSPACE_BOUND = 1e-2
+"""Largest sine of the principal angle between the Gram and SVD trial spaces at the Gram floor.
+
+Measured on the graded Gaussian set (64 snapshots, 900 dofs) at ``_GRAM_MIN_SIGMA_RATIO``:
+4.4e-3. The Gram eigenvectors of the last kept mode carry about ``eps / q`` = 0.02 error
+(``q`` its eigenvalue ratio, 1e-14), and the Cholesky-QR step restores orthonormality but not
+direction, so the bound keeps a margin above that measurement.
+"""
+
+MODERATE_SUBSPACE_BOUND = 1e-8
+"""Largest sine of the principal angle between the two trial spaces at ``min_sigma_ratio=1e-4``.
+
+Measured on the same set at that cutoff (19 modes): 5.9e-10, the ``eps / q`` scaling with
+``q = 1e-8``.
+"""
+
+ORTHONORMAL_BOUND = 1e-12
+"""Largest ``|Z^T Z - I|`` entry accepted from the Gram route's Ritz basis."""
+
+
+class TestRitzGraded:
+    """Ritz trial spaces on the graded Gaussian set: the cutoff is exercised there."""
+
+    def test_svd_trial_space_exceeds_the_old_gram_cut(
+        self, graded_gaussian_snapshots: torch.Tensor, laplacian_2d: torch.Tensor
+    ) -> None:
+        svd_floor = max(graded_gaussian_snapshots.shape) * torch.finfo(torch.float64).eps
+        assert _trial_dimension(graded_gaussian_snapshots, OLD_GRAM_CUT) < _trial_dimension(
+            graded_gaussian_snapshots, svd_floor
+        )
+        basis = compute_ritz_basis(
+            graded_gaussian_snapshots, laplacian_2d, rank=16, route=BasisRoute.SVD
+        )
+        assert basis.shape == (laplacian_2d.shape[0], 16)
+
+    @pytest.mark.parametrize(
+        ("min_sigma_ratio", "bound"),
+        [(_GRAM_MIN_SIGMA_RATIO, FLOOR_SUBSPACE_BOUND), (1e-4, MODERATE_SUBSPACE_BOUND)],
+        ids=["floor", "moderate_cutoff"],
+    )
+    def test_gram_trial_space_matches_svd_trial_space(
+        self,
+        graded_gaussian_snapshots: torch.Tensor,
+        laplacian_2d: torch.Tensor,
+        min_sigma_ratio: float,
+        bound: float,
+    ) -> None:
+        """Ritz vectors at full trial dimension span the same space under both routes."""
+        trial = _trial_dimension(graded_gaussian_snapshots, min_sigma_ratio)
+        svd = compute_ritz_basis(
+            graded_gaussian_snapshots,
+            laplacian_2d,
+            rank=trial,
+            route=BasisRoute.SVD,
+            min_sigma_ratio=min_sigma_ratio,
+        )
+        gram = compute_ritz_basis(
+            graded_gaussian_snapshots,
+            laplacian_2d,
+            rank=trial,
+            route=BasisRoute.GRAM,
+            min_sigma_ratio=min_sigma_ratio,
+        )
+        assert _subspace_distance(gram, svd) <= bound
+        torch.testing.assert_close(
+            gram.T @ gram, torch.eye(trial, dtype=gram.dtype), atol=ORTHONORMAL_BOUND, rtol=0.0
+        )
+
+    @pytest.mark.parametrize(
+        ("route", "min_sigma_ratio"),
+        [
+            (BasisRoute.GRAM, 1e-8),
+            (BasisRoute.GRAM_UNORTHOGONALIZED, 1e-8),
+            (BasisRoute.SVD, 1e-14),
+            (BasisRoute.GRAM, 1.0),
+            (BasisRoute.GRAM_UNORTHOGONALIZED, 1.0),
+            (BasisRoute.SVD, 1.0),
+        ],
+    )
+    def test_min_sigma_ratio_outside_the_route_range_is_rejected(
+        self,
+        graded_gaussian_snapshots: torch.Tensor,
+        laplacian_2d: torch.Tensor,
+        route: BasisRoute,
+        min_sigma_ratio: float,
+    ) -> None:
+        with pytest.raises(ValueError, match="min_sigma_ratio"):
+            compute_ritz_basis(
+                graded_gaussian_snapshots,
+                laplacian_2d,
+                rank=3,
+                route=route,
+                min_sigma_ratio=min_sigma_ratio,
+            )
+
+
+class TestRitzRouteAgreement:
+    def test_routes_span_the_same_space_on_well_conditioned_snapshots(
+        self, random_rhs_snapshots: torch.Tensor, laplacian_2d: torch.Tensor
+    ) -> None:
+        rank = random_rhs_snapshots.shape[0]
+        svd = compute_ritz_basis(
+            random_rhs_snapshots, laplacian_2d, rank=rank, route=BasisRoute.SVD
+        )
+        gram = compute_ritz_basis(
+            random_rhs_snapshots, laplacian_2d, rank=rank, route=BasisRoute.GRAM
+        )
+        assert _subspace_distance(gram, svd) <= 1e-12
+
+    def test_unorthogonalized_route_spans_the_gram_trial_space(
+        self, random_rhs_snapshots: torch.Tensor, laplacian_2d: torch.Tensor
+    ) -> None:
+        """Without the Cholesky-QR pass the Ritz vectors still span the same trial space.
+
+        ``Z = Q Y`` with ``Y`` square and invertible, so ``span(Z) = span(Q)``; the QR factor
+        of ``Z`` is an orthonormal basis of that span for the distance test.
+        """
+        rank = random_rhs_snapshots.shape[0]
+        gram = compute_ritz_basis(
+            random_rhs_snapshots, laplacian_2d, rank=rank, route=BasisRoute.GRAM
+        )
+        unorthogonalized = compute_ritz_basis(
+            random_rhs_snapshots,
+            laplacian_2d,
+            rank=rank,
+            route=BasisRoute.GRAM_UNORTHOGONALIZED,
+        )
+        span = torch.linalg.qr(unorthogonalized).Q
+        assert _subspace_distance(span, gram) <= 1e-12
+
+    def test_unorthogonalized_route_loses_orthonormality_on_graded_set(
+        self, graded_gaussian_snapshots: torch.Tensor, laplacian_2d: torch.Tensor
+    ) -> None:
+        """At the floor the bare Gram Ritz vectors are measurably non-orthonormal; the GRAM route is not."""
+        trial = _trial_dimension(graded_gaussian_snapshots, _GRAM_MIN_SIGMA_RATIO)
+
+        def orthonormality_error(route: BasisRoute) -> float:
+            basis = compute_ritz_basis(
+                graded_gaussian_snapshots,
+                laplacian_2d,
+                rank=trial,
+                route=route,
+                min_sigma_ratio=_GRAM_MIN_SIGMA_RATIO,
+            )
+            identity = torch.eye(trial, dtype=basis.dtype)
+            return float(torch.linalg.matrix_norm(basis.mT @ basis - identity, ord=2))
+
+        gram_error = orthonormality_error(BasisRoute.GRAM)
+        unorthogonalized_error = orthonormality_error(BasisRoute.GRAM_UNORTHOGONALIZED)
+        assert gram_error <= ORTHONORMAL_BOUND
+        assert unorthogonalized_error > gram_error
+        assert unorthogonalized_error > ORTHONORMAL_BOUND

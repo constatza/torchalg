@@ -60,7 +60,7 @@ References:
       arXiv:2207.02543, 2022).
 """
 
-from torchalg.utils.pod_basis import compute_pod_basis
+from torchalg.utils.pod_basis import BasisRoute, compute_pod_basis
 
 from .coarsening import PODCoarseningStrategy
 from .variants import pod2g_preconditioner
@@ -78,6 +78,7 @@ __all__ = [
     "pod2g_preconditioner",
     # Core
     "PODCoarseningStrategy",
+    "BasisRoute",
     "compute_pod_basis",
     # Weighting
     "apply_jacobi_damping",

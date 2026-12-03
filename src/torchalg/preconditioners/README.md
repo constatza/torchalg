@@ -43,26 +43,32 @@ The snapshots are the caller's: the benchmark recipes (CG errors, Jacobi probes,
 converged solutions) live in `benchmarks/algorithms/snapshots.py`. Row scaling of a
 given block stays with `compute_pod_basis(row_scales=...)` and `pod.weighting`.
 
-`utils.pod_basis.compute_ritz_basis(snapshots, A, rank)` is the Ritz alternative to the
-POD fit. Its trial space is the POD modes the Gram route resolves, `sigma_i / sigma_1 >
-1.49e-3` in float64 (`_GRAM_RESOLVED_SIGMA_RATIO`), orthonormalised by
-`compute_pod_basis`'s Euclidean route; the dropped directions are high-frequency and carry
-under `2e-6` of the leading snapshot energy. It takes `eigh(Q^T A Q)` and maps the `rank`
-eigenvectors of smallest Ritz value back, `Z = Q Y_c` (orthonormal, `Z^T A Z` diagonal);
-`rank` above the trial dimension is refused. POD keeps the directions of largest snapshot
+`utils.pod_basis.compute_ritz_basis(snapshots, A, rank, route=..., min_sigma_ratio=...)` is
+the Ritz alternative to the POD fit. Its trial space is the leading orthonormal directions of
+span(S) with `sigma_i / sigma_1 > min_sigma_ratio`, computed by one `BasisRoute`, never a mix.
+`BasisRoute.SVD` (the default) takes them from the thin SVD with floor `max(N, n) eps`.
+`BasisRoute.GRAM` takes them from the Gram eigenvectors, back-projected and re-orthonormalised
+by one Cholesky-QR pass, with floor `1e-7`; below the floor the Gram eigenvalues are rounding
+noise. `BasisRoute.GRAM_UNORTHOGONALIZED` takes the same directions with no Cholesky-QR pass,
+so they have full column rank but are not orthonormal (Gram deviation `eps / q`, measured
+`1.8e-3` at the floor on the graded set); same floor. A cutoff below a route's floor, or at or
+above 1, is refused. `None` takes the floor.
+It takes `eigh(Q^T A Q)` and maps the `rank` eigenvectors of smallest Ritz value back,
+`Z = Q Y_c` (orthonormal, `Z^T A Z` diagonal); `rank` above the trial dimension is refused. POD keeps the directions of largest snapshot
 energy; Ritz keeps the snapshot-space approximations of the lowest modes of `A`. When the
 snapshots resolve the whole space it returns the exact smallest eigenvectors. Either basis
 feeds `PODCoarseningStrategy` or `deflation.Deflation`.
 
-The unweighted fit eigendecomposes the `n_samples x n_samples` Gram matrix
-`S S^T` and projects the eigenvectors back through `S` (about 2 times fewer
-flops and 3 times shallower than the thin SVD, which computes all
-`min(n_samples, n_dofs)` triplets). Squared conditioning limits it: the Gram
-route is used only when the smallest selected `sigma_r^2 / sigma_1^2` exceeds
-`eps / 1e-10` (orthonormality error below `1e-10`; never in float32), and
-the SVD runs otherwise and whenever `n_samples > n_dofs`. Both span the same
-subspace and select the same mode count. The weighted (`inner_product`) fit
-already works in the snapshot subspace and is unchanged.
+The unweighted POD fit takes one `route`, never a mix: `BasisRoute.SVD` (default),
+`BasisRoute.GRAM`, or `BasisRoute.GRAM_UNORTHOGONALIZED`. The Gram routes eigendecompose the
+smaller Gram matrix (`S S^T` when `n_samples <= n_dofs`, else `S^T S`) and project back
+through `S`: about 2 times fewer flops and 3 times shallower than the thin SVD, which computes
+all `min(n_samples, n_dofs)` triplets. `GRAM` then applies one Cholesky-QR pass (orthonormal
+to about `eps`); `GRAM_UNORTHOGONALIZED` skips it and is the cheapest. Squared conditioning
+limits both: they raise `ValueError` (naming `BasisRoute.SVD`) unless the smallest selected
+`sigma_r^2 / sigma_1^2` exceeds `eps / 1e-10`, and they are always refused in float32. None
+falls back to the SVD. All routes span the same subspace and select the same mode count. The
+weighted (`inner_product`) fit already works in the snapshot subspace and ignores `route`.
 `PODCoarseningStrategy.build_transfer` forms `Phi^T (A Phi)` as a full
 GEMM (`2 nnz r + 2 n r^2` flops); the symmetric half saves 23% of the flops
 but measured slower (15 launches against 2), so it needs a triangular-output

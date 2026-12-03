@@ -287,10 +287,10 @@ def deflated_pcg(
     PCG with preconditioner ``M`` runs on the deflated system ``P A x_hat = P b``
     (``P = I - A Z E^-1 Z^T`` from ``deflation``), then the final correction
     ``x = Q b + P^T x_hat`` (``Q = Z E^-1 Z^T``) restores the deflated components. Since
-    ``b - A x = P (b - A x_hat)``, the residual PCG tracks is the true residual of ``x``,
-    with no component along ``Z`` (``Z^T P = 0``). The stopping test is that true
-    residual against ``max(rtol * ||b||, atol)``, the same test ``pcg`` applies, so the
-    two are comparable at one tolerance. ``M = RelaxationPreconditioner(JacobiSmoother(),
+    ``b - A x = P (b - A x_hat)``, the recursive residual PCG tracks equals the true
+    residual of ``x`` in exact arithmetic, with no component along ``Z`` (``Z^T P = 0``).
+    The stopping test is that residual against ``max(rtol * ||b||, atol)``, the same test
+    ``pcg`` applies, so the two are comparable at one tolerance. ``M = RelaxationPreconditioner(JacobiSmoother(),
     1)`` is DPCG-1; ``2 nu`` sweeps give DPCG-2nu, the cost-matched comparator of a pod2g
     ``V(nu, nu)`` cycle (Tang, MacLachlan, Nabben & Vuik 2010, Thm 6.1 and Cor 6.2).
 
@@ -320,9 +320,9 @@ def deflated_pcg(
 
     Returns:
         tuple[torch.Tensor, SolverResult]: ``x`` and the diagnostics of the deflated
-            PCG run (its residuals are the true residuals of the corrected iterates),
-            reported against the caller's system: ``tol``/``atol`` are ``rtol``/``atol``
-            and relative residuals are over ``||b||``.
+            PCG run (its recursive residuals equal the true residuals of the corrected
+            iterates in exact arithmetic), reported against the caller's system:
+            ``tol``/``atol`` are ``rtol``/``atol`` and relative residuals are over ``||b||``.
 
     References:
         - Tang, J. M., Nabben, R., Vuik, C., & Erlangga, Y. A. (2009). Comparison of

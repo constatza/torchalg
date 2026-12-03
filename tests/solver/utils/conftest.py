@@ -7,11 +7,13 @@ Builds on the session-wide ``torch_dtype``/``to_torch`` fixtures from
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING
 
 import pytest
 import torch
 
+from torchalg.utils import pod_basis as pod_basis_module
 from torchalg.utils.pod_basis import compute_pod_basis
 
 if TYPE_CHECKING:
@@ -312,6 +314,85 @@ def resolved_spectrum_snapshots(
 ) -> torch.Tensor:
     """Five snapshots, spectrum ``[1, 0.5, 0.2, 0.1, 0.05]``: every mode passes the cutoff."""
     return snapshots_with_spectrum([1.0, 0.5, 0.2, 0.1, 0.05], 5)
+
+
+GRID_SIDE = 30
+"""Interior points per side of the 2-D Laplacian grid: ``GRID_SIDE ** 2 = 900`` dofs."""
+
+GAUSSIAN_WIDTH = 0.3
+"""Standard deviation of the Gaussian sources that generate the graded snapshots."""
+
+
+@pytest.fixture
+def laplacian_2d() -> torch.Tensor:
+    """Dense 5-point Laplacian on a ``GRID_SIDE x GRID_SIDE`` interior grid, SPD.
+
+    Returns:
+        torch.Tensor: Shape ``(900, 900)``, float64; dof ``i * GRID_SIDE + j`` is grid point
+            ``(i + 1, j + 1) / (GRID_SIDE + 1)``.
+    """
+    side = GRID_SIDE
+    identity = torch.eye(side, dtype=torch.float64)
+    off_diagonal = torch.ones(side - 1, dtype=torch.float64)
+    tridiagonal = 2.0 * identity - torch.diag(off_diagonal, 1) - torch.diag(off_diagonal, -1)
+    return torch.kron(tridiagonal, identity) + torch.kron(identity, tridiagonal)
+
+
+@pytest.fixture
+def graded_gaussian_snapshots(laplacian_2d: torch.Tensor, test_seed: int) -> torch.Tensor:
+    """64 solutions of ``A u = f`` for Gaussian sources at seeded random centres.
+
+    Smooth sources give a rapidly decaying spectrum: the smallest singular values sit far
+    below ``1e-3 * sigma_1``, so the trial-space cutoff is exercised.
+
+    Returns:
+        torch.Tensor: Snapshots of shape ``(64, 900)``, float64, one solution per row.
+    """
+    generator = torch.Generator().manual_seed(test_seed)
+    coords = torch.arange(1, GRID_SIDE + 1, dtype=torch.float64) / (GRID_SIDE + 1)
+    grid_x, grid_y = torch.meshgrid(coords, coords, indexing="ij")
+    points = torch.stack([grid_x.reshape(-1), grid_y.reshape(-1)], dim=1)  # (900, 2)
+    centres = torch.rand(64, 2, generator=generator, dtype=torch.float64)
+    squared = torch.cdist(centres, points).square()  # (64, 900)
+    sources = torch.exp(-squared / (2.0 * GAUSSIAN_WIDTH**2))
+    return torch.linalg.solve(laplacian_2d, sources.mT).mT
+
+
+@pytest.fixture
+def random_rhs_snapshots(laplacian_2d: torch.Tensor, test_seed: int) -> torch.Tensor:
+    """20 solutions of ``A u = b`` for seeded standard-normal right-hand sides.
+
+    Returns:
+        torch.Tensor: Snapshots of shape ``(20, 900)``, float64; a well-conditioned spectrum.
+    """
+    generator = torch.Generator().manual_seed(test_seed)
+    rhs = torch.randn(laplacian_2d.shape[0], 20, generator=generator, dtype=torch.float64)
+    return torch.linalg.solve(laplacian_2d, rhs).mT
+
+
+@pytest.fixture
+def pod_route_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record, in order, which basis helper each call runs.
+
+    Every helper is wrapped, so a route that falls through to another helper shows up here.
+
+    Returns:
+        list[str]: The helper names appended as they are called.
+    """
+    calls: list[str] = []
+
+    def recording(name: str, real: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
+        @functools.wraps(real)
+        def call(*args: object, **kwargs: object) -> torch.Tensor:
+            calls.append(name)
+            return real(*args, **kwargs)
+
+        return call
+
+    for name in ("_svd_basis", "_gram_basis", "_gram_unorthogonalized_ritz_basis", "_cholesky_qr"):
+        real = getattr(pod_basis_module, name)
+        monkeypatch.setattr(pod_basis_module, name, recording(name, real))
+    return calls
 
 
 @pytest.fixture

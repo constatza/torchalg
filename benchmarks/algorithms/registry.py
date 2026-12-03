@@ -40,7 +40,11 @@ from torchalg.preconditioners.implementations._masked_factorization import dense
 from torchalg.preconditioners.implementations.amg import vcycle_amg
 from torchalg.preconditioners.implementations.amg.bootcmatch import BootCMatchPreconditioner
 from torchalg.preconditioners.implementations.amg.smoothers import GaussSeidelSmoother
-from torchalg.preconditioners.implementations.pod import PODCoarseningStrategy, compute_pod_basis
+from torchalg.preconditioners.implementations.pod import (
+    BasisRoute,
+    PODCoarseningStrategy,
+    compute_pod_basis,
+)
 from torchalg.sparse.preconditioners.amg.adaptive import (
     AdaptiveSAPreconditioner as SparseAdaptiveSAPreconditioner,
 )
@@ -187,7 +191,9 @@ def _fixed_cap(iterations: int) -> Callable[[int], int]:
 
 def _pod_amg(problem: Problem) -> AMGPreconditioner:
     return AMGPreconditioner(
-        coarsening=PODCoarseningStrategy(compute_pod_basis(problem.snapshots, POD_RANK)),
+        coarsening=PODCoarseningStrategy(
+            compute_pod_basis(problem.snapshots, POD_RANK, route=BasisRoute.SVD)
+        ),
         cycle=VCycle(
             resolve_jacobi_default(None, None),
             n_pre=2,
@@ -382,7 +388,7 @@ REGISTRY: tuple[PreconditionerSpec, ...] = (
     PreconditionerSpec(
         "pod2g",
         Tree.DENSE,
-        lambda p: pod2g_preconditioner(p.snapshots, rank=POD_RANK),
+        lambda p: pod2g_preconditioner(p.snapshots, rank=POD_RANK, route=BasisRoute.SVD),
         _sqrt_cap(12),
         max_n=DENSE_AMG_CAP,
         cap_reason=DENSE_AMG_REASON,
