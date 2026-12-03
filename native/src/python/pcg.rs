@@ -7,7 +7,8 @@ use crate::csr::check;
 use crate::error::NativeError;
 use crate::par::install;
 use crate::pcg::{
-    Deflation, Preconditioner, Run, Status, Tolerance, pcg as run_pcg, pcg_block as run_block,
+    BlockScratch, Deflation, Preconditioner, Run, Status, Tolerance, pcg as run_pcg,
+    pcg_block as run_block,
 };
 use ndarray::{Array2, Array3};
 use numpy::{
@@ -175,17 +176,34 @@ fn block<'a>(what: &'static str, b: &'a PyReadonlyArray2<'_, f64>) -> PyResult<&
     Ok(slice(what, b)?)
 }
 
+/// The working blocks of [`pcg_block`], kept between calls so they are not refaulted. One
+/// owner (a solver) holds it; a call borrows it mutably, so a second thread entering with
+/// the same handle raises `RuntimeError` ("Already borrowed") instead of sharing it.
+#[pyclass(module = "torchalg._rust")]
+#[derive(Default)]
+pub struct PcgScratch(BlockScratch);
+
+#[pymethods]
+impl PcgScratch {
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+}
+
 /// Batched PCG on the columns of the C-contiguous float64 `(n, k)` block `b`: exactly
 /// `iterations` steps from zero, no stopping test, on the shared pool of `threads`
-/// threads. Returns the final `(n, k)` iterate.
+/// threads, with `scratch` holding the working blocks. Returns the final `(n, k)` iterate.
 ///
-/// Raises `ValueError` on a CSR violation, an operand of the wrong length or zero threads.
+/// Raises `ValueError` on a CSR violation, an operand of the wrong length or zero threads,
+/// and `RuntimeError` when another call is using `scratch`.
 #[pyfunction]
 fn pcg_block<'py>(
     matrix: CsrArg<'py>,
     b: PyReadonlyArray2<'py, f64>,
     preconditioner: Option<PreconditionerArg<'py>>,
     iterations: usize,
+    mut scratch: PyRefMut<'py, PcgScratch>,
     threads: usize,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
     let py = b.py();
@@ -193,10 +211,19 @@ fn pcg_block<'py>(
     let (rows, columns) = (b.shape()[0], b.shape()[1]);
     let entries = block("b", &b)?;
     let preconditioner = preconditioner_of(preconditioner.as_ref())?;
+    let scratch = &mut scratch.0;
     let x = matrix.with_view(|a| {
         Ok(py.detach(|| {
             install(threads, || {
-                run_block(a, entries, columns, &preconditioner, iterations, |_, _| {})
+                run_block(
+                    a,
+                    entries,
+                    columns,
+                    &preconditioner,
+                    iterations,
+                    scratch,
+                    |_, _| {},
+                )
             })
         })?)
     })?;
@@ -238,10 +265,19 @@ fn pcg_block_trace<'py>(
         Ok(py.detach(|| {
             install(threads, || {
                 let (mut residuals, mut iterates) = (reserve("residuals")?, reserve("iterates")?);
-                run_block(a, entries, columns, &preconditioner, iterations, |r, x| {
-                    residuals.extend_from_slice(r);
-                    iterates.extend_from_slice(x);
-                })?;
+                let mut scratch = BlockScratch::default();
+                run_block(
+                    a,
+                    entries,
+                    columns,
+                    &preconditioner,
+                    iterations,
+                    &mut scratch,
+                    |r, x| {
+                        residuals.extend_from_slice(r);
+                        iterates.extend_from_slice(x);
+                    },
+                )?;
                 Ok((residuals, iterates))
             })
         })?)
@@ -256,6 +292,7 @@ fn pcg_block_trace<'py>(
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PcgRun>()?;
+    m.add_class::<PcgScratch>()?;
     m.add_function(wrap_pyfunction!(pcg, m)?)?;
     m.add_function(wrap_pyfunction!(pcg_block, m)?)?;
     m.add_function(wrap_pyfunction!(pcg_block_trace, m)?)

@@ -53,7 +53,8 @@ use crate::error::NativeError;
 use crate::multigrid::{Composite, CompositeWorkspace, Hierarchy, Workspace};
 use crate::par::{
     Block, DOT_CHUNK, ROW_MIN, Slots, block_dot_chunk, block_partials, block_pass, block_row_min,
-    chunk, chunks, column_sums, dense_dot, dot_with, pass, serial, sum,
+    chunk, chunks, column_sums, dense_dot, dot_pairs, dot_with, entries, groups, pass, serial, sum,
+    with_width,
 };
 use crate::trsv::{Triangle, Triangular};
 use faer::Index;
@@ -745,13 +746,10 @@ fn energy_error(
 
 /// A preconditioner during one block solve, with the buffers its apply reuses.
 enum BlockStage<'a> {
-    /// Applied by the update pass one iteration ahead, as [`Stage::Ahead`]: `w_next` and
-    /// its `(r, w)` chunk partials, `k` per chunk, wait there for the next iteration.
-    Ahead {
-        m: Pointwise<'a>,
-        w_next: Vec<f64>,
-        rw: Vec<f64>,
-    },
+    /// Applied entry by entry where `w` is read, so no `w` block is stored: the update
+    /// pass takes the next `(r, M r)` chunk partials, `k` per chunk, into `rw`, and the
+    /// direction pass forms `M r` again, the same products to the bit.
+    Ahead { m: Pointwise<'a>, rw: Vec<f64> },
     /// Two block substitutions at the start of each iteration.
     Triangular {
         forward: &'a dyn Substitution,
@@ -784,6 +782,49 @@ impl Pointwise<'_> {
             }
         }
     }
+
+    /// `(r, M r)` for every column of the `k`-column chunk starting at row `first`, as
+    /// [`block_dot_chunk`] of `r` and the stored `M r`.
+    fn block_dot(self, first: usize, r: &[f64], k: usize, partials: &mut [f64]) {
+        match self {
+            Pointwise::Identity => block_dot_chunk(r, r, k, partials),
+            Pointwise::Jacobi(inv_diag) => {
+                let rows = r.len() / k;
+                for (s, w) in groups(k) {
+                    with_width!(w, W => {
+                        let dots = dot_pairs::<W>(
+                            rows,
+                            |m| entries(r, m * k + s),
+                            |m| {
+                                let d = inv_diag[first + m];
+                                entries::<W>(r, m * k + s).map(|x| d * x)
+                            },
+                        );
+                        partials[s..s + W].copy_from_slice(&dots);
+                    });
+                }
+            }
+        }
+    }
+
+    /// `d = M r + beta d` per column on the `k`-column chunk starting at row `first`.
+    fn block_direction(self, first: usize, r: &[f64], beta: &[f64], d: &mut [f64], k: usize) {
+        for (row, (d, r)) in d.chunks_exact_mut(k).zip(r.chunks_exact(k)).enumerate() {
+            match self {
+                Pointwise::Identity => {
+                    for ((di, wi), beta) in d.iter_mut().zip(r).zip(beta) {
+                        *di = wi + beta * *di;
+                    }
+                }
+                Pointwise::Jacobi(inv_diag) => {
+                    let inv = inv_diag[first + row];
+                    for ((di, x), beta) in d.iter_mut().zip(r).zip(beta) {
+                        *di = inv * x + beta * *di;
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl<'a> Preconditioner<'a> {
@@ -791,7 +832,6 @@ impl<'a> Preconditioner<'a> {
     fn block_stage(&self, n: usize, k: usize) -> BlockStage<'a> {
         let ahead = |m| BlockStage::Ahead {
             m,
-            w_next: vec![0.0; n * k],
             rw: vec![0.0; chunks(n) * k],
         };
         match *self {
@@ -854,29 +894,125 @@ impl BlockStage<'_> {
         Ok(())
     }
 
-    /// `w = M r` and `(r, w)` at the start of an iteration: an ahead stage swaps in what
-    /// the last update pass wrote.
+    /// `d = w + beta d` per column; an ahead stage forms `w = M r` in place.
+    #[allow(clippy::many_single_char_names)] // the algorithm's own names
+    fn direction(&self, r: &[f64], w: &[f64], beta: &[f64], d: &mut [f64], k: usize) {
+        match self {
+            BlockStage::Ahead { m, .. } => {
+                let m = *m;
+                d.par_chunks_mut(DOT_CHUNK * k)
+                    .zip(r.par_chunks(DOT_CHUNK * k))
+                    .enumerate()
+                    .for_each(|(c, (d, r))| m.block_direction(c * DOT_CHUNK, r, beta, d, k));
+            }
+            BlockStage::Triangular { .. }
+            | BlockStage::Multigrid { .. }
+            | BlockStage::Composite { .. } => {
+                d.par_chunks_mut(k)
+                    .zip(w.par_chunks(k))
+                    .with_min_len(block_row_min(k))
+                    .for_each(|(d, w)| {
+                        for ((di, wi), beta) in d.iter_mut().zip(w).zip(beta) {
+                            *di = wi + beta * *di;
+                        }
+                    });
+            }
+        }
+    }
+
+    /// The `w` block the stage reads: none for an ahead stage.
+    fn w_block(&self, len: usize, scratch: &mut BlockScratch) -> Vec<f64> {
+        match self {
+            BlockStage::Ahead { .. } => Vec::new(),
+            BlockStage::Triangular { .. }
+            | BlockStage::Multigrid { .. }
+            | BlockStage::Composite { .. } => scratch.zeros(len),
+        }
+    }
+
+    /// `w = M r` and `(r, w)` at the start of an iteration: an ahead stage sums what the
+    /// last update pass took and leaves `w` unwritten.
     fn next(
         &mut self,
         r: &[f64],
-        w: &mut Vec<f64>,
+        w: &mut [f64],
         k: usize,
         partials: &mut [f64],
         rw: &mut [f64],
     ) -> Result<(), NativeError> {
         match self {
-            BlockStage::Ahead {
-                w_next,
-                rw: pending,
-                ..
-            } => {
-                std::mem::swap(w, w_next);
+            BlockStage::Ahead { rw: pending, .. } => {
                 column_sums(pending, k, rw);
                 Ok(())
             }
             BlockStage::Triangular { .. }
             | BlockStage::Multigrid { .. }
             | BlockStage::Composite { .. } => self.apply(r, w, k, partials, rw),
+        }
+    }
+}
+
+/// Most blocks a [`BlockScratch`] keeps: the `r`, `d`, `q` and `w` of one [`pcg_block`].
+const SCRATCH_BLOCKS: usize = 4;
+
+/// Blocks a finished [`pcg_block`] leaves for the next call on the same scratch, oldest
+/// first. A new `n * k` block is new pages, and their first-touch faults outweighed the
+/// iterations: lap2d n = 50 176, k = 16, 4 threads, 10 iterations ran 8.5 ms of passes and
+/// about 20 ms of faults on new blocks (9 400 faults a call), as the torch loop pays on its
+/// own. The owner (a solver) drops it with itself, so nothing outlives its solves.
+#[derive(Debug, Default)]
+pub struct BlockScratch {
+    blocks: Vec<Vec<f64>>,
+}
+
+impl BlockScratch {
+    /// A block of `len` entries, reused when one is long enough; its entries are stale, so
+    /// the caller writes every one.
+    fn take(&mut self, len: usize) -> Vec<f64> {
+        match self.blocks.iter().position(|block| block.len() >= len) {
+            Some(i) => {
+                let mut block = self.blocks.remove(i);
+                block.truncate(len);
+                block
+            }
+            None => vec![0.0; len],
+        }
+    }
+
+    /// A zero block of `len` entries, through [`Self::take`].
+    fn zeros(&mut self, len: usize) -> Vec<f64> {
+        let mut block = self.take(len);
+        block.par_chunks_mut(ROW_MIN).for_each(|c| c.fill(0.0));
+        block
+    }
+
+    /// Keeps `blocks`, dropping the oldest past [`SCRATCH_BLOCKS`].
+    fn keep(&mut self, blocks: impl IntoIterator<Item = Vec<f64>>) {
+        self.blocks
+            .extend(blocks.into_iter().filter(|block| !block.is_empty()));
+        let excess = self.blocks.len().saturating_sub(SCRATCH_BLOCKS);
+        self.blocks.drain(..excess);
+    }
+
+    /// `b` copied into a [`Self::take`] block, checked finite on the way.
+    ///
+    /// # Errors
+    /// [`NativeError::NonFinite`] when an entry of `b` is not finite.
+    fn finite_copy(&mut self, b: &[f64]) -> Result<Vec<f64>, NativeError> {
+        let mut r = self.take(b.len());
+        let finite = r
+            .par_chunks_mut(ROW_MIN)
+            .zip(b.par_chunks(ROW_MIN))
+            .map(|(r, b)| {
+                r.copy_from_slice(b);
+                b.iter().all(|v| v.is_finite())
+            })
+            .reduce(|| true, |a, b| a && b);
+        if finite {
+            Ok(r)
+        } else {
+            self.keep([r]);
+            Err(NativeError::NonFinite { what: "B" })
         }
     }
 }
@@ -890,7 +1026,8 @@ impl BlockStage<'_> {
 /// columns, each preconditioner apply reads its matrices once (k-wide substitutions and
 /// cycle), and every dot is taken per column in [`DOT_CHUNK`] chunk order. Column `j` is
 /// therefore bitwise [`pcg`] on `b_j` with [`Stop::Never`] and `maxiter = iterations`,
-/// on any pool size, for as long as that loop runs.
+/// on any pool size, for as long as that loop runs. `scratch` supplies the working blocks
+/// and takes them back, so a caller that keeps it across calls skips their page faults.
 ///
 /// Non-finite values: as the torch `BatchedPCGSolver`, the step lengths are unguarded,
 /// so a column whose `(r, w)` or `(d, q)` is zero or not finite turns non-finite in that
@@ -898,8 +1035,9 @@ impl BlockStage<'_> {
 ///
 /// # Errors
 /// [`NativeError::Length`] when `A` is not square, `b` does not have `n * k` entries or
-/// a preconditioner operand does not match `n`; [`NativeError::WrongTriangle`] for a
-/// swapped triangular pair; a substitution's or cycle's own errors.
+/// a preconditioner operand does not match `n`; [`NativeError::NonFinite`] when `b` is not
+/// finite; [`NativeError::WrongTriangle`] for a swapped triangular pair; a substitution's
+/// or cycle's own errors.
 #[allow(clippy::many_single_char_names)] // the algorithm's own names
 pub fn pcg_block(
     a: CsrRef<'_>,
@@ -907,25 +1045,28 @@ pub fn pcg_block(
     k: usize,
     m: &Preconditioner<'_>,
     iterations: usize,
+    scratch: &mut BlockScratch,
     mut observe: impl FnMut(&[f64], &[f64]),
 ) -> Result<Vec<f64>, NativeError> {
     let n = a.n_rows();
     check("A columns", n, a.n_cols())?;
     check("b", n.saturating_mul(k), b.len())?;
     m.check(n)?;
-    let (mut x, mut r) = (vec![0.0; n * k], b.to_vec());
+    let mut r = scratch.finite_copy(b)?;
+    let mut x = scratch.zeros(n * k);
     observe(&r, &x);
     if k == 0 {
         return Ok(x);
     }
     let mut partials = vec![0.0; chunks(n) * k];
     let mut stage = m.block_stage(n, k);
-    let mut w = vec![0.0; n * k];
     let (mut rw, mut rw_next, mut curvature, mut step) =
         (vec![0.0; k], vec![0.0; k], vec![0.0; k], vec![0.0; k]);
-    stage.apply(&r, &mut w, k, &mut partials, &mut rw)?;
-    let mut d = w.clone();
-    let mut q = vec![0.0; n * k];
+    // The first direction is `w` itself, so the first apply writes `d`.
+    let mut d = scratch.zeros(n * k);
+    stage.apply(&r, &mut d, k, &mut partials, &mut rw)?;
+    let mut w = stage.w_block(n * k, scratch);
+    let mut q = scratch.zeros(n * k);
     block_product(a, &d, &mut q, k, &mut partials, &mut curvature);
     for iteration in 0..iterations {
         if iteration > 0 {
@@ -934,15 +1075,7 @@ pub fn pcg_block(
                 *beta = now / previous;
             }
             std::mem::swap(&mut rw, &mut rw_next);
-            let beta = &step;
-            d.par_chunks_mut(k)
-                .zip(w.par_chunks(k))
-                .with_min_len(block_row_min(k))
-                .for_each(|(d, w)| {
-                    for ((di, wi), beta) in d.iter_mut().zip(w).zip(beta) {
-                        *di = wi + beta * *di;
-                    }
-                });
+            stage.direction(&r, &w, &step, &mut d, k);
             block_product(a, &d, &mut q, k, &mut partials, &mut curvature);
         }
         for ((alpha, rw), dq) in step.iter_mut().zip(&rw).zip(&curvature) {
@@ -951,6 +1084,7 @@ pub fn pcg_block(
         block_update(&mut stage, &step, (&mut x, &mut r), (&d, &q), k);
         observe(&r, &x);
     }
+    scratch.keep([r, d, q, w]);
     Ok(x)
 }
 
@@ -977,7 +1111,7 @@ fn block_product(
 }
 
 /// `x += alpha d` and `r -= alpha q` per column, chunk by chunk; an ahead stage also
-/// writes the next `w = M r` and its `(r, w)` partials.
+/// takes the next `(r, M r)` partials.
 #[allow(clippy::many_single_char_names)] // the algorithm's own names
 fn block_update(
     stage: &mut BlockStage<'_>,
@@ -986,33 +1120,36 @@ fn block_update(
     (d, q): (&[f64], &[f64]),
     k: usize,
 ) {
-    let step = |x: &mut [f64], r: &mut [f64], d: &[f64], q: &[f64]| {
-        x.par_chunks_mut(k)
-            .zip(r.par_chunks_mut(k))
-            .zip(d.par_chunks(k).zip(q.par_chunks(k)))
-            .with_min_len(block_row_min(k))
-            .for_each(|((x, r), (d, q))| {
-                for j in 0..k {
-                    x[j] += alpha[j] * d[j];
-                    r[j] -= alpha[j] * q[j];
-                }
-            });
-    };
     match stage {
-        BlockStage::Ahead { m, w_next, rw } => {
+        BlockStage::Ahead { m, rw } => {
             let m = *m;
             let operands = ((Block(x, k), Block(r, k)), (Block(d, k), Block(q, k)));
-            let partials = (operands, Block(&mut w_next[..], k));
-            block_partials(partials, k, rw, |c, (((x, r), (d, q)), w), p| {
-                step(x, r, d, q);
-                m.block_chunk(c * DOT_CHUNK, r, w, k);
-                block_dot_chunk(r, w, k, p);
+            block_partials(operands, k, rw, |c, (xr, dq), p| {
+                step_rows(alpha, (&mut *xr.0, &mut *xr.1), dq, k);
+                m.block_dot(c * DOT_CHUNK, xr.1, k, p);
             });
         }
         BlockStage::Triangular { .. }
         | BlockStage::Multigrid { .. }
         | BlockStage::Composite { .. } => {
-            step(x, r, d, q);
+            x.par_chunks_mut(k)
+                .zip(r.par_chunks_mut(k))
+                .zip(d.par_chunks(k).zip(q.par_chunks(k)))
+                .with_min_len(block_row_min(k))
+                .for_each(|(xr, dq)| step_rows(alpha, xr, dq, k));
+        }
+    }
+}
+
+/// `x += alpha d` and `r -= alpha q` per column on the rows of `k`-column blocks, in one
+/// sweep.
+#[allow(clippy::many_single_char_names)] // the algorithm's own names
+fn step_rows(alpha: &[f64], (x, r): (&mut [f64], &mut [f64]), (d, q): (&[f64], &[f64]), k: usize) {
+    let rows = x.chunks_exact_mut(k).zip(r.chunks_exact_mut(k));
+    for ((x, r), (d, q)) in rows.zip(d.chunks_exact(k).zip(q.chunks_exact(k))) {
+        for ((x, r), ((d, q), alpha)) in x.iter_mut().zip(r).zip(d.iter().zip(q).zip(alpha)) {
+            *x += alpha * d;
+            *r -= alpha * q;
         }
     }
 }
@@ -1445,10 +1582,18 @@ mod tests {
                         each_pool(&[1, 3, 7], |threads| {
                             let mut steps = 0;
                             let mut last_r = Vec::new();
-                            let x = pcg_block(a, &b, k, m, iterations, |r, _| {
-                                steps += 1;
-                                last_r = r.to_vec();
-                            })
+                            let x = pcg_block(
+                                a,
+                                &b,
+                                k,
+                                m,
+                                iterations,
+                                &mut BlockScratch::default(),
+                                |r, _| {
+                                    steps += 1;
+                                    last_r = r.to_vec();
+                                },
+                            )
                             .unwrap();
                             assert_eq!(steps, iterations + 1);
                             for (j, run) in want.iter().enumerate() {
@@ -1472,7 +1617,7 @@ mod tests {
         let b = crate::testing::seeded(1000 * k, 22);
         let m = Preconditioner::Jacobi(&problem.inv_diag);
         let mut trace = Vec::new();
-        pcg_block(a, &b, k, &m, 12, |r, x| {
+        pcg_block(a, &b, k, &m, 12, &mut BlockScratch::default(), |r, x| {
             trace.push((r.to_vec(), x.to_vec()));
         })
         .unwrap();
@@ -1506,7 +1651,16 @@ mod tests {
         let a = laplacian(4);
         // Column 0 is zero: (r, w) = 0 and (d, q) = 0 give alpha = NaN.
         let b = [0.0, 1.0, 0.0, 2.0, 0.0, 3.0, 0.0, 4.0];
-        let x = pcg_block(a.as_ref(), &b, 2, &Preconditioner::Identity, 3, |_, _| {}).unwrap();
+        let x = pcg_block(
+            a.as_ref(),
+            &b,
+            2,
+            &Preconditioner::Identity,
+            3,
+            &mut BlockScratch::default(),
+            |_, _| {},
+        )
+        .unwrap();
         assert!(column(&x, 2, 0).iter().all(|v| v.is_nan()));
         let want = pcg(
             a.as_ref(),
@@ -1531,6 +1685,7 @@ mod tests {
             2,
             &Preconditioner::Identity,
             1,
+            &mut BlockScratch::default(),
             |_, _| {},
         );
         assert!(matches!(short, Err(NativeError::Length { what: "b", .. })));
@@ -1541,6 +1696,7 @@ mod tests {
             2,
             &Preconditioner::Jacobi(&inv_diag),
             1,
+            &mut BlockScratch::default(),
             |_, _| {},
         );
         assert!(matches!(
@@ -1550,8 +1706,49 @@ mod tests {
                 ..
             })
         ));
-        let empty = pcg_block(a.as_ref(), &[], 0, &Preconditioner::Identity, 5, |_, _| {});
+        let empty = pcg_block(
+            a.as_ref(),
+            &[],
+            0,
+            &Preconditioner::Identity,
+            5,
+            &mut BlockScratch::default(),
+            |_, _| {},
+        );
         assert_eq!(empty.unwrap(), Vec::<f64>::new());
+        for bad in [f64::NAN, f64::INFINITY] {
+            let mut b = [1.0; 8];
+            b[5] = bad;
+            let rejected = pcg_block(
+                a.as_ref(),
+                &b,
+                2,
+                &Preconditioner::Identity,
+                1,
+                &mut BlockScratch::default(),
+                |_, _| {},
+            );
+            assert!(matches!(
+                rejected,
+                Err(NativeError::NonFinite { what: "B" })
+            ));
+        }
+    }
+
+    #[test]
+    fn reused_scratch_leaves_block_runs_bitwise_unchanged() {
+        // A larger solve first leaves stale blocks that the smaller ones then reuse.
+        let problem = Problem::new(3 * DOT_CHUNK + 5);
+        let a = problem.a.as_ref();
+        let mut scratch = BlockScratch::default();
+        for (name, m) in &problem.preconditioners() {
+            for k in [9, 4] {
+                let b = crate::testing::seeded(a.n_rows() * k, 7);
+                let first = pcg_block(a, &b, k, m, 6, &mut scratch, |_, _| {}).unwrap();
+                let again = pcg_block(a, &b, k, m, 6, &mut scratch, |_, _| {}).unwrap();
+                assert_eq!(bits(&first), bits(&again), "{name}, k {k}");
+            }
+        }
     }
 
     #[test]

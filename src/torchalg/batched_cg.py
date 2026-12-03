@@ -31,6 +31,7 @@ import torch
 
 from torchalg._native_pcg import (
     BatchedPcgPlan,
+    BatchedScratch,
     batched_pcg_plan,
     solve_batched_plan,
     trace_batched_plan,
@@ -80,7 +81,8 @@ class BatchedPCGSolver:
     on the device of its operands; it does not place them (``torchalg.placement``).
     When ``_native_pcg.batched_pcg_plan`` accepts the call (CPU float64 CSR, an
     IC(0)/ILU(0)/incomplete-Cholesky pair or a compiled AMG cycle), the whole run is one
-    extension call (``native.pcg_block``) whose column ``j`` is bitwise the native
+    extension call (``native.pcg_block``, working blocks owned by the solver, so one solver
+    must not solve from two threads at once: the second raises ``RuntimeError``) whose column ``j`` is bitwise the native
     single-column loop on ``B[:, j]``; it lets a breakdown go non-finite in its column the
     same way. On float64 CPU CSR a refusal raises ``NativeLoopUnavailable``; ``loop=
     LoopPolicy.TORCH`` runs the column loop instead.
@@ -114,6 +116,7 @@ class BatchedPCGSolver:
                 ``None`` is the identity.
         """
         self.preconditioner = preconditioner or Identity()
+        self._scratch: BatchedScratch | None = None
 
     def solve(
         self,
@@ -150,7 +153,8 @@ class BatchedPCGSolver:
             _validate(A, B, iterations)
             plan = self._plan(A, B, loop)
             if plan is not None:
-                return solve_batched_plan(plan, B, iterations)
+                return solve_batched_plan(plan, B, iterations, self._native_scratch())
+            _require_finite(B)
             last = deque(self._steps(_as_operator(A), B, iterations), maxlen=1)
             return last[0][1]
 
@@ -191,6 +195,7 @@ class BatchedPCGSolver:
             if plan is not None:
                 residuals, iterates = trace_batched_plan(plan, B, iterations)
                 return BatchedTrace(residuals=residuals, iterates=iterates)
+            _require_finite(B)
             steps = self._steps(_as_operator(A), B, iterations)
             residuals = B.new_empty((iterations + 1, *B.shape))
             iterates = B.new_empty((iterations + 1, *B.shape))
@@ -198,6 +203,16 @@ class BatchedPCGSolver:
                 residuals[step] = r
                 iterates[step] = x
             return BatchedTrace(residuals=residuals, iterates=iterates)
+
+    def _native_scratch(self) -> BatchedScratch:
+        """The solver's native working blocks, created on the first native solve.
+
+        They are reused while ``(n, k)`` fits and freed with the solver. A second thread
+        solving on this solver during a native solve raises ``RuntimeError``.
+        """
+        if self._scratch is None:
+            self._scratch = BatchedScratch()
+        return self._scratch
 
     def _plan(
         self, A: LinearSystemOperator, B: torch.Tensor, loop: LoopPolicy
@@ -259,7 +274,11 @@ class BatchedPCGSolver:
 
 
 def _validate(A: LinearSystemOperator, B: torch.Tensor, iterations: int) -> None:
-    """Reject a call the batched recurrence cannot run, once, before any iteration."""
+    """Reject a call the batched recurrence cannot run, once, before any iteration.
+
+    ``B``'s finiteness is left to the loop that runs: ``_require_finite`` for the torch
+    loop, the extension for the native one.
+    """
     if iterations < 0:
         raise ValueError(f"iterations must be >= 0, got {iterations}")
     if B.ndim != 2:
@@ -268,6 +287,15 @@ def _validate(A: LinearSystemOperator, B: torch.Tensor, iterations: int) -> None
         validate_matrix(A)
         if A.shape[0] != B.shape[0]:
             raise ValueError(f"B has {B.shape[0]} rows, A has {A.shape[0]}")
+
+
+def _require_finite(B: torch.Tensor) -> None:
+    """Reject a non-finite ``B`` before the torch loop.
+
+    The native loop checks ``B`` itself while copying it: a torch reduction here would
+    leave torch's OpenMP workers spinning on the cores the native pool runs on next (lap2d
+    n = 50 176, k = 4, 4 threads: 8.0 ms against 3.7 ms without it).
+    """
     if not is_finite(B):
         raise ValueError("B must be finite")
 

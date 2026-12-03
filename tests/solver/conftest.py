@@ -969,6 +969,24 @@ def batched_preconditioner(
     return preconditioner
 
 
+@pytest.fixture(params=["dense", "csr"])
+def batched_layout_matrix(
+    request: pytest.FixtureRequest, batched_spd_matrix: torch.Tensor
+) -> torch.Tensor:
+    """The batched SPD matrix dense (the torch loop) or CSR (the native loop under AUTO).
+
+    Args:
+        request: Selects the layout.
+        batched_spd_matrix: The dense matrix.
+
+    Returns:
+        The matrix in the selected layout.
+    """
+    if request.param == "csr":
+        return batched_spd_matrix.to_sparse_csr()
+    return batched_spd_matrix
+
+
 @pytest.fixture(params=["vector", "row_mismatch", "non_finite"])
 def invalid_batched_rhs(
     request: pytest.FixtureRequest, batched_rhs: torch.Tensor

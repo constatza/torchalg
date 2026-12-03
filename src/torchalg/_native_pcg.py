@@ -180,6 +180,10 @@ NATIVE_PCG_BY_DEVICE: Mapping[str, NativePcg] = MappingProxyType({"cpu": _run_ex
 """Device types with a native PCG loop; an unlisted device keeps the torch loop."""
 
 
+BatchedScratch = native.PcgScratch
+"""A ``BatchedPCGSolver``'s native working blocks, owned by that solver."""
+
+
 @dataclass(frozen=True, slots=True)
 class BatchedPcgPlan:
     """Everything the native batched loop takes besides the block and iteration count."""
@@ -192,7 +196,9 @@ class BatchedPcgPlan:
 class NativeBatchedPcg:
     """A device's native batched loop: the final iterate, or every step's residual and iterate."""
 
-    solve: Callable[[torch.Tensor, torch.Tensor, native.PcgPreconditioner, int], torch.Tensor]
+    solve: Callable[
+        [torch.Tensor, torch.Tensor, native.PcgPreconditioner, int, BatchedScratch], torch.Tensor
+    ]
     trace: Callable[
         [torch.Tensor, torch.Tensor, native.PcgPreconditioner, int],
         tuple[torch.Tensor, torch.Tensor],
@@ -360,19 +366,22 @@ def batched_pcg_plan(
     return BatchedPcgPlan(narrowed, export)
 
 
-def solve_batched_plan(plan: BatchedPcgPlan, b: torch.Tensor, iterations: int) -> torch.Tensor:
+def solve_batched_plan(
+    plan: BatchedPcgPlan, b: torch.Tensor, iterations: int, scratch: BatchedScratch
+) -> torch.Tensor:
     """The iterate after ``iterations`` steps of ``plan``'s device loop.
 
     Args:
         plan (BatchedPcgPlan): A plan from ``batched_pcg_plan``.
         b (torch.Tensor): The ``(n, k)`` block the plan was made for.
         iterations (int): Exact number of iterations.
+        scratch (BatchedScratch): The calling solver's working blocks.
 
     Returns:
         torch.Tensor: The ``(n, k)`` iterate.
     """
     loop = NATIVE_BATCHED_PCG_BY_DEVICE[plan.matrix.device.type]
-    return loop.solve(plan.matrix, b, plan.preconditioner, iterations)
+    return loop.solve(plan.matrix, b, plan.preconditioner, iterations, scratch)
 
 
 def trace_batched_plan(

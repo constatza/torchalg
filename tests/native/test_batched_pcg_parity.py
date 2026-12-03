@@ -178,3 +178,19 @@ def test_float32_preconditioner_runs_the_native_batched_loop(
         grid_csr, block, iterations=_ITERATIONS, loop=LoopPolicy.TORCH
     )
     assert _relative(got, want, want) <= _ITERATE_REL_TOL
+
+
+def test_solver_keeps_one_scratch_across_block_shapes(
+    grid_csr: torch.Tensor, block: torch.Tensor
+) -> None:
+    """The solver creates its scratch on the first native solve and reuses it, bitwise."""
+    solver = BatchedPCGSolver()
+    assert solver._scratch is None
+    wide = solver.solve(grid_csr, block, iterations=_ITERATIONS)
+    scratch = solver._scratch
+    assert scratch is not None
+    narrow = solver.solve(grid_csr, block[:, :2].contiguous(), iterations=_ITERATIONS)
+    again = solver.solve(grid_csr, block, iterations=_ITERATIONS)
+    assert solver._scratch is scratch
+    assert torch.equal(again, wide)
+    assert torch.equal(narrow, wide[:, :2])

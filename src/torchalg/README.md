@@ -97,7 +97,13 @@ IC(0)/ILU(0)/incomplete-Cholesky triangular pair or a compiled Gauss-Seidel cycl
 (`_native_pcg.batched_pcg_plan`) runs the whole solve or trace in one extension
 call, `native.pcg_block`: each product and apply reads its matrices once per
 block, and column `j` is bitwise the native single-column loop on `B[:, j]`
-without a stopping test. A refusal on the native contract (for example a
+without a stopping test. The extension checks `B` is finite while copying it, so
+no torch reduction runs right before the call (one would leave torch's OpenMP
+workers spinning on the cores the extension's pool uses); the torch loop checks
+it with `is_finite`. Each `BatchedPCGSolver` owns the scratch blocks `pcg_block` reuses across its solves (created on
+the first native solve, freed with the solver), since refaulting fresh `n x k` blocks cost more
+than the iterations; one solver solving from two threads at once raises `RuntimeError`.
+A refusal on the native contract (for example a
 preconditioner without an export) raises `NativeLoopUnavailable`; every operator
 off the contract, and `loop=LoopPolicy.TORCH`, run the torch column loop.
 

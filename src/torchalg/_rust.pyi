@@ -329,14 +329,20 @@ def pcg(
 ) -> PcgRun:
     """Run PCG from ``x0`` (zero for ``None``) on ``threads`` threads, on ``P A`` given a ``deflation``."""
 
+class PcgScratch:
+    """The working blocks of ``pcg_block``, kept across calls; one call at a time."""
+
+    def __init__(self) -> None: ...
+
 def pcg_block(
     matrix: CsrArg,
     b: F64,
     preconditioner: PcgPreconditionerArg,
     iterations: int,
+    scratch: PcgScratch,
     threads: int,
 ) -> F64:
-    """Return the ``(n, k)`` iterate after exactly ``iterations`` batched PCG steps from zero on the C-contiguous block ``b``."""
+    """Return the ``(n, k)`` iterate after exactly ``iterations`` batched PCG steps from zero on the C-contiguous block ``b``, reusing ``scratch``'s blocks. Raises ``RuntimeError`` if another call holds ``scratch``."""
 
 def pcg_block_trace(
     matrix: CsrArg,

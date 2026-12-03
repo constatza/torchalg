@@ -82,6 +82,12 @@ pub enum NativeError {
         /// The rejected value.
         value: f64,
     },
+    /// An array holds a NaN or an infinity.
+    #[error("{what} must be finite")]
+    NonFinite {
+        /// Array name.
+        what: &'static str,
+    },
     /// An array is not contiguous in memory.
     #[error("{what} is not contiguous")]
     NotContiguous {

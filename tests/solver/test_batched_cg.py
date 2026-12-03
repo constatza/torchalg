@@ -140,12 +140,14 @@ def test_zero_iterations(batched_spd_matrix: torch.Tensor, batched_rhs: torch.Te
 
 
 def test_rejects_invalid_rhs(
-    batched_spd_matrix: torch.Tensor, invalid_batched_rhs: tuple[torch.Tensor, str]
+    batched_layout_matrix: torch.Tensor, invalid_batched_rhs: tuple[torch.Tensor, str]
 ) -> None:
     rhs, message = invalid_batched_rhs
 
     with pytest.raises(ValueError, match=message):
-        BatchedPCGSolver().solve(batched_spd_matrix, rhs, iterations=1)
+        BatchedPCGSolver().solve(batched_layout_matrix, rhs, iterations=1)
+    with pytest.raises(ValueError, match=message):
+        BatchedPCGSolver().trace(batched_layout_matrix, rhs, iterations=1)
 
 
 def test_rejects_negative_iterations(

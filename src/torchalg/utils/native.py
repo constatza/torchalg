@@ -1126,8 +1126,16 @@ def pcg(
     )
 
 
+PcgScratch = _rust.PcgScratch
+"""The working blocks of ``pcg_block``: one per solver, reused across its solves."""
+
+
 def pcg_block(
-    matrix: torch.Tensor, b: torch.Tensor, preconditioner: PcgPreconditioner, iterations: int
+    matrix: torch.Tensor,
+    b: torch.Tensor,
+    preconditioner: PcgPreconditioner,
+    iterations: int,
+    scratch: PcgScratch,
 ) -> torch.Tensor:
     """Batched PCG on the columns of ``b``: exactly ``iterations`` steps from zero, whole.
 
@@ -1142,12 +1150,16 @@ def pcg_block(
         b: float64 right-hand sides, shape ``(n, k)``.
         preconditioner: The preconditioner the loop applies.
         iterations: Exact number of iterations, ``>= 0``.
+        scratch: Working blocks to reuse and refill; held for the call, so it is not
+            shared between threads.
 
     Returns:
         torch.Tensor: The iterate after ``iterations`` steps, shape ``(n, k)``.
 
     Raises:
-        ValueError: If the CSR is invalid or an operand has the wrong length.
+        ValueError: If the CSR is invalid, an operand has the wrong length or ``b`` is
+            not finite.
+        RuntimeError: If another call is using ``scratch``.
     """
     return torch.from_numpy(
         _rust.pcg_block(
@@ -1155,6 +1167,7 @@ def pcg_block(
             _view(b),
             _pcg_preconditioner_arg(preconditioner),
             iterations,
+            scratch,
             torch.get_num_threads(),
         )
     )
@@ -1176,7 +1189,8 @@ def pcg_block_trace(
             ``(iterations + 1, n, k)``; row 0 is ``b`` and zero.
 
     Raises:
-        ValueError: If the CSR is invalid or an operand has the wrong length.
+        ValueError: If the CSR is invalid, an operand has the wrong length or ``b`` is
+            not finite.
         MemoryError: If the histories cannot be allocated.
     """
     residuals, iterates = _rust.pcg_block_trace(
