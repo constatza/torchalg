@@ -69,6 +69,18 @@ class LevelGaussSeidel:
 
 
 @dataclass(frozen=True, slots=True)
+class LevelForwardBackwardGaussSeidel:
+    """Forward Gauss-Seidel pre-smoothing, backward post-smoothing, on a float64 CSR ``matrix``.
+
+    The natural row order, columns ascending per row; ``zero_pivot_tol`` freezes the rows
+    whose diagonal is at most it in magnitude.
+    """
+
+    matrix: torch.Tensor
+    zero_pivot_tol: float
+
+
+@dataclass(frozen=True, slots=True)
 class LevelJacobi:
     """Weighted Jacobi on a float64 CSR ``matrix``: ``x + scale * (rhs - A x)``.
 
@@ -103,7 +115,7 @@ class MultigridLevel:
     does not fit.
     """
 
-    smoother: LevelGaussSeidel | LevelJacobi
+    smoother: LevelGaussSeidel | LevelForwardBackwardGaussSeidel | LevelJacobi
     transfer: LevelSparseTransfer | LevelDenseTransfer
 
 
@@ -842,13 +854,15 @@ def _coarse_arg(
 
 
 def _smoother_arg(
-    smoother: LevelGaussSeidel | LevelJacobi,
-) -> tuple[_CsrArg, NDArray[Any]] | tuple[_CsrArg, float, SweepOrder]:
+    smoother: LevelGaussSeidel | LevelForwardBackwardGaussSeidel | LevelJacobi,
+) -> tuple[_CsrArg, NDArray[Any]] | tuple[_CsrArg, float, SweepOrder] | tuple[_CsrArg, float]:
     match smoother:
         case LevelJacobi(matrix=matrix, scale=scale):
             return _csr(matrix), _view(scale)
         case LevelGaussSeidel(matrix=matrix, zero_pivot_tol=zero_pivot_tol, order=order):
             return _csr(matrix), zero_pivot_tol, order
+        case LevelForwardBackwardGaussSeidel(matrix=matrix, zero_pivot_tol=zero_pivot_tol):
+            return _csr(matrix), zero_pivot_tol
 
 
 def _transfer_arg(

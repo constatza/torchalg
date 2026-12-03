@@ -40,6 +40,7 @@ from torchalg.sparse.preconditioners.amg.adaptive import AdaptiveSAPreconditione
 from torchalg.sparse.preconditioners.amg.bootcmatch import BootCMatchPreconditioner
 from torchalg.sparse.preconditioners.amg.bootstrap import BootstrapAMGPreconditioner
 from torchalg.sparse.preconditioners.amg.smoothers import (
+    ForwardBackwardGaussSeidelSmoother,
     GaussSeidelSmoother,
     MulticolorGaussSeidelSmoother,
 )
@@ -56,7 +57,9 @@ _SOLVE_RTOL = 1e-8
 _MAXITER = 500
 
 type Preset = Callable[..., AMGPreconditioner]
-type GaussSeidelKind = type[GaussSeidelSmoother | MulticolorGaussSeidelSmoother]
+type GaussSeidelKind = type[
+    GaussSeidelSmoother | MulticolorGaussSeidelSmoother | ForwardBackwardGaussSeidelSmoother
+]
 
 
 @pytest.fixture(params=[vcycle_amg, wcycle_amg], ids=["V", "W"])
@@ -65,10 +68,12 @@ def preset(request: pytest.FixtureRequest) -> Preset:
 
 
 @pytest.fixture(
-    params=[GaussSeidelSmoother, MulticolorGaussSeidelSmoother], ids=["natural", "multicolor"]
+    params=[GaussSeidelSmoother, MulticolorGaussSeidelSmoother, ForwardBackwardGaussSeidelSmoother],
+    ids=["natural", "multicolor", "forward_backward"],
 )
 def gauss_seidel(request: pytest.FixtureRequest) -> GaussSeidelKind:
-    """Both sweep orders the native cycle exports."""
+    """Every Gauss-Seidel smoother the native cycle exports: both symmetric sweep orders,
+    and forward pre- with backward post-smoothing (TOMS 2018)."""
     return request.param
 
 

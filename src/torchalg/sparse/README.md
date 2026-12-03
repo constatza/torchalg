@@ -344,15 +344,18 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   (`NativeCycle`, `utils.native.multigrid`) when every level exports: float64 CSR level
   matrices and transfers whose indices fit 32 bits (`utils.native.csr_operand`
   narrows int64) or a float64 dense basis transfer (`DenseTransferOperator`, POD2G), the
-  native Gauss-Seidel or the weighted-Jacobi smoother (`PreparedJacobi`'s matrix and
+  native Gauss-Seidel, the forward/backward Gauss-Seidel
+  (`PreparedForwardBackwardGaussSeidel`, TOMS 2018: forward sweeps pre-smoothing from zero,
+  backward sweeps post-smoothing, the direction bound to the cycle's pre/post role as the
+  torch smoother binds it) or the weighted-Jacobi smoother (`PreparedJacobi`'s matrix and
   `omega / diag`), and the dense LU or (pseudo-)inverse coarse solve. BootCMatch compiles each
   hierarchy of its composite, then the composite over them
   (`_native_cycle.compile_native_composite`, a `NativeCycle` over the `MultigridComposite` handle, `utils.native.multigrid_composite`):
   one extension call sweeps the cycles in `composite_order`, each on `r - A x` with its
   own `A` copy, the first visit on `r` itself (the torch path's product on the zero
   iterate gives those values exactly). Its `cycle_form()` is `Compiled(NativeCycle)`
-  only when every hierarchy compiled (V- or K-cycle); one `Refused` hierarchy (a smoother
-  with no native form, such as the TOMS 2018 forward/backward Gauss-Seidel) makes the
+  only when every hierarchy compiled (V- or K-cycle); one `Refused` hierarchy (a user smoother
+  with no native form) makes the
   composite `Refused`, never half native; otherwise it is the hierarchies' `TorchCycle`.
   Its setup, which applies its own composite, runs a separate cycle built with
   `keep_torch_cycle` (`_build_setup_cycle`; the solve cycle then `prepare`s the returned

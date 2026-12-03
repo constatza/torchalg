@@ -15,7 +15,7 @@ the dense tree's equivalents.
 On the native contract the composite compiles once every hierarchy has (``cycle_form``
 ``Compiled(NativeCycle)`` over the composite handle, ``_native_cycle.compile_native_composite``): one extension
 call sweeps the cycles in ``composite_order``, so PCG and the batched loop apply it
-natively. One hierarchy that is ``Refused`` (a K-cycle, which has no native form yet)
+natively. One hierarchy that is ``Refused`` (a user smoother with no native form)
 refuses the whole composite, never a half-native one; off the contract the torch
 composite runs.
 """

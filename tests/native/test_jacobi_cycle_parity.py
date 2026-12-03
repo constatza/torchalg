@@ -14,6 +14,7 @@ torch cycle. The torch-cycle oracle is each build with ``export=keep_torch_cycle
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from types import MappingProxyType
 
 import pytest
@@ -37,11 +38,13 @@ from torchalg.multigrid import (
     keep_torch_cycle,
 )
 from torchalg.multigrid import cycle as cycle_module
+from torchalg.multigrid.protocols import PreparedSmoother
+from torchalg.preconditioners.base import Placement
 from torchalg.preconditioners.implementations.amg.smoothers import JacobiSmoother
 from torchalg.sparse.preconditioners.amg._native_cycle import NativeCycle
 from torchalg.sparse.preconditioners.amg.adaptive import AdaptiveSAPreconditioner
 from torchalg.sparse.preconditioners.amg.bootstrap import BootstrapAMGPreconditioner
-from torchalg.sparse.preconditioners.amg.smoothers import ForwardBackwardGaussSeidelSmoother
+from torchalg.sparse.preconditioners.amg.smoothers import resolve_jacobi_default
 from torchalg.sparse.preconditioners.amg.variants import vcycle_amg, wcycle_amg
 from torchalg.utils import native
 
@@ -194,10 +197,35 @@ def test_hand_built_pod2g_runs_the_native_loop_like_the_torch_loop(
     assert _relative(got, want) <= _SOLUTION_REL_TOL
 
 
+@dataclass(frozen=True, slots=True)
+class _UserPrepared:
+    """A user's prepared smoother: weighted-Jacobi sweeps behind a type with no native form."""
+
+    sweeps: PreparedSmoother
+
+    def residual(self, rhs: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        return self.sweeps.residual(rhs, x)
+
+    def smooth(self, rhs: torch.Tensor, x: torch.Tensor, steps: int) -> torch.Tensor:
+        return self.sweeps.smooth(rhs, x, steps)
+
+    def smooth_from_zero(self, rhs: torch.Tensor, steps: int) -> torch.Tensor:
+        return self.sweeps.smooth_from_zero(rhs, steps)
+
+
+class _UserSmoother:
+    """A user ``MultigridSmoother`` the extension has no form for: ``Refused`` on the contract."""
+
+    placement = Placement.SPMV_BOUND
+
+    def prepare(self, A: torch.Tensor) -> _UserPrepared:
+        return _UserPrepared(resolve_jacobi_default(None, None).prepare(A))
+
+
 def test_hand_built_level_without_a_native_form_refuses_the_native_loop(
     pod2g: Pod2gBuild, grid_csr: torch.Tensor, rhs: torch.Tensor
 ) -> None:
-    preconditioner = pod2g(grid_csr, smoother=ForwardBackwardGaussSeidelSmoother())
+    preconditioner = pod2g(grid_csr, smoother=_UserSmoother())
     assert isinstance(_hierarchy(preconditioner).form, Refused)
     with pytest.raises(NativeLoopUnavailable) as raised:
         pcg(grid_csr, rhs, preconditioner=preconditioner, rtol=_SOLVE_RTOL)
@@ -207,7 +235,7 @@ def test_hand_built_level_without_a_native_form_refuses_the_native_loop(
 @pytest.fixture
 def refused_pod2g(pod2g: Pod2gBuild, grid_csr: torch.Tensor) -> AMGPreconditioner:
     """Hand-built POD2G whose smoother has no native form: ``Refused`` on the contract."""
-    preconditioner = pod2g(grid_csr, smoother=ForwardBackwardGaussSeidelSmoother())
+    preconditioner = pod2g(grid_csr, smoother=_UserSmoother())
     assert isinstance(_hierarchy(preconditioner).form, Refused)
     return preconditioner
 

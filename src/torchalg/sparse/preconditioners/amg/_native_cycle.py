@@ -4,11 +4,14 @@ Importing this module registers ``compile_native_cycle`` as the ``"cpu"`` compil
 ``multigrid.cycle.CYCLE_EXPORT_BY_DEVICE``, which every ``VCycle``, ``WCycle`` and ``KCycle``'s default
 export (``export_registered``) calls once it has decided that the finest matrix is on the
 native contract; the sparse AMG package imports it, and so does importing any smoother it
-compiles (``NativeSymmetricGaussSeidel``, ``PreparedJacobi``), since both live in the
-package. It copies the hierarchy into the extension when every level exports: float64 CSR
-matrices and transfers whose indices fit 32 bits (``native.csr_operand``)
-or a float64 dense basis (``DenseTransferOperator``, POD2G), the native symmetric
-Gauss-Seidel smoother (``NativeSymmetricGaussSeidel``) or weighted Jacobi
+compiles (``NativeSymmetricGaussSeidel``, ``PreparedForwardBackwardGaussSeidel``,
+``PreparedJacobi``), since all live in the package. It copies the hierarchy into the
+extension when every level exports: float64 CSR matrices and transfers whose indices fit
+32 bits (``native.csr_operand``) or a float64 dense basis (``DenseTransferOperator``,
+POD2G), the native symmetric Gauss-Seidel smoother (``NativeSymmetricGaussSeidel``), the
+forward/backward Gauss-Seidel (``PreparedForwardBackwardGaussSeidel``: forward sweeps from
+zero before the coarse correction, backward sweeps after it, the direction bound to the
+cycle's pre/post role as the torch smoother binds it) or weighted Jacobi
 (``PreparedJacobi``), and the dense LU or (pseudo-)inverse coarse solve (``Compiled``). One
 level that does not export makes the whole hierarchy ``Refused``, checked before anything
 is narrowed or copied: a solve on the native contract refuses the native loop and an apply
@@ -45,7 +48,7 @@ from torchalg.sparse.kernels.triangular import ZERO_PIVOT_TOL
 from torchalg.utils import native
 from torchalg.utils.dense_transfer import DenseTransferOperator
 
-from ._gauss_seidel import NativeSymmetricGaussSeidel
+from ._gauss_seidel import NativeSymmetricGaussSeidel, PreparedForwardBackwardGaussSeidel
 from .smoothers import PreparedJacobi
 from .transfer import SparseTransferOperator
 
@@ -66,7 +69,8 @@ class NativeCycle:
 
     Equal to the torch cycle to rounding: the same sweeps in each level's order
     (``NativeSymmetricGaussSeidel.order``, natural or multicolour; the very core
-    ``NativeSymmetricGaussSeidel`` calls, bitwise; ``PreparedJacobi``'s expressions), then
+    ``NativeSymmetricGaussSeidel`` calls, bitwise; ``PreparedForwardBackwardGaussSeidel``'s
+    triangular solves row by row; ``PreparedJacobi``'s expressions), then
     residuals, transfers and the
     coarse LU substitutions or inverse product in the same order, with the products
     summed in another order. An ``(n, k)`` block runs one k-wide cycle: every level
@@ -142,7 +146,7 @@ def _fits(matrix: torch.Tensor) -> torch.Tensor | None:
 
 def _native_smoother(
     smoother: object, narrow: _Narrow
-) -> native.LevelGaussSeidel | native.LevelJacobi | None:
+) -> native.LevelGaussSeidel | native.LevelForwardBackwardGaussSeidel | native.LevelJacobi | None:
     match smoother:
         case NativeSymmetricGaussSeidel():
             matrix = narrow(smoother.matrix)
@@ -151,6 +155,14 @@ def _native_smoother(
                 None
                 if matrix is None
                 else native.LevelGaussSeidel(matrix, ZERO_PIVOT_TOL, smoother.order)
+            )
+        case PreparedForwardBackwardGaussSeidel(matrix=matrix):
+            exported = narrow(matrix)
+            # The tolerance ``prepare_triangular_solve`` froze the torch sweeps' rows at.
+            return (
+                None
+                if exported is None
+                else native.LevelForwardBackwardGaussSeidel(exported, ZERO_PIVOT_TOL)
             )
         case PreparedJacobi(matrix=matrix, diag_inv=scale) if native.eligible(scale):
             exported = narrow(matrix)

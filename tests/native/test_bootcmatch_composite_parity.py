@@ -29,7 +29,10 @@ from torchalg.multigrid.protocols import MultigridSmoother
 from torchalg.preconditioners.base import PreconditionerNotReadyError
 from torchalg.sparse.preconditioners.amg._native_cycle import NativeCycle
 from torchalg.sparse.preconditioners.amg.bootcmatch import BootCMatchPreconditioner
-from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelSmoother
+from torchalg.sparse.preconditioners.amg.smoothers import (
+    ForwardBackwardGaussSeidelSmoother,
+    GaussSeidelSmoother,
+)
 from torchalg.utils import native
 from torchalg.utils.bootcmatch_options import SolveCycle
 
@@ -68,12 +71,13 @@ def _bootcmatch(
 _BUILDS: dict[str, Build] = {
     "bootcmatch": _bootcmatch,
     "bootcmatch_gs": lambda: _bootcmatch(smoother=GaussSeidelSmoother()),
+    "bootcmatch_fbgs": lambda: _bootcmatch(smoother=ForwardBackwardGaussSeidelSmoother()),
 }
 
 
 @pytest.fixture(params=list(_BUILDS))
 def build(request: pytest.FixtureRequest) -> Build:
-    """The weighted-Jacobi (default) and Gauss-Seidel solve cycles."""
+    """The weighted-Jacobi (default), Gauss-Seidel and forward/backward Gauss-Seidel solve cycles."""
     return _BUILDS[request.param]
 
 
@@ -207,10 +211,14 @@ def test_batched_pcg_runs_the_native_composite(
     assert _relative(got, want) <= _SOLUTION_REL_TOL
 
 
-@pytest.fixture
-def k_cycle_bcm(matrix: torch.Tensor) -> BootCMatchPreconditioner:
-    """Several K-cycle hierarchies: the bootstrap runs its torch setup cycle, the solve native."""
-    preconditioner = _bootcmatch(solve_cycle=SolveCycle.K_CYCLE).setup(matrix)
+@pytest.fixture(params=[None, ForwardBackwardGaussSeidelSmoother()], ids=["jacobi", "fbgs"])
+def k_cycle_bcm(request: pytest.FixtureRequest, matrix: torch.Tensor) -> BootCMatchPreconditioner:
+    """Several K-cycle hierarchies: the bootstrap runs its torch setup cycle, the solve native.
+
+    Smoothed by the default weighted Jacobi, and by TOMS 2018's forward/backward Gauss-Seidel.
+    """
+    smoother: MultigridSmoother | None = request.param
+    preconditioner = _bootcmatch(smoother=smoother, solve_cycle=SolveCycle.K_CYCLE).setup(matrix)
     assert len(preconditioner.hierarchies) == _HIERARCHIES
     return preconditioner
 

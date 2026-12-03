@@ -21,7 +21,7 @@ const HEAVY_ROW: usize = 32;
 /// Fewest stored entries for which a product row sums over [`LANES`] partial sums. Rows of
 /// 5-20 scattered entries ran 0.73-0.94x with lanes and 27-40 ran 1.18-1.22x (n = 50 176,
 /// 4 threads), so the 5-entry lap2d and most aggregation rows keep one running sum.
-const LANED_ROW: usize = 24;
+pub(crate) const LANED_ROW: usize = 24;
 use faer::Index;
 use faer::sparse::{SparseRowMatRef, SymbolicSparseRowMatRef};
 use rayon::prelude::*;

@@ -860,8 +860,9 @@ class PreparedForwardBackwardGaussSeidel:
     equal step counts is symmetric at half the sweeps of symmetric Gauss-Seidel on both
     sides. A cycle pre-smooths from the zero iterate (``smooth_from_zero``) and
     post-smooths from the corrected one (``smooth``); this class binds the direction to
-    that role. The torch triangular solves run on every device (the extension's sweeps
-    are symmetric only).
+    that role. Called directly, the torch triangular solves run on every device; on the
+    native contract a cycle compiles the level into the extension's directional sweeps
+    (``_native_cycle``), equal to these solves to rounding.
 
     Cost:
         Apply, one sweep, ``k`` columns, ``z = nnz``, ``V = 8`` bytes per ``float64``,

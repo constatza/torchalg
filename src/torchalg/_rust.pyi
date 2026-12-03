@@ -204,9 +204,12 @@ dtype. int64 indices are narrowed to 32 bits and raise ``ValueError`` when a dim
 the stored count does not fit."""
 
 type MultigridSmoother = (
-    tuple[CsrArg, NDArray[np.float64]] | tuple[CsrArg, float, Literal["natural", "multicolor"]]
+    tuple[CsrArg, NDArray[np.float64]]
+    | tuple[CsrArg, float, Literal["natural", "multicolor"]]
+    | tuple[CsrArg, float]
 )
-"""Weighted Jacobi ``(A, omega / diag(A))`` or symmetric Gauss-Seidel ``(A, zero_pivot_tol, order)``."""
+"""Weighted Jacobi ``(A, omega / diag(A))``, symmetric Gauss-Seidel ``(A, zero_pivot_tol,
+order)``, or forward/backward Gauss-Seidel ``(A, zero_pivot_tol)``."""
 
 type MultigridTransfer = tuple[CsrArg, CsrArg] | NDArray[np.float64]
 """CSR ``(P, R)`` or a dense ``(n, c)`` basis ``Phi`` with ``R = Phi^T``."""

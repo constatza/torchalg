@@ -19,7 +19,6 @@ from torchalg.multigrid import (
     MultigridCoarsestLevel,
     MultigridFineLevel,
     VCycle,
-    keep_torch_cycle,
 )
 from torchalg.multigrid.bootcmatch_setup import toms_max_coarse
 from torchalg.multigrid.coarse_solve import (
@@ -335,11 +334,7 @@ def test_k_cycle_matches_the_dense_oracle(
 ) -> None:
     dense_h, sparse_h = _two_level_pair(poisson_900, torch.ones(900, dtype=torch.float64), 4)
     dense_cycle = KCycle(DenseForwardBackward(), coarse_solver_factory=lu_coarse_solver)
-    sparse_cycle = KCycle(
-        SparseForwardBackward(),
-        coarse_solver_factory=dense_lu_coarse_solver,
-        export=keep_torch_cycle,
-    )
+    sparse_cycle = KCycle(SparseForwardBackward(), coarse_solver_factory=dense_lu_coarse_solver)
 
     torch.testing.assert_close(
         sparse_cycle.apply(sparse_cycle.prepare(sparse_h), residual_900),
@@ -352,17 +347,8 @@ def test_k_cycle_on_two_levels_is_the_v_cycle(
 ) -> None:
     _, sparse_h = _two_level_pair(poisson_900, torch.ones(900, dtype=torch.float64), 2)
     smoother = SparseForwardBackward()
-    k_cycle = KCycle(
-        smoother, coarse_solver_factory=dense_lu_coarse_solver, export=keep_torch_cycle
-    )
-    # The test smoother has no native form: the V-cycle runs torch by design.
-    v_cycle = VCycle(
-        smoother,
-        n_pre=1,
-        n_post=1,
-        coarse_solver_factory=dense_lu_coarse_solver,
-        export=keep_torch_cycle,
-    )
+    k_cycle = KCycle(smoother, coarse_solver_factory=dense_lu_coarse_solver)
+    v_cycle = VCycle(smoother, n_pre=1, n_post=1, coarse_solver_factory=dense_lu_coarse_solver)
 
     torch.testing.assert_close(
         k_cycle.apply(k_cycle.prepare(sparse_h), residual_900),
@@ -384,19 +370,6 @@ def test_k_cycle_preconditioner_requires_flexible_cg(
     _assert_oracle(dense, sparse, residual_900)
 
 
-def _torch_k_cycle(preconditioner: BootCMatchPreconditioner) -> BootCMatchPreconditioner:
-    """``preconditioner``, before ``setup``, with its K-cycle kept torch on the contract.
-
-    The TOMS 2018 forward/backward Gauss-Seidel smoother has no native form, so on the
-    contract its K-cycle is ``Refused`` and raises; the replication runs it as the torch
-    reference (``keep_torch_cycle``).
-    """
-    cycle = vars(preconditioner)["_cycle"]
-    assert isinstance(cycle, KCycle)
-    cycle._export = keep_torch_cycle
-    return preconditioner
-
-
 # --- TOMS 2018 preset ---------------------------------------------------------------
 
 
@@ -404,7 +377,7 @@ def test_toms2018_preset_matches_the_dense_oracle(
     poisson_900: torch.Tensor, residual_900: torch.Tensor
 ) -> None:
     dense = dense_toms2018().setup(poisson_900)
-    sparse = _torch_k_cycle(sparse_toms2018()).setup(poisson_900.to_sparse_csr())
+    sparse = sparse_toms2018().setup(poisson_900.to_sparse_csr())
 
     assert len(sparse.hierarchies) == 1
     assert sparse.requires_flexible_cg
@@ -416,7 +389,7 @@ def test_toms2018_preset_solves_with_fcg1_to_the_paper_tolerance(
 ) -> None:
     matrix = poisson_900.to_sparse_csr()
     rhs = torch.ones(900, dtype=torch.float64)
-    preconditioner = _torch_k_cycle(sparse_toms2018()).setup(matrix)
+    preconditioner = sparse_toms2018().setup(matrix)
 
     solution, info = flexible_cg(
         matrix,

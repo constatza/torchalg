@@ -10,7 +10,9 @@
 //!
 //! A level smooths with symmetric Gauss-Seidel ([`Smoother::GaussSeidel`]) in its prepared
 //! order, natural (a sequential recurrence on either path) or multicolour (each colour class
-//! one parallel step, see `gauss_seidel`), or with weighted Jacobi ([`Smoother::Jacobi`]).
+//! one parallel step, see `gauss_seidel`), with forward Gauss-Seidel sweeps before the
+//! coarse correction and backward ones after it ([`Smoother::ForwardBackwardGaussSeidel`]),
+//! or with weighted Jacobi ([`Smoother::Jacobi`]).
 //! It transfers through CSR `P` and `R` ([`Transfer::Sparse`]) or one dense basis `Phi`
 //! ([`Transfer::Dense`], POD2G).
 //!
@@ -34,7 +36,7 @@
 
 use crate::csr::{Csr, CsrRef, check};
 use crate::error::NativeError;
-use crate::gauss_seidel::{Start, SymmetricGaussSeidel};
+use crate::gauss_seidel::{Start, Sweep, SymmetricGaussSeidel};
 use crate::par::{
     DOT_CHUNK, ROW_MIN, block_row_min, chunks, dense_dot, dot_group, dot_with, entries, groups,
     with_width,
@@ -134,6 +136,11 @@ pub enum Smoother {
     /// Symmetric Gauss-Seidel: the core the standalone smoother runs, so the cycle's
     /// sweeps equal the torch cycle's bitwise.
     GaussSeidel(SymmetricGaussSeidel<u32>),
+    /// Forward sweeps pre-smoothing from zero, backward sweeps post-smoothing (TOMS 2018
+    /// Section 7), on the same core swept one direction at a time: the torch
+    /// `PreparedForwardBackwardGaussSeidel`, which binds the forward direction to
+    /// `smooth_from_zero` and the backward one to `smooth`, as [`Start`] does here.
+    ForwardBackwardGaussSeidel(SymmetricGaussSeidel<u32>),
     /// Weighted Jacobi.
     Jacobi(Jacobi),
 }
@@ -282,6 +289,15 @@ impl Transfer {
     }
 }
 
+/// The sweep direction of [`Smoother::ForwardBackwardGaussSeidel`]: a cycle pre-smooths
+/// from zero (forward) and post-smooths from the corrected iterate (backward).
+fn pre_or_post(start: Start) -> Sweep {
+    match start {
+        Start::Zero => Sweep::Forward,
+        Start::Current => Sweep::Backward,
+    }
+}
+
 /// A non-coarsest level: its smoother and transfers to the next level.
 pub struct FineLevel {
     smoother: Smoother,
@@ -298,7 +314,7 @@ impl FineLevel {
     /// The level matrix.
     fn a(&self) -> CsrRef<'_> {
         match &self.smoother {
-            Smoother::GaussSeidel(gs) => gs.matrix(),
+            Smoother::GaussSeidel(gs) | Smoother::ForwardBackwardGaussSeidel(gs) => gs.matrix(),
             Smoother::Jacobi(jacobi) => jacobi.a.as_ref(),
         }
     }
@@ -324,6 +340,12 @@ impl FineLevel {
             (Smoother::GaussSeidel(gs), 1) => gs.smooth_into(rhs, x, start, steps, None, carried),
             (Smoother::GaussSeidel(gs), _) => {
                 gs.smooth_block_into(rhs, x, k, start, steps, carried)
+            }
+            (Smoother::ForwardBackwardGaussSeidel(gs), 1) => {
+                gs.sweep_into(pre_or_post(start), rhs, x, start, steps)
+            }
+            (Smoother::ForwardBackwardGaussSeidel(gs), _) => {
+                gs.sweep_block_into(pre_or_post(start), rhs, x, k, start, steps)
             }
             (Smoother::Jacobi(jacobi), _) => {
                 jacobi.smooth(rhs, x, k, start, steps, carried);
@@ -1164,6 +1186,8 @@ pub(crate) mod testing {
         GaussSeidelDense,
         /// Weighted Jacobi with the dense [`basis`].
         JacobiDense,
+        /// Forward/backward Gauss-Seidel with the sparse runs-of-8 transfers.
+        ForwardBackwardSparse,
     }
 
     /// One fine level of `n` rows of `kind`.
@@ -1181,6 +1205,9 @@ pub(crate) mod testing {
             Kind::JacobiSparse => (Smoother::Jacobi(jacobi(n)), sparse()),
             Kind::GaussSeidelDense => (Smoother::GaussSeidel(laplacian(n)), dense()),
             Kind::JacobiDense => (Smoother::Jacobi(jacobi(n)), dense()),
+            Kind::ForwardBackwardSparse => {
+                (Smoother::ForwardBackwardGaussSeidel(laplacian(n)), sparse())
+            }
         };
         FineLevel::new(smoother, transfer)
     }
@@ -1654,6 +1681,15 @@ mod tests {
         };
         let smooth = |x: Option<&[f64]>, steps| match &level.smoother {
             Smoother::GaussSeidel(gs) => gs.smooth(rhs, x, steps, None).unwrap(),
+            Smoother::ForwardBackwardGaussSeidel(gs) => {
+                let (direction, start, mut out) = match x {
+                    None => (Sweep::Forward, Start::Zero, vec![0.0; rhs.len()]),
+                    Some(x) => (Sweep::Backward, Start::Current, x.to_vec()),
+                };
+                gs.sweep_into(direction, rhs, &mut out, start, steps)
+                    .unwrap();
+                out
+            }
             Smoother::Jacobi(jacobi) => torch_jacobi(jacobi, rhs, x, steps),
         };
         let mut x = smooth(None, h.n_pre);
@@ -1716,7 +1752,7 @@ mod tests {
 
     /// Every combination of smoother and transfer, on hierarchies whose dense basis sits
     /// on the middle level (a finest dense basis of `3 * DOT_CHUNK` rows is 150 MB).
-    const CASES: [(Gamma, Dense, [testing::Kind; 2]); 7] = [
+    const CASES: [(Gamma, Dense, [testing::Kind; 2]); 9] = [
         (Gamma::V, Dense::Lu, [testing::Kind::GaussSeidelSparse; 2]),
         (
             Gamma::K { threshold: 0.25 },
@@ -1751,6 +1787,19 @@ mod tests {
             Gamma::V,
             Dense::Lu,
             [testing::Kind::JacobiSparse, testing::Kind::GaussSeidelDense],
+        ),
+        (
+            Gamma::W,
+            Dense::Lu,
+            [
+                testing::Kind::ForwardBackwardSparse,
+                testing::Kind::GaussSeidelSparse,
+            ],
+        ),
+        (
+            Gamma::K { threshold: 0.25 },
+            Dense::Inverse,
+            [testing::Kind::ForwardBackwardSparse; 2],
         ),
     ];
 

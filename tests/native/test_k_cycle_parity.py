@@ -34,6 +34,7 @@ from torchalg.sparse.preconditioners.amg._jacobi_omega import SMOOTHING_NOMINAL
 from torchalg.sparse.preconditioners.amg._native_cycle import NativeCycle
 from torchalg.sparse.preconditioners.amg.coarse_solve import dense_lu_coarse_solver
 from torchalg.sparse.preconditioners.amg.smoothers import (
+    ForwardBackwardGaussSeidelSmoother,
     GaussSeidelSmoother,
     resolve_jacobi_default,
 )
@@ -52,6 +53,7 @@ _COLUMNS = 3
 _SMOOTHERS: dict[str, Callable[[], MultigridSmoother]] = {
     "jacobi": lambda: resolve_jacobi_default(None, None, SMOOTHING_NOMINAL),
     "gauss_seidel": GaussSeidelSmoother,
+    "forward_backward": ForwardBackwardGaussSeidelSmoother,
 }
 
 
