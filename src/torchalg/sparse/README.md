@@ -382,9 +382,11 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   `NativeLoopUnavailable(PRECONDITIONER_OFF_CONTRACT)`. The native cycle is a literal port: the Gauss-Seidel levels
   run the very sweep core `NativeSymmetricGaussSeidel` calls, a Jacobi sweep is
   `PreparedJacobi.smooth`'s `x + scale * (rhs - A x)` (from zero first `scale * rhs`),
-  and residuals, transfers (CSR rows in storage order, torch does not sort them; a dense
-  basis row by row, `Phi^T` kept as its own row-major copy) and LAPACK's row swaps and LU
-  substitutions or the inverse product keep the torch operand order, so one apply matches the torch cycle to
+  and residuals, transfers (CSR rows in storage order, torch does not sort them, a row of
+  24 or more entries over four interleaved partial sums; a dense basis row by row, `Phi^T`
+  kept as its own row-major copy) and LAPACK's row swaps and LU substitutions (in
+  128-column blocks, each block's later rows split over the pool) or the inverse product
+  keep the torch operand order, so one apply matches the torch cycle to
   rel <= 1e-12 (measured <= 3.4e-15) with identical PCG and flexible-CG iteration counts
   (`tests/native/test_multigrid_parity.py`, `test_jacobi_cycle_parity.py`). In-process
   against the torch cycle (3 levels, theta 0.02): V 1.13x and W 1.19x at lap2d
@@ -393,8 +395,11 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   970-row coarse inverse is one single-threaded product). The weighted-Jacobi presets
   (the default of every preset) and POD two-grid export too, so that every AMG solves
   inside the native PCG loop like IC(0): a Jacobi level is products only, the
-  extension's CSR row kernel is about 1.5x slower than MKL's, and the gain is the torch
-  cycle's launches and the torch PCG loop's 45-60 us per iteration. A single-hierarchy preconditioner whose
+  extension's CSR row kernel is 1.2-1.5x slower than MKL's, and the gain is the torch
+  cycle's launches and passes and the torch PCG loop's 45-60 us per iteration. One apply
+  native against torch at lap2d n = 50 176 and 99 856 and box3d n = 64 000, 4 threads:
+  aggregation 0.98x, 1.17x and 0.99x (parity within the 5 % run-to-run scatter), POD
+  two-grid 1.14-1.19x, BootCMatch V 1.21-1.81x and K 1.37-1.80x. A single-hierarchy preconditioner whose
   cycle compiled also runs inside the native PCG and batched PCG loops: `AMGPreconditioner.cycle_form`
   hands the `Compiled` form to `_native_pcg.preconditioner_export`, which matches the form
   exhaustively and takes the `NativeCycle`'s

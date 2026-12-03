@@ -5,13 +5,13 @@ use crate::csr::check;
 use crate::error::NativeError;
 use crate::gauss_seidel::SymmetricGaussSeidel;
 use crate::multigrid::{
-    Coarse, Composite, DenseTransfer, FineLevel, Gamma, Hierarchy, Inverse, Jacobi, Lu, Smoother,
-    Transfer,
+    Coarse, Composite, CompositeWorkspace, DenseTransfer, FineLevel, Gamma, Hierarchy, Inverse,
+    Jacobi, Lu, Smoother, Transfer, Workspace,
 };
 use ndarray::Array2;
 use numpy::{IntoPyArray, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::{exceptions::PyValueError, prelude::*};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// A level's smoother. Jacobi is tried first: a one-entry scale array would also
 /// convert to a float.
@@ -84,11 +84,35 @@ impl LevelArg<'_> {
     }
 }
 
+/// One column's apply scratch kept by a handle between calls, so a one-column apply does
+/// not allocate and zero every level's vectors again (35-190 us of a 0.5-2.4 ms cycle at
+/// n = 50 176-99 856). Every vector is written before it is read, so the scratch never
+/// reaches a result. A concurrent apply finds it taken and builds its own.
+// shortcut: blocks (k > 1) still allocate per call; keep one per width if batched applies
+// through a handle need it.
+struct ColumnScratch<W>(Mutex<Option<W>>);
+
+impl<W> ColumnScratch<W> {
+    fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    /// `op` on the kept scratch, or on a fresh one from `build` when it is taken.
+    fn with<T>(&self, build: impl FnOnce() -> W, op: impl FnOnce(&mut W) -> T) -> T {
+        let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let mut work = kept.unwrap_or_else(build);
+        let result = op(&mut work);
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(work);
+        result
+    }
+}
+
 /// A validated, immutable multigrid hierarchy that applies one cycle per call.
 #[pyclass(frozen, name = "Multigrid", module = "torchalg._rust")]
 pub struct Multigrid {
     /// Shared with every composite built over this handle.
     hierarchy: Arc<Hierarchy>,
+    column: ColumnScratch<Workspace>,
 }
 
 impl Multigrid {
@@ -143,7 +167,17 @@ impl Multigrid {
         rhs: RhsArg<'py>,
         threads: usize,
     ) -> PyResult<Bound<'py, PyAny>> {
-        apply_rhs(py, rhs, threads, |b, k| self.hierarchy.apply_block(b, k))
+        let h = &self.hierarchy;
+        apply_rhs(py, rhs, threads, |b, k| match k {
+            1 => self.column.with(
+                || h.workspace(),
+                |work| {
+                    let mut out = vec![0.0; b.len()];
+                    h.apply_into(work, b, &mut out).map(|()| out)
+                },
+            ),
+            _ => h.apply_block(b, k),
+        })
     }
 }
 }
@@ -152,6 +186,7 @@ impl Multigrid {
 #[pyclass(frozen, name = "MultigridComposite", module = "torchalg._rust")]
 pub struct MultigridComposite {
     composite: Composite,
+    column: ColumnScratch<CompositeWorkspace>,
 }
 
 impl MultigridComposite {
@@ -170,7 +205,17 @@ impl MultigridComposite {
         rhs: RhsArg<'py>,
         threads: usize,
     ) -> PyResult<Bound<'py, PyAny>> {
-        apply_rhs(py, rhs, threads, |b, k| self.composite.apply_block(b, k))
+        let c = &self.composite;
+        apply_rhs(py, rhs, threads, |b, k| match k {
+            1 => self.column.with(
+                || c.workspace(),
+                |work| {
+                    let mut out = vec![0.0; b.len()];
+                    c.apply_into(work, b, &mut out).map(|()| out)
+                },
+            ),
+            _ => c.apply_block(b, k),
+        })
     }
 }
 }
@@ -258,6 +303,7 @@ fn hierarchy(
     let hierarchy = Hierarchy::new(fine, coarse.owned()?, gamma, n_pre, n_post)?;
     Ok(Multigrid {
         hierarchy: Arc::new(hierarchy),
+        column: ColumnScratch::new(),
     })
 }
 
@@ -277,7 +323,10 @@ fn multigrid_composite(
         .map(|handle| Arc::clone(&handle.get().hierarchy))
         .collect();
     let composite = Composite::new(matrix.owned()?, components, &order)?;
-    Ok(MultigridComposite { composite })
+    Ok(MultigridComposite {
+        composite,
+        column: ColumnScratch::new(),
+    })
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
