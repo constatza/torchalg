@@ -567,19 +567,19 @@ class NativeSymmetricGaussSeidel:
     its strict-triangle products off the previous sweep, so one iteration streams every
     stored entry once, and a call is one extension call however many steps it takes.
     ``products`` does not change the native sweep; it only selects the torch sweeps that
-    ``torch_sweeps`` builds, on the first call with an operand the extension does not take.
-    That is the designated torch path for a block of more than one column (the library's
-    multi-column solves load each entry once for all columns; the compiled cycle's own block
-    apply is native) and for vectors off the host or not float64.
+    ``torch_sweeps`` builds, on the first call with an operand the extension does not take:
+    an operand off the host or not float64. A block of ``k > 1`` columns runs one native
+    block sweep that reads each row's entries once for all columns, column ``j`` bitwise
+    the one-column sweep; under a ``rows=`` mask it sweeps the columns one at a time.
 
     Cost:
-        Apply, one symmetric iteration of one column (blocks take the torch sweeps),
-        ``z = nnz``, ``V = 8`` bytes per ``float64``, ``w`` the index width:
-        ``W = 2(z - n) + 4n`` (each off-diagonal entry once, plus the row updates), plus
-        ``z - n`` once per ``smooth`` call for ``U x``; ``Q = z(V + w)`` per iteration
-        plus ``O(Vn)`` copies in and out, ``D = 2n`` (the rows are a sequential
-        recurrence), ``L = 1`` per call and ``S = 0``. Masking ``rows=`` adds one
-        ``O(n)`` boolean scatter.
+        Apply, one symmetric iteration of ``k`` columns, ``z = nnz``, ``V = 8`` bytes per
+        ``float64``, ``w`` the index width: ``W = k(2(z - n) + 4n)`` (each off-diagonal
+        entry once per column, plus the row updates), plus ``k(z - n)`` once per
+        ``smooth`` call for ``U x``; ``Q = zw + kzV`` per iteration (the structure once,
+        the values per column) plus ``O(Vnk)`` copies in and out, ``D = 2n`` (the rows are
+        a sequential recurrence), ``L = 1`` per call and ``S = 0``. Masking ``rows=`` adds
+        one ``O(n)`` boolean scatter and reads the matrix once per column.
         Roofline: ``W/Q`` is about 0.17 flop per byte (memory-bound).
         Work-depth: ``W/D = (z - n) / n``, one row's dot per step.
 
@@ -615,9 +615,9 @@ class NativeSymmetricGaussSeidel:
         return rhs - self.matrix @ x
 
     def _takes(self, *operands: torch.Tensor) -> bool:
-        # A block of several columns keeps the torch sweeps: the library's multi-column
-        # solve loads each entry once for all columns.
-        return all(native.host_column(t) for t in operands)
+        # Every host float64 shape goes native: a sequential leaf (ruling 0036). A block of
+        # several columns runs one block sweep, each entry read once for all columns.
+        return all(native.host_operand(t) for t in operands)
 
     def _sweep(
         self,

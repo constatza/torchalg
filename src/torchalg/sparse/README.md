@@ -24,8 +24,8 @@ algorithm based on the matrix representation they already own.
   and forward/backward, one column or a block), the weighted-Jacobi levels inside a cycle, the
   transfers and the coarse apply are native on the contract (float64 CPU CSR); the Jacobi prepare,
   the coarse factorization and the LS greedy are torch. The smoother's own `smooth` outside a
-  cycle is native for one column of symmetric Gauss-Seidel and torch for a `k > 1` block and for
-  forward/backward, the latter reached only by the torch cycle (off the contract, or the oracle).
+  cycle is native for any host float64 shape of symmetric Gauss-Seidel (a `k > 1` block is one
+  block sweep) and torch for forward/backward, the latter reached only by the torch cycle (off the contract, or the oracle).
 - Every public sparse preconditioner, smoother and coarsening (and the
   `vcycle_amg`/`wcycle_amg` factories) documents its cost in a `Cost:` docstring
   section: work `W`, bytes moved `Q`, depth `D`, kernel launches `L` and, where
@@ -225,10 +225,10 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   float64 matrix gets `NativeSymmetricGaussSeidel`: the extension holds a
   validated copy of `A` (a pickle stores `A` and its products; a load prepares again
   through the registry) and runs every sweep of a single-column `smooth` call in one
-  call, row by row over `A` itself. A block of `k > 1` columns takes the torch sweeps
-  (`torch_sweeps`, the designated torch path of this smoother), whose multi-column library
-  solves load each entry once for all columns; the compiled cycle sweeps a block natively
-  instead. Each row reads one half-row product off the previous sweep (the
+  call, row by row over `A` itself. A block of `k > 1` columns is one native block sweep
+  that reads each row's entries once for all columns (column `j` bitwise the one-column
+  sweep); under a `rows=` mask the columns sweep one at a time. `torch_sweeps` serves only
+  operands off the host or not float64. Each row reads one half-row product off the previous sweep (the
   backward sweep's `U` row product is the next forward sweep's, the forward sweep's `L`
   row product the backward sweep's), so an iteration streams every stored entry once,
   like the two torch solves. Inside a native cycle or PCG loop at more than one thread,
@@ -241,8 +241,7 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   times faster (2.6 against 20.5 ms at box3d n = 27 000), one iteration 2.9 times faster
   at lap2d n = 484 and 1.2 times at box3d n = 2 744, at parity from n = 10 000, where both
   are bound by streaming `A` once per iteration on one thread. `residual` stays the torch
-  SpMV on the int32-compacted `A`, which is multithreaded. A block of more than one column
-  runs the torch sweeps, built on first use by `torch_sweeps`. Either kind moves (`.to()`, through
+  SpMV on the int32-compacted `A`, which is multithreaded. `torch_sweeps`, built on first use, serves only operands off the host or not float64. Either kind moves (`.to()`, through
   `moved_to`) by preparing its matrix again through `GAUSS_SEIDEL_BY_DEVICE` on the
   target: a CPU float64 hierarchy moved to CUDA or to float32 gets the torch sweeps, and a
   torch-sweep level moved back to the CPU in float64 gets the native ones. Everything below describes those
