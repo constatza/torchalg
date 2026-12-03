@@ -107,6 +107,15 @@ impl Jacobi {
         k: usize,
         step: impl Fn(f64, f64, f64) -> f64 + Sync,
     ) {
+        if k == 1 {
+            // One-entry chunks cost rayon a split per row: 40 against 6 us at n = 50 176.
+            x.par_iter_mut()
+                .zip(by)
+                .zip(&self.scale)
+                .with_min_len(ROW_MIN)
+                .for_each(|((x, &b), &s)| *x = step(*x, s, b));
+            return;
+        }
         x.par_chunks_mut(k)
             .zip(by.par_chunks(k))
             .zip(&self.scale)
@@ -325,17 +334,32 @@ impl FineLevel {
     }
 }
 
-/// Pivoted dense LU factors of the coarsest matrix, as LAPACK `getrf` returns them.
+/// Pivoted dense LU factors of the coarsest matrix, as LAPACK `getrf` returns them, cut
+/// into the column blocks [`Lu::substitute`] reads.
 pub struct Lu {
     n: usize,
-    /// Row-major `n x n`: unit lower `L` below the diagonal, `U` on and above it.
-    factors: Vec<f64>,
+    /// One per [`SUBSTITUTION_BLOCK`] columns, in column order.
+    blocks: Vec<FactorBlock>,
     /// 0-based row swaps, applied in order.
     pivots: Vec<usize>,
 }
 
+/// The factors in columns `start..start + width`, each part row-major `width` wide: the
+/// diagonal tile (rows of the block), the lower panel (every later row) and the upper
+/// panel (every earlier row). A substitution step streams one panel front to back
+/// instead of one short segment per row of the `n`-wide factors: 1882 rows cold, 4
+/// threads, 317 against 422 us.
+struct FactorBlock {
+    start: usize,
+    width: usize,
+    diagonal: Vec<f64>,
+    lower: Vec<f64>,
+    upper: Vec<f64>,
+}
+
 impl Lu {
-    /// Validates the factors; `pivots` are LAPACK's 1-based row swaps.
+    /// Validates the row-major `n x n` factors (unit lower `L` below the diagonal, `U` on
+    /// and above it); `pivots` are LAPACK's 1-based row swaps.
     ///
     /// # Errors
     /// [`NativeError::Length`] on a shape mismatch, [`NativeError::Pivot`] on a pivot
@@ -351,63 +375,111 @@ impl Lu {
                 _ => Err(NativeError::Pivot { position }),
             })
             .collect::<Result<_, _>>()?;
-        Ok(Self {
-            n,
-            factors: lu.to_vec(),
-            pivots,
-        })
+        let rows = |rows: std::ops::Range<usize>, columns: std::ops::Range<usize>| {
+            rows.flat_map(|i| &lu[i * n + columns.start..i * n + columns.end])
+                .copied()
+                .collect()
+        };
+        let blocks = (0..n)
+            .step_by(SUBSTITUTION_BLOCK)
+            .map(|start| {
+                let end = (start + SUBSTITUTION_BLOCK).min(n);
+                FactorBlock {
+                    start,
+                    width: end - start,
+                    diagonal: rows(start..end, start..end),
+                    lower: rows(end..n, start..end),
+                    upper: rows(0..start, start..end),
+                }
+            })
+            .collect();
+        Ok(Self { n, blocks, pivots })
     }
 
     /// `getrs` into `b`: the row swaps, then the unit-lower and upper substitutions.
     fn solve_into(&self, rhs: &[f64], b: &mut [f64]) {
-        let n = self.n;
         b.copy_from_slice(rhs);
         for (i, &p) in self.pivots.iter().enumerate() {
             b.swap(i, p);
         }
-        for i in 0..n {
-            let row = &self.factors[i * n..i * n + i];
-            b[i] -= dense_dot(row, &b[..i]);
-        }
-        for i in (0..n).rev() {
-            let row = &self.factors[i * n..(i + 1) * n];
-            b[i] = (b[i] - dense_dot(&row[i + 1..], &b[i + 1..])) / row[i];
-        }
+        self.substitute(b, 1);
     }
 
     /// [`Self::solve_into`] on a row-major `k`-column block, each column bitwise its own
     /// solve: the factors are read once for all columns.
     fn solve_block_into(&self, rhs: &[f64], b: &mut [f64], k: usize) {
-        let n = self.n;
         b.copy_from_slice(rhs);
         for (i, &p) in self.pivots.iter().enumerate() {
             for j in 0..k {
                 b.swap(i * k + j, p * k + j);
             }
         }
-        for i in 0..n {
-            let row = &self.factors[i * n..i * n + i];
-            for (s, w) in groups(k) {
-                with_width!(w, W => {
-                    let dots = dot_group::<W>(row, |m| entries(b, m * k + s));
-                    for j in 0..W {
-                        b[i * k + s + j] -= dots[j];
-                    }
+        self.substitute(b, k);
+    }
+
+    /// The unit-lower then the upper substitution on the row-major `k`-column block `b`,
+    /// one column block at a time: the block's rows run in order on its diagonal tile,
+    /// then every later row (earlier, going up) subtracts its panel row's dot, split over
+    /// the pool. A row's dots are over fixed column blocks in a fixed order, so the
+    /// result is bitwise the same on any pool size; only the summation order differs from
+    /// `getrs`. Row dots over the whole `n`-wide factors on one thread held a 1882-row
+    /// solve to 1.99 against LAPACK's 1.16 ms.
+    fn substitute(&self, b: &mut [f64], k: usize) {
+        let min_len = (DOT_CHUNK / (SUBSTITUTION_BLOCK * k)).max(1);
+        for block in &self.blocks {
+            let (j0, w) = (block.start, block.width);
+            for r in 0..w {
+                let (done, at) = b.split_at_mut((j0 + r) * k);
+                let row = &block.diagonal[r * w..r * w + r];
+                row_dots(row, &done[j0 * k..], k, |j, dot| at[j] -= dot);
+            }
+            let (done, later) = b.split_at_mut((j0 + w) * k);
+            let solved = &done[j0 * k..];
+            later
+                .par_chunks_mut(k)
+                .zip(block.lower.par_chunks(w))
+                .with_min_len(min_len)
+                .for_each(|(out, row)| row_dots(row, solved, k, |j, dot| out[j] -= dot));
+        }
+        for block in self.blocks.iter().rev() {
+            let (j0, w) = (block.start, block.width);
+            for r in (0..w).rev() {
+                let (head, after) = b.split_at_mut((j0 + r + 1) * k);
+                let row = &block.diagonal[r * w..(r + 1) * w];
+                let (pivot, at) = (row[r], &mut head[(j0 + r) * k..]);
+                row_dots(&row[r + 1..], after, k, |j, dot| {
+                    at[j] = (at[j] - dot) / pivot;
                 });
             }
+            let (earlier, solved) = b.split_at_mut(j0 * k);
+            let solved = &solved[..w * k];
+            earlier
+                .par_chunks_mut(k)
+                .zip(block.upper.par_chunks(w))
+                .with_min_len(min_len)
+                .for_each(|(out, row)| row_dots(row, solved, k, |j, dot| out[j] -= dot));
         }
-        for i in (0..n).rev() {
-            let row = &self.factors[i * n..(i + 1) * n];
-            for (s, w) in groups(k) {
-                with_width!(w, W => {
-                    let dots = dot_group::<W>(&row[i + 1..], |m| entries(b, (i + 1 + m) * k + s));
-                    for (j, dot) in dots.iter().enumerate() {
-                        let at = i * k + s + j;
-                        b[at] = (b[at] - dot) / row[i];
-                    }
-                });
+    }
+}
+
+/// Columns of one factor block of the coarse substitution ([`Lu::substitute`]); 128 and
+/// 256 timed alike at 784-1882 rows, 32 and 64 lost (more serial steps and fork-joins).
+const SUBSTITUTION_BLOCK: usize = 128;
+
+/// `f(j, row . column j of b)` for each column of the row-major `k`-column block `b`,
+/// whose first `row.len()` rows are read; column `j` is bitwise [`dense_dot`].
+fn row_dots(row: &[f64], b: &[f64], k: usize, mut f: impl FnMut(usize, f64)) {
+    if k == 1 {
+        f(0, dense_dot(row, &b[..row.len()]));
+        return;
+    }
+    for (s, w) in groups(k) {
+        with_width!(w, W => {
+            let dots = dot_group::<W>(row, |m| entries(b, m * k + s));
+            for (j, dot) in dots.into_iter().enumerate() {
+                f(s + j, dot);
             }
-        }
+        });
     }
 }
 
@@ -1249,6 +1321,74 @@ mod tests {
         let mut x = [0.0; 2];
         lu.solve_into(&[1.0, 5.0], &mut x);
         assert!((x[0] - 1.0).abs() < 1e-15 && (x[1] - 1.0).abs() < 1e-15);
+    }
+
+    /// `getrs` as plain row dots over the `n`-wide factors, the substitution order
+    /// before the column blocks.
+    fn row_dot_solve(n: usize, factors: &[f64], pivots: &[i32], rhs: &[f64]) -> Vec<f64> {
+        let mut b = rhs.to_vec();
+        for (i, &p) in pivots.iter().enumerate() {
+            b.swap(i, usize::try_from(p).unwrap() - 1);
+        }
+        for i in 0..n {
+            b[i] -= crate::par::dense_dot(&factors[i * n..i * n + i], &b[..i]);
+        }
+        for i in (0..n).rev() {
+            let row = &factors[i * n..(i + 1) * n];
+            b[i] = (b[i] - crate::par::dense_dot(&row[i + 1..], &b[i + 1..])) / row[i];
+        }
+        b
+    }
+
+    #[test]
+    fn blocked_lu_matches_row_dots_and_is_bitwise_across_pools_and_columns() {
+        // Three column blocks, the last one partial, and swaps reaching across blocks.
+        let n = 2 * SUBSTITUTION_BLOCK + 37;
+        let mut factors = crate::testing::seeded(n * n, 3);
+        for (i, f) in factors.iter_mut().enumerate() {
+            *f = if i / n == i % n {
+                4.0 + *f
+            } else {
+                *f / n as f64
+            };
+        }
+        let pivots: Vec<i32> = (0..n)
+            .map(|i| i32::try_from((i * 7 + 3) % (n - i) + i + 1).unwrap())
+            .collect();
+        let lu = Lu::new(n, &factors, &pivots).unwrap();
+        let rhs = crate::testing::seeded(n, 4);
+        let want = row_dot_solve(n, &factors, &pivots, &rhs);
+        let solve = |threads| {
+            on_pool(threads, || {
+                let mut x = vec![0.0; n];
+                lu.solve_into(&rhs, &mut x);
+                x
+            })
+        };
+        let got = solve(1);
+        let error = got
+            .iter()
+            .zip(&want)
+            .map(|(g, w)| (g - w).abs())
+            .fold(0.0, f64::max);
+        assert!(error <= 1e-14 * want.iter().fold(0.0, |m: f64, w| m.max(w.abs())));
+        for threads in [3, 7] {
+            assert_eq!(bits(&solve(threads)), bits(&got), "{threads} threads");
+        }
+        for k in [3, 9] {
+            let block: Vec<f64> = (0..n * k)
+                .map(|e| rhs[e / k] * (1.0 + (e % k) as f64))
+                .collect();
+            let mut out = vec![0.0; n * k];
+            on_pool(3, || lu.solve_block_into(&block, &mut out, k));
+            for j in 0..k {
+                let column: Vec<f64> = block.iter().skip(j).step_by(k).copied().collect();
+                let mut one = vec![0.0; n];
+                lu.solve_into(&column, &mut one);
+                let got: Vec<f64> = out.iter().skip(j).step_by(k).copied().collect();
+                assert_eq!(bits(&got), bits(&one), "k {k}, column {j}");
+            }
+        }
     }
 
     #[test]
