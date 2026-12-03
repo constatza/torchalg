@@ -47,11 +47,11 @@ from tests.support.scipy_reference.preconditioners import (
 )
 from tests.support.scipy_reference.scipy_wrapper import SciPyCGSolver
 from torchalg.models.execution import (
+    DesignatedReason,
     ExecutionReport,
     PlacementDecision,
     PlacementSource,
     TorchLoop,
-    TorchReason,
 )
 
 if TYPE_CHECKING:
@@ -84,7 +84,7 @@ def execution_report() -> ExecutionReport:
     device = torch.device("cpu")
     return ExecutionReport(
         placement=PlacementDecision(device, PlacementSource.CALLER),
-        loop=TorchLoop(TorchReason.FORCED),
+        loop=TorchLoop(DesignatedReason.FORCED),
     )
 
 

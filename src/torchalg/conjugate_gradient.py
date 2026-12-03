@@ -23,10 +23,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from typing import assert_never
 
 import torch
 
-from torchalg._native_pcg import native_apply, on_native_contract, pcg_plan, run_pcg_plan
+from torchalg._native_pcg import PcgPlan, native_apply, pcg_plan, run_pcg_plan
 from torchalg.base import (
     DEFAULT_ATOL,
     DEFAULT_RTOL,
@@ -37,7 +38,13 @@ from torchalg.base import (
     NativeRefusal,
 )
 from torchalg.models.diagnostics import TerminationDiagnostics
-from torchalg.models.execution import ExecutionReport, LoopPolicy, TorchLoop, TorchReason
+from torchalg.models.execution import (
+    DesignatedReason,
+    ExecutionReport,
+    LoopPolicy,
+    RefusalReason,
+    TorchLoop,
+)
 from torchalg.models.history import DirectionHistory
 from torchalg.models.result import SolverResult
 from torchalg.models.state import CGState, SolverState
@@ -199,15 +206,9 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
     ) -> NativeAttempt[CGState]:
         """Run the whole loop in the extension when ``pcg_plan`` accepts the solve.
 
-        The extension returns the final vectors and every iteration's residual norm,
-        energy decrement and, given ``x_exact``, A-norm error; they are logged as the torch
-        loop logs them, and the state they form goes through the same ``_build_result``. A
-        loop that met a non-finite ``(r, w)`` or ``(d, q)``, or a non-finite error, returns
-        ``TorchLoop(NATIVE_NON_FINITE)`` before logging anything, so the solve reruns in
-        torch, which recomputes such a value with rescaled dots; on the native contract that
-        is a refusal instead.
+        The plan's outcome is matched once, here: a ``DesignatedReason`` runs the torch
+        loop, a ``RefusalReason`` raises (through ``NativeRefusal``), a plan runs.
         """
-        x_exact = self.iteration_history.x_exact
         plan = pcg_plan(
             direction_strategy=self.direction_strategy,
             criterion=self.convergence_criterion,
@@ -217,14 +218,29 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
             b=b,
             x0=x0,
         )
-        if isinstance(plan, TorchReason):
-            if on_native_contract(A, b, x0, x_exact):
+        match plan:
+            case DesignatedReason():
+                return TorchLoop(plan)
+            case RefusalReason():
                 return NativeRefusal(plan)
-            return TorchLoop(plan)
+            case PcgPlan():
+                return self._run_plan(plan, b, maxiter)
+            case unreachable:
+                assert_never(unreachable)
+
+    def _run_plan(self, plan: PcgPlan, b: torch.Tensor, maxiter: int) -> NativeAttempt[CGState]:
+        """Run ``plan`` in the extension and log it as the torch loop logs its iterations.
+
+        The extension returns the final vectors and every iteration's residual norm,
+        energy decrement and, given ``x_exact``, A-norm error; the state they form goes
+        through the same ``_build_result``. A loop that met a non-finite ``(r, w)`` or
+        ``(d, q)``, or a non-finite error, refuses (``NATIVE_NON_FINITE``) before logging
+        anything.
+        """
         rhs_norm = self.convergence_criterion.norm(b)
         run = run_pcg_plan(plan, float(rhs_norm), maxiter)
         if run.needs_torch_rerun:
-            return NativeRefusal(TorchReason.NATIVE_NON_FINITE)
+            return NativeRefusal(RefusalReason.NATIVE_NON_FINITE)
         norms = run.residual_norms.tolist()
         energies: list[float | None] = [None, *run.energy_decrements.tolist()]
         errors: list[float | None] = run.error_norms.tolist() or [None] * len(norms)

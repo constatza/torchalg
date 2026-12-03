@@ -51,7 +51,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import Self
 
-    from .hierarchy import CycleForm
+    from .hierarchy import DecidedForm
     from .protocols import CoarseningStrategy, MultigridCycle
 
 
@@ -330,12 +330,12 @@ class AMGPreconditioner(MatrixSetupPreconditioner, nn.Module):
             )
         return self._cycle.apply(self._hierarchy, residual)
 
-    def cycle_form(self) -> CycleForm:
+    def cycle_form(self) -> DecidedForm:
         """How ``apply`` runs, for a solver loop to apply a compiled cycle directly.
 
         Returns:
-            CycleForm: The cycle's form over the prepared hierarchy; ``Refused`` for a
-                cycle that never compiles (``KCycle``), which has no native form.
+            DecidedForm: The cycle's form over the prepared hierarchy; ``Refused`` for a
+                custom cycle that exposes no ``form``.
 
         Raises:
             PreconditionerNotReadyError: If ``setup()`` has not been called.

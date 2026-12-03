@@ -141,12 +141,16 @@ a native loop, and the torch path's own reasons such as `DEVICE` or `CALLABLE_OP
 `loop=` of `solve()`, `pcg()`, `flexible_cg()`, `deflated_pcg()` and the batched solver's
 `solve()`/`trace()` takes a `LoopPolicy`:
 - `AUTO` (default): native on the native contract (`utils.native.native_contract`: float64
-  CPU CSR operator with float64 CPU vectors, outside autograd; the preconditioner's dtype is not part of it). A refusal there raises `NativeLoopUnavailable(reason)`; every
+  CPU CSR operator with float64 CPU vectors, outside autograd; the preconditioner's dtype is not part of it). A refusal there raises `NativeLoopUnavailable(reason)`; FCG and reorthogonalized PCG
+  (any non-Fletcher-Reeves direction strategy) run torch as their designated loop,
+  `TorchLoop(DIRECTION_STRATEGY)`, applying native preconditioner leaves (`models.execution.is_designated`
+  splits designated reasons from refusals); every
   other operator (dense, float32, autograd, another device) runs torch as its designated
   path, reported as `TorchLoop(reason)`.
-- `NATIVE`: native for any operator, or raises `NativeLoopUnavailable(reason)`.
+- `NATIVE`: native for any operator, or raises `NativeLoopUnavailable(reason)`; FCG raises
+  `DIRECTION_STRATEGY`, since no native FCG loop exists.
 - `TORCH`: torch for any operator. The explicit choice for a solve the native loop does not
-  serve, such as FCG (`DIRECTION_STRATEGY`) or a non-combined stopping test.
+  serve, such as a non-combined stopping test or a BootCMatch composite.
 
 No refusal on the native contract reruns in torch: it is an error the caller sees.
 `utils.native.unless_eligible` kernels run the torch path for non-contract operands

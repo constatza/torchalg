@@ -20,7 +20,7 @@ import pytest
 import torch
 
 from torchalg import LoopPolicy, NativeLoopUnavailable, _native_pcg, flexible_cg, pcg
-from torchalg.models.execution import NativeApply, NativeLoop, TorchReason
+from torchalg.models.execution import NativeApply, NativeLoop, RefusalReason
 from torchalg.multigrid import (
     AMGPreconditioner,
     Compiled,
@@ -200,7 +200,7 @@ def test_hand_built_level_without_a_native_form_refuses_the_native_loop(
     assert isinstance(_hierarchy(preconditioner).form, Refused)
     with pytest.raises(NativeLoopUnavailable) as raised:
         pcg(grid_csr, rhs, preconditioner=preconditioner, rtol=_SOLVE_RTOL)
-    assert raised.value.reason is TorchReason.NO_EXPORT
+    assert raised.value.reason is RefusalReason.NO_EXPORT
 
 
 @pytest.fixture
@@ -217,9 +217,9 @@ def test_refused_apply_raises_on_an_on_contract_rhs(
     """No silent torch cycle on the contract: a direct apply, and so FCG, raise ``NO_EXPORT``."""
     with pytest.raises(NativeLoopUnavailable) as raised:
         refused_pod2g.apply(rhs)
-    assert raised.value.reason is TorchReason.NO_EXPORT
+    assert raised.value.reason is RefusalReason.NO_EXPORT
     with pytest.raises(NativeLoopUnavailable):
-        flexible_cg(grid_csr, rhs, preconditioner=refused_pod2g, loop=LoopPolicy.TORCH)
+        flexible_cg(grid_csr, rhs, preconditioner=refused_pod2g)
 
 
 def test_refused_apply_runs_the_torch_cycle_off_the_contract(

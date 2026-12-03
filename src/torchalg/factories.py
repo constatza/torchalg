@@ -40,6 +40,7 @@ from torchalg.strategies.orthogonalization import (
     create_fcg_orthogonalization,
 )
 from torchalg.utils.csr_index import compact_csr_indices
+from torchalg.utils.grad_mode import reject_autograd
 
 
 def flexible_cg(
@@ -330,7 +331,7 @@ def deflated_pcg(
         maxiter (int | None): Maximum iterations; defaults to ``10 * n``.
         trace_mode (TraceMode | str): Iteration-history verbosity.
         loop (LoopPolicy): As in ``pcg``. ``SolverResult.execution`` reports the native
-            loop, or the ``TorchReason`` a dense, float32 or callable operand (or a
+            loop, or the ``DesignatedReason`` a dense, float32 or callable operand (or a
             deflation that is not float64) kept the torch loop.
 
     Returns:
@@ -344,6 +345,7 @@ def deflated_pcg(
           two-level preconditioners derived from deflation, domain decomposition and
           multigrid methods. J. Sci. Comput. 39(3), 340-370.
     """
+    reject_autograd(deflation.operator_basis, deflation.basis, deflation.coarse_factor)
     deflated_operator = DeflatedOperator(compact_csr_indices(A), deflation)
     # PCG's test is relative to its own right-hand side P b, whose norm differs from
     # ||b||: the absolute bound carries the caller's ||b||-relative tolerance instead.

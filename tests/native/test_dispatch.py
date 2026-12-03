@@ -12,8 +12,8 @@ from typing import Any
 import pytest
 import torch
 
-from torchalg import _native_pcg, pcg
-from torchalg.models.execution import TorchReason
+from torchalg import _native_pcg
+from torchalg.models.execution import DesignatedReason, RefusalReason
 from torchalg.preconditioners.base import Identity
 from torchalg.sparse.preconditioners.ic0 import IC0_FACTORS_BY_DEVICE, sparse_ic0
 from torchalg.strategies.convergence import CombinedToleranceCriterion
@@ -99,7 +99,7 @@ def test_eligible_is_false_for_float32_and_autograd() -> None:
     assert not native.eligible(torch.ones(3, dtype=torch.float32))
 
 
-type Plan = Callable[[torch.Tensor | None], _native_pcg.PcgPlan | TorchReason]
+type Plan = Callable[[torch.Tensor | None], _native_pcg.PcgPlan | DesignatedReason | RefusalReason]
 
 
 @pytest.fixture
@@ -107,7 +107,9 @@ def plan(spd_csr: torch.Tensor) -> Plan:
     """``pcg_plan`` of an identity-preconditioned solve of ``spd_csr``."""
     rhs = torch.ones(spd_csr.shape[0], dtype=torch.float64)
 
-    def plan_for(x_exact: torch.Tensor | None) -> _native_pcg.PcgPlan | TorchReason:
+    def plan_for(
+        x_exact: torch.Tensor | None,
+    ) -> _native_pcg.PcgPlan | DesignatedReason | RefusalReason:
         return _native_pcg.pcg_plan(
             direction_strategy=TwoTermRecurrenceStrategy(),
             criterion=CombinedToleranceCriterion(rtol=1e-8, atol=0.0),
@@ -124,7 +126,7 @@ def plan(spd_csr: torch.Tensor) -> Plan:
 def test_pcg_plan_takes_both_index_widths_as_int32(plan: Plan) -> None:
     made = plan(None)
 
-    assert not isinstance(made, TorchReason)
+    assert not isinstance(made, DesignatedReason | RefusalReason)
     assert made.matrix.crow_indices().dtype == torch.int32
     assert made.matrix.col_indices().dtype == torch.int32
 
@@ -134,7 +136,7 @@ def test_pcg_plan_carries_x_exact(plan: Plan, spd_csr: torch.Tensor) -> None:
 
     made = plan(exact)
 
-    assert not isinstance(made, TorchReason)
+    assert not isinstance(made, DesignatedReason | RefusalReason)
     assert made.x_exact is exact
 
 
@@ -143,18 +145,18 @@ def test_pcg_plan_carries_x_exact(plan: Plan, spd_csr: torch.Tensor) -> None:
     [
         pytest.param(
             torch.zeros(3, dtype=torch.float64),
-            TorchReason.OPERANDS,
+            DesignatedReason.OPERANDS,
             id="x-exact-length",
         ),
         pytest.param(
             torch.zeros(1, dtype=torch.float32),
-            TorchReason.OPERANDS,
+            DesignatedReason.OPERANDS,
             id="x-exact-float32",
         ),
     ],
 )
 def test_pcg_plan_keeps_torch(
-    plan: Plan, x_exact: torch.Tensor | None, reason: TorchReason
+    plan: Plan, x_exact: torch.Tensor | None, reason: DesignatedReason
 ) -> None:
     assert plan(x_exact) is reason
 
@@ -171,16 +173,3 @@ def pcg_calls(monkeypatch: pytest.MonkeyPatch) -> list[torch.Tensor]:
 
     monkeypatch.setattr(native, "pcg", spy)
     return calls
-
-
-def test_grad_requiring_csr_solves_natively_outside_autograd(
-    spd_csr: torch.Tensor, pcg_calls: list[torch.Tensor]
-) -> None:
-    """Placement keeps a grad-requiring matrix's own indices; the plan narrows them once."""
-    tracked = _with_values(spd_csr, spd_csr.values().clone().requires_grad_())
-    rhs = torch.ones(spd_csr.shape[0], dtype=torch.float64)
-
-    _, info = pcg(tracked, rhs, rtol=1e-8)
-
-    assert info.converged
-    assert [m.crow_indices().dtype for m in pcg_calls] == [torch.int32]

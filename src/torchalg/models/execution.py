@@ -3,9 +3,12 @@
 ``SolverResult.execution`` carries an :class:`ExecutionReport` so a caller can read which
 loop and device ran instead of inferring them from timings. The loop is a sum type: the
 native loop names the preconditioner apply it runs, the torch loop names why it ran.
-:class:`LoopPolicy` picks the loop. On the native contract (float64 CPU CSR outside
-autograd) a refusal of the native loop raises :class:`NativeLoopUnavailable`; every other
-operator runs torch as its designated path, reported as :class:`TorchLoop`.
+:class:`LoopPolicy` picks the loop. On the native contract (float64 CPU CSR; autograd is
+unsupported, see ``utils.grad_mode.AutogradUnsupported``) a refusal of the native loop raises :class:`NativeLoopUnavailable`; every other
+operator, and a component with no native loop (FCG), runs torch as its designated path,
+reported as :class:`TorchLoop`. The two kinds of reason are two types, so a refusal cannot
+be reported as a torch run nor a designated path raised as a refusal: a
+:class:`RefusalReason` raises, a :class:`DesignatedReason` runs torch.
 """
 
 from __future__ import annotations
@@ -28,39 +31,57 @@ class NativeApply(StrEnum):
     """One compiled multigrid cycle."""
 
 
-class TorchReason(StrEnum):
-    """Why a solve ran the torch loop."""
+class DesignatedReason(StrEnum):
+    """Why torch is a solve's designated loop: it never raises under ``LoopPolicy.AUTO``.
 
+    Either the solve is off the native contract (the first five members), or a component
+    with no native loop runs, or the caller chose torch.
+    """
+
+    CALLABLE_OPERATOR = "callable_operator"
+    """``A`` is a matvec callable, not a tensor."""
+    DEVICE = "device"
+    """The matrix is not on the CPU, the native contract's device."""
+    OPERANDS = "operands"
+    """``b``, ``x0`` or ``x_exact`` is not float64 on the CPU, or is not shaped as ``b``."""
+    CSR_OPERAND = "csr_operand"
+    """The matrix is not float64 CSR."""
+    DEFLATION = "deflation"
+    """The deflation's ``A Z``, ``Z`` or coarse factor is not float64 on the CPU."""
     FORCED = "forced"
     """The caller asked for ``LoopPolicy.TORCH``."""
     NO_NATIVE_LOOP = "no_native_loop"
     """The solver has no native loop at all."""
-    CALLABLE_OPERATOR = "callable_operator"
-    """``A`` is a matvec callable, not a tensor."""
+    DIRECTION_STRATEGY = "direction_strategy"
+    """Not the Fletcher-Reeves two-term recurrence (FCG, reorthogonalized PCG): torch is the
+    designated loop, with native preconditioner applies. Decided before the stopping test
+    and the preconditioner, so any of them runs (a callable or neural apply as a torch
+    leaf)."""
+
+
+class RefusalReason(StrEnum):
+    """Why the native loop refused a solve on the native contract: there it raises."""
+
     CRITERION_NOT_COMBINED = "criterion_not_combined"
     """The stopping test is not ``CombinedToleranceCriterion``."""
-    DIRECTION_STRATEGY = "direction_strategy"
-    """Not the Fletcher-Reeves two-term recurrence (FCG, reorthogonalized PCG)."""
     CRITERION_NORM = "criterion_norm"
     """The stopping test does not use the Euclidean norm."""
-    DEVICE = "device"
-    """No native loop is registered for the device type."""
-    OPERANDS = "operands"
-    """``b``, ``x0`` or ``x_exact`` is not float64 outside autograd on the matrix's device,
-    or is not shaped as ``b``."""
-    CSR_OPERAND = "csr_operand"
-    """The matrix is not float64 CSR with 32-bit-addressable indices outside autograd."""
-    DEFLATION = "deflation"
-    """The deflation's ``A Z``, ``Z`` or coarse factor is not float64 outside autograd on
-    ``b``'s device."""
+    INDEX_WIDTH = "index_width"
+    """The matrix's dimensions or stored count do not fit 32-bit indices."""
+    NO_DEVICE_LOOP = "no_device_loop"
+    """No native loop is registered for the CPU; only an emptied registry does this."""
     NO_EXPORT = "no_export"
     """The preconditioner has no native form."""
     PRECONDITIONER_OFF_CONTRACT = "preconditioner_off_contract"
-    """The preconditioner was set up off the native contract (another dtype or device, or
-    under autograd), so a solve on the contract finds its multigrid cycle uncompiled. Set it
-    up, or move it, onto the solve's float64 CPU operands."""
+    """The preconditioner was set up off the native contract (another dtype or device), so a
+    solve on the contract finds its multigrid cycle uncompiled. Set it up, or move it, onto
+    the solve's float64 CPU operands."""
     NATIVE_NON_FINITE = "native_non_finite"
-    """The native loop met a non-finite value. On the native contract this raises."""
+    """The native loop met a non-finite value."""
+
+
+type TorchReason = DesignatedReason | RefusalReason
+"""Any reason the native loop did not run; ``LoopPolicy.NATIVE`` raises with either kind."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,9 +93,9 @@ class NativeLoop:
 
 @dataclass(frozen=True, slots=True)
 class TorchLoop:
-    """The loop ran in torch, for ``reason``."""
+    """The loop ran in torch, its designated path for ``reason``."""
 
-    reason: TorchReason
+    reason: DesignatedReason
 
 
 type LoopReport = NativeLoop | TorchLoop
@@ -84,7 +105,7 @@ class LoopPolicy(StrEnum):
     """Which loop a solve may run."""
 
     AUTO = "auto"
-    """Native on the native contract (float64 CPU CSR outside autograd), where a refusal
+    """Native on the native contract (float64 CPU CSR), where a refusal
     raises :class:`NativeLoopUnavailable`; torch for every other operator."""
     NATIVE = "native"
     """Native for any operator, or raise :class:`NativeLoopUnavailable`."""

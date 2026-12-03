@@ -22,9 +22,10 @@ from types import MappingProxyType
 import torch
 
 from torchalg.execution import dispatch
-from torchalg.models.execution import NativeLoopUnavailable, TorchReason
+from torchalg.models.execution import NativeLoopUnavailable, RefusalReason
 from torchalg.utils import native
 from torchalg.utils.csr_index import compact_csr_indices
+from torchalg.utils.grad_mode import reject_autograd
 
 
 def _breakdown_tolerance(dtype: torch.dtype) -> float:
@@ -131,7 +132,7 @@ def _native_krylov(
     narrowed = native.csr_operand(matrix)
     if narrowed is None:
         if native.native_contract(matrix):
-            raise NativeLoopUnavailable(TorchReason.CSR_OPERAND)
+            raise NativeLoopUnavailable(RefusalReason.INDEX_WIDTH)
         return _default_torch_krylov(matrix, first, steps)
     return native.arnoldi(narrowed, first, steps)
 
@@ -265,6 +266,7 @@ def approximate_spectral_radius(
         torch.Tensor: Largest-magnitude Ritz value, 0-d, ``matrix``'s
             real dtype and device.
     """
+    reject_autograd(matrix, initial_guess)
     # Narrowed once: int64 indices would be copied and narrowed again by every SpMV.
     if not matrix.requires_grad:
         matrix = compact_csr_indices(matrix)

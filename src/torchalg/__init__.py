@@ -11,6 +11,7 @@ from .comparison import (
 )
 from .factories import flexible_cg, pcg
 from .models.execution import (
+    DesignatedReason,
     ExecutionReport,
     LoopPolicy,
     LoopReport,
@@ -19,11 +20,14 @@ from .models.execution import (
     NativeLoopUnavailable,
     PlacementDecision,
     PlacementSource,
+    RefusalReason,
     TorchLoop,
     TorchReason,
 )
+from .utils.grad_mode import AutogradUnsupported
 
 __all__ = [
+    "AutogradUnsupported",
     "BatchedPCGSolver",
     "BatchedTrace",
     "CGComparisonResult",
@@ -39,6 +43,8 @@ __all__ = [
     "RankedRecommendation",
     "TorchLoop",
     "TorchReason",
+    "DesignatedReason",
+    "RefusalReason",
     "flexible_cg",
     "format_results_summary",
     "pcg",

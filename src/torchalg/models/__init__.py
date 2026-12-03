@@ -28,6 +28,7 @@ from .config import SolverConfig, SolverParams
 from .context import IterationContext
 from .diagnostics import TerminationDiagnostics
 from .execution import (
+    DesignatedReason,
     ExecutionReport,
     LoopPolicy,
     NativeApply,
@@ -35,6 +36,7 @@ from .execution import (
     NativeLoopUnavailable,
     PlacementDecision,
     PlacementSource,
+    RefusalReason,
     TorchLoop,
     TorchReason,
 )
@@ -63,6 +65,8 @@ __all__ = [
     "PlacementSource",
     "TorchLoop",
     "TorchReason",
+    "DesignatedReason",
+    "RefusalReason",
     # Diagnostics
     "TerminationDiagnostics",
     # Config

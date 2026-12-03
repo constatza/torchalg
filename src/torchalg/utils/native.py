@@ -216,9 +216,10 @@ def native_contract(matrix: torch.Tensor, *vectors: torch.Tensor | None) -> bool
 
     The contract is the set of solves the native kernels and loops must serve. The matrix
     must be CSR; the matrix values and every given vector (``None`` is skipped) must be
-    float64 on the CPU outside autograd. A refusal on the contract raises
-    ``NativeLoopUnavailable``; any other solve (dense, float32, autograd, another device)
-    runs the torch path, its designated implementation.
+    float64 on the CPU (``contract_operand``). Autograd is not part of it: the public
+    boundaries raise ``AutogradUnsupported`` first. A refusal on the contract raises
+    ``NativeLoopUnavailable``; any other solve (dense, float32, another device) runs the
+    torch path, its designated implementation.
 
     Args:
         matrix: The operator.
@@ -230,7 +231,19 @@ def native_contract(matrix: torch.Tensor, *vectors: torch.Tensor | None) -> bool
     if matrix.layout != torch.sparse_csr:
         return False
     operands = (matrix.values(), *(v for v in vectors if v is not None))
-    return all(t.device.type == "cpu" and eligible(t) for t in operands)
+    return all(contract_operand(t) for t in operands)
+
+
+def contract_operand(tensor: torch.Tensor) -> bool:
+    """Whether ``tensor`` is a native-contract operand: float64 on the CPU.
+
+    Args:
+        tensor: A solve's operand (matrix values, a vector, a deflation tensor).
+
+    Returns:
+        bool: ``True`` for a float64 CPU tensor.
+    """
+    return tensor.device.type == "cpu" and tensor.dtype == torch.float64
 
 
 def csr_operand(matrix: torch.Tensor) -> torch.Tensor | None:

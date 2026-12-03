@@ -335,7 +335,11 @@ def test_k_cycle_matches_the_dense_oracle(
 ) -> None:
     dense_h, sparse_h = _two_level_pair(poisson_900, torch.ones(900, dtype=torch.float64), 4)
     dense_cycle = KCycle(DenseForwardBackward(), coarse_solver_factory=lu_coarse_solver)
-    sparse_cycle = KCycle(SparseForwardBackward(), coarse_solver_factory=dense_lu_coarse_solver)
+    sparse_cycle = KCycle(
+        SparseForwardBackward(),
+        coarse_solver_factory=dense_lu_coarse_solver,
+        export=keep_torch_cycle,
+    )
 
     torch.testing.assert_close(
         sparse_cycle.apply(sparse_cycle.prepare(sparse_h), residual_900),
@@ -348,7 +352,9 @@ def test_k_cycle_on_two_levels_is_the_v_cycle(
 ) -> None:
     _, sparse_h = _two_level_pair(poisson_900, torch.ones(900, dtype=torch.float64), 2)
     smoother = SparseForwardBackward()
-    k_cycle = KCycle(smoother, coarse_solver_factory=dense_lu_coarse_solver)
+    k_cycle = KCycle(
+        smoother, coarse_solver_factory=dense_lu_coarse_solver, export=keep_torch_cycle
+    )
     # The test smoother has no native form: the V-cycle runs torch by design.
     v_cycle = VCycle(
         smoother,
@@ -369,12 +375,25 @@ def test_k_cycle_preconditioner_requires_flexible_cg(
 ) -> None:
     k_cycle = SolveCycle.K_CYCLE
     dense = DenseBootCMatch(seed=0, solve_cycle=k_cycle, max_hierarchies=1).setup(poisson_900)
-    sparse = BootCMatchPreconditioner(seed=0, solve_cycle=k_cycle, max_hierarchies=1)
-    sparse.setup(poisson_900.to_sparse_csr())
+    sparse = _torch_k_cycle(
+        BootCMatchPreconditioner(seed=0, solve_cycle=k_cycle, max_hierarchies=1)
+    ).setup(poisson_900.to_sparse_csr())
 
     assert sparse.requires_flexible_cg
     assert not BootCMatchPreconditioner(seed=0).requires_flexible_cg
     _assert_oracle(dense, sparse, residual_900)
+
+
+def _torch_k_cycle(preconditioner: BootCMatchPreconditioner) -> BootCMatchPreconditioner:
+    """``preconditioner``, before ``setup``, with its K-cycle kept torch on the contract.
+
+    A K-cycle has no native form yet, so on the contract it is ``Refused`` and raises; the
+    replication runs it as the torch reference (``keep_torch_cycle``).
+    """
+    cycle = vars(preconditioner)["_cycle"]
+    assert isinstance(cycle, KCycle)
+    cycle._export = keep_torch_cycle
+    return preconditioner
 
 
 # --- TOMS 2018 preset ---------------------------------------------------------------
@@ -384,7 +403,7 @@ def test_toms2018_preset_matches_the_dense_oracle(
     poisson_900: torch.Tensor, residual_900: torch.Tensor
 ) -> None:
     dense = dense_toms2018().setup(poisson_900)
-    sparse = sparse_toms2018().setup(poisson_900.to_sparse_csr())
+    sparse = _torch_k_cycle(sparse_toms2018()).setup(poisson_900.to_sparse_csr())
 
     assert len(sparse.hierarchies) == 1
     assert sparse.requires_flexible_cg
@@ -396,7 +415,7 @@ def test_toms2018_preset_solves_with_fcg1_to_the_paper_tolerance(
 ) -> None:
     matrix = poisson_900.to_sparse_csr()
     rhs = torch.ones(900, dtype=torch.float64)
-    preconditioner = sparse_toms2018().setup(matrix)
+    preconditioner = _torch_k_cycle(sparse_toms2018()).setup(matrix)
 
     solution, info = flexible_cg(
         matrix,
@@ -405,7 +424,7 @@ def test_toms2018_preset_solves_with_fcg1_to_the_paper_tolerance(
         m_max=TOMS2018_KRYLOV.fcg_window,
         rtol=TOMS2018_KRYLOV.rtol,
         maxiter=TOMS2018_KRYLOV.maxiter,
-        # FCG has no native loop yet.
+        # A BootCMatch composite has no native form yet.
         loop=LoopPolicy.TORCH,
     )
 

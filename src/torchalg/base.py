@@ -10,6 +10,7 @@ from typing import cast
 import torch
 
 from torchalg.models.execution import (
+    DesignatedReason,
     ExecutionReport,
     LoopPolicy,
     LoopReport,
@@ -18,8 +19,8 @@ from torchalg.models.execution import (
     NativeLoopUnavailable,
     PlacementDecision,
     PlacementSource,
+    RefusalReason,
     TorchLoop,
-    TorchReason,
 )
 from torchalg.models.protocols import HasEnergyDecrement, HasVectors
 from torchalg.models.result import SolverResult
@@ -30,7 +31,7 @@ from torchalg.preconditioners.base import Preconditioner, PreconditionerContext
 from torchalg.strategies.convergence import IConvergenceCriterion
 from torchalg.strategies.norms import euclidean_norm
 from torchalg.utils.csr_index import compact_csr_indices
-from torchalg.utils.grad_mode import inference_unless_differentiable
+from torchalg.utils.grad_mode import inference_unless_differentiable, reject_autograd
 from torchalg.utils.validation import validate_matrix, validate_rhs_vector
 
 DEFAULT_RTOL = 1e-6
@@ -51,7 +52,7 @@ class NativeFinal[S]:
 class NativeRefusal:
     """The native loop refused a solve on the native contract: an error, not a torch run."""
 
-    reason: TorchReason
+    reason: RefusalReason
 
 
 type NativeAttempt[S] = NativeFinal[S] | NativeRefusal | TorchLoop
@@ -123,12 +124,8 @@ class IterativeSolverBase[S: SolverState](ABC):
             atol: Absolute residual tolerance; defaults to
                 :data:`DEFAULT_ATOL`.
             maxiter: Maximum iterations; defaults to ``10 * n``.
-            differentiable: When ``False`` (default), the whole solve runs
-                under ``torch.inference_mode()`` — most callers use a
-                frozen preconditioner and never need gradients through the
-                solve, so tracking autograd by default only builds graphs
-                nobody uses. Set ``True`` to keep normal autograd tracking,
-                e.g. to backpropagate through an unrolled solve.
+            differentiable: Unsupported: ``True`` raises ``AutogradUnsupported``. The
+                solve runs under ``torch.inference_mode()``.
             device: Overrides the automatic choice when given. The
                 convergence check pulls a Python flag off the residual every
                 iteration, which forces a blocking device sync, so a GPU only
@@ -142,7 +139,16 @@ class IterativeSolverBase[S: SolverState](ABC):
 
         Raises:
             NativeLoopUnavailable: ``loop`` is ``NATIVE`` and the native plan refused.
+            AutogradUnsupported: ``differentiable`` is ``True``, or grad mode is on and
+                ``A``, ``b``, ``x0`` or ``x_exact`` requires grad.
         """
+        reject_autograd(
+            A if isinstance(A, torch.Tensor) else None,
+            b,
+            x0,
+            self.iteration_history.x_exact,
+            differentiable=differentiable,
+        )
         policy = self.loop if loop is None else loop
         with inference_unless_differentiable(differentiable):
             self._validate_system(A, b, x0)
@@ -376,7 +382,7 @@ class IterativeSolverBase[S: SolverState](ABC):
                 or ``NATIVE`` was requested and the solve runs torch.
         """
         if policy is LoopPolicy.TORCH:
-            return TorchLoop(TorchReason.FORCED)
+            return TorchLoop(DesignatedReason.FORCED)
         attempt = self._native_final_state(A, b, x0, maxiter)
         if isinstance(attempt, NativeRefusal):
             raise NativeLoopUnavailable(attempt.reason)
@@ -397,7 +403,7 @@ class IterativeSolverBase[S: SolverState](ABC):
         ``NativeFinal`` has logged every iteration itself.
         """
         del A, b, x0, maxiter
-        return TorchLoop(TorchReason.NO_NATIVE_LOOP)
+        return TorchLoop(DesignatedReason.NO_NATIVE_LOOP)
 
     @abstractmethod
     def _initialize_state(

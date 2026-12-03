@@ -19,7 +19,7 @@ import pytest
 import torch
 
 from torchalg import BatchedPCGSolver, LoopPolicy, NativeLoopUnavailable, _native_pcg
-from torchalg.models.execution import TorchReason
+from torchalg.models.execution import RefusalReason
 from torchalg.preconditioners.base import Identity, Preconditioner
 from torchalg.preconditioners.implementations.callable import CallablePreconditioner
 from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelSmoother
@@ -140,7 +140,7 @@ class TestTorchLoopOperands:
             BatchedPCGSolver(CallablePreconditioner(lambda r: r)).solve(
                 grid_csr, block, iterations=2
             )
-        assert raised.value.reason is TorchReason.NO_EXPORT
+        assert raised.value.reason is RefusalReason.NO_EXPORT
 
 
 def test_unregistered_device_is_the_device_refusal(
@@ -151,7 +151,7 @@ def test_unregistered_device_is_the_device_refusal(
 ) -> None:
     monkeypatch.setattr(_native_pcg, "NATIVE_BATCHED_PCG_BY_DEVICE", {})
     plan = _native_pcg.batched_pcg_plan(matrix=grid_csr, b=block, preconditioner=preconditioner)
-    assert plan is TorchReason.DEVICE
+    assert plan is RefusalReason.NO_DEVICE_LOOP
 
 
 @pytest.mark.parametrize("name", ["jacobi", "ic0", "ilu", "icholesky"])

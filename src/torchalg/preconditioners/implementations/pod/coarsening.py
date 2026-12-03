@@ -6,6 +6,7 @@ import torch
 from torch import nn
 
 from torchalg.utils.dense_transfer import DenseTransferOperator
+from torchalg.utils.grad_mode import reject_autograd
 
 
 class PODCoarseningStrategy(nn.Module):
@@ -65,6 +66,7 @@ class PODCoarseningStrategy(nn.Module):
         Raises:
             ValueError: If ``basis`` is not a strided 2-D tensor with at least one column.
         """
+        reject_autograd(basis)
         if basis.layout != torch.strided or basis.ndim != 2 or basis.shape[1] < 1:
             raise ValueError(
                 "basis must be a strided (n_dofs, r) tensor with r >= 1, got layout "

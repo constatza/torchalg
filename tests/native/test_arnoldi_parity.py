@@ -143,19 +143,6 @@ def test_ineligible_matrices_stay_torch(
     assert native_calls == []
 
 
-def test_grad_requiring_matrix_stays_torch(
-    spd_csr: torch.Tensor, test_seed: int, native_calls: list[torch.Tensor]
-) -> None:
-    values = spd_csr.values().clone().requires_grad_()
-    matrix = torch.sparse_csr_tensor(
-        spd_csr.crow_indices(), spd_csr.col_indices(), values, spd_csr.shape, check_invariants=False
-    )
-
-    approximate_spectral_radius(matrix, _seeded_draw(test_seed), restart=0)
-
-    assert native_calls == []
-
-
 @pytest.mark.slow
 def test_native_loop_is_thread_count_independent(lap2d_10k_csr: torch.Tensor) -> None:
     matrix = compact_csr_indices(lap2d_10k_csr)

@@ -23,13 +23,14 @@ import pytest
 import torch
 
 from torchalg import LoopPolicy, NativeLoopUnavailable, _native_pcg, flexible_cg, pcg
-from torchalg.models.execution import NativeApply, NativeLoop, TorchReason
+from torchalg.models.execution import NativeApply, NativeLoop, RefusalReason
 from torchalg.models.result import SolverResult
 from torchalg.multigrid import (
     AMGPreconditioner,
     Compiled,
     PreparedHierarchy,
     TorchCycle,
+    Undecided,
     keep_torch_cycle,
 )
 from torchalg.preconditioners.base import MatrixSetupPreconditioner
@@ -169,7 +170,7 @@ def test_block_columns_equal_one_column_applies_bitwise(
 # FCG has no native loop: its native-cycle run is the torch loop applying the compiled cycle.
 @pytest.mark.parametrize(
     ("solve", "loop"),
-    [(pcg, LoopPolicy.AUTO), (flexible_cg, LoopPolicy.TORCH)],
+    [(pcg, LoopPolicy.AUTO), (flexible_cg, LoopPolicy.AUTO)],
     ids=["pcg", "fcg"],
 )
 def test_solver_iterations_identical(
@@ -200,7 +201,7 @@ def test_pcg_loop_takes_the_compiled_cycle(
     export = _native_pcg.preconditioner_export(native_amg)
     assert isinstance(export, native.PcgMultigrid)
     assert _is_native(_hierarchy(native_amg))
-    assert isinstance(_native_pcg.preconditioner_export(torch_amg), TorchReason)
+    assert isinstance(_native_pcg.preconditioner_export(torch_amg), RefusalReason)
 
 
 def test_native_pcg_loop_matches_the_torch_loop(
@@ -227,7 +228,7 @@ def test_other_cycle_shape_does_not_export_to_the_pcg_loop(native_amg: AMGPrecon
     native_amg._cycle = other(
         n_levels=_N_LEVELS, theta=_THETA, smoother=GaussSeidelSmoother()
     )._cycle
-    assert _native_pcg.preconditioner_export(native_amg) is TorchReason.NO_EXPORT
+    assert _native_pcg.preconditioner_export(native_amg) is RefusalReason.NO_EXPORT
 
 
 @pytest.mark.usefixtures("forbid_native_apply")
@@ -256,7 +257,7 @@ class TestTorchCycleOperands:
         self, native_amg: AMGPreconditioner, rhs: torch.Tensor
     ) -> None:
         moved_hierarchy = moved_to(_hierarchy(native_amg), torch.device("cpu"), torch.float64)
-        assert isinstance(moved_hierarchy.form, TorchCycle)
+        assert isinstance(moved_hierarchy.form, Undecided)
         moved = native_amg.to(torch.float32)
         assert isinstance(_hierarchy(moved).form, TorchCycle)
         moved.apply(rhs.to(torch.float32))
@@ -269,7 +270,7 @@ class TestTorchCycleOperands:
         cycle = other(n_levels=_N_LEVELS, theta=_THETA, smoother=GaussSeidelSmoother())._cycle
         with pytest.raises(NativeLoopUnavailable) as raised:
             cycle.apply(hierarchy, rhs)
-        assert raised.value.reason is TorchReason.NO_EXPORT
+        assert raised.value.reason is RefusalReason.NO_EXPORT
         cycle.apply(hierarchy, rhs.clone().requires_grad_())
 
 
@@ -306,7 +307,7 @@ def test_preconditioner_set_up_off_the_contract_names_the_cause(
     single = _gauss_seidel_amg(preset, matrix.to(torch.float32), gauss_seidel)
     with pytest.raises(NativeLoopUnavailable) as raised:
         pcg(matrix, rhs, preconditioner=single, rtol=_SOLVE_RTOL)
-    assert raised.value.reason is TorchReason.PRECONDITIONER_OFF_CONTRACT
+    assert raised.value.reason is RefusalReason.PRECONDITIONER_OFF_CONTRACT
 
 
 type Prebuilt = Callable[..., MatrixSetupPreconditioner]
@@ -361,10 +362,10 @@ def test_prebuilt_pcg_loop_export(
     """Single-hierarchy presets run in the native PCG loop; BootCMatch's composite does not."""
     export = _native_pcg.preconditioner_export(native_prebuilt)
     if isinstance(native_prebuilt, BootCMatchPreconditioner):
-        assert export is TorchReason.NO_EXPORT
+        assert export is RefusalReason.NO_EXPORT
     else:
         assert isinstance(export, native.PcgMultigrid)
-    assert isinstance(_native_pcg.preconditioner_export(torch_prebuilt), TorchReason)
+    assert isinstance(_native_pcg.preconditioner_export(torch_prebuilt), RefusalReason)
 
 
 def test_prebuilt_apply_matches_the_torch_cycle(
@@ -377,7 +378,7 @@ def test_prebuilt_apply_matches_the_torch_cycle(
 
 @pytest.mark.parametrize(
     ("solve", "loop"),
-    [(pcg, LoopPolicy.AUTO), (flexible_cg, LoopPolicy.TORCH)],
+    [(pcg, LoopPolicy.AUTO), (flexible_cg, LoopPolicy.AUTO)],
     ids=["pcg", "fcg"],
 )
 def test_prebuilt_solver_iterations_identical(
@@ -401,7 +402,7 @@ def test_prebuilt_solver_iterations_identical(
 
     # A composite with no single compiled cycle (BootCMatch) has no native loop form.
     export = _native_pcg.preconditioner_export(native_prebuilt)
-    native_loop = LoopPolicy.TORCH if isinstance(export, TorchReason) else loop
+    native_loop = LoopPolicy.TORCH if isinstance(export, RefusalReason) else loop
     assert iterations(native_prebuilt, native_loop) == iterations(torch_prebuilt, LoopPolicy.TORCH)
 
 

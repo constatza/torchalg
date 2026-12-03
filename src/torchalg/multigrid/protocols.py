@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
     from torchalg.preconditioners.base import Placement
 
-    from .hierarchy import CycleForm, CycleShape, MultigridHierarchy, PreparedHierarchy
+    from .hierarchy import CycleShape, DecidedForm, MultigridHierarchy, PreparedHierarchy
 
 
 class TransferOperator(Protocol):
@@ -211,7 +211,8 @@ class CompiledCycle(Protocol):
     A cycle's ``export`` builds it at ``prepare`` time and the hierarchy holds it as its
     ``Compiled`` form; the cycle applies it instead of its own recursion for every
     right-hand side it ``takes``, with results equal to the torch cycle to rounding. It
-    stays bound to the values it copied, so ``Compiled`` drops it on a move or a pickle.
+    stays bound to the values it copied, so ``Compiled`` drops it on a move or a pickle
+    (``Undecided``).
     """
 
     @property
@@ -220,7 +221,11 @@ class CompiledCycle(Protocol):
         ...
 
     def takes(self, rhs: torch.Tensor) -> bool:
-        """Whether ``__call__`` accepts ``rhs``; every other operand gets the torch cycle."""
+        """Whether this use runs ``__call__`` on ``rhs``; every other use gets the torch cycle.
+
+        The one predicate the cycle's ``apply`` and the native loops share: ``rhs`` on the
+        native contract and, under grad mode, no copied tensor that autograd records.
+        """
         ...
 
     def __call__(self, rhs: torch.Tensor) -> torch.Tensor:
@@ -235,8 +240,11 @@ class CompilesCycle(Protocol):
     Kept apart from ``MultigridCycle`` so cycles that never compile need not implement it.
     """
 
-    def form(self, hierarchy: PreparedHierarchy) -> CycleForm:
-        """How ``apply`` runs over ``hierarchy``: ``Compiled``, ``TorchCycle`` or ``Refused``."""
+    def form(self, hierarchy: PreparedHierarchy) -> DecidedForm:
+        """How ``apply`` runs over ``hierarchy``: ``Compiled``, ``TorchCycle`` or ``Refused``.
+
+        Raises ``HierarchyNotPreparedError`` for an ``Undecided`` form.
+        """
         ...
 
 

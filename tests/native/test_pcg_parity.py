@@ -20,7 +20,7 @@ import pytest
 import torch
 
 from torchalg import LoopPolicy, NativeLoopUnavailable, _native_pcg, flexible_cg, pcg
-from torchalg.models.execution import TorchReason
+from torchalg.models.execution import RefusalReason
 from torchalg.models.result import SolverResult
 from torchalg.multigrid import cycle as cycle_module
 from torchalg.preconditioners.base import Identity, Preconditioner
@@ -320,7 +320,7 @@ def test_non_finite_error_norm_is_refused(
     monkeypatch.setattr(native, "pcg", _marked(error_norms=torch.tensor([torch.inf])))
     with pytest.raises(NativeLoopUnavailable) as raised:
         pcg(matrix, rhs, rtol=_SOLVE_RTOL, x_exact=exact)
-    assert raised.value.reason is TorchReason.NATIVE_NON_FINITE
+    assert raised.value.reason is RefusalReason.NATIVE_NON_FINITE
 
 
 def test_non_finite_loop_is_refused(
@@ -329,7 +329,7 @@ def test_non_finite_loop_is_refused(
     monkeypatch.setattr(native, "pcg", _marked(status=native.PcgStatus.NON_FINITE))
     with pytest.raises(NativeLoopUnavailable) as raised:
         pcg(matrix, rhs, rtol=_SOLVE_RTOL)
-    assert raised.value.reason is TorchReason.NATIVE_NON_FINITE
+    assert raised.value.reason is RefusalReason.NATIVE_NON_FINITE
 
 
 @pytest.fixture
@@ -353,17 +353,12 @@ class TestTorchLoopFallbacks:
         single = matrix.to(torch.float32)
         assert pcg(single, rhs.to(torch.float32), rtol=1e-5)[1].converged
 
-    def test_autograd(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
-        tracked = rhs.clone().requires_grad_(True)
-        solution, _ = pcg(matrix, tracked, rtol=_SOLVE_RTOL, differentiable=True)
-        assert solution.requires_grad
-
     def test_preconditioner_without_export_is_refused(
         self, matrix: torch.Tensor, rhs: torch.Tensor, uncompiled_amg: Preconditioner
     ) -> None:
         with pytest.raises(NativeLoopUnavailable) as raised:
             pcg(matrix, rhs, preconditioner=uncompiled_amg, rtol=_SOLVE_RTOL)
-        assert raised.value.reason is TorchReason.NO_EXPORT
+        assert raised.value.reason is RefusalReason.NO_EXPORT
 
     def test_preconditioner_without_export_raises_when_forced(
         self, matrix: torch.Tensor, rhs: torch.Tensor, uncompiled_amg: Preconditioner
@@ -371,7 +366,7 @@ class TestTorchLoopFallbacks:
         """The refused cycle itself raises: the torch loop gets no torch-cycle fallback."""
         with pytest.raises(NativeLoopUnavailable) as raised:
             pcg(matrix, rhs, preconditioner=uncompiled_amg, rtol=_SOLVE_RTOL, loop=LoopPolicy.TORCH)
-        assert raised.value.reason is TorchReason.NO_EXPORT
+        assert raised.value.reason is RefusalReason.NO_EXPORT
 
     def test_callable_preconditioner(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
         forced = pcg(
@@ -383,12 +378,10 @@ class TestTorchLoopFallbacks:
         assert pcg(matrix.to_dense(), rhs, rtol=_SOLVE_RTOL)[1].converged
 
     def test_flexible_cg(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
-        assert flexible_cg(matrix, rhs, rtol=_SOLVE_RTOL, m_max=2, loop=LoopPolicy.TORCH)[
-            1
-        ].converged
+        assert flexible_cg(matrix, rhs, rtol=_SOLVE_RTOL, m_max=2)[1].converged
 
     def test_reorthogonalized_pcg(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
-        assert pcg(matrix, rhs, rtol=_SOLVE_RTOL, m_max=2, loop=LoopPolicy.TORCH)[1].converged
+        assert pcg(matrix, rhs, rtol=_SOLVE_RTOL, m_max=2)[1].converged
 
     def test_float32_preconditioner(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
         jacobi = JacobiPreconditioner().setup(matrix.to(torch.float32))
@@ -404,7 +397,7 @@ class TestTorchLoopFallbacks:
 
 
 def test_plan_is_none_for_unsupported_preconditioner(uncompiled_amg: Preconditioner) -> None:
-    assert _native_pcg.preconditioner_export(uncompiled_amg) is TorchReason.NO_EXPORT
+    assert _native_pcg.preconditioner_export(uncompiled_amg) is RefusalReason.NO_EXPORT
 
 
 def test_plan_exports_jacobi_and_pairs(matrix: torch.Tensor) -> None:

@@ -358,7 +358,8 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   silent torch cycle on the contract: an apply to a float64 CPU right-hand side outside
   autograd (a direct `apply`, FCG, a forced torch loop) raises
   `NativeLoopUnavailable(NO_EXPORT)`, as does a native PCG plan; other right-hand sides
-  run the torch cycle. A `TorchCycle` preconditioner set up off the contract (float32,
+  run the torch cycle, as does a `Compiled` hierarchy applied under grad mode while a level
+  matrix requires grad. A `TorchCycle` preconditioner set up off the contract (float32,
   another device, autograd) used in an on-contract solve raises
   `NativeLoopUnavailable(PRECONDITIONER_OFF_CONTRACT)`. The native cycle is a literal port: the Gauss-Seidel levels
   run the very sweep core `NativeSymmetricGaussSeidel` calls, a Jacobi sweep is

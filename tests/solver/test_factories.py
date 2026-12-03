@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import warnings
 from typing import TYPE_CHECKING, Any, Self, cast
 
 import pytest
@@ -199,59 +198,6 @@ def test_factory_binds_extra_inputs_before_solve(
     assert preconditioner.bound_inputs == {"matrix": matrix}
     assert preconditioner.contexts
     assert preconditioner.contexts[0] is not None
-
-
-def test_pcg_defaults_to_inference_mode(
-    tridiagonal_spd_small: NDArray,
-    rhs_ones_small: NDArray,
-    to_torch: Callable[[NDArray], torch.Tensor],
-) -> None:
-    """By default, ``pcg`` never tracks gradients even if ``A`` requires them.
-
-    Most callers run a frozen, already-trained preconditioner and never
-    backpropagate through the solve itself, so building an autograd graph
-    for every solve is pure waste — this is what made dataset generation in
-    ``dl-experiments`` build and discard thousands of unused graphs per run.
-    """
-    matrix = to_torch(tridiagonal_spd_small).requires_grad_(True)
-    rhs = to_torch(rhs_ones_small)
-
-    solution, _ = pcg(matrix, rhs, maxiter=20)
-
-    assert solution.requires_grad is False
-
-
-def test_pcg_differentiable_true_preserves_grad(
-    tridiagonal_spd_small: NDArray,
-    rhs_ones_small: NDArray,
-    to_torch: Callable[[NDArray], torch.Tensor],
-) -> None:
-    """``differentiable=True`` opts back into normal autograd tracking."""
-    matrix = to_torch(tridiagonal_spd_small).requires_grad_(True)
-    rhs = to_torch(rhs_ones_small)
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", UserWarning)
-        solution, _ = pcg(matrix, rhs, maxiter=20, differentiable=True)
-
-    assert solution.requires_grad is True
-    solution.sum().backward()
-    assert matrix.grad is not None
-
-
-def test_flexible_cg_defaults_to_inference_mode(
-    diagonal_spd_small: NDArray,
-    rhs_ones_small: NDArray,
-    to_torch: Callable[[NDArray], torch.Tensor],
-) -> None:
-    """``flexible_cg`` shares the same inference-mode default as ``pcg``."""
-    matrix = to_torch(diagonal_spd_small).requires_grad_(True)
-    rhs = to_torch(rhs_ones_small)
-    preconditioner = JacobiPreconditioner().setup(matrix.detach())
-
-    solution, _ = flexible_cg(matrix, rhs, preconditioner=preconditioner, maxiter=20)
-
-    assert solution.requires_grad is False
 
 
 def test_pcg_device_override_bypasses_auto_resolution(

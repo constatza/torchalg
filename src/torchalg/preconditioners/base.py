@@ -55,6 +55,8 @@ from typing import Protocol, Self, runtime_checkable
 
 import torch
 
+from torchalg.utils.grad_mode import reject_autograd
+
 
 class Placement(Enum):
     """What bounds one application of a preconditioner, hence which device suits it.
@@ -320,7 +322,31 @@ class MatrixSetupPreconditioner(Preconditioner, ABC):
     from, the system matrix's actual values - Jacobi, IC0, ILU, ICholesky,
     every AMG/BootCMatch variant. Must be called again (discarding any
     previously built state) whenever the matrix changes.
+
+    Autograd is unsupported: every ``setup`` a subclass defines is wrapped (as ``apply``
+    is in ``Preconditioner.__init_subclass__``) to raise ``AutogradUnsupported`` when grad
+    mode is on and ``matrix`` requires grad.
     """
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        """Wrap a freshly-defined ``setup`` with the autograd boundary check.
+
+        Args:
+            **kwargs (object): Forwarded to ``Preconditioner.__init_subclass__``.
+        """
+        super().__init_subclass__(**kwargs)
+        if "setup" not in cls.__dict__:
+            return
+        unchecked_setup = cls.__dict__["setup"]
+
+        @functools.wraps(unchecked_setup)
+        def checked_setup(
+            self: MatrixSetupPreconditioner, matrix: torch.Tensor, *args: object, **inner: object
+        ) -> object:
+            reject_autograd(matrix)
+            return unchecked_setup(self, matrix, *args, **inner)
+
+        cls.setup = checked_setup  # ty: ignore[invalid-assignment]
 
     @abstractmethod
     def setup(

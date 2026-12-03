@@ -12,7 +12,8 @@ coarsening strategy builds, ``PreparedLevels`` is every level prepared,
 ``PreparedHierarchy`` is what a cycle applies, so a half-prepared hierarchy cannot be
 represented. ``prepare_hierarchy`` is the transition to ``PreparedLevels``; a cycle's
 ``prepare`` then decides the cycle's ``CycleForm`` once (``Compiled``, ``TorchCycle`` or
-``Refused``) through ``PreparedLevels.exported``, the only way to a ``PreparedHierarchy``
+``Refused``; a move or a load leaves ``Undecided`` until the next ``prepare``) through
+``PreparedLevels.exported``, the only way to a ``PreparedHierarchy``
 (a setup algorithm's sub-hierarchies pass ``TorchCycle`` to it explicitly).
 
 ``MultigridHierarchy`` and ``PreparedLevels`` hold their levels structurally: a tuple of
@@ -196,8 +197,9 @@ class Compiled:
     """The hierarchy runs as ``cycle``, one call per apply, for every operand it takes.
 
     Its copies are bound to the values they were taken from, so a move or a pickle leaves
-    ``TorchCycle`` in its place until a cycle's ``prepare`` decides the form again over the
-    moved or loaded levels; ``AMGPreconditioner`` does so on every move and load.
+    ``Undecided`` in its place until a cycle's ``prepare`` decides the form again over the
+    moved or loaded levels; ``AMGPreconditioner`` and ``BootCMatchPreconditioner`` do so on
+    every move and load.
 
     Attributes:
         cycle (CompiledCycle): The compiled cycle of ``cycle.shape``.
@@ -205,7 +207,7 @@ class Compiled:
 
     cycle: CompiledCycle
 
-    def moved_to(self, device: torch.device, dtype: torch.dtype) -> TorchCycle:
+    def moved_to(self, device: torch.device, dtype: torch.dtype) -> Undecided:
         """Drop the compiled copy on a move.
 
         Args:
@@ -213,18 +215,18 @@ class Compiled:
             dtype (torch.dtype): Target floating dtype.
 
         Returns:
-            TorchCycle: The moved hierarchy's form.
+            Undecided: The moved hierarchy's form, until a ``prepare``.
         """
         del device, dtype
-        return TorchCycle()
+        return Undecided()
 
-    def __reduce__(self) -> tuple[type[TorchCycle], tuple[()]]:
-        """Pickle as ``TorchCycle``: the extension's copy neither pickles nor rebuilds here.
+    def __reduce__(self) -> tuple[type[Undecided], tuple[()]]:
+        """Pickle as ``Undecided``: the extension's copy neither pickles nor rebuilds here.
 
         Returns:
-            tuple[type[TorchCycle], tuple[()]]: A load calls ``TorchCycle()``.
+            tuple[type[Undecided], tuple[()]]: A load calls ``Undecided()``.
         """
-        return (TorchCycle, ())
+        return (Undecided, ())
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,23 +234,22 @@ class TorchCycle:
     """The torch cycle is the designated path: nothing refused the native one.
 
     The finest matrix is off the native contract (``native.native_contract``: not float64
-    CPU CSR outside autograd), or its cycle never compiles (``KCycle``, the setup cycles
-    with ``keep_torch_cycle``). A move or a pickle also leaves it until the next
-    ``prepare``.
+    CPU CSR outside autograd), or the cycle was built with ``keep_torch_cycle`` (the setup
+    cycles, a torch reference).
     """
 
-    def moved_to(self, device: torch.device, dtype: torch.dtype) -> TorchCycle:
-        """A move keeps the torch cycle.
+    def moved_to(self, device: torch.device, dtype: torch.dtype) -> Undecided:
+        """A move may land on the contract: the form is decided again.
 
         Args:
             device (torch.device): Target device.
             dtype (torch.dtype): Target floating dtype.
 
         Returns:
-            TorchCycle: This form.
+            Undecided: The moved hierarchy's form, until a ``prepare``.
         """
         del device, dtype
-        return self
+        return Undecided()
 
 
 @dataclass(frozen=True, slots=True)
@@ -259,11 +260,11 @@ class Refused:
     or the hierarchy was compiled for another cycle shape. The refusal is a property of the
     levels, decided once: ``prepare`` keeps it rather than trying again. A solve on the
     native contract refuses the native loop and an apply to a float64 CPU right-hand side
-    outside autograd raises ``NativeLoopUnavailable`` (``TorchReason.NO_EXPORT``); any
+    outside autograd raises ``NativeLoopUnavailable`` (``RefusalReason.NO_EXPORT``); any
     other right-hand side runs the torch cycle.
     """
 
-    def moved_to(self, device: torch.device, dtype: torch.dtype) -> TorchCycle:
+    def moved_to(self, device: torch.device, dtype: torch.dtype) -> Undecided:
         """A move leaves the contract the refusal was decided on.
 
         Args:
@@ -271,14 +272,39 @@ class Refused:
             dtype (torch.dtype): Target floating dtype.
 
         Returns:
-            TorchCycle: The moved hierarchy's form.
+            Undecided: The moved hierarchy's form, until a ``prepare``.
         """
         del device, dtype
-        return TorchCycle()
+        return Undecided()
 
 
-type CycleForm = Compiled | TorchCycle | Refused
+@dataclass(frozen=True, slots=True)
+class Undecided:
+    """A move or a load dropped the decided form; nothing applies the hierarchy.
+
+    A cycle's ``prepare`` decides the form again over the levels; every other consumer
+    (``apply``, ``form``, the native loops) rejects it with ``HierarchyNotPreparedError``.
+    """
+
+    def moved_to(self, device: torch.device, dtype: torch.dtype) -> Undecided:
+        """A move keeps the form undecided.
+
+        Args:
+            device (torch.device): Target device.
+            dtype (torch.dtype): Target floating dtype.
+
+        Returns:
+            Undecided: This form.
+        """
+        del device, dtype
+        return self
+
+
+type DecidedForm = Compiled | TorchCycle | Refused
 """How a prepared hierarchy's cycle runs: decided once, when the cycle prepares it."""
+
+type CycleForm = DecidedForm | Undecided
+"""A prepared hierarchy's form: decided, or dropped by a move or a load until ``prepare``."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -336,7 +362,8 @@ class PreparedHierarchy:
     Attributes:
         levels (PreparedLevels): The prepared levels, the source of truth for every form.
         form (CycleForm): How the cycle that prepared it runs: ``Compiled`` (the native
-            cycle on the CPU), ``TorchCycle`` or ``Refused``.
+            cycle on the CPU), ``TorchCycle`` or ``Refused``; ``Undecided`` after a move or a
+            load.
     """
 
     levels: PreparedLevels

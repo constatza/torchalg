@@ -248,6 +248,18 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
             self._hierarchies = tuple(self._cycle.prepare(hierarchy) for hierarchy in moved)
         return result
 
+    def __setstate__(self, state: dict[str, object]) -> None:
+        """Restore a pickled preconditioner and let its cycle decide each loaded form again.
+
+        A pickle carries no compiled copy (``Compiled.__reduce__`` leaves ``Undecided``);
+        ``cycle.prepare`` on the loaded levels compiles it again on the native contract.
+
+        Args:
+            state (dict[str, object]): The pickled ``__dict__``.
+        """
+        super().__setstate__(state)
+        self._hierarchies = tuple(self._cycle.prepare(hierarchy) for hierarchy in self._hierarchies)
+
     @property
     def hierarchies(self) -> tuple[PreparedHierarchy, ...]:
         """The composite's hierarchies, in application order.

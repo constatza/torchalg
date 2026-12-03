@@ -20,6 +20,11 @@ coupling to adaptive iteration collaborators.
 device, the `PlacementDecision` and the loop as a `NativeLoop | TorchLoop` sum type,
 with the `LoopPolicy` that constrains it and the `NativeLoopUnavailable` raised when the
 native loop refuses a solve that must run it, carrying a `TorchReason`.
+`is_designated(reason)` is the one exhaustive classifier of that enum: `FORCED`,
+`NO_NATIVE_LOOP` and `DIRECTION_STRATEGY` (FCG, reorthogonalized PCG) are torch as the
+designated loop and never raise under `AUTO`; every other reason is a refusal that raises on
+the native contract. A compiled cycle applied while a level matrix tracks autograd runs the
+torch cycle, so a gradient is never dropped.
 `PRECONDITIONER_OFF_CONTRACT` names a multigrid preconditioner set up off the native
 contract (float32, another device, autograd) meeting an on-contract solve, apart from
 `NO_EXPORT` (an on-contract preconditioner with no native form). It is pure data with no

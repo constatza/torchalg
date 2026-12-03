@@ -23,7 +23,7 @@ from benchmarks.algorithms.batched_k import (
 
 from torchalg import LoopPolicy
 from torchalg._native_pcg import preconditioner_export
-from torchalg.models.execution import TorchReason
+from torchalg.models.execution import RefusalReason
 from torchalg.preconditioners.base import Preconditioner
 
 AGREEMENT = 1e-12
@@ -73,7 +73,7 @@ def test_panels_win_only_when_the_full_block_spills(system_shape: SystemShape) -
 
 
 def test_every_method_runs_the_native_single_loop(preconditioner: Preconditioner) -> None:
-    assert not isinstance(preconditioner_export(preconditioner), TorchReason)
+    assert not isinstance(preconditioner_export(preconditioner), RefusalReason)
 
 
 def test_batched_and_per_column_solves_agree(

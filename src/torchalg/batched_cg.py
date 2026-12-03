@@ -25,21 +25,27 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from typing import assert_never
 
 import torch
 
 from torchalg._native_pcg import (
     BatchedPcgPlan,
     batched_pcg_plan,
-    on_native_contract,
     solve_batched_plan,
     trace_batched_plan,
 )
 from torchalg.base import LinearSystemOperator
-from torchalg.models.execution import LoopPolicy, NativeLoopUnavailable
+from torchalg.models.execution import (
+    DesignatedReason,
+    LoopPolicy,
+    NativeLoopUnavailable,
+    RefusalReason,
+)
 from torchalg.preconditioners.base import Identity, Preconditioner
 from torchalg.utils.cg_kernels import cg_update, inner, two_term_direction
 from torchalg.utils.csr_index import compact_csr_indices
+from torchalg.utils.grad_mode import reject_autograd
 from torchalg.utils.numerics import is_finite
 from torchalg.utils.validation import validate_matrix
 
@@ -105,7 +111,6 @@ class BatchedPCGSolver:
         """
         self.preconditioner = preconditioner or Identity()
 
-    @torch.inference_mode()
     def solve(
         self,
         A: LinearSystemOperator,
@@ -125,6 +130,7 @@ class BatchedPCGSolver:
 
         Raises:
             NativeLoopUnavailable: The native batched loop refused a solve that must run it.
+            AutogradUnsupported: Grad mode is on and ``A`` or ``B`` requires grad.
 
         Returns:
             ``x_iterations``, shape ``(n, k)``.
@@ -133,14 +139,15 @@ class BatchedPCGSolver:
             ValueError: If ``iterations < 0``, ``B`` is not 2-D or not finite, or a
                 tensor ``A`` is not square, not finite, or has another row count.
         """
-        _validate(A, B, iterations)
-        plan = self._plan(A, B, loop)
-        if plan is not None:
-            return solve_batched_plan(plan, B, iterations)
-        last = deque(self._steps(_as_operator(A), B, iterations), maxlen=1)
-        return last[0][1]
+        reject_autograd(A if isinstance(A, torch.Tensor) else None, B)
+        with torch.inference_mode():
+            _validate(A, B, iterations)
+            plan = self._plan(A, B, loop)
+            if plan is not None:
+                return solve_batched_plan(plan, B, iterations)
+            last = deque(self._steps(_as_operator(A), B, iterations), maxlen=1)
+            return last[0][1]
 
-    @torch.inference_mode()
     def trace(
         self,
         A: LinearSystemOperator,
@@ -160,6 +167,7 @@ class BatchedPCGSolver:
 
         Raises:
             NativeLoopUnavailable: The native batched loop refused a solve that must run it.
+            AutogradUnsupported: Grad mode is on and ``A`` or ``B`` requires grad.
 
         Returns:
             Both histories, shape ``(iterations + 1, n, k)`` each.
@@ -168,18 +176,20 @@ class BatchedPCGSolver:
             ValueError: If ``iterations < 0``, ``B`` is not 2-D or not finite, or a
                 tensor ``A`` is not square, not finite, or has another row count.
         """
-        _validate(A, B, iterations)
-        plan = self._plan(A, B, loop)
-        if plan is not None:
-            residuals, iterates = trace_batched_plan(plan, B, iterations)
+        reject_autograd(A if isinstance(A, torch.Tensor) else None, B)
+        with torch.inference_mode():
+            _validate(A, B, iterations)
+            plan = self._plan(A, B, loop)
+            if plan is not None:
+                residuals, iterates = trace_batched_plan(plan, B, iterations)
+                return BatchedTrace(residuals=residuals, iterates=iterates)
+            steps = self._steps(_as_operator(A), B, iterations)
+            residuals = B.new_empty((iterations + 1, *B.shape))
+            iterates = B.new_empty((iterations + 1, *B.shape))
+            for step, (r, x) in enumerate(steps):
+                residuals[step] = r
+                iterates[step] = x
             return BatchedTrace(residuals=residuals, iterates=iterates)
-        steps = self._steps(_as_operator(A), B, iterations)
-        residuals = B.new_empty((iterations + 1, *B.shape))
-        iterates = B.new_empty((iterations + 1, *B.shape))
-        for step, (r, x) in enumerate(steps):
-            residuals[step] = r
-            iterates[step] = x
-        return BatchedTrace(residuals=residuals, iterates=iterates)
 
     def _plan(
         self, A: LinearSystemOperator, B: torch.Tensor, loop: LoopPolicy
@@ -187,17 +197,23 @@ class BatchedPCGSolver:
         """The native batched plan for this call, or ``None`` for the torch column loop.
 
         Raises:
-            NativeLoopUnavailable: ``loop`` is ``NATIVE``, or ``A`` is on the native contract,
-                and the plan refused.
+            NativeLoopUnavailable: The plan refused (``RefusalReason``), or ``loop`` is
+                ``NATIVE`` and torch is the designated path.
         """
         if loop is LoopPolicy.TORCH:
             return None
         plan = batched_pcg_plan(matrix=A, b=B, preconditioner=self.preconditioner)
-        if isinstance(plan, BatchedPcgPlan):
-            return plan
-        if loop is LoopPolicy.NATIVE or on_native_contract(A, B):
-            raise NativeLoopUnavailable(plan)
-        return None
+        match plan:
+            case BatchedPcgPlan():
+                return plan
+            case RefusalReason():
+                raise NativeLoopUnavailable(plan)
+            case DesignatedReason() if loop is LoopPolicy.NATIVE:
+                raise NativeLoopUnavailable(plan)
+            case DesignatedReason():
+                return None
+            case unreachable:
+                assert_never(unreachable)
 
     def _steps(
         self, op: _Operator, B: torch.Tensor, iterations: int
