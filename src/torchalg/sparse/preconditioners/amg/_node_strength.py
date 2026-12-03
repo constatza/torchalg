@@ -109,7 +109,7 @@ def _torch_node_strength(matrix: torch.Tensor, dofs_per_node: int, theta: float)
 
 @native.unless_eligible(_torch_node_strength)
 def _native_node_strength(matrix: torch.Tensor, dofs_per_node: int, theta: float) -> torch.Tensor:
-    """Scalar-node strength through the Rust extension; torch path for blocks, autograd, float32."""
+    """Scalar-node strength through the Rust extension; torch path for blocks and float32."""
     if dofs_per_node != 1:
         return _torch_node_strength(matrix, dofs_per_node, theta)
     n = matrix.shape[0]
@@ -129,7 +129,7 @@ NODE_STRENGTH_BY_DEVICE: Mapping[str, NodeStrengthBuilder] = MappingProxyType(
 )
 """Device type to node-strength builder; unlisted devices run the torch path.
 
-CPU runs the Rust extension for one dof per node with float64 values outside autograd
+CPU runs the Rust extension for one dof per node with float64 values
 (``theta ** 2`` is computed here so both paths share its rounding) and the torch path
 otherwise."""
 

@@ -9,7 +9,7 @@ sweep followed by one backward sweep.
 ``prepare_csr_gauss_seidel`` does every computation on the matrix once and returns a
 frozen prepared object; ``smooth``/``smooth_from_zero`` then only sweep. It resolves the
 implementation per device (``GAUSS_SEIDEL_BY_DEVICE``): on the CPU a float64 matrix
-outside autograd gets ``NativeSymmetricGaussSeidel``, whose sweeps run in the extension,
+gets ``NativeSymmetricGaussSeidel``, whose sweeps run in the extension,
 equal to the torch sweeps below to rounding for either ``SweepProducts``; its setups build
 the same hierarchies, but not bit-identical ones. Every other case gets the torch sweeps,
 ``PreparedSymmetricGaussSeidel``, described in the rest of this docstring.
@@ -487,8 +487,7 @@ def _update_class(
         active (torch.Tensor | None): Boolean ``(n,)`` mask of the updatable rows.
 
     Returns:
-        torch.Tensor: A new iterate; ``x`` is not modified, so autograd keeps every
-            iterate the products saved.
+        torch.Tensor: A new iterate; ``x`` is not modified.
     """
     target = rhs[color.rows] - first @ x
     value = torch.where(
@@ -569,7 +568,7 @@ class NativeSymmetricGaussSeidel:
     stored entry once, and a call is one extension call however many steps it takes.
     ``products`` does not change the native sweep; it only selects the torch path that
     ``fallback`` builds, on the first such call, for operands the extension does not
-    take: values autograd would record, and blocks of more than one column, which the
+    take: blocks of more than one column, which the
     library's multi-column solves sweep faster (one load of each entry for all columns).
 
     Cost:
@@ -753,7 +752,7 @@ def _prepare_torch(
     )
 
 
-# Float32 and autograd operands keep the torch sweeps: the extension is float64-only.
+# Float32 operands keep the torch sweeps: the extension is float64-only.
 @native.unless_eligible(_prepare_torch)
 def _prepare_native(
     matrix: torch.Tensor, products: SweepProducts, order: native.SweepOrder = "natural"
@@ -774,7 +773,7 @@ GAUSS_SEIDEL_BY_DEVICE: Mapping[str, GaussSeidelFactory] = MappingProxyType(
 
 Unlisted device types get the torch sweeps (``PreparedSymmetricGaussSeidel``) on the
 registered triangular solves. ``"cpu"`` runs ``NativeSymmetricGaussSeidel`` for a float64
-matrix outside autograd: one extension call per ``smooth`` instead of about five torch
+matrix: one extension call per ``smooth`` instead of about five torch
 kernels per iteration, and a prepare that copies ``A`` once instead of extracting four
 triangles. Callers never branch on the device; they call ``prepare_csr_gauss_seidel``."""
 
@@ -814,7 +813,7 @@ def prepare_csr_gauss_seidel(
 
     Cost:
         Once per matrix, ``z = nnz``, ``w`` the index width, ``V = 8`` bytes per
-        ``float64``. Native (``"cpu"``, float64 outside autograd): one validation and
+        ``float64``. Native (``"cpu"``, float64): one validation and
         copy of ``A`` in the extension plus the int32 compaction kept for ``residual``,
         ``W = 0``, ``Q = O(z(V + w))``, ``D = O(z)`` (one host pass), ``L = 3`` and ``S
         = 0``. Torch sweeps (other devices and operands): four triangle extractions

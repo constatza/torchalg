@@ -182,5 +182,5 @@ def _native_matching(weights: torch.Tensor, fine_only_mask: torch.Tensor) -> tor
 MATCHING_BY_DEVICE: Mapping[str, Matching] = MappingProxyType({"cpu": _native_matching})
 """Device type to matching; unlisted devices run the torch round loop.
 
-CPU runs the rounds in the Rust extension (float64 outside autograd, else torch); an
+CPU runs the rounds in the Rust extension (float64, else torch); an
 accelerator keeps the vectorized scatter loop, whose rounds are data parallel."""

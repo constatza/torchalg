@@ -258,7 +258,7 @@ the candidate count on each aggregation-coarsened level, as in PyAMG's BSR level
 (matrix, factorized solve); `PreparedLevel` is their union. `cycle.prepare` then decides
 the cycle's `CycleForm` (`Compiled | TorchCycle | Refused`) through its `export`, by
 default `multigrid.cycle.export_registered`: off the native contract
-(`utils.native.native_contract` on the finest matrix) `TorchCycle`, on it the compiler of
+(`utils.native.native_contract` on the finest matrix) `TorchCycle` (`TorchCycleCause.OFF_CONTRACT`; `keep_torch_cycle` gives `KEPT`), on it the compiler of
 the device registry `CYCLE_EXPORT_BY_DEVICE`, `Refused` for a device with none (see
 `sparse/README.md` for the CPU compiler). `PreparedLevels.exported(form)` gives the
 `PreparedHierarchy` it applies, which holds the `PreparedLevels` and the form and cannot
@@ -271,7 +271,7 @@ over `fine` down to `coarsest` without matching on level kinds; the runtime
 in an unprepared hierarchy. `KCycle` decides its form the same way through
 `refuse_on_contract` (`Refused` on the contract, until a native K-cycle exists) or
 `keep_torch_cycle`. Autograd: unsupported (raises `AutogradUnsupported`): every
-`MatrixSetupPreconditioner.setup` checks its matrix at the boundary. `prepare` of a `PreparedHierarchy` returns it unchanged when
+`MatrixSetupPreconditioner.setup` checks its matrix at the boundary and stores it detached; every `Preconditioner.apply` and cycle `apply` rejects a tracked residual. `prepare` of a `PreparedHierarchy` returns it unchanged when
 its form is unchanged or `Refused`, and exports its levels again otherwise, so
 `AMGPreconditioner` re-derives the form after every move and pickle load without a new
 setup. `assemble_hierarchy(matrices, transfers,
@@ -308,9 +308,9 @@ non-positive pivot once, after the loop). `ILUPreconditioner.apply` solves
 directly against the packed `L`/`U` factor (`solve_triangular` reads only its
 own triangle), so it builds no `tril`/`triu`/identity matrices.
 Both factorizations dispatch through `DENSE_IC0_BY_DEVICE` / `DENSE_ILU0_BY_DEVICE`: CPU
-float64 matrices outside autograd run the Rust kernels (`torchalg.utils.native`), which
+float64 matrices run the Rust kernels (`torchalg.utils.native`), which
 apply the same right-looking pivot order, one multiply-subtract per masked entry per
-pivot, over the numpy view of the dense matrix; float32, autograd and accelerator
+pivot, over the numpy view of the dense matrix; float32 and accelerator
 matrices keep the torch elimination, which is also the oracle the native results match.
 
 Weighted-Jacobi damping has two roles with separate parameters, both
@@ -345,7 +345,7 @@ inside its prolongator smoothing from the shared `draw` stream, so repeated
 estimates of one matrix start from different vectors and differ at the 1e-5
 level; they are not merged (merging changes the hierarchy). The Krylov loop
 of each Arnoldi pass is chosen per device (`utils.spectral.KRYLOV_BY_DEVICE`; a device type it lacks runs the torch loop).
-On the CPU a float64 CSR matrix outside autograd whose indices fit 32 bits
+On the CPU a float64 CSR matrix whose indices fit 32 bits
 (`utils.native.csr_operand`, which narrows int64) runs the
 whole loop in the Rust extension, one call per pass instead of about 530 ATen
 dispatches. It keeps PyAMG's modified Gram-Schmidt order (one dot, then one

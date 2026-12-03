@@ -31,7 +31,7 @@ from torchalg.preconditioners.base import Preconditioner, PreconditionerContext
 from torchalg.strategies.convergence import IConvergenceCriterion
 from torchalg.strategies.norms import euclidean_norm
 from torchalg.utils.csr_index import compact_csr_indices
-from torchalg.utils.grad_mode import inference_unless_differentiable, reject_autograd
+from torchalg.utils.grad_mode import reject_autograd
 from torchalg.utils.validation import validate_matrix, validate_rhs_vector
 
 DEFAULT_RTOL = 1e-6
@@ -95,7 +95,6 @@ class IterativeSolverBase[S: SolverState](ABC):
         rtol: float | None = None,
         atol: float | None = None,
         maxiter: int | None = None,
-        differentiable: bool = False,
         device: torch.device | None = None,
         loop: LoopPolicy | None = None,
     ) -> tuple[torch.Tensor, SolverResult]:
@@ -124,8 +123,6 @@ class IterativeSolverBase[S: SolverState](ABC):
             atol: Absolute residual tolerance; defaults to
                 :data:`DEFAULT_ATOL`.
             maxiter: Maximum iterations; defaults to ``10 * n``.
-            differentiable: Unsupported: ``True`` raises ``AutogradUnsupported``. The
-                solve runs under ``torch.inference_mode()``.
             device: Overrides the automatic choice when given. The
                 convergence check pulls a Python flag off the residual every
                 iteration, which forces a blocking device sync, so a GPU only
@@ -139,7 +136,7 @@ class IterativeSolverBase[S: SolverState](ABC):
 
         Raises:
             NativeLoopUnavailable: ``loop`` is ``NATIVE`` and the native plan refused.
-            AutogradUnsupported: ``differentiable`` is ``True``, or grad mode is on and
+            AutogradUnsupported: grad mode is on and
                 ``A``, ``b``, ``x0`` or ``x_exact`` requires grad.
         """
         reject_autograd(
@@ -147,10 +144,9 @@ class IterativeSolverBase[S: SolverState](ABC):
             b,
             x0,
             self.iteration_history.x_exact,
-            differentiable=differentiable,
         )
         policy = self.loop if loop is None else loop
-        with inference_unless_differentiable(differentiable):
+        with torch.inference_mode():
             self._validate_system(A, b, x0)
             placement = self._decide_placement(A, b, device)
             A, b, x0 = self._place_on_device(A, b, x0, device=placement.device)
@@ -293,7 +289,7 @@ class IterativeSolverBase[S: SolverState](ABC):
         device = self._decide_placement(A, b, device).device
         if isinstance(A, torch.Tensor):
             # Narrowed before the move, so a host-to-device copy carries half the index bytes.
-            A = (A if A.requires_grad else compact_csr_indices(A)).to(device)
+            A = compact_csr_indices(A).to(device)
         b = b.to(device)
         if x0 is not None:
             x0 = x0.to(device)
@@ -335,15 +331,13 @@ class IterativeSolverBase[S: SolverState](ABC):
             32-bit indices, so with int64 ones every ``A @ v`` first copies and
             narrows both index arrays, about 8% of one iteration at lap2d
             ``n = 10 000``. The narrowing costs ``O(n + nnz)`` once per solve and
-            reuses the values tensor; the caller's matrix is not modified. A
-            matrix that requires grad keeps its own tensor, so the autograd
-            graph is not rebuilt. Dense, COO and callable operators are
+            reuses the values tensor; the caller's matrix is not modified. Dense, COO and callable operators are
             untouched.
         """
         if callable(A):
             return cast(Callable[[torch.Tensor], torch.Tensor], A)
 
-        matrix = A if A.requires_grad else compact_csr_indices(A)
+        matrix = compact_csr_indices(A)
 
         def _matvec(vector: torch.Tensor) -> torch.Tensor:
             return matrix @ vector

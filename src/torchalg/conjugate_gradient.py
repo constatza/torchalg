@@ -103,10 +103,8 @@ def _read_norms(
     """Read the final residual and right-hand-side norms as floats, once.
 
     Two tensors come back stacked in one host transfer instead of one
-    synchronization each. Both are detached first: ``float()`` of a
-    gradient-tracked scalar warns in ``differentiable=True`` solves, and the
-    result's norms are non-differentiable telemetry, so the returned
-    solution's graph is untouched.
+    synchronization each. Both are detached first, so ``tolist()`` reads
+    plain values.
     """
     if isinstance(residual_norm, torch.Tensor) and isinstance(rhs_norm, torch.Tensor):
         residual, rhs = torch.stack([residual_norm.detach(), rhs_norm.detach()]).tolist()

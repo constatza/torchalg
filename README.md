@@ -100,14 +100,9 @@ pcg(T, t, preconditioner=vcycle_amg(n_levels=2).setup(T))[1].iterations  # 3
 
 ### Autograd
 
-Solves run under `torch.inference_mode()` by default. Pass `differentiable=True` to
-backpropagate through the solve, e.g. to train a preconditioner end to end:
-
-```python
-rhs = b.clone().requires_grad_()
-x, info = pcg(A, rhs, differentiable=True)
-x.sum().backward()  # rhs.grad holds d(sum x)/d rhs
-```
+Autograd is unsupported. Solves run under `torch.inference_mode()`; a solve, a
+preconditioner setup or an apply with an operand that requires grad (grad mode on) raises
+`AutogradUnsupported`. Detach the operand or run under `torch.no_grad()`.
 
 ### Convergence traces
 

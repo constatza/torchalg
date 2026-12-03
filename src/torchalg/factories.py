@@ -57,7 +57,6 @@ def flexible_cg(
     maxiter: int | None = None,
     trace_mode: TraceMode | str = TraceMode.MINIMAL,
     x_exact: torch.Tensor | None = None,
-    differentiable: bool = False,
     device: torch.device | None = None,
     loop: LoopPolicy = LoopPolicy.AUTO,
 ) -> tuple[torch.Tensor, SolverResult]:
@@ -120,11 +119,6 @@ def flexible_cg(
             exact ``||u_k - x_exact||_A`` per iteration, regardless of
             ``trace_mode`` - this is a single cheap dot product per
             iteration, not a stored vector history.
-        differentiable (bool): When ``False`` (default), the solve runs
-            under ``torch.inference_mode()`` since most callers use a
-            frozen preconditioner and never backpropagate through the
-            solve. Set ``True`` to keep normal autograd tracking, e.g. to
-            train a preconditioner by unrolling the iteration.
         device (torch.device | None): Overrides automatic CUDA/CPU
             resolution when given. See ``IterativeSolverBase.solve``.
         loop (LoopPolicy): ``AUTO`` runs the native loop when it can take the solve,
@@ -151,7 +145,6 @@ def flexible_cg(
         rtol=rtol,
         atol=atol,
         maxiter=maxiter,
-        differentiable=differentiable,
         device=device,
         loop=loop,
     )
@@ -172,7 +165,6 @@ def pcg(
     beta_formula: str = "fletcher_reeves",
     trace_mode: TraceMode | str = TraceMode.MINIMAL,
     x_exact: torch.Tensor | None = None,
-    differentiable: bool = False,
     device: torch.device | None = None,
     loop: LoopPolicy = LoopPolicy.AUTO,
 ) -> tuple[torch.Tensor, SolverResult]:
@@ -239,11 +231,6 @@ def pcg(
             exact ``||u_k - x_exact||_A`` per iteration, regardless of
             ``trace_mode`` - this is a single cheap dot product per
             iteration, not a stored vector history.
-        differentiable (bool): When ``False`` (default), the solve runs
-            under ``torch.inference_mode()`` since most callers use a
-            frozen preconditioner and never backpropagate through the
-            solve. Set ``True`` to keep normal autograd tracking, e.g. to
-            train a preconditioner by unrolling the iteration.
         device (torch.device | None): Overrides automatic CUDA/CPU
             resolution when given. See ``IterativeSolverBase.solve``.
         loop (LoopPolicy): ``AUTO`` runs the native loop when it can take the solve,
@@ -276,7 +263,6 @@ def pcg(
         rtol=rtol_value,
         atol=atol,
         maxiter=maxiter,
-        differentiable=differentiable,
         device=device,
         loop=loop,
     )

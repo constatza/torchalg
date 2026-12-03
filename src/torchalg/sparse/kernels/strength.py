@@ -88,7 +88,7 @@ def _torch_strength_of_connection(matrix: torch.Tensor, theta: float) -> torch.T
 
 @native.unless_eligible(_torch_strength_of_connection)
 def _native_strength_of_connection(matrix: torch.Tensor, theta: float) -> torch.Tensor:
-    """Strength graph through the Rust extension; torch path for autograd and float32."""
+    """Strength graph through the Rust extension; torch path for float32."""
     n = matrix.shape[0]
     crow, col = native.strength_of_connection(
         matrix.crow_indices(), matrix.col_indices(), matrix.values(), n, theta
@@ -106,7 +106,7 @@ STRENGTH_BY_DEVICE: Mapping[str, StrengthBuilder] = MappingProxyType(
 )
 """Device type to strength-of-connection builder; unlisted devices run the torch path.
 
-CPU runs the Rust extension for float64 values outside autograd and the torch path
+CPU runs the Rust extension for float64 values and the torch path
 otherwise; an accelerator keeps the vectorized gather and compare."""
 
 

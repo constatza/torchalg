@@ -150,33 +150,6 @@ def test_plain_float64_goes_native(
     assert len(native_solves) == 1
 
 
-def test_grad_requiring_target_stays_torch_and_backprops(
-    ilu_csr: torch.Tensor,
-    direction: Direction,
-    rhs: torch.Tensor,
-    native_solves: list[torch.Tensor],
-) -> None:
-    target = rhs.clone().requires_grad_()
-
-    _native(ilu_csr, direction).solve(target).sum().backward()
-
-    assert native_solves == []
-    assert target.grad is not None
-    assert torch.isfinite(target.grad).all()
-
-
-def test_grad_requiring_values_stay_library(ilu_csr: torch.Tensor, direction: Direction) -> None:
-    matrix = torch.sparse_csr_tensor(
-        ilu_csr.crow_indices(),
-        ilu_csr.col_indices(),
-        ilu_csr.values().clone().requires_grad_(),
-        ilu_csr.shape,
-        check_invariants=False,
-    )
-
-    assert type(prepare_triangular_solve(matrix, direction)) is LibraryTriangularSolve
-
-
 def _tracked(matrix: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
     return torch.sparse_csr_tensor(
         matrix.crow_indices(), matrix.col_indices(), values, matrix.shape, check_invariants=False
@@ -208,27 +181,6 @@ def moved_under_no_grad(
     with torch.no_grad():
         solver.to(torch.float64)
     return solver
-
-
-def test_tracked_triangle_backprops_after_a_move_under_no_grad(
-    ilu_csr: torch.Tensor,
-    direction: Direction,
-    moved_under_no_grad: NativeTriangularSolve,
-    tracked_values: torch.Tensor,
-    oracle_values: torch.Tensor,
-    rhs: torch.Tensor,
-    native_solves: list[torch.Tensor],
-) -> None:
-    oracle = LibraryTriangularSolve(_tracked(ilu_csr, oracle_values), direction)
-
-    moved_under_no_grad.solve(rhs).sum().backward()
-    oracle.solve(rhs).sum().backward()
-
-    assert moved_under_no_grad.native_copy is not None
-    assert native_solves == []
-    assert tracked_values.grad is not None
-    assert oracle_values.grad is not None
-    assert torch.equal(tracked_values.grad, oracle_values.grad)
 
 
 def test_float32_stays_library(ilu_csr: torch.Tensor, direction: Direction) -> None:

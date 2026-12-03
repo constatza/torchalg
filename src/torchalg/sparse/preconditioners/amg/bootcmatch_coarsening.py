@@ -132,7 +132,7 @@ class BootCMatchCoarsening:
             ``L = 31``, and one ``active.any()`` read every
             ``_SYNC_CHECK_STRIDE = 4`` rounds, so ``R`` (the executed rounds) is a
             multiple of 4 and the loop reads ``R / 4 + 1`` times.
-            That is the torch path (accelerators, float32, autograd); on the CPU the
+            That is the torch path (accelerators, float32); on the CPU the
             Rust extension runs the same rounds with ``R`` the exact round count,
             ``W = O(z)`` per round, ``L = O(1)`` and ``S = 0`` for the whole matching.
             Aggregation and ``P``: ``W = O(n)``, ``S = 1`` (the coarse count read).

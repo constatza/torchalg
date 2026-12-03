@@ -126,16 +126,6 @@ def test_float64_goes_native(spd_dense: torch.Tensor, native_calls: list[str]) -
     assert native_calls == ["dense_ic0_factor", "dense_ilu0_factor"]
 
 
-def test_grad_requiring_matrix_stays_torch_and_keeps_the_graph(
-    lap2d_dense: torch.Tensor, native_calls: list[str]
-) -> None:
-    matrix = lap2d_dense.clone().requires_grad_()
-
-    assert masked.dense_ic0(matrix).requires_grad
-    assert masked.dense_ilu0(matrix).requires_grad
-    assert native_calls == []
-
-
 def test_float32_stays_torch(lap2d_dense: torch.Tensor, native_calls: list[str]) -> None:
     single = lap2d_dense.float()
 

@@ -51,19 +51,6 @@ def test_plain_float64_goes_native(spd_csr: torch.Tensor, native_calls: list[tor
     assert len(native_calls) == 1
 
 
-def test_grad_requiring_values_stay_torch_and_backprop(
-    spd_csr: torch.Tensor, native_calls: list[torch.Tensor]
-) -> None:
-    values = spd_csr.values().clone().requires_grad_()
-
-    factor = sparse_ic0(_with_values(spd_csr, values))
-    factor.values().sum().backward()
-
-    assert native_calls == []
-    assert values.grad is not None
-    assert torch.isfinite(values.grad).all()
-
-
 def test_grad_requiring_values_under_no_grad_go_native(
     spd_csr: torch.Tensor, native_calls: list[torch.Tensor]
 ) -> None:
@@ -88,15 +75,6 @@ def test_cuda_matrix_stays_torch(spd_csr: torch.Tensor, native_calls: list[torch
     sparse_ic0(spd_csr.to("cuda"))
 
     assert native_calls == []
-
-
-def test_eligible_is_false_for_float32_and_autograd() -> None:
-    values = torch.ones(3, dtype=torch.float64, requires_grad=True)
-
-    assert not native.eligible(values)
-    with torch.no_grad():
-        assert native.eligible(values)
-    assert not native.eligible(torch.ones(3, dtype=torch.float32))
 
 
 type Plan = Callable[[torch.Tensor | None], _native_pcg.PcgPlan | DesignatedReason | RefusalReason]

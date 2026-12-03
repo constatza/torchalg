@@ -6,7 +6,7 @@ export (``export_registered``) calls once it has decided that the finest matrix 
 native contract; the sparse AMG package imports it, and so does importing any smoother it
 compiles (``NativeSymmetricGaussSeidel``, ``PreparedJacobi``), since both live in the
 package. It copies the hierarchy into the extension when every level exports: float64 CSR
-matrices and transfers outside autograd whose indices fit 32 bits (``native.csr_operand``)
+matrices and transfers whose indices fit 32 bits (``native.csr_operand``)
 or a float64 dense basis (``DenseTransferOperator``, POD2G), the native symmetric
 Gauss-Seidel smoother (``NativeSymmetricGaussSeidel``) or weighted Jacobi
 (``PreparedJacobi``), and the dense LU or (pseudo-)inverse coarse solve (``Compiled``). One
@@ -85,7 +85,7 @@ class NativeCycle:
     handle: native.Multigrid
 
     def takes(self, rhs: torch.Tensor) -> bool:
-        """Whether ``rhs`` is a float64 CPU column ``(n,)`` or block ``(n, k)`` outside autograd.
+        """Whether ``rhs`` is a float64 CPU column ``(n,)`` or block ``(n, k)``.
 
         Args:
             rhs (torch.Tensor): Right-hand side about to be applied.

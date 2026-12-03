@@ -265,8 +265,7 @@ class PreparedTriangularSolve(nn.Module):
     (upper, incl. diagonal). Rows with a structurally-zero diagonal freeze to ``target``.
 
     The derived tensors are non-persistent buffers, so ``.to()`` moves them with the module.
-    The values are captured at construction: gradients flow through that construction to
-    ``matrix.values()``, so for differentiable use build and solve inside one forward pass.
+    The values are captured at construction.
 
     Cost:
         One ``solve``, ``k`` right-hand-side columns, ``t`` strict entries of the
@@ -534,7 +533,7 @@ class LibraryTriangularSolve(nn.Module):
     def export_copy(self) -> native.TriangularSolver | None:
         """The extension's float64 copy of the triangle for the native PCG loop, or ``None``.
 
-        A triangle on the host outside autograd is validated and widened to float64 once and
+        A triangle on the host is validated and widened to float64 once and
         cached until the next move, so a float64 solve can run a float32 factorization
         natively. The widened values are the stored ones exactly; only the arithmetic differs
         from the float32 torch substitution, by rounding.
@@ -622,7 +621,7 @@ class NativeTriangularSolve(LibraryTriangularSolve):
     substitution, equal to the MKL solve to rounding. Everything else is inherited: the
     autograd fallback, ``with_identity_rows`` (which rebuilds the copy for its new values)
     and the contract that every pivot is nonzero. The copy exists only for a float64
-    triangle outside autograd; otherwise, for a target that is not float64 or requires
+    triangle; otherwise, for a target that is not float64 or requires
     grad, and for a grad-tracked triangle while grad is enabled (a same-dtype ``.to()``
     under ``no_grad`` keeps one), ``solve`` takes the inherited path. ``.to()`` rebuilds the copy for
     the moved triangle, or drops it when the triangle no longer qualifies. The copy does not
@@ -682,14 +681,7 @@ class NativeTriangularSolve(LibraryTriangularSolve):
         return handle if handle is not None else super().export_copy()
 
     def _native_takes(self, target: torch.Tensor) -> bool:
-        """Whether the native copy may solve ``target`` with no gradient lost.
-
-        The triangle is checked again here, not only when the copy is built: a same-dtype
-        ``.to()`` under ``no_grad`` keeps a grad-tracked triangle and builds a copy, and a
-        later solve with grad enabled must still reach the inherited autograd fallback.
-        """
-        if torch.is_grad_enabled() and self.triangle.requires_grad:
-            return False
+        """Whether the native copy may solve ``target``: right row count, on the host."""
         if target.shape[0] != self.triangle.shape[0]:
             return False
         return native.host_operand(target)
@@ -744,7 +736,7 @@ def _library_unless_zero_pivot(
     return _unless_zero_pivot(matrix, direction, diagonal_tol, LibraryTriangularSolve)
 
 
-# Float32 and autograd operands keep the library call: the extension is float64-only.
+# Float32 operands keep the library call: the extension is float64-only.
 @native.unless_eligible(_library_unless_zero_pivot)
 def _native_unless_zero_pivot(
     matrix: torch.Tensor, direction: Literal["forward", "backward"], diagonal_tol: float

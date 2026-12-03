@@ -144,7 +144,7 @@ vector ``first``; basis vectors as rows."""
 KRYLOV_BY_DEVICE: Mapping[str, KrylovLoop] = MappingProxyType({"cpu": _native_krylov})
 """Device type to Krylov loop; unlisted types run the torch loop with the Gram-Schmidt variant
 of ``ORTHOGONALIZER_BY_DEVICE``. The CPU runs the Rust loop for a float64 CSR matrix with
-int32 indices outside autograd: one extension call per pass in place of about 530 ATen
+int32 indices: one extension call per pass in place of about 530 ATen
 dispatches. It keeps modified Gram-Schmidt's sequential projections, so it differs from the
 torch loop only in the summation order of the products and dots (rounding). Other CPU
 matrices run the torch loop, whose modified Gram-Schmidt stays bit-identical to PyAMG's."""
@@ -268,8 +268,7 @@ def approximate_spectral_radius(
     """
     reject_autograd(matrix, initial_guess)
     # Narrowed once: int64 indices would be copied and narrowed again by every SpMV.
-    if not matrix.requires_grad:
-        matrix = compact_csr_indices(matrix)
+    matrix = compact_csr_indices(matrix)
     start = (draw(matrix.shape[0]) if initial_guess is None else initial_guess).to(
         dtype=matrix.dtype, device=matrix.device
     )

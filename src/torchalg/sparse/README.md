@@ -42,7 +42,7 @@ it. Both implementations expose `solve(target)` with results equal to rounding:
 
 - `LibraryTriangularSolve`: one `torch.triangular_solve` call on the CSR triangle
   (MKL on CPU, cuSPARSE `SpSV` on CUDA). Registered for `"cuda"`, and for `"cpu"`
-  when the operand is float32 or tracks autograd; used when no pivot is within
+  when the operand is float32; used when no pivot is within
   `diagonal_tol` of zero (checked once at setup). At n = 10000 (5-point Laplacian, 199 dependency
   levels) an IC(0) apply takes 0.28 ms against 14.7 ms level-scheduled. A target
   that requires grad falls back to the level-scheduled solve, since the library
@@ -53,7 +53,7 @@ it. Both implementations expose `solve(target)` with results equal to rounding:
   `col_indices` dtype, so an int32 operand stays int32 end to end (MKL then does not
   narrow int64 indices on every call).
 - `NativeTriangularSolve(LibraryTriangularSolve)`: the `"cpu"` entry for a float64
-  operand outside autograd. It overrides only the library call: `_hold` stores a
+  operand. It overrides only the library call: `_hold` stores a
   validated copy of the triangle in the Rust extension (`utils.native.triangular_solver`,
   `u32` indices when they fit), and `solve` runs one sequential faer substitution over
   all `k` columns (CSR read as CSC, so the transpose solves apply with no copy; the
@@ -61,7 +61,7 @@ it. Both implementations expose `solve(target)` with results equal to rounding:
   the extension checks). Equal to MKL to rounding (rel <= 1e-12). Inside the native PCG
   loop at more than one thread, a triangle whose dependency levels average at least 4096
   rows substitutes level by level, rows of a level in parallel, bitwise equal to faer. A target that is not
-  float64 or requires grad takes the inherited path, so the autograd fallback and
+  float64 takes the inherited path, so the autograd fallback and
   `with_identity_rows` (which rebuilds the copy) are inherited. `.to()` rebuilds the
   copy for the moved triangle or drops it; `copy`/`deepcopy` of the handle share it.
   The copy does not pickle: pickling drops it and a load rebuilds it, as `.to()` does.
@@ -101,12 +101,12 @@ other device the default wavefront traversal with reverse adjacency, so each
 dependency edge is processed once without per-row device scalar reads.
 
 Sparse IC(0) setup is dispatched through `IC0_FACTORS_BY_DEVICE` (`preconditioners/ic0.py`).
-On the CPU, float64 values outside autograd (`utils.native.eligible`, applied by the
+On the CPU, float64 values (`utils.native.eligible`, applied by the
 `utils.native.unless_eligible` decorator every registry `"cpu"` kernel carries) run the Rust
 extension, which analyzes and factors in one sequential pass over the rows (ascending-`k`
 dot products, sequential diagonal accumulator) and returns `L` and the structure and
 permutation of `L.T` at the torch path's index width; the result equals the torch path's
-to rounding (about 1e-16 relative). Float32, accelerators and values autograd records keep
+to rounding (about 1e-16 relative). Float32 and accelerators keep
 the level-scheduled torch loop below, which stays the oracle. Both paths raise the same
 `ValueError` for a non-positive pivot, naming the first row in forward dependency-level
 order (the native `IC0Breakdown(row, pivot)` is re-raised through one shared message
@@ -114,12 +114,12 @@ builder). The native path builds no `IC0Pattern`; the preconditioner keeps whate
 pattern it holds for a later torch setup, which checks `matches` before reusing it.
 
 Sparse ILU(0) setup is dispatched the same way through `ILU0_FACTORS_BY_DEVICE`
-(`preconditioners/ilu.py`). On the CPU, float64 values outside autograd run the Rust
+(`preconditioners/ilu.py`). On the CPU, float64 values run the Rust
 extension, which factors the matrix's full stored pattern (explicit zeros included) in one
 sequential pass (row-wise elimination through a column-to-position scratch array) and returns
 the combined factor's values with the unit-lower and upper triangles, all at the torch path's
 index width; values equal the torch path's to rounding (about 1e-16 relative). A row without a
-stored diagonal raises `ValueError` on both paths. Float32, accelerators and autograd keep the
+stored diagonal raises `ValueError` on both paths. Float32 and accelerators keep the
 torch loop as the oracle; the native path builds no `ILU0Pattern` and passes the held one through.
 
 Sparse IC(0), ICholesky, and ILU preconditioners materialize their lower/upper
@@ -141,9 +141,7 @@ tested together; the error still names the first failing row in level order, bec
 pivots after a breakdown turn `-inf` or `nan` but are concatenated after it); the
 factor's input values are gathered by the integer `pattern.lower_positions`, not the
 boolean mask, so the gather needs no `nonzero` host sync on an accelerator; each step
-writes its positions in place unless grad mode is on and the matrix values require grad,
-when the out-of-place `scatter` keeps autograd's saved versions valid (shared
-`write_positions` in `preconditioners/_triangular.py` and `tracks_autograd` in `utils/grad_mode.py`); `pattern=None` analyzes internally for
+writes its positions in place; `pattern=None` analyzes internally for
 one-off use. The pattern is the stored lower-triangle entries whose value is not zero
 (`|value| > 0`, so zero and NaN drop out; any other value is pattern and there is no drop
 tolerance), and `pattern.matches(A)` compares
@@ -182,7 +180,7 @@ unit-lower and upper triangles (`lower_source`, `upper_source` gather positions)
 pattern is `A`'s own stored structure, with no zero mask, so `pattern.matches(A)` compares
 `crow`, `col` and the index dtypes only (a stored zero stays in the pattern).
 `sparse_ilu0(A, pattern)` keeps the exact numeric loop (padded gather; in-place writes into a private copy of the
-values, out-of-place `scatter` when autograd tracks them), so factor values are bit-identical; its numeric phase
+values), so factor values are bit-identical; its numeric phase
 makes no `lookup` call and no host read. `build_sparse_lu_solve_cache(factor, pattern)`
 builds both triangles by gathers, with no argsort or boolean-mask indexing. The structural
 arrays follow the IC(0) width rule (int32 when `max(n, nnz)` fits, via the shared
@@ -215,7 +213,7 @@ matrix-dependent one-off computation and returns the object that sweeps, so
 - `GaussSeidelSmoother.prepare(A)` returns a prepared symmetric Gauss-Seidel
   (`_gauss_seidel.prepare_csr_gauss_seidel`, resolved per device by
   `GAUSS_SEIDEL_BY_DEVICE`) at every size; there is no dense-backed format. On the CPU a
-  float64 matrix outside autograd gets `NativeSymmetricGaussSeidel`: the extension holds a
+  float64 matrix gets `NativeSymmetricGaussSeidel`: the extension holds a
   validated copy of `A` (a pickle stores `A` and its products; a load prepares again
   through the registry) and runs every sweep of a single-column `smooth` call in one
   call, row by row over `A` itself. A block of `k > 1` columns takes the torch sweeps,
@@ -233,8 +231,8 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   times faster (2.6 against 20.5 ms at box3d n = 27 000), one iteration 2.9 times faster
   at lap2d n = 484 and 1.2 times at box3d n = 2 744, at parity from n = 10 000, where both
   are bound by streaming `A` once per iteration on one thread. `residual` stays the torch
-  SpMV on the int32-compacted `A`, which is multithreaded. An operand autograd would
-  record runs the torch sweeps, built on first use. Either kind moves (`.to()`, through
+  SpMV on the int32-compacted `A`, which is multithreaded. A block of more than one column
+  runs the torch sweeps, built on first use. Either kind moves (`.to()`, through
   `moved_to`) by preparing its matrix again through `GAUSS_SEIDEL_BY_DEVICE` on the
   target: a CPU float64 hierarchy moved to CUDA or to float32 gets the torch sweeps, and a
   torch-sweep level moved back to the CPU in float64 gets the native ones. Everything below describes those
@@ -326,7 +324,7 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   `AMGPreconditioner`/`VCycle` with a custom `CoarseningStrategy`. The default export,
   `multigrid.cycle.export_registered`, decides the native contract itself, with the
   predicate the native PCG loops use (`utils.native.native_contract` on the finest matrix:
-  float64 CPU CSR, grad-mode aware), and only then looks the device type up in
+  float64 CPU CSR), and only then looks the device type up in
   `multigrid.cycle.CYCLE_EXPORT_BY_DEVICE`, whose entries only compile (`Compiled`) or
   refuse (`Refused`); importing this package registers `_native_cycle.compile_native_cycle`
   for `"cpu"` (every smoother it compiles lives here, so importing one registers it), and
@@ -455,7 +453,7 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   (`_strongest_candidates_sparse`, a searchsorted over the distance matrix's row-major
   keys), so the fallback costs one `nonzero` read and one extra row fit, never a host
   read per row.
-- Strength of connection runs native on the CPU for float64 values outside autograd:
+- Strength of connection runs native on the CPU for float64 values:
   `STRENGTH_BY_DEVICE` (`sparse_strength_of_connection`), `NODE_STRENGTH_BY_DEVICE`
   (`sparse_node_strength`, one dof per node; blocks stay torch) and
   `STRONG_AGGREGATION_BY_DEVICE` (`sparse_strong_aggregation`, strength fused with the
@@ -490,7 +488,7 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   aSA's default, relaxes point by point on BSR levels as on CSR ones, so it agrees with
   `GaussSeidelSmoother` to rounding.
 - The Galerkin product and prolongation smoothing run native on the CPU for float64 CSR
-  operands outside autograd whose sizes fit 32-bit indices: `GALERKIN_BY_DEVICE`
+  operands whose sizes fit 32-bit indices: `GALERKIN_BY_DEVICE`
   (`form_sparse_sparse`) and `SMOOTHED_PROLONGATION_BY_DEVICE`
   (`sparse_smoothed_prolongation`). Both multiply on faer's CSR products, which sum each
   entry in the order torch's products do and sort each row, so the values are those of the
@@ -514,7 +512,7 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   inverse measured at least as accurate as `pinv` at every `kappa` (forward error
   2.6e-11 against 3.1e-11 at `kappa = 1e6`, c = 256), so the two differ by rounding.
 - `kernels.diagonal.sparse_diagonal` is dispatched through `DIAGONAL_BY_DEVICE`: the CPU
-  runs the Rust extension for float64 values outside autograd (bit-identical to the torch
+  runs the Rust extension for float64 values (bit-identical to the torch
   path, missing diagonals read `0.0`); the torch path scatters masked values instead of
   boolean-indexing them, and its `repeat_interleave` row-index expansion passes
   `output_size`, so neither reads a count back from the device.

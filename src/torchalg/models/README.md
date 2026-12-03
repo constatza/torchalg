@@ -29,6 +29,7 @@ distinct, since `StrEnum` members compare by value. Autograd: unsupported (raise
 `AutogradUnsupported`, `utils/grad_mode.py`, at every public boundary).
 `PRECONDITIONER_OFF_CONTRACT` names a multigrid preconditioner set up off the native
 contract (float32, another device) meeting an on-contract solve, apart from
+`TORCH_CYCLE_KEPT` (a cycle built with `keep_torch_cycle`, an explicit torch-cycle choice) and
 `NO_EXPORT` (an on-contract preconditioner with no native form). It is pure data with no
 dependency on the solvers that fill it.
 
@@ -38,7 +39,5 @@ append-only accumulator, owned by a single solve, holding FCG's last `m`
 `(capacity, n)` buffers (grown geometrically up to `m` plus `m // 2` rows of
 slack, window shifted to the front once per `m // 2` appends). `window()`
 returns a `DirectionWindow` of contiguous views so orthogonalization is two
-matrix-vector products instead of a Python loop; when autograd tracks the
-stored pairs the views are cloned so later in-place appends cannot invalidate
-saved tensors. `CGState` itself stays frozen and carries the first-breakdown
+matrix-vector products instead of a Python loop. `CGState` itself stays frozen and carries the first-breakdown
 iteration as one device-side integer tensor.

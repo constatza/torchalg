@@ -219,18 +219,6 @@ def test_csr_indices_are_narrowed_before_the_move(
     assert matrix.crow_indices().dtype == torch.int64
 
 
-def test_csr_that_requires_grad_keeps_its_indices(
-    csr_system: tuple[torch.Tensor, torch.Tensor],
-) -> None:
-    """A tracked matrix is not rebuilt, so its autograd graph stays intact."""
-    matrix, rhs = csr_system
-    tracked = matrix.clone().requires_grad_(True)
-
-    placed, _, _ = PCGSolver()._place_on_device(tracked, rhs, None)
-
-    assert placed is tracked
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
 def test_solve_runs_on_cuda_when_available(
     tridiagonal_system_known_solution_torch: tuple[torch.Tensor, torch.Tensor, torch.Tensor],

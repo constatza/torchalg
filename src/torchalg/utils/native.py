@@ -25,7 +25,6 @@ from numpy.typing import NDArray
 
 from torchalg import _rust
 from torchalg.utils.csr_index import INT32_INDEX_LIMIT, compact_csr_indices
-from torchalg.utils.grad_mode import tracks_autograd
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
@@ -162,20 +161,19 @@ def _indices(crow: torch.Tensor, col: torch.Tensor) -> tuple[NDArray[Any], NDArr
 
 
 def eligible(values: torch.Tensor) -> bool:
-    """Whether a native kernel may consume ``values``: float64 and outside autograd.
+    """Whether a native kernel may consume ``values``: float64.
 
     Args:
         values: The numeric array about to be factored or applied.
 
     Returns:
-        bool: ``False`` for float32 and for values autograd would record, which keep the
-            torch path so gradients still flow.
+        bool: ``False`` for float32, which keeps the torch path.
     """
-    return values.dtype == torch.float64 and not tracks_autograd(values)
+    return values.dtype == torch.float64
 
 
 def host_operand(tensor: torch.Tensor) -> bool:
-    """Whether a native kernel may read ``tensor`` now: on the CPU, float64, outside autograd.
+    """Whether a native kernel may read ``tensor`` now: on the CPU and float64.
 
     Args:
         tensor: The operand about to cross into the extension.
@@ -187,15 +185,15 @@ def host_operand(tensor: torch.Tensor) -> bool:
 
 
 def widenable(tensor: torch.Tensor) -> bool:
-    """Whether ``tensor`` is on the host outside autograd, so a float64 copy may cross over.
+    """Whether ``tensor`` is on the host, so a float64 copy may cross over.
 
     Args:
         tensor: A floating operand about to be exported at its float64 widening.
 
     Returns:
-        bool: ``True`` for a CPU tensor autograd does not record, in any floating dtype.
+        bool: ``True`` for a CPU tensor in any floating dtype.
     """
-    return tensor.device.type == "cpu" and not tracks_autograd(tensor)
+    return tensor.device.type == "cpu"
 
 
 def host_column(tensor: torch.Tensor) -> bool:
@@ -291,7 +289,7 @@ def unless_eligible[**P, R](
 
     The kernel runs when its first argument is ``eligible`` (a sparse operand by its
     ``values()``); otherwise ``fallback``, the torch path, gets the same arguments, so
-    float32 and autograd operands keep the path gradients flow through.
+    float32 operands keep the torch path.
 
     Args:
         fallback: The torch implementation with the kernel's parameters.

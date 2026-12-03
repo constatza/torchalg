@@ -116,7 +116,7 @@ STRONG_AGGREGATION_BY_DEVICE: Mapping[str, StrongAggregationBuilder] = MappingPr
 )
 """Device type to fused strength-and-aggregation; unlisted devices run the torch path.
 
-CPU runs one Rust call for float64 values outside autograd (the strength graph is never
+CPU runs one Rust call for float64 values (the strength graph is never
 built) and strength then aggregation in torch otherwise."""
 
 
@@ -193,7 +193,7 @@ SMOOTHED_PROLONGATION_BY_DEVICE: Mapping[str, SmoothedProlongation] = MappingPro
 )
 """Device type to prolongation smoothing; unlisted devices run the torch path.
 
-CPU runs one Rust call for float64 CSR operands outside autograd whose sizes fit 32-bit
+CPU runs one Rust call for float64 CSR operands whose sizes fit 32-bit
 indices (the product ``A P0`` on faer, summed in torch's order, then the row scaling and
 the subtraction over the union pattern) and the torch path otherwise."""
 

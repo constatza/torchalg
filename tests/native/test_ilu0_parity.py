@@ -126,19 +126,6 @@ def test_plain_float64_goes_native(ilu_csr: torch.Tensor, native_calls: list[tor
     assert len(native_calls) == 1
 
 
-def test_grad_requiring_values_stay_torch_and_backprop(
-    ilu_csr: torch.Tensor, native_calls: list[torch.Tensor]
-) -> None:
-    values = ilu_csr.values().clone().requires_grad_()
-
-    factor = sparse_ilu0(_with_values(ilu_csr, values))
-    factor.values().sum().backward()
-
-    assert native_calls == []
-    assert values.grad is not None
-    assert torch.isfinite(values.grad).all()
-
-
 def test_float32_stays_torch(ilu_csr: torch.Tensor, native_calls: list[torch.Tensor]) -> None:
     single = _with_values(ilu_csr, ilu_csr.values().float())
 

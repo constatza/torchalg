@@ -63,7 +63,7 @@ type DiagonalExtractor = Callable[[torch.Tensor], torch.Tensor]
 DIAGONAL_BY_DEVICE: Mapping[str, DiagonalExtractor] = MappingProxyType({"cpu": _native_diagonal})
 """Device type to diagonal extraction; unlisted devices run the torch path.
 
-CPU runs the Rust extension for float64 values outside autograd and the torch path
+CPU runs the Rust extension for float64 values and the torch path
 otherwise; an accelerator keeps the sync-free torch scatter."""
 
 
@@ -72,7 +72,7 @@ def sparse_diagonal(matrix: torch.Tensor) -> torch.Tensor:
 
     A row with no stored diagonal entry (structural zero) reads back as
     ``0.0``, matching ``torch.diagonal``'s dense behavior. On the CPU a float64
-    matrix outside autograd takes the Rust extension; every other case takes
+    matrix takes the Rust extension; every other case takes
     the vectorized torch scatter.
 
     Cost:

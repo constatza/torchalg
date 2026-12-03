@@ -14,11 +14,8 @@ order - since the recurrence's result is independent of visitation order as
 long as every row's dependencies are visited first (same property
 ``triangular_solve`` already relies on).
 
-Both the factorization and ``apply()`` are differentiable by construction:
-every value computed into the output buffer is a composition of
-autograd-tracked tensor ops; ``.item()``/``.tolist()`` are used only for
-Python-level control flow (loop bounds, breakdown checks), never to compute
-a value that ends up in the returned factor.
+``.item()``/``.tolist()`` are used only for Python-level control flow (loop bounds,
+breakdown checks), never to compute a value that ends up in the returned factor.
 
 Everything that depends only on the sparsity pattern (schedule, gather
 positions, transpose permutation) is planned once by
@@ -62,10 +59,8 @@ from torchalg.sparse.preconditioners._triangular import (
     PreparedTriangularMixin,
     PreparedTriangularPair,
     transpose_cholesky_factor,
-    write_positions,
 )
 from torchalg.utils import native
-from torchalg.utils.grad_mode import tracks_autograd
 
 
 def _factorize(matrix: torch.Tensor, pattern: IC0Pattern) -> torch.Tensor:
@@ -74,7 +69,7 @@ def _factorize(matrix: torch.Tensor, pattern: IC0Pattern) -> torch.Tensor:
     Cost:
         W: ``O(sum of row_degree^2)`` arithmetic, as the algorithmic minimum.
         Executed: each elimination step writes only its own positions (no
-        whole-array copy) unless autograd tracks the matrix values.
+        whole-array copy).
         S: one host sync per call (the breakdown test after the last level),
         not one per level.
 
@@ -88,12 +83,7 @@ def _factorize(matrix: torch.Tensor, pattern: IC0Pattern) -> torch.Tensor:
     Raises:
         ValueError: If elimination hits a non-positive pivot (IC(0) breakdown).
     """
-    # The out-of-place path (a fresh tensor per step) exists only for autograd:
-    # slicing the same backing storage for a gather and then writing back into
-    # it in place would bump that storage's version between the forward read
-    # and the later backward pass. Without tracking there is nothing to save,
-    # and ``values`` is already a private copy (an integer-index gather).
-    in_place = not tracks_autograd(matrix.values())
+    # An integer-index gather: ``values`` is already a private copy, safe to write in place.
     values = matrix.values()[pattern.lower_positions]
     level_pivots: list[torch.Tensor] = []
 
@@ -112,12 +102,12 @@ def _factorize(matrix: torch.Tensor, pattern: IC0Pattern) -> torch.Tensor:
                 numerator = numerator - dot
 
             new_val = numerator / values[step.diag_pos_of_j]
-            values = write_positions(values, step.flat_pos, new_val, in_place=in_place)
+            values[step.flat_pos] = new_val
             dot_diag = dot_diag.scatter_add(0, step.level_local_idx, new_val**2)
 
         pivot = values[level.diag_pos] - dot_diag
         level_pivots.append(pivot)
-        values = write_positions(values, level.diag_pos, torch.sqrt(pivot), in_place=in_place)
+        values[level.diag_pos] = torch.sqrt(pivot)
 
     _raise_on_breakdown(pattern, level_pivots)
     return torch.sparse_csr_tensor(
@@ -165,7 +155,7 @@ class IC0Factors:
         lower (torch.Tensor): Sparse CSR lower triangular factor ``L``.
         upper (torch.Tensor): Sparse CSR ``L.T``.
         pattern (IC0Pattern | None): Plan the factorization used or was handed
-            (``None`` when native ran with none held), so a later autograd setup reuses it.
+            (``None`` when native ran with none held), so a later torch setup reuses it.
     """
 
     lower: torch.Tensor
@@ -194,10 +184,10 @@ def _torch_factors(matrix: torch.Tensor, held: IC0Pattern | None) -> IC0Factors:
 
 @native.unless_eligible(_torch_factors)
 def _native_factors(matrix: torch.Tensor, held: IC0Pattern | None) -> IC0Factors:
-    """Rust factorization for float64 values outside autograd, else the torch path.
+    """Rust factorization for float64 values, else the torch path.
 
     The extension analyzes and factors in one pass, so ``held`` is only passed through:
-    a later autograd setup (torch path) checks ``held.matches`` itself before reusing it.
+    a later torch-path setup checks ``held.matches`` itself before reusing it.
 
     Cost:
         W: ``sum_{(i,j)} (2 c_ij + 1) + sum_i (2 d_i + 2)`` over the lower pattern, the
@@ -243,7 +233,7 @@ type IC0FactorBuilder = Callable[[torch.Tensor, IC0Pattern | None], IC0Factors]
 IC0_FACTORS_BY_DEVICE: Mapping[str, IC0FactorBuilder] = MappingProxyType({"cpu": _native_factors})
 """Device type to IC(0) factorization; unlisted devices run the torch path.
 
-CPU runs the Rust extension for float64 values outside autograd and the torch path
+CPU runs the Rust extension for float64 values and the torch path
 otherwise; an accelerator keeps the level-scheduled torch loop, whose batches suit it."""
 
 
@@ -324,13 +314,13 @@ class IC0Preconditioner(PreparedTriangularMixin, MatrixSetupPreconditioner, nn.M
         Setup, once per matrix values, ``V = 8`` bytes per ``float64``: algorithmic
         ``W = sum_{(i,j)} (2 c_ij + 1) + sum_i (2 d_i + 2)`` over the lower pattern, with
         ``c_ij`` the number of common earlier columns of rows ``i`` and ``j`` and ``d_i``
-        the row degree, and ``Q = 2V nnz(L)``. For float64 values outside autograd on the
+        the row degree, and ``Q = 2V nnz(L)``. For float64 values on the
         CPU the extension analyzes and factors in one sequential pass over the rows
         (``D = n``, ``L = 1`` call plus about 60 dispatches for the index casts, the
         transpose gather and the two prepared solves, ``S = 0`` for the factorization
         itself; the prepared solves still read their zero pivots and size their triangle
         extraction, ``S = 10``), with no padding, so executed ``W`` is the algorithmic
-        count. Otherwise (float32, accelerator, autograd) the torch loop runs one batch
+        count. Otherwise (float32, accelerator) the torch loop runs one batch
         per (level, degree position): depth ``D = sum over levels of the maximum row
         degree``, ``L = 12 D_c + 6 (D - D_c) + 6 lv`` (twelve kernels per step with
         common earlier columns, ``D_c`` of them, six per step without, six per level,
@@ -368,7 +358,7 @@ class IC0Preconditioner(PreparedTriangularMixin, MatrixSetupPreconditioner, nn.M
         unchanged (``IC0Pattern.matches``); otherwise it analyzes anew. Re-running
         ``setup`` after the values change therefore skips all structural work. The
         native path needs no plan: it keeps whatever pattern is held, possibly ``None``,
-        for a later torch (autograd) setup to check and reuse.
+        for a later torch setup to check and reuse.
 
     Attributes:
         _prepared (Prepared | None): The sparse CSR lower triangular factor ``L``

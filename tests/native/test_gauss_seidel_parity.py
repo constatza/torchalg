@@ -166,26 +166,6 @@ def test_zero_steps_return_the_start(
     assert torch.equal(native.smooth_from_zero(rhs, 0), torch.zeros_like(rhs))
 
 
-def test_grad_requiring_rhs_stays_torch_and_backprops(
-    spd_csr: torch.Tensor, vector: tuple[torch.Tensor, ...]
-) -> None:
-    rhs, _ = vector
-    rhs = rhs.clone().requires_grad_(True)
-    native = _native(spd_csr, SweepProducts.FROM_SOLVES)
-    native.smooth_from_zero(rhs, STEPS).sum().backward()
-    assert rhs.grad is not None
-    assert torch.isfinite(rhs.grad).all()
-
-
-def test_grad_requiring_values_stay_torch(spd_csr: torch.Tensor) -> None:
-    values = spd_csr.values().clone().requires_grad_(True)
-    matrix = torch.sparse_csr_tensor(
-        spd_csr.crow_indices(), spd_csr.col_indices(), values, spd_csr.shape, check_invariants=False
-    )
-    prepared = prepare_csr_gauss_seidel(matrix, SweepProducts.FROM_SOLVES)
-    assert isinstance(prepared, PreparedSymmetricGaussSeidel)
-
-
 def test_float32_stays_torch(spd_csr: torch.Tensor) -> None:
     prepared = prepare_csr_gauss_seidel(spd_csr.to(torch.float32), SweepProducts.FROM_SOLVES)
     assert isinstance(prepared, PreparedSymmetricGaussSeidel)

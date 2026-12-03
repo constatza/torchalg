@@ -53,10 +53,8 @@ from torchalg.sparse.preconditioners._triangular import (
     PreparedTriangularMixin,
     PreparedTriangularPair,
     build_sparse_lu_solve_cache,
-    write_positions,
 )
 from torchalg.utils import native
-from torchalg.utils.grad_mode import tracks_autograd
 
 
 def _factorize(matrix: torch.Tensor, pattern: ILU0Pattern) -> torch.Tensor:
@@ -64,7 +62,7 @@ def _factorize(matrix: torch.Tensor, pattern: ILU0Pattern) -> torch.Tensor:
 
     Cost:
         W: algorithmic minimum. Executed: each step writes only its own
-        positions (no whole-array copy) unless autograd tracks the matrix values.
+        positions (no whole-array copy).
 
     Args:
         matrix (torch.Tensor): Sparse CSR matrix whose structure ``pattern`` matches.
@@ -73,11 +71,8 @@ def _factorize(matrix: torch.Tensor, pattern: ILU0Pattern) -> torch.Tensor:
     Returns:
         torch.Tensor: Combined ``L``/``U`` sparse CSR factor.
     """
-    # See ``.ic0._factorize``'s comment on why autograd forces the out-of-place
-    # path. In place, ``values`` must be a private copy: ``matrix.values()``
-    # aliases the caller's storage.
-    in_place = not tracks_autograd(matrix.values())
-    values = matrix.values().clone() if in_place else matrix.values()
+    # A private copy: ``matrix.values()`` aliases the caller's storage.
+    values = matrix.values().clone()
 
     for step in pattern.steps:
         numerator = values[step.flat_pos]
@@ -91,7 +86,7 @@ def _factorize(matrix: torch.Tensor, pattern: ILU0Pattern) -> torch.Tensor:
 
         u_jj = values[step.diag_pos_of_j]
         new_val = torch.where(step.is_l_side, numerator / u_jj, numerator)
-        values = write_positions(values, step.flat_pos, new_val, in_place=in_place)
+        values[step.flat_pos] = new_val
 
     return torch.sparse_csr_tensor(
         pattern.factor_crow,
@@ -110,7 +105,7 @@ class ILU0Factors:
         operator (torch.Tensor): Combined ``L``/``U`` sparse CSR factor.
         solves (PreparedTriangularPair): The unit-lower and upper solves of ``(L U)^{-1}``.
         pattern (ILU0Pattern | None): Plan the factorization used or was handed
-            (``None`` when native ran with none held), so a later autograd setup reuses it.
+            (``None`` when native ran with none held), so a later torch setup reuses it.
     """
 
     operator: torch.Tensor
@@ -139,10 +134,10 @@ def _torch_factors(matrix: torch.Tensor, held: ILU0Pattern | None) -> ILU0Factor
 
 @native.unless_eligible(_torch_factors)
 def _native_factors(matrix: torch.Tensor, held: ILU0Pattern | None) -> ILU0Factors:
-    """Rust factorization for float64 values outside autograd, else the torch path.
+    """Rust factorization for float64 values, else the torch path.
 
     The extension analyzes and factors in one pass, so ``held`` is only passed through:
-    a later autograd setup (torch path) checks ``held.matches`` itself before reusing it.
+    a later torch-path setup checks ``held.matches`` itself before reusing it.
 
     Cost:
         W: ``2 sum_{(i,j)} |{k < min(i, j) : (i,k), (k,j) in pattern}| + nnz(L)``, the
@@ -188,7 +183,7 @@ type ILU0FactorBuilder = Callable[[torch.Tensor, ILU0Pattern | None], ILU0Factor
 ILU0_FACTORS_BY_DEVICE: Mapping[str, ILU0FactorBuilder] = MappingProxyType({"cpu": _native_factors})
 """Device type to ILU(0) factorization; unlisted devices run the torch path.
 
-CPU runs the Rust extension for float64 values outside autograd and the torch path
+CPU runs the Rust extension for float64 values and the torch path
 otherwise; an accelerator keeps the level-scheduled torch loop, whose batches suit it."""
 
 
@@ -254,11 +249,11 @@ class ILUPreconditioner(PreparedTriangularMixin, MatrixSetupPreconditioner, nn.M
         for the next matrix with the same stored structure
         (``ILU0Pattern.matches``); otherwise it analyzes anew. Re-running
         ``setup`` after the values change therefore skips all structural work. The
-        native path (float64 on the CPU outside autograd) needs no plan: it keeps
+        native path (float64 on the CPU) needs no plan: it keeps
         whatever pattern is held, possibly ``None``, for a later torch setup to check.
 
     Cost:
-        Setup, torch path (float32, accelerator, autograd; the native path is in ``_native_factors``), once per matrix values (the pattern analysis, ``O(n + nnz)`` host index
+        Setup, torch path (float32, accelerator; the native path is in ``_native_factors``), once per matrix values (the pattern analysis, ``O(n + nnz)`` host index
         work, is reused for later matrices of the same structure), ``z = nnz``,
         ``V = 8`` bytes per ``float64``: algorithmic
         ``W = 2 sum_{(i,j)} |{k < min(i, j) : (i,k), (k,j) in pattern}| + nnz(L)``

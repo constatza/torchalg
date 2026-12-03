@@ -88,10 +88,8 @@ def solve_calls(
         "pcg-rhs": lambda: pcg(matrix, tracked_rhs),
         "pcg-x0": lambda: pcg(matrix, rhs, x0=tracked_rhs),
         "pcg-x-exact": lambda: pcg(matrix, rhs, x_exact=tracked_rhs),
-        "pcg-differentiable": lambda: pcg(matrix, rhs, differentiable=True),
         "solver-class": lambda: PCGSolver().solve(tracked_matrix, rhs),
         "fcg": lambda: flexible_cg(matrix, tracked_rhs),
-        "fcg-differentiable": lambda: flexible_cg(matrix, rhs, differentiable=True),
         "deflated-basis": lambda: deflated_pcg(
             matrix, rhs, deflation=Deflation.build(matrix, tracked_basis)
         ),
@@ -118,10 +116,8 @@ def solve_calls(
         "pcg-rhs",
         "pcg-x0",
         "pcg-x-exact",
-        "pcg-differentiable",
         "solver-class",
         "fcg",
-        "fcg-differentiable",
         "deflated-basis",
         "deflated-matrix",
         "deflated-x0",

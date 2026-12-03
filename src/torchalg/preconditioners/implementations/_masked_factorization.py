@@ -203,7 +203,7 @@ def _raise_on_breakdown(pivots: torch.Tensor) -> None:
 
 @native.unless_eligible(_torch_ic0)
 def _native_ic0(matrix: torch.Tensor) -> torch.Tensor:
-    """Rust IC(0) for float64 outside autograd, else the torch path.
+    """Rust IC(0) for float64, else the torch path.
 
     Cost:
         W: ``sum_k nnz(L[:, k])^2 / 2`` multiply-subtracts over the lower pattern, one per
@@ -225,7 +225,7 @@ def _native_ic0(matrix: torch.Tensor) -> torch.Tensor:
 
 @native.unless_eligible(_torch_ilu0)
 def _native_ilu0(matrix: torch.Tensor) -> torch.Tensor:
-    """Rust ILU(0) for float64 outside autograd, else the torch path.
+    """Rust ILU(0) for float64, else the torch path.
 
     Cost:
         W: ``sum_k nnz(L[:, k]) * nnz(U[k, :])`` multiply-subtracts over the pattern, one
@@ -251,7 +251,7 @@ DENSE_ILU0_BY_DEVICE: Mapping[str, DenseFactorization] = MappingProxyType({"cpu"
 def dense_ic0(matrix: torch.Tensor) -> torch.Tensor:
     """Compute a dense zero-fill incomplete Cholesky (IC(0)) factor ``L``.
 
-    CPU float64 matrices outside autograd run the Rust kernel; every other case runs the
+    CPU float64 matrices run the Rust kernel; every other case runs the
     torch elimination (``_torch_ic0``), which is also the oracle the native result matches.
 
     Args:
@@ -270,7 +270,7 @@ def dense_ic0(matrix: torch.Tensor) -> torch.Tensor:
 def dense_ilu0(matrix: torch.Tensor) -> torch.Tensor:
     """Compute a dense ILU(0) factorization: combined ``L``/``U`` factors.
 
-    CPU float64 matrices outside autograd run the Rust kernel; every other case runs the
+    CPU float64 matrices run the Rust kernel; every other case runs the
     torch elimination (``_torch_ilu0``), which is also the oracle the native result matches.
 
     Args:

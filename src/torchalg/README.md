@@ -112,8 +112,10 @@ Autograd: unsupported (raises `AutogradUnsupported`, `utils/grad_mode.py`). Ever
 entry point (`solve()`, `pcg()`, `flexible_cg()`, `deflated_pcg()`, the batched solver's
 `solve()`/`trace()`), every `MatrixSetupPreconditioner.setup`, the POD/Ritz basis fits,
 `PODCoarseningStrategy` and `approximate_spectral_radius` raise it when grad mode is on
-and an operand requires grad, and a solve raises it for `differentiable=True`. Solves
-run under inference mode; `SolverResult` norms and histories are detached telemetry.
+and an operand requires grad (`deflated_pcg` also checks `A`, `b` and `x0`); the solves have no
+`differentiable` parameter. Direct `preconditioner.apply` and cycle `apply` raise it for a tracked
+residual, and `MatrixSetupPreconditioner.setup` stores a detached matrix, so a `no_grad` setup
+over a `Parameter` keeps no tracked reference. Solves run under inference mode; `SolverResult` norms and histories are detached telemetry.
 
 A solve that passes no `device=` keeps a system matrix already on an accelerator
 there, with `b`, `x0` and a module preconditioner moved to it; moving it to the CPU
@@ -139,7 +141,7 @@ TRIANGULAR, CYCLE) or `TorchLoop(reason)` with a `DesignatedReason`: off the con
 (`CALLABLE_OPERATOR`, `DEVICE`, `OPERANDS`, `CSR_OPERAND`, `DEFLATION`), `FORCED` for
 `LoopPolicy.TORCH`, `NO_NATIVE_LOOP` for a solver without a native loop, or
 `DIRECTION_STRATEGY`. A `RefusalReason` (`CRITERION_NOT_COMBINED`, `CRITERION_NORM`,
-`INDEX_WIDTH`, `NO_DEVICE_LOOP`, `NO_EXPORT`, `PRECONDITIONER_OFF_CONTRACT`,
+`INDEX_WIDTH`, `NO_DEVICE_LOOP`, `NO_EXPORT`, `PRECONDITIONER_OFF_CONTRACT`, `TORCH_CYCLE_KEPT`,
 `NATIVE_NON_FINITE`) only ever raises; the two are separate types, so neither can stand in
 for the other.
 
@@ -207,8 +209,8 @@ fit 32 bits on a device in `NATIVE_PCG_BY_DEVICE` (`"cpu"`), and a preconditione
 exports a `utils.native.PcgPreconditioner` (`Identity`; sparse Jacobi, IC(0), ILU(0)
 and incomplete Cholesky through `native_pcg_preconditioner()`; an `AMGPreconditioner`
 whose `cycle_form()` is `Compiled(NativeCycle)`, the `HasCycleForm` hop, matched
-exhaustively: a `Refused` form is `NO_EXPORT`, a `TorchCycle` one, set up off the
-contract, `PRECONDITIONER_OFF_CONTRACT`). The extension runs
+exhaustively: a `Refused` form is `NO_EXPORT`, a `TorchCycle` one, by its `TorchCycleCause`: `OFF_CONTRACT` (set up off the
+contract) is `PRECONDITIONER_OFF_CONTRACT`, `KEPT` (`keep_torch_cycle`) is `TORCH_CYCLE_KEPT`). The extension runs
 the whole loop in one call with the same recurrence, stopping threshold and
 preconditioner cores, and returns `x, r, w, d, q`, every residual norm and energy
 decrement, given `x_exact` every `||u_k - x_exact||_A` (formed as the torch history
@@ -217,12 +219,11 @@ bit), the iteration count and a status. The histories are logged as the torch lo
 logs them (the errors through `log_iteration(error_norm=...)`) and the final
 `CGState` goes through the same `_build_result`. The plan holds int32 indices:
 `pcg_plan` narrows an int64 matrix once with `compact_csr_indices` (a no-op after
-placement narrowed it; it matters for a grad-requiring matrix solved outside
-autograd, which placement leaves alone) and a matrix whose indices do not fit is refused like any other refusal on the native
+placement narrowed it) and a matrix whose indices do not fit is refused like any other refusal on the native
 contract. `deflated_pcg()` passes a `deflation.DeflatedOperator(A, deflation)` (a callable `P A v`
 for the torch loop) instead of a bare closure, so `pcg_plan` can read the CSR matrix and
-the `Deflation` off it: a float64 CSR `A` and float64 `A Z`, `Z` and factor outside
-autograd on the matrix's device plan natively, and the plan carries the deflation. The
+the `Deflation` off it: a float64 CSR `A` and float64 `A Z`, `Z` and factor on
+the matrix's device plan natively, and the plan carries the deflation. The
 loop then forms `q = P (A d)` in the order of `Deflation.project` (SpMV, `c = Z^T q` as
 one partial vector per chunk added in chunk order, the forward and backward solves with
 the Cholesky factor, `q -= (A Z) c`, and only then `(d, q)`) and `r = b - P (A x0)` for a

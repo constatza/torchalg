@@ -100,26 +100,6 @@ class TestPatternReuse:
         assert len(lookup_calls) == gathers
         assert gathers < poisson_2d_csr._nnz()
 
-    def test_differentiable_through_values_with_a_reused_pattern(
-        self, poisson_2d_csr: torch.Tensor
-    ) -> None:
-        pattern = analyze_ilu0(poisson_2d_csr)
-        values = poisson_2d_csr.values().clone().requires_grad_(True)
-        matrix = torch.sparse_csr_tensor(
-            poisson_2d_csr.crow_indices(),
-            poisson_2d_csr.col_indices(),
-            values,
-            size=poisson_2d_csr.shape,
-            check_invariants=False,
-        )
-        factor = sparse_ilu0(matrix, pattern)
-        pair = build_sparse_lu_solve_cache(factor, pattern)
-
-        (pair.lower.values().sum() + pair.upper.values().sum()).backward()
-
-        assert values.grad is not None
-        assert torch.isfinite(values.grad).all()
-
 
 class TestMatches:
     """The key is the stored structure: ILU(0) has no value mask."""

@@ -222,14 +222,6 @@ def test_refused_apply_raises_on_an_on_contract_rhs(
         flexible_cg(grid_csr, rhs, preconditioner=refused_pod2g)
 
 
-def test_refused_apply_runs_the_torch_cycle_off_the_contract(
-    refused_pod2g: AMGPreconditioner, rhs: torch.Tensor
-) -> None:
-    tracked = rhs.clone().requires_grad_()
-    refused_pod2g.apply(tracked).sum().backward()
-    assert tracked.grad is not None
-
-
 @pytest.fixture
 def csr_operand_calls(monkeypatch: pytest.MonkeyPatch) -> list[torch.Tensor]:
     """Records every index narrowing a cycle export asks for."""
