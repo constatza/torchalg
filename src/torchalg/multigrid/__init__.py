@@ -34,7 +34,6 @@ from .cycle import (
     WCycle,
     export_registered,
     keep_torch_cycle,
-    refuse_on_contract,
     register_cycle_export,
 )
 from .hierarchy import (
@@ -42,6 +41,7 @@ from .hierarchy import (
     CycleForm,
     CycleShape,
     DecidedForm,
+    KCycleGamma,
     MultigridCoarsestLevel,
     MultigridFineLevel,
     MultigridHierarchy,
@@ -83,11 +83,11 @@ __all__ = [
     "CycleForm",
     "DecidedForm",
     "CycleShape",
+    "KCycleGamma",
     "CompiledCycle",
     "CompilesCycle",
     "export_registered",
     "keep_torch_cycle",
-    "refuse_on_contract",
     "register_cycle_export",
     "CoarseSolve",
     "CoarseSolverFactory",

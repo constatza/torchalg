@@ -1,7 +1,7 @@
 """Whole multigrid cycles compiled into one extension call on the CPU.
 
 Importing this module registers ``compile_native_cycle`` as the ``"cpu"`` compiler of
-``multigrid.cycle.CYCLE_EXPORT_BY_DEVICE``, which every ``VCycle`` and ``WCycle``'s default
+``multigrid.cycle.CYCLE_EXPORT_BY_DEVICE``, which every ``VCycle``, ``WCycle`` and ``KCycle``'s default
 export (``export_registered``) calls once it has decided that the finest matrix is on the
 native contract; the sparse AMG package imports it, and so does importing any smoother it
 compiles (``NativeSymmetricGaussSeidel``, ``PreparedJacobi``), since both live in the
@@ -34,13 +34,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, assert_never
 
 import torch
 
 from torchalg.multigrid.coarse_solve import LUCoarseSolve, PseudoInverseCoarseSolve
 from torchalg.multigrid.cycle import register_cycle_export
-from torchalg.multigrid.hierarchy import Compiled, Refused
+from torchalg.multigrid.hierarchy import Compiled, KCycleGamma, Refused
 from torchalg.sparse.kernels.triangular import ZERO_PIVOT_TOL
 from torchalg.utils import native
 from torchalg.utils.dense_transfer import DenseTransferOperator
@@ -57,7 +57,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class NativeCycle:
-    """A V- or W-cycle, or BootCMatch's composite of them, run in the extension, one call per apply.
+    """A V-, W- or K-cycle, or BootCMatch's composite of them, run in the extension, one call per apply.
 
     ``handle`` is a ``Multigrid`` (every level of one hierarchy) or the ``MultigridComposite``
     over several hierarchies' handles: from ``x = 0`` each cycle of the application order adds
@@ -71,7 +71,10 @@ class NativeCycle:
     coarse LU substitutions or inverse product in the same order, with the products
     summed in another order. An ``(n, k)`` block runs one k-wide cycle: every level
     matrix, sweep, transfer and coarse factor is read once for all ``k`` columns, and
-    column ``j`` is bitwise the one-column cycle of ``rhs[:, j]``.
+    column ``j`` is bitwise the one-column cycle of ``rhs[:, j]``; a K-cycle, nonlinear in
+    its input, runs a block column by column. The K-cycle's inner flexible-CG steps keep
+    the torch ``KCycle``'s scalar expressions and early-stop test, with the dots and norms
+    summed in another order.
 
     Cost:
         Composite handle: the ``s`` cycles' Cost below plus ``s - 1`` residuals ``rhs - A x``
@@ -216,7 +219,15 @@ def compile_native_cycle(levels: PreparedLevels, shape: CycleShape) -> Compiled 
     exported = _native_levels(levels, native.csr_operand)
     if exported is None:
         return Refused()
-    handle = native.multigrid(exported, coarse, shape.gamma, shape.n_pre, shape.n_post)
+    match shape.gamma:
+        case KCycleGamma(threshold=threshold):
+            handle = native.k_cycle_multigrid(
+                exported, coarse, threshold, shape.n_pre, shape.n_post
+            )
+        case 1 | 2 as gamma:
+            handle = native.multigrid(exported, coarse, gamma, shape.n_pre, shape.n_post)
+        case unreachable:
+            assert_never(unreachable)
     return Compiled(NativeCycle(shape, handle))
 
 

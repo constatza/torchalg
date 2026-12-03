@@ -5,10 +5,10 @@ composite compiles over them (``NativeCycle`` over the composite handle): one ex
 the torch composite's order, each on ``r - A x``. One apply must equal the torch composite
 over the same hierarchies to ``rel <= 1e-12``; PCG must take the same iterations as the
 torch loop over the torch composite and reach the same solution to ``rel <= 1e-10``; the
-batched loop runs it too, column ``j`` bitwise its one-column apply. A component with no
-native form (a K-cycle) makes the composite ``Refused``: an on-contract solve or apply
-raises, never half native. Off the contract the torch composite runs. The torch oracle is
-the same hierarchies with a kept torch form (``TorchCycleCause.KEPT``).
+batched loop runs it too, column ``j`` bitwise its one-column apply. A composite of
+K-cycles compiles the same way; flexible CG over it must take the torch composite's
+iterations. Off the contract the torch composite runs. The torch oracle is the same
+hierarchies with a kept torch form (``TorchCycleCause.KEPT``).
 """
 
 from __future__ import annotations
@@ -21,9 +21,9 @@ from typing import NoReturn
 import pytest
 import torch
 
-from torchalg import BatchedPCGSolver, LoopPolicy, NativeLoopUnavailable, _native_pcg, pcg
+from torchalg import BatchedPCGSolver, LoopPolicy, _native_pcg, flexible_cg, pcg
 from torchalg.models.execution import NativeApply, NativeLoop, RefusalReason
-from torchalg.multigrid import Compiled, Refused, TorchCycle, VCycle, keep_torch_cycle
+from torchalg.multigrid import Compiled, KCycleGamma, TorchCycle, VCycle, keep_torch_cycle
 from torchalg.multigrid.hierarchy import PreparedHierarchy, TorchCycleCause
 from torchalg.multigrid.protocols import MultigridSmoother
 from torchalg.preconditioners.base import PreconditionerNotReadyError
@@ -109,6 +109,10 @@ def native_bcm(build: Build, matrix: torch.Tensor) -> BootCMatchPreconditioner:
 
 @pytest.fixture
 def torch_bcm(native_bcm: BootCMatchPreconditioner) -> BootCMatchPreconditioner:
+    return _torch_composite(native_bcm)
+
+
+def _torch_composite(native_bcm: BootCMatchPreconditioner) -> BootCMatchPreconditioner:
     """The torch composite over the very hierarchies ``native_bcm`` built.
 
     A separate setup could differ: the bootstrap applies its compiled cycles, so rounding
@@ -134,11 +138,6 @@ def torch_setup_bcm(build: Build, matrix: torch.Tensor) -> BootCMatchPreconditio
 
 def _refuse(*_args: object) -> NoReturn:
     raise AssertionError("the native composite must not run here")
-
-
-@pytest.fixture
-def forbid_native_apply(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(native, "multigrid_apply", _refuse)
 
 
 def _relative(got: torch.Tensor, want: torch.Tensor) -> float:
@@ -210,29 +209,58 @@ def test_batched_pcg_runs_the_native_composite(
 
 @pytest.fixture
 def k_cycle_bcm(matrix: torch.Tensor) -> BootCMatchPreconditioner:
-    """Several hierarchies: the bootstrap runs its torch setup cycle, only the solve refuses."""
-    return _bootcmatch(solve_cycle=SolveCycle.K_CYCLE).setup(matrix)
+    """Several K-cycle hierarchies: the bootstrap runs its torch setup cycle, the solve native."""
+    preconditioner = _bootcmatch(solve_cycle=SolveCycle.K_CYCLE).setup(matrix)
+    assert len(preconditioner.hierarchies) == _HIERARCHIES
+    return preconditioner
 
 
-@pytest.mark.usefixtures("forbid_native_apply")
-class TestRefusedComponent:
-    """A K-cycle component has no native form: the composite refuses, never half native."""
+class TestKCycleComposite:
+    """A composite of K-cycles compiles like one of V-cycles; flexible CG is its solver."""
 
-    def test_composite_is_refused(self, k_cycle_bcm: BootCMatchPreconditioner) -> None:
-        assert isinstance(k_cycle_bcm.cycle_form(), Refused)
-        assert _native_pcg.preconditioner_export(k_cycle_bcm) is RefusalReason.NO_EXPORT
+    def test_composite_compiles(self, k_cycle_bcm: BootCMatchPreconditioner) -> None:
+        form = k_cycle_bcm.cycle_form()
+        assert isinstance(form, Compiled)
+        assert isinstance(form.cycle, NativeCycle)
+        assert isinstance(form.cycle.handle, native.MultigridComposite)
+        assert isinstance(form.cycle.shape.gamma, KCycleGamma)
 
-    def test_apply_raises(self, k_cycle_bcm: BootCMatchPreconditioner, rhs: torch.Tensor) -> None:
-        with pytest.raises(NativeLoopUnavailable) as raised:
-            k_cycle_bcm.apply(rhs)
-        assert raised.value.reason is RefusalReason.NO_EXPORT
+    def test_one_apply_matches_the_torch_composite(
+        self, k_cycle_bcm: BootCMatchPreconditioner, rhs: torch.Tensor
+    ) -> None:
+        want = _torch_composite(k_cycle_bcm).apply(rhs)
+        assert _relative(k_cycle_bcm.apply(rhs), want) <= _APPLY_REL_TOL
 
-    def test_pcg_raises(
+    def test_flexible_cg_matches_the_torch_composite(
         self, k_cycle_bcm: BootCMatchPreconditioner, matrix: torch.Tensor, rhs: torch.Tensor
     ) -> None:
-        with pytest.raises(NativeLoopUnavailable) as raised:
-            pcg(matrix, rhs, preconditioner=k_cycle_bcm, rtol=_SOLVE_RTOL)
-        assert raised.value.reason is RefusalReason.NO_EXPORT
+        x_native, got = flexible_cg(
+            matrix, rhs, preconditioner=k_cycle_bcm, rtol=_SOLVE_RTOL, maxiter=_MAXITER
+        )
+        x_torch, want = flexible_cg(
+            matrix,
+            rhs,
+            preconditioner=_torch_composite(k_cycle_bcm),
+            rtol=_SOLVE_RTOL,
+            maxiter=_MAXITER,
+        )
+        assert got.converged
+        assert got.iterations == want.iterations
+        assert _relative(x_native, x_torch) <= _SOLUTION_REL_TOL
+
+
+def test_default_k_cycle_bootcmatch_solves_natively(
+    matrix: torch.Tensor, rhs: torch.Tensor
+) -> None:
+    """The default ``max_hierarchies`` (5) with the K-cycle: compiled, and FCG converges."""
+    preconditioner = BootCMatchPreconditioner(
+        draw=_ones, max_coarse=10, solve_cycle=SolveCycle.K_CYCLE
+    ).setup(matrix)
+    assert isinstance(preconditioner.cycle_form(), Compiled)
+    _, result = flexible_cg(
+        matrix, rhs, preconditioner=preconditioner, rtol=_SOLVE_RTOL, maxiter=_MAXITER
+    )
+    assert result.converged
 
 
 def test_off_contract_runs_the_torch_composite(

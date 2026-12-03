@@ -351,13 +351,13 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   one extension call sweeps the cycles in `composite_order`, each on `r - A x` with its
   own `A` copy, the first visit on `r` itself (the torch path's product on the zero
   iterate gives those values exactly). Its `cycle_form()` is `Compiled(NativeCycle)`
-  only when every hierarchy compiled; one `Refused` hierarchy (a K-cycle) makes the
+  only when every hierarchy compiled (V- or K-cycle); one `Refused` hierarchy (a smoother
+  with no native form, such as the TOMS 2018 forward/backward Gauss-Seidel) makes the
   composite `Refused`, never half native; otherwise it is the hierarchies' `TorchCycle`.
   Its setup, which applies its own composite, runs a separate cycle built with
   `keep_torch_cycle` (`_build_setup_cycle`; the solve cycle then `prepare`s the returned
   hierarchies), so the hierarchies are bitwise the torch path's for any number of them
-  and only the solve-time composite is native; a K-cycle BootCMatch therefore sets up and
-  refuses (`NO_EXPORT`) at solve. `apply` then runs one extension call per
+  and only the solve-time composite is native. `apply` then runs one extension call per
   float64 `(n,)` column or `(n, k)` block; a block runs one k-wide
   cycle that reads every level matrix, sweep, transfer and coarse factor once for all
   columns (column groups of 8 on stack accumulators), with column `j` bitwise the
@@ -366,10 +366,13 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   `AutogradUnsupported` at setup and solve). A `Refused` hierarchy has no silent torch
   cycle on the contract: an apply to a float64 CPU right-hand side (a direct `apply`, FCG,
   a forced torch loop) raises `NativeLoopUnavailable(NO_EXPORT)`, as does a native PCG
-  plan; other right-hand sides run the torch cycle. `KCycle` has no native form yet: its
-  default export (`refuse_on_contract`) makes it `Refused` on the contract, so it raises
-  exactly like a V-cycle no compiler takes, in its own `form` and in
-  `AMGPreconditioner.cycle_form`; a torch reference passes `export=keep_torch_cycle`. A
+  plan; other right-hand sides run the torch cycle. `KCycle` compiles through the same
+  default export (`CycleShape` gamma `KCycleGamma(threshold)`, `Gamma::K` in
+  `multigrid.rs`): below every intermediate level the inner flexible-CG steps keep the
+  torch scalar expressions and early-stop test, so one apply equals the torch K-cycle to
+  rounding; being nonlinear in its input, a block runs column by column (column `j`
+  bitwise the one-column apply), and the solver that pairs with it is flexible CG. A
+  torch reference passes `export=keep_torch_cycle`. A
   `TorchCycle` preconditioner set up off the contract (float32, another device) used in an
   on-contract solve raises
   `NativeLoopUnavailable(PRECONDITIONER_OFF_CONTRACT)`. The native cycle is a literal port: the Gauss-Seidel levels

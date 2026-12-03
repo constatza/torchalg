@@ -234,6 +234,15 @@ def multigrid(
 ) -> Multigrid:
     """Return a V- (``gamma`` 1) or W-cycle (``gamma`` 2) over ``levels``, finest first."""
 
+def k_cycle_multigrid(
+    levels: list[MultigridLevel],
+    coarse: CoarseArrays,
+    threshold: float,
+    n_pre: int,
+    n_post: int,
+) -> Multigrid:
+    """Return Notay's K-cycle over ``levels``, finest first; ``threshold`` ends an inner solve after one step."""
+
 class MultigridComposite:
     """Validated, immutable composite of multigrid hierarchies over one matrix (BootCMatch)."""
 

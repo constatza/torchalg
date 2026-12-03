@@ -375,9 +375,9 @@ def test_k_cycle_preconditioner_requires_flexible_cg(
 ) -> None:
     k_cycle = SolveCycle.K_CYCLE
     dense = DenseBootCMatch(seed=0, solve_cycle=k_cycle, max_hierarchies=1).setup(poisson_900)
-    sparse = _torch_k_cycle(
-        BootCMatchPreconditioner(seed=0, solve_cycle=k_cycle, max_hierarchies=1)
-    ).setup(poisson_900.to_sparse_csr())
+    sparse = BootCMatchPreconditioner(seed=0, solve_cycle=k_cycle, max_hierarchies=1).setup(
+        poisson_900.to_sparse_csr()
+    )
 
     assert sparse.requires_flexible_cg
     assert not BootCMatchPreconditioner(seed=0).requires_flexible_cg
@@ -387,8 +387,9 @@ def test_k_cycle_preconditioner_requires_flexible_cg(
 def _torch_k_cycle(preconditioner: BootCMatchPreconditioner) -> BootCMatchPreconditioner:
     """``preconditioner``, before ``setup``, with its K-cycle kept torch on the contract.
 
-    A K-cycle has no native form yet, so on the contract it is ``Refused`` and raises; the
-    replication runs it as the torch reference (``keep_torch_cycle``).
+    The TOMS 2018 forward/backward Gauss-Seidel smoother has no native form, so on the
+    contract its K-cycle is ``Refused`` and raises; the replication runs it as the torch
+    reference (``keep_torch_cycle``).
     """
     cycle = vars(preconditioner)["_cycle"]
     assert isinstance(cycle, KCycle)

@@ -893,6 +893,38 @@ def multigrid(
     )
 
 
+def k_cycle_multigrid(
+    levels: Sequence[MultigridLevel],
+    coarse: CoarseLu | CoarseInverse,
+    threshold: float,
+    n_pre: int,
+    n_post: int,
+) -> Multigrid:
+    """Native copy of a hierarchy and the K-cycle (``multigrid.KCycle``) that applies it.
+
+    Args:
+        levels: Non-coarsest levels, finest first.
+        coarse: The coarsest solve.
+        threshold: Residual-reduction fraction that ends an inner flexible-CG solve after
+            one step.
+        n_pre: Pre-smoothing steps, from the zero guess.
+        n_post: Post-smoothing steps.
+
+    Returns:
+        Multigrid: A handle owning its own copy of every level.
+
+    Raises:
+        ValueError: If a CSR is invalid or the level dimensions do not chain.
+    """
+    return _rust.k_cycle_multigrid(
+        [(_smoother_arg(level.smoother), _transfer_arg(level.transfer)) for level in levels],
+        _coarse_arg(coarse),
+        threshold,
+        n_pre,
+        n_post,
+    )
+
+
 def multigrid_composite(
     matrix: torch.Tensor, components: Sequence[Multigrid], order: Sequence[int]
 ) -> MultigridComposite:

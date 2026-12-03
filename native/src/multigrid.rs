@@ -1,4 +1,4 @@
-//! Multigrid V- and W-cycle apply over a prepared, validated hierarchy.
+//! Multigrid V-, W- and K-cycle apply over a prepared, validated hierarchy.
 //!
 //! A literal port of the torch cycles (`torchalg.multigrid.cycle`): pre-smooth from the
 //! zero guess, then `gamma` rounds of residual `rhs - A x`, restriction `R r`, the
@@ -17,10 +17,17 @@
 //! A [`Composite`] (`BootCMatch`) applies several hierarchies over one matrix in sequence,
 //! each cycle on the residual the previous ones left, in one call.
 //!
+//! The K-cycle ([`Gamma::K`], the torch `KCycle`) replaces the coarse solve below every
+//! intermediate level with at most two flexible-CG steps preconditioned by the next
+//! level's K-cycle, the scalars and the early-stop test in the torch expressions. It
+//! depends on its input nonlinearly, so a block runs column by column.
+//!
 //! # References
 //!
 //! - Briggs, W. L., Henson, V. E., and `McCormick`, S. F. (2000). *A Multigrid Tutorial*
 //!   (2nd ed.). SIAM. The V-cycle and the `gamma`-cycle.
+//! - Notay, Y. (2010). An aggregation-based algebraic multigrid method. *ETNA* 37,
+//!   123-146. Algorithm 3.2, the K-cycle.
 //! - Trottenberg, U., Oosterlee, C. W., and Schüller, A. (2001). *Multigrid*. Academic
 //!   Press.
 #![forbid(unsafe_code)]
@@ -29,7 +36,7 @@ use crate::csr::{Csr, CsrRef, check};
 use crate::error::NativeError;
 use crate::gauss_seidel::{Start, SymmetricGaussSeidel};
 use crate::par::{
-    DOT_CHUNK, ROW_MIN, block_row_min, dense_dot, dot_group, entries, groups, with_width,
+    DOT_CHUNK, ROW_MIN, block_row_min, dense_dot, dot, dot_group, entries, groups, norm, with_width,
 };
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -462,19 +469,26 @@ impl Coarse {
     }
 }
 
-/// How many coarse corrections each visit of a level makes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How each visit of a level corrects from the next one.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Gamma {
     /// One correction: the V-cycle.
     V,
     /// Two corrections, the residual recomputed before the second: the W-cycle.
     W,
+    /// One correction, solved below every intermediate level by at most two flexible-CG
+    /// steps preconditioned by the next level's K-cycle; the second step is skipped once
+    /// the residual fell to `threshold` times its start (Notay's K-cycle).
+    K {
+        /// Notay's `t`: the fraction of the starting residual that ends an inner solve.
+        threshold: f64,
+    },
 }
 
 impl Gamma {
     fn corrections(self) -> usize {
         match self {
-            Gamma::V => 1,
+            Gamma::V | Gamma::K { .. } => 1,
             Gamma::W => 2,
         }
     }
@@ -489,11 +503,26 @@ struct LevelWork {
     coarse_x: Vec<f64>,
 }
 
+/// One intermediate level's inner flexible-CG vectors of a K-cycle: `A c`, the residual
+/// after the first step, the second cycle `d` and `A d`.
+struct KrylovWork {
+    v: Vec<f64>,
+    tilde: Vec<f64>,
+    d: Vec<f64>,
+    w: Vec<f64>,
+}
+
 /// Every vector one cycle needs, sized to one hierarchy and block width by
 /// [`Hierarchy::block_workspace`], so a solve allocates it once instead of about seven
 /// vectors per level per cycle.
 pub struct Workspace {
+    /// One per fine level, `k` columns wide; one column for a K-cycle.
     levels: Vec<LevelWork>,
+    /// A K-cycle's [`KrylovWork`] of fine levels `1..`; empty for V and W.
+    krylov: Vec<KrylovWork>,
+    /// A K-cycle block's current column of `rhs` and of the result; empty otherwise.
+    column_rhs: Vec<f64>,
+    column_x: Vec<f64>,
     /// The block width it holds, 1 for [`Hierarchy::workspace`].
     k: usize,
 }
@@ -557,11 +586,12 @@ impl Hierarchy {
     /// The scratch [`Self::apply_block_into`] needs for `k`-column blocks.
     #[must_use]
     pub fn block_workspace(&self, k: usize) -> Workspace {
+        let width = self.level_width(k);
         let levels = self
             .fine
             .iter()
             .map(|level| {
-                let (n, next) = (level.n() * k, level.transfer.coarse_n() * k);
+                let (n, next) = (level.n() * width, level.transfer.coarse_n() * width);
                 LevelWork {
                     carried: vec![0.0; n],
                     residual: vec![0.0; n],
@@ -570,7 +600,52 @@ impl Hierarchy {
                 }
             })
             .collect();
-        Workspace { levels, k }
+        let krylov = self
+            .krylov_levels()
+            .iter()
+            .map(|level| {
+                let n = level.n();
+                KrylovWork {
+                    v: vec![0.0; n],
+                    tilde: vec![0.0; n],
+                    d: vec![0.0; n],
+                    w: vec![0.0; n],
+                }
+            })
+            .collect();
+        let column = self.column_len(k);
+        Workspace {
+            levels,
+            krylov,
+            column_rhs: vec![0.0; column],
+            column_x: vec![0.0; column],
+            k,
+        }
+    }
+
+    /// The columns one level workspace holds for a `k`-column apply: a K-cycle runs a
+    /// block one column at a time.
+    fn level_width(&self, k: usize) -> usize {
+        match self.gamma {
+            Gamma::V | Gamma::W => k,
+            Gamma::K { .. } => 1,
+        }
+    }
+
+    /// The fine levels a K-cycle solves with inner flexible-CG steps: all but the finest.
+    fn krylov_levels(&self) -> &[FineLevel] {
+        match self.gamma {
+            Gamma::V | Gamma::W => &[],
+            Gamma::K { .. } => self.fine.get(1..).unwrap_or_default(),
+        }
+    }
+
+    /// Entries of the one-column copies a `k`-column K-cycle block runs through.
+    fn column_len(&self, k: usize) -> usize {
+        match (self.gamma, k) {
+            (Gamma::K { .. }, 2..) => self.n(),
+            (Gamma::V | Gamma::W | Gamma::K { .. }, _) => 0,
+        }
     }
 
     /// One cycle from the zero guess.
@@ -596,14 +671,15 @@ impl Hierarchy {
         out: &mut [f64],
     ) -> Result<(), NativeError> {
         self.check_block(work, rhs, out, 1)?;
-        self.cycle(&self.fine, &mut work.levels, rhs, out, 1);
+        self.cycle(&self.fine, &mut work.levels, &mut work.krylov, rhs, out, 1);
         Ok(())
     }
 
     /// One cycle from the zero guess on a row-major `(n, k)` block. Each level matrix,
     /// sweep, transfer and the coarse factors are read once per block, and column `j` of
     /// `out` is bitwise [`Self::apply`] of column `j` of `rhs`: every column keeps its
-    /// per-row expressions, operand order, row order and dot lanes.
+    /// per-row expressions, operand order, row order and dot lanes. A K-cycle runs the
+    /// columns one after another.
     ///
     /// # Errors
     /// [`NativeError::Length`] when `rhs` or `out` does not have `n * k` entries, or
@@ -616,10 +692,36 @@ impl Hierarchy {
         k: usize,
     ) -> Result<(), NativeError> {
         self.check_block(work, rhs, out, k)?;
-        if k > 0 {
-            self.cycle(&self.fine, &mut work.levels, rhs, out, k);
+        match (self.gamma, k) {
+            (_, 0) => {}
+            (Gamma::V | Gamma::W, _) | (Gamma::K { .. }, 1) => {
+                self.cycle(&self.fine, &mut work.levels, &mut work.krylov, rhs, out, k);
+            }
+            (Gamma::K { .. }, _) => self.columns(work, rhs, out, k),
         }
         Ok(())
+    }
+
+    /// The K-cycle of each column of the row-major `k`-column block `rhs` into `out`.
+    // shortcut: a K-cycle block runs column by column (each column's inner steps stop on
+    // their own); fuse the columns when batched K-cycle solves need the speed.
+    fn columns(&self, work: &mut Workspace, rhs: &[f64], out: &mut [f64], k: usize) {
+        let Workspace {
+            levels,
+            krylov,
+            column_rhs,
+            column_x,
+            ..
+        } = work;
+        for j in 0..k {
+            for (c, row) in column_rhs.iter_mut().zip(rhs.chunks_exact(k)) {
+                *c = row[j];
+            }
+            self.cycle(&self.fine, levels, krylov, column_rhs, column_x, 1);
+            for (row, &c) in out.chunks_exact_mut(k).zip(column_x.iter()) {
+                row[j] = c;
+            }
+        }
     }
 
     /// [`Self::apply_block_into`] into a new block.
@@ -645,23 +747,31 @@ impl Hierarchy {
         check("out", len, out.len())?;
         check("workspace columns", k, work.k)?;
         check("workspace levels", self.fine.len(), work.levels.len())?;
+        let width = self.level_width(k);
         for (level, scratch) in self.fine.iter().zip(&work.levels) {
-            check("workspace rows", level.n() * k, scratch.carried.len())?;
+            check("workspace rows", level.n() * width, scratch.carried.len())?;
             check(
                 "workspace coarse rows",
-                level.transfer.coarse_n() * k,
+                level.transfer.coarse_n() * width,
                 scratch.coarse_x.len(),
             )?;
         }
+        let krylov = self.krylov_levels();
+        check("workspace krylov levels", krylov.len(), work.krylov.len())?;
+        for (level, scratch) in krylov.iter().zip(&work.krylov) {
+            check("workspace krylov rows", level.n(), scratch.v.len())?;
+        }
+        check("workspace column", self.column_len(k), work.column_x.len())?;
         Ok(())
     }
 
     /// The cycle from `levels[0]` down on a row-major `k`-column block, written into `x`;
-    /// `work` pairs with `levels`.
+    /// `work` pairs with `levels`, and a K-cycle's `krylov` (one column) with `levels[1..]`.
     fn cycle(
         &self,
         levels: &[FineLevel],
         work: &mut [LevelWork],
+        krylov: &mut [KrylovWork],
         rhs: &[f64],
         x: &mut [f64],
         k: usize,
@@ -686,10 +796,78 @@ impl Hierarchy {
             level
                 .transfer
                 .restrict(&here.residual, &mut here.coarse_rhs, k);
-            self.cycle(coarser, deeper, &here.coarse_rhs, &mut here.coarse_x, k);
+            match (self.gamma, krylov.split_first_mut()) {
+                (Gamma::K { threshold }, Some((inner, rest))) => self.inner_krylov(
+                    threshold,
+                    coarser,
+                    deeper,
+                    inner,
+                    rest,
+                    &here.coarse_rhs,
+                    &mut here.coarse_x,
+                ),
+                // The level above the coarsest, and every V- and W-cycle level, recurse.
+                (Gamma::V | Gamma::W | Gamma::K { .. }, _) => self.cycle(
+                    coarser,
+                    deeper,
+                    krylov,
+                    &here.coarse_rhs,
+                    &mut here.coarse_x,
+                    k,
+                ),
+            }
             level.transfer.prolongate_add(&here.coarse_x, x, k);
         }
         level.smooth(rhs, x, k, Start::Current, self.n_post, &mut here.carried);
+    }
+
+    /// At most two flexible-CG steps from zero on `levels[0]` into `out`, each
+    /// preconditioned by one K-cycle from that level; the torch `KCycle._inner_krylov`
+    /// literally, its scalars in the same expressions. `inner` is this level's vectors,
+    /// `deeper` those of the levels below.
+    #[allow(clippy::too_many_arguments)]
+    fn inner_krylov(
+        &self,
+        threshold: f64,
+        levels: &[FineLevel],
+        work: &mut [LevelWork],
+        inner: &mut KrylovWork,
+        deeper: &mut [KrylovWork],
+        rhs: &[f64],
+        out: &mut [f64],
+    ) {
+        let a = levels[0].a();
+        // `c` lives in `out` until the final combination overwrites it in place.
+        self.cycle(levels, work, deeper, rhs, out, 1);
+        a.mul_into(out, &mut inner.v);
+        let rho1 = dot(out, &inner.v);
+        let alpha1 = dot(out, rhs);
+        let step = alpha1 / rho1;
+        inner
+            .tilde
+            .par_iter_mut()
+            .zip(rhs)
+            .zip(&inner.v)
+            .with_min_len(ROW_MIN)
+            .for_each(|((t, b), v)| *t = b - step * v);
+        if norm(&inner.tilde) <= threshold * norm(rhs) {
+            out.par_iter_mut()
+                .with_min_len(ROW_MIN)
+                .for_each(|c| *c *= step);
+            return;
+        }
+        self.cycle(levels, work, deeper, &inner.tilde, &mut inner.d, 1);
+        a.mul_into(&inner.d, &mut inner.w);
+        let gamma = dot(&inner.d, &inner.v);
+        let beta = dot(&inner.d, &inner.w);
+        let alpha2 = dot(&inner.d, &inner.tilde);
+        let rho2 = beta - gamma * gamma / rho1;
+        let along_c = alpha1 / rho1 - gamma * alpha2 / (rho1 * rho2);
+        let along_d = alpha2 / rho2;
+        out.par_iter_mut()
+            .zip(&inner.d)
+            .with_min_len(ROW_MIN)
+            .for_each(|(c, d)| *c = along_c * *c + along_d * d);
     }
 }
 
@@ -939,8 +1117,21 @@ pub(crate) mod testing {
         dense_solve: Dense,
         kinds: [Kind; 2],
     ) -> Hierarchy {
-        let mid = n.div_ceil(8);
-        let nc = mid.div_ceil(8);
+        hierarchy_of(n, gamma, dense_solve, &kinds)
+    }
+
+    /// Fine levels of `kinds`, of `n` rows and each next one `ceil(m / 8)` of the last `m`, over
+    /// the dense coarsest level below them, solved as `dense_solve` says.
+    pub(crate) fn hierarchy_of(
+        n: usize,
+        gamma: Gamma,
+        dense_solve: Dense,
+        kinds: &[Kind],
+    ) -> Hierarchy {
+        let sizes: Vec<usize> = std::iter::successors(Some(n), |m| Some(m.div_ceil(8)))
+            .take(kinds.len() + 1)
+            .collect();
+        let nc = sizes[kinds.len()];
         let dense: Vec<f64> = (0..nc * nc)
             .map(|k| match (k / nc, k % nc) {
                 (i, j) if i == j => 2.0 + (i % 5) as f64,
@@ -958,10 +1149,10 @@ pub(crate) mod testing {
             }
             Dense::Inverse => Coarse::Inverse(Inverse::new(nc, &dense).unwrap()),
         };
-        let levels = [n, mid]
-            .into_iter()
+        let levels = sizes
+            .iter()
             .zip(kinds)
-            .map(|(size, kind)| level(size, kind))
+            .map(|(&size, &kind)| level(size, kind))
             .collect();
         Hierarchy::new(levels, coarsest, gamma, 1, 2).unwrap()
     }
@@ -1307,18 +1498,24 @@ mod tests {
             Smoother::Jacobi(jacobi) => torch_jacobi(jacobi, rhs, x, steps),
         };
         let mut x = smooth(None, h.n_pre);
+        let coarse_solve = |rhs: &[f64]| match h.gamma {
+            Gamma::K { threshold } if depth + 1 < h.fine.len() => {
+                reference_inner_krylov(h, threshold, depth + 1, rhs)
+            }
+            Gamma::V | Gamma::W | Gamma::K { .. } => reference_cycle(h, depth + 1, rhs),
+        };
         for _ in 0..h.gamma.corrections() {
             let residual = level.a().residual(rhs, &x);
             let coarse = match &level.transfer {
                 Transfer::Sparse { p, r } => {
-                    let coarse = reference_cycle(h, depth + 1, &r.as_ref().mul(&residual));
+                    let coarse = coarse_solve(&r.as_ref().mul(&residual));
                     p.as_ref().mul(&coarse)
                 }
                 Transfer::Dense(dense) => {
                     let restricted: Vec<f64> = (0..dense.phi_t.rows)
                         .map(|j| dense_dot(dense.phi_t.row(j), &residual))
                         .collect();
-                    let coarse = reference_cycle(h, depth + 1, &restricted);
+                    let coarse = coarse_solve(&restricted);
                     (0..dense.phi.rows)
                         .map(|i| dense_dot(dense.phi.row(i), &coarse))
                         .collect()
@@ -1331,10 +1528,56 @@ mod tests {
         smooth(Some(&x), h.n_post)
     }
 
+    /// The torch `KCycle._inner_krylov` with allocating vectors: the oracle of the fused
+    /// inner steps.
+    fn reference_inner_krylov(
+        h: &Hierarchy,
+        threshold: f64,
+        depth: usize,
+        rhs: &[f64],
+    ) -> Vec<f64> {
+        let a = h.fine[depth].a();
+        let scaled = |s: f64, v: &[f64]| v.iter().map(|v| s * v).collect::<Vec<_>>();
+        let c = reference_cycle(h, depth, rhs);
+        let v = a.mul(&c);
+        let (rho1, alpha1) = (dot(&c, &v), dot(&c, rhs));
+        let step_v = scaled(alpha1 / rho1, &v);
+        let tilde: Vec<f64> = rhs.iter().zip(&step_v).map(|(b, sv)| b - sv).collect();
+        if norm(&tilde) <= threshold * norm(rhs) {
+            return scaled(alpha1 / rho1, &c);
+        }
+        let d = reference_cycle(h, depth, &tilde);
+        let w = a.mul(&d);
+        let (gamma, beta, alpha2) = (dot(&d, &v), dot(&d, &w), dot(&d, &tilde));
+        let rho2 = beta - gamma * gamma / rho1;
+        let along_c = scaled(alpha1 / rho1 - gamma * alpha2 / (rho1 * rho2), &c);
+        let along_d = scaled(alpha2 / rho2, &d);
+        along_c.iter().zip(&along_d).map(|(x, y)| x + y).collect()
+    }
+
     /// Every combination of smoother and transfer, on hierarchies whose dense basis sits
     /// on the middle level (a finest dense basis of `3 * DOT_CHUNK` rows is 150 MB).
-    const CASES: [(Gamma, Dense, [testing::Kind; 2]); 4] = [
+    const CASES: [(Gamma, Dense, [testing::Kind; 2]); 7] = [
         (Gamma::V, Dense::Lu, [testing::Kind::GaussSeidelSparse; 2]),
+        (
+            Gamma::K { threshold: 0.25 },
+            Dense::Lu,
+            [testing::Kind::GaussSeidelSparse; 2],
+        ),
+        // Every inner solve takes both steps, then stops after one.
+        (
+            Gamma::K { threshold: 0.0 },
+            Dense::Inverse,
+            [testing::Kind::JacobiSparse, testing::Kind::JacobiDense],
+        ),
+        (
+            Gamma::K { threshold: 1e6 },
+            Dense::Lu,
+            [
+                testing::Kind::JacobiSparse,
+                testing::Kind::GaussSeidelSparse,
+            ],
+        ),
         (
             Gamma::W,
             Dense::Inverse,
@@ -1407,6 +1650,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn nested_k_cycles_equal_the_allocating_cycle_bitwise() {
+        let n = 3 * DOT_CHUNK + 5;
+        let rhs = crate::testing::seeded(n, 14);
+        let kinds = [testing::Kind::GaussSeidelSparse; 3];
+        let mut results = Vec::new();
+        for threshold in [0.0, 0.25, 1e6] {
+            let h = testing::hierarchy_of(n, Gamma::K { threshold }, Dense::Lu, &kinds);
+            let want = bits(&reference_cycle(&h, 0, &rhs));
+            let mut work = h.workspace();
+            for threads in [1, 3, 7] {
+                let got = on_pool(threads, || {
+                    let mut out = vec![f64::NAN; n];
+                    h.apply_into(&mut work, &rhs, &mut out).unwrap();
+                    h.apply_into(&mut work, &rhs, &mut out).unwrap();
+                    out
+                });
+                assert_eq!(bits(&got), want, "threshold {threshold}, {threads} threads");
+            }
+            results.push(want);
+        }
+        let v = testing::hierarchy_of(n, Gamma::V, Dense::Lu, &kinds);
+        results.push(bits(&v.apply(&rhs).unwrap()));
+        // Two steps (threshold 0), one step (1e6) and the V-cycle's plain coarse correction
+        // differ, so both branches of the inner solve ran.
+        let [two, _, one, v] = &results[..] else {
+            unreachable!("three thresholds and the V-cycle")
+        };
+        assert!(two != one && one != v && two != v);
+    }
+
+    #[test]
+    fn rejects_a_v_cycle_workspace_for_a_k_cycle() {
+        let n = 64;
+        let k_cycle = testing::three_level(n, Gamma::K { threshold: 0.25 }, Dense::Lu);
+        let v_cycle = testing::three_level(n, Gamma::V, Dense::Lu);
+        let mut out = vec![0.0; n];
+        assert_eq!(
+            k_cycle.apply_into(&mut v_cycle.workspace(), &vec![1.0; n], &mut out),
+            Err(NativeError::Length {
+                what: "workspace krylov levels",
+                expected: 1,
+                got: 0
+            })
+        );
+        assert!(matches!(
+            k_cycle.apply_block_into(
+                &mut k_cycle.workspace(),
+                &vec![1.0; 2 * n],
+                &mut [0.0; 128],
+                2
+            ),
+            Err(NativeError::Length {
+                what: "workspace columns",
+                ..
+            })
+        ));
     }
 
     #[test]

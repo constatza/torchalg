@@ -268,9 +268,8 @@ form on a float64 CPU right-hand side, rejects an `Undecided` form (left by a mo
 load until the next `prepare`) with `HierarchyNotPreparedError`, and otherwise recurses
 over `fine` down to `coarsest` without matching on level kinds; the runtime
 `HierarchyNotPreparedError` checks sit at `apply`'s entry, where a caller can still hand
-in an unprepared hierarchy. `KCycle` decides its form the same way through
-`refuse_on_contract` (`Refused` on the contract, until a native K-cycle exists) or
-`keep_torch_cycle`. Autograd: unsupported (raises `AutogradUnsupported`): every
+in an unprepared hierarchy. `KCycle` decides its form the same way, its `CycleShape`
+gamma a `KCycleGamma(threshold)`. Autograd: unsupported (raises `AutogradUnsupported`): every
 `MatrixSetupPreconditioner.setup` checks its matrix at the boundary and stores it detached; every `Preconditioner.apply` and cycle `apply` rejects a tracked residual. `prepare` of a `PreparedHierarchy` returns it unchanged when
 its form is unchanged or `Refused`, and exports its levels again otherwise, so
 `AMGPreconditioner` re-derives the form after every move and pickle load without a new

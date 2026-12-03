@@ -179,16 +179,32 @@ class MultigridHierarchy:
 
 
 @dataclass(frozen=True, slots=True)
+class KCycleGamma:
+    """The K-cycle's coarse correction (Notay 2010, Algorithm 3.2).
+
+    One correction per visit, solved below every intermediate level by at most two
+    flexible-CG steps preconditioned by the next level's K-cycle.
+
+    Attributes:
+        threshold (float): Residual-reduction fraction that ends an inner solve after
+            one step.
+    """
+
+    threshold: float
+
+
+@dataclass(frozen=True, slots=True)
 class CycleShape:
     """What a cycle does at each level, independent of the hierarchy it runs on.
 
     Attributes:
-        gamma (Literal[1, 2]): Coarse corrections per visit: 1 for V, 2 for W.
+        gamma (Literal[1, 2] | KCycleGamma): Coarse corrections per visit: 1 for V, 2 for
+            W, or the K-cycle's inner flexible-CG solve.
         n_pre (int): Pre-smoothing steps, from the zero guess.
         n_post (int): Post-smoothing steps.
     """
 
-    gamma: Literal[1, 2]
+    gamma: Literal[1, 2] | KCycleGamma
     n_pre: int
     n_post: int
 

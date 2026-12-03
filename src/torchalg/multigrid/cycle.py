@@ -11,7 +11,7 @@ throughout the cycle - only the coarsest-level solve is format-committing
 adapters). Smoothers and the coarse solve are prepared once per hierarchy by
 ``cycle.prepare``; ``apply`` does no matrix-dependent one-off work.
 
-Every ``VCycle`` and ``WCycle`` decides its ``CycleForm`` once, at ``prepare``, through
+Every ``VCycle``, ``WCycle`` and ``KCycle`` decides its ``CycleForm`` once, at ``prepare``, through
 its ``export`` (``CycleExport``): by default ``export_registered``, which decides the
 native contract here, in the shared cycle, with the predicate the native PCG loops use
 (``native.native_contract`` on the finest matrix). Off the contract the form is
@@ -26,9 +26,7 @@ smoother's import does). ``apply`` runs a ``Compiled`` form for every right-hand
 ``takes``, raises ``NativeLoopUnavailable`` for a ``Refused`` one on a float64 CPU
 right-hand side (no silent torch cycle on the contract), rejects an ``Undecided`` one (a move or a
 load since ``prepare``) and recurses through the torch levels otherwise. Setup-time cycles
-and torch references pass ``keep_torch_cycle``. ``KCycle`` has no native form yet: its
-default export, ``refuse_on_contract``, is ``Refused`` on the contract, so it raises there
-exactly like a V-cycle no compiler takes.
+and torch references pass ``keep_torch_cycle``.
 """
 
 from __future__ import annotations
@@ -48,6 +46,7 @@ from .hierarchy import (
     Compiled,
     CycleShape,
     DecidedForm,
+    KCycleGamma,
     MultigridHierarchy,
     PreparedHierarchy,
     PreparedLevels,
@@ -69,10 +68,6 @@ type CycleExport = Callable[[PreparedLevels, CycleShape], DecidedForm]
 type CycleCompiler = Callable[[PreparedLevels, CycleShape], Compiled | Refused]
 """Compiles one cycle shape over levels already on the native contract, or refuses it."""
 
-type UncompiledExport = Callable[[PreparedLevels], TorchCycle | Refused]
-"""Decides the form of a cycle with no native form (``KCycle``): never ``Compiled``."""
-
-
 _NOT_PREPARED = "Call cycle.prepare(hierarchy) after building a hierarchy and apply the result."
 
 
@@ -87,23 +82,14 @@ def _require_prepared(hierarchy: object) -> PreparedHierarchy:
     return hierarchy
 
 
-def keep_torch_cycle(levels: PreparedLevels, shape: CycleShape | None = None) -> TorchCycle:
+def keep_torch_cycle(levels: PreparedLevels, shape: CycleShape) -> TorchCycle:
     """The export of a cycle built to run torch: every apply runs the torch cycle.
 
     For setup-time cycles, whose results must stay those of the torch cycle, and for a
-    torch reference; a ``CycleExport`` and an ``UncompiledExport`` alike.
+    torch reference.
     """
     del levels, shape
     return TorchCycle(TorchCycleCause.KEPT)
-
-
-def refuse_on_contract(levels: PreparedLevels) -> TorchCycle | Refused:
-    """The default ``UncompiledExport``: ``Refused`` on the native contract, else torch.
-
-    A cycle with no native form refuses the contract like a V-cycle no compiler takes, so
-    an apply to a float64 CPU right-hand side raises rather than running torch there.
-    """
-    return Refused() if native.native_contract(levels.levels[0].matrix) else TorchCycle()
 
 
 CYCLE_EXPORT_BY_DEVICE: dict[str, CycleCompiler] = {}
@@ -177,8 +163,8 @@ _UNDECIDED = (
 )
 
 
-def _form_of(hierarchy: PreparedHierarchy, shape: CycleShape | None) -> DecidedForm:
-    """The hierarchy's form for a cycle of ``shape`` (``None``: a cycle that never compiles).
+def _form_of(hierarchy: PreparedHierarchy, shape: CycleShape) -> DecidedForm:
+    """The hierarchy's form for a cycle of ``shape``.
 
     A cycle compiled for another shape is ``Refused`` here: this cycle recurses in torch,
     and on the native contract its solve refuses the native loop.
@@ -187,7 +173,7 @@ def _form_of(hierarchy: PreparedHierarchy, shape: CycleShape | None) -> DecidedF
         HierarchyNotPreparedError: For an ``Undecided`` form.
     """
     match hierarchy.form:
-        case Compiled(cycle=compiled) if shape is None or compiled.shape != shape:
+        case Compiled(cycle=compiled) if compiled.shape != shape:
             return Refused()
         case Undecided():
             raise HierarchyNotPreparedError(_UNDECIDED)
@@ -568,8 +554,8 @@ class KCycle:
         Notation as ``VCycle``.
         Setup (``prepare``, once per hierarchy): ``prepare_hierarchy``, as ``VCycle``
         (``W = sum_l W_sm_prep,l + W_c_prep``, ``D = max(max_l D_sm_prep,l, D_c_prep)``,
-        ``L = sum_l L_sm_prep,l + L_c_prep``, ``S`` likewise); no compiled export (the
-        form is ``Refused`` on the native contract until a native K-cycle exists).
+        ``L = sum_l L_sm_prep,l + L_c_prep``, ``S`` likewise), and the compiled export of
+        ``VCycle`` on the native contract (a ``NativeCycle`` of ``KCycleGamma`` shape).
         Apply: level ``l`` runs ``a + b`` sweeps, a residual and the two transfers, and
         below it up to two recursive cycles of level ``l + 1`` plus one product with
         ``A_{l+1}`` each and five inner products, so the cycles of level ``l`` multiply
@@ -578,7 +564,9 @@ class KCycle:
         sum stays within ``r / (r - 2)`` of the finest level's term.
         ``D = sum_l 2^l D_V,l + 2^{N-2} D_c`` and ``L = sum_l 2^l (L_V,l + 12)`` at most (the
         inner step's product, five inner products and updates), and ``S`` one host
-        read per inner step (the early-stop test), up to ``2^{N-2} - 1`` per apply.
+        read per inner step (the early-stop test), up to ``2^{N-2} - 1`` per apply; the
+        compiled cycle runs the whole apply in one call (``L = 1``, ``S = 0``), a
+        ``k``-column block as ``k`` one-column applies (each column stops on its own).
         Roofline and work-depth: memory-bound like the V-cycle; the host reads make it
         latency-bound on an accelerator.
 
@@ -591,9 +579,8 @@ class KCycle:
             per hierarchy.
         threshold (float): Residual-reduction fraction that ends an inner solve after
             one step.
-        export (UncompiledExport): Decides the form at ``prepare``; ``refuse_on_contract``
-            by default (no native K-cycle yet), ``keep_torch_cycle`` for a torch reference
-            on the contract.
+        export (CycleExport): Decides the form at ``prepare``; ``export_registered`` by
+            default, ``keep_torch_cycle`` for a torch reference on the contract.
 
     References:
         - Notay, Y. (2010). An aggregation-based algebraic multigrid method. ETNA 37,
@@ -608,7 +595,7 @@ class KCycle:
         n_post: int = 1,
         coarse_solver_factory: CoarseSolverFactory = lu_coarse_solver,
         threshold: float = K_CYCLE_THRESHOLD,
-        export: UncompiledExport = refuse_on_contract,
+        export: CycleExport = export_registered,
     ) -> None:
         """Store the smoother, the smoothing steps, the coarse solver and the threshold.
 
@@ -618,7 +605,7 @@ class KCycle:
             n_post (int): Post-smoothing steps.
             coarse_solver_factory (CoarseSolverFactory): Builds the coarsest-level solve.
             threshold (float): Residual-reduction fraction that ends an inner solve early.
-            export (UncompiledExport): Decides the form at ``prepare``.
+            export (CycleExport): Decides the form at ``prepare``.
         """
         self._smoother = smoother
         self.placement: Placement = smoother.placement
@@ -627,6 +614,7 @@ class KCycle:
         self._coarse_solver_factory = coarse_solver_factory
         self._threshold = threshold
         self._export = export
+        self._shape = CycleShape(gamma=KCycleGamma(threshold), n_pre=n_pre, n_post=n_post)
 
     def prepare(self, hierarchy: MultigridHierarchy | PreparedHierarchy) -> PreparedHierarchy:
         """Prepare every level once (smoothers, coarsest factorization). Idempotent.
@@ -638,22 +626,23 @@ class KCycle:
         Returns:
             PreparedHierarchy: Hierarchy that ``apply`` accepts.
         """
-        levels = prepare_hierarchy(hierarchy, self._smoother, self._coarse_solver_factory)
-        return levels.exported(self._export(levels))
+        return _exported(
+            hierarchy, self._smoother, self._coarse_solver_factory, self._shape, self._export
+        )
 
     def form(self, hierarchy: PreparedHierarchy) -> DecidedForm:
-        """How ``apply`` runs over ``hierarchy``: never ``Compiled``, a K-cycle has no native form.
+        """How ``apply`` runs over ``hierarchy``.
 
         Args:
             hierarchy (PreparedHierarchy): Hierarchy returned by ``prepare``.
 
         Returns:
-            DecidedForm: ``TorchCycle``, or ``Refused`` on the native contract.
+            DecidedForm: The hierarchy's form; ``Refused`` when compiled for another shape.
 
         Raises:
             HierarchyNotPreparedError: When a move or a load left the form ``Undecided``.
         """
-        return _form_of(hierarchy, None)
+        return _form_of(hierarchy, self._shape)
 
     def apply(self, hierarchy: PreparedHierarchy, rhs: torch.Tensor) -> torch.Tensor:
         """Compute one K-cycle from the zero guess on the finest level.
@@ -671,7 +660,9 @@ class KCycle:
         """
         prepared = _require_prepared(hierarchy)
         reject_autograd(rhs)
-        compiled_for(self.form(prepared), rhs)
+        compiled = compiled_for(self.form(prepared), rhs)
+        if compiled is not None:
+            return compiled(rhs)
         return self._cycle(prepared, rhs, 0)
 
     def _cycle(

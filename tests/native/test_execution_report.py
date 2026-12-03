@@ -288,16 +288,13 @@ def _k_cycle_amg(matrix: torch.Tensor, **export: Any) -> AMGPreconditioner:
     ).setup(matrix)
 
 
-def test_k_cycle_is_refused_on_the_contract(grid_csr: torch.Tensor, spd_rhs: torch.Tensor) -> None:
-    """One answer: the hierarchy's form and the solver's view agree, and the apply raises."""
+def test_k_cycle_compiles_on_the_contract(grid_csr: torch.Tensor) -> None:
+    """One answer: the hierarchy's form and the solver's view agree on the native cycle."""
     amg = _k_cycle_amg(grid_csr)
 
     assert amg._hierarchy is not None
-    assert isinstance(amg._hierarchy.form, Refused)
-    assert isinstance(amg.cycle_form(), Refused)
-    with pytest.raises(NativeLoopUnavailable) as raised:
-        amg.apply(spd_rhs)
-    assert raised.value.reason is RefusalReason.NO_EXPORT
+    assert isinstance(amg._hierarchy.form, Compiled)
+    assert amg.cycle_form() == amg._hierarchy.form
 
 
 @pytest.mark.parametrize("cycle", ["k", "v"])

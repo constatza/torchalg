@@ -225,6 +225,32 @@ fn multigrid(
             )));
         }
     };
+    hierarchy(&levels, &coarse, gamma, n_pre, n_post)
+}
+
+/// Builds a K-cycle hierarchy (Notay's, the torch `KCycle`) from `(smoother, transfer)`
+/// levels, finest first, and the coarsest solve; `threshold` is the residual fraction that
+/// ends an inner flexible-CG solve after one step.
+///
+/// Raises `ValueError` on a CSR violation or levels whose dimensions do not chain.
+#[pyfunction]
+fn k_cycle_multigrid(
+    levels: Vec<LevelArg<'_>>,
+    coarse: CoarseArg<'_>,
+    threshold: f64,
+    n_pre: usize,
+    n_post: usize,
+) -> PyResult<Multigrid> {
+    hierarchy(&levels, &coarse, Gamma::K { threshold }, n_pre, n_post)
+}
+
+fn hierarchy(
+    levels: &[LevelArg<'_>],
+    coarse: &CoarseArg<'_>,
+    gamma: Gamma,
+    n_pre: usize,
+    n_post: usize,
+) -> PyResult<Multigrid> {
     let fine = levels
         .iter()
         .map(LevelArg::owned)
@@ -258,5 +284,6 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Multigrid>()?;
     m.add_class::<MultigridComposite>()?;
     m.add_function(wrap_pyfunction!(multigrid, m)?)?;
+    m.add_function(wrap_pyfunction!(k_cycle_multigrid, m)?)?;
     m.add_function(wrap_pyfunction!(multigrid_composite, m)?)
 }
