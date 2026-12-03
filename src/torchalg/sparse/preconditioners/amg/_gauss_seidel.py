@@ -848,7 +848,7 @@ def prepare_csr_gauss_seidel(
         ValueError: If ``matrix`` is not sparse CSR.
     """
     _require_csr(matrix, "prepare_csr_gauss_seidel")
-    factory = dispatch(GAUSS_SEIDEL_BY_DEVICE, matrix.device, "gauss_seidel", _prepare_torch)
+    factory = dispatch(GAUSS_SEIDEL_BY_DEVICE, matrix.device, _prepare_torch)
     return factory(matrix, products, order)
 
 

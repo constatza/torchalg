@@ -141,9 +141,9 @@ def sparse_strong_aggregation(matrix: torch.Tensor, theta: float) -> torch.Tenso
         torch.Tensor: Long tensor of length n, the aggregate index of each node, or
             ``-1`` for an isolated node.
     """
-    return dispatch(
-        STRONG_AGGREGATION_BY_DEVICE, matrix.device, "strong_aggregation", _torch_strong_aggregation
-    )(matrix, theta)
+    return dispatch(STRONG_AGGREGATION_BY_DEVICE, matrix.device, _torch_strong_aggregation)(
+        matrix, theta
+    )
 
 
 def _torch_smoothed_prolongation(
@@ -224,6 +224,5 @@ def sparse_smoothed_prolongation(
     return dispatch(
         SMOOTHED_PROLONGATION_BY_DEVICE,
         matrix.device,
-        "smoothed_prolongation",
         _torch_smoothed_prolongation,
     )(matrix, tentative, omega)

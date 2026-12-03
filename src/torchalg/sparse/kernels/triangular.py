@@ -211,9 +211,7 @@ def level_schedule(
 
     dep_row = row_index[is_strict_dependency]
     dep_col = col[is_strict_dependency]
-    scheduler = dispatch(
-        LEVEL_SCHEDULER_BY_DEVICE, matrix.device, "level_scheduler", _wavefront_schedule
-    )
+    scheduler = dispatch(LEVEL_SCHEDULER_BY_DEVICE, matrix.device, _wavefront_schedule)
     return scheduler(dep_row, dep_col, n, direction)
 
 
@@ -522,6 +520,35 @@ class LibraryTriangularSolve(nn.Module):
         self._direction: Literal["forward", "backward"] = direction
         # A submodule once built, so ``.to()`` moves it with the triangle.
         self._autograd_fallback: PreparedTriangularSolve | None = None
+        self._widened: native.TriangularSolver | None = None
+
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> Self:
+        super()._apply(fn, recurse)
+        self._widened = None
+        return self
+
+    def __getstate__(self) -> dict[str, object]:
+        """Pickle state without the extension's widened copy, which does not pickle."""
+        return {**self.__dict__, "_widened": None}
+
+    def export_copy(self) -> native.TriangularSolver | None:
+        """The extension's float64 copy of the triangle for the native PCG loop, or ``None``.
+
+        A triangle on the host outside autograd is validated and widened to float64 once and
+        cached until the next move, so a float64 solve can run a float32 factorization
+        natively. The widened values are the stored ones exactly; only the arithmetic differs
+        from the float32 torch substitution, by rounding.
+
+        Returns:
+            native.TriangularSolver | None: The extension's copy, or ``None`` for a triangle
+                on another device or recorded by autograd.
+        """
+        triangle = self.triangle
+        if not native.widenable(triangle.values()):
+            return None
+        if self._widened is None:
+            self._widened = native.triangular_solver(triangle.to(torch.float64), self._direction)
+        return self._widened
 
     def with_identity_rows(self, frozen: torch.Tensor) -> Self:
         """This substitution with the ``frozen`` rows replaced by identity rows.
@@ -637,7 +664,7 @@ class NativeTriangularSolve(LibraryTriangularSolve):
 
     def __getstate__(self) -> dict[str, object]:
         """Pickle state without the extension's copy, which does not pickle."""
-        return {**self.__dict__, "_handle": None}
+        return {**super().__getstate__(), "_handle": None}
 
     def __setstate__(self, state: dict[str, object]) -> None:
         """Restore the pickled state and rebuild the extension's copy, as ``.to()`` does."""
@@ -648,6 +675,11 @@ class NativeTriangularSolve(LibraryTriangularSolve):
     def native_copy(self) -> native.TriangularSolver | None:
         """The extension's copy of ``triangle``, or ``None`` when it does not qualify."""
         return self._handle
+
+    def export_copy(self) -> native.TriangularSolver | None:
+        """``native_copy`` when it exists, else the widened copy of the base class."""
+        handle = self._handle
+        return handle if handle is not None else super().export_copy()
 
     def _native_takes(self, target: torch.Tensor) -> bool:
         """Whether the native copy may solve ``target`` with no gradient lost.
@@ -754,7 +786,5 @@ def prepare_triangular_solve(
         TriangularSolver: An object with ``solve(target)``.
     """
     _require_csr(matrix, "prepare_triangular_solve")
-    factory = dispatch(
-        TRIANGULAR_SOLVER_BY_DEVICE, matrix.device, "triangular_solver", _level_scheduled
-    )
+    factory = dispatch(TRIANGULAR_SOLVER_BY_DEVICE, matrix.device, _level_scheduled)
     return factory(matrix, direction, diagonal_tol)

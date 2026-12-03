@@ -20,7 +20,7 @@ from functools import partial
 import pytest
 import torch
 
-from torchalg import _native_pcg, flexible_cg, pcg
+from torchalg import LoopPolicy, _native_pcg, flexible_cg, pcg
 from torchalg.models.result import SolverResult
 from torchalg.multigrid import AMGPreconditioner, PreparedHierarchy
 from torchalg.preconditioners.base import MatrixSetupPreconditioner
@@ -149,21 +149,32 @@ def test_block_columns_equal_one_column_applies_bitwise(
     assert _relative(got, torch_amg.apply(block)) <= _REL_TOL
 
 
-@pytest.mark.parametrize("solve", [pcg, flexible_cg], ids=["pcg", "fcg"])
+# FCG has no native loop: its native-cycle run is the torch loop applying the compiled cycle.
+@pytest.mark.parametrize(
+    ("solve", "loop"),
+    [(pcg, LoopPolicy.AUTO), (flexible_cg, LoopPolicy.TORCH)],
+    ids=["pcg", "fcg"],
+)
 def test_solver_iterations_identical(
     native_amg: AMGPreconditioner,
     torch_amg: AMGPreconditioner,
     matrix: torch.Tensor,
     rhs: torch.Tensor,
     solve: Callable[..., tuple[torch.Tensor, SolverResult]],
+    loop: LoopPolicy,
 ) -> None:
-    def iterations(preconditioner: AMGPreconditioner) -> int:
+    def iterations(preconditioner: AMGPreconditioner, policy: LoopPolicy) -> int:
         _, info = solve(
-            matrix, rhs, preconditioner=preconditioner, rtol=_SOLVE_RTOL, maxiter=_MAXITER
+            matrix,
+            rhs,
+            preconditioner=preconditioner,
+            rtol=_SOLVE_RTOL,
+            maxiter=_MAXITER,
+            loop=policy,
         )
         return info.iterations
 
-    assert iterations(native_amg) == iterations(torch_amg)
+    assert iterations(native_amg, loop) == iterations(torch_amg, LoopPolicy.TORCH)
 
 
 def test_pcg_loop_takes_the_compiled_cycle(
@@ -182,7 +193,14 @@ def test_native_pcg_loop_matches_the_torch_loop(
     rhs: torch.Tensor,
 ) -> None:
     x_native, _ = pcg(matrix, rhs, preconditioner=native_amg, rtol=_SOLVE_RTOL, maxiter=_MAXITER)
-    x_torch, _ = pcg(matrix, rhs, preconditioner=torch_amg, rtol=_SOLVE_RTOL, maxiter=_MAXITER)
+    x_torch, _ = pcg(
+        matrix,
+        rhs,
+        preconditioner=torch_amg,
+        rtol=_SOLVE_RTOL,
+        maxiter=_MAXITER,
+        loop=LoopPolicy.TORCH,
+    )
     assert _relative(x_native, x_torch) <= _SOLVE_RTOL
 
 
@@ -303,21 +321,33 @@ def test_prebuilt_apply_matches_the_torch_cycle(
     assert _relative(native_prebuilt.apply(rhs), torch_prebuilt.apply(rhs)) <= _REL_TOL
 
 
-@pytest.mark.parametrize("solve", [pcg, flexible_cg], ids=["pcg", "fcg"])
+@pytest.mark.parametrize(
+    ("solve", "loop"),
+    [(pcg, LoopPolicy.AUTO), (flexible_cg, LoopPolicy.TORCH)],
+    ids=["pcg", "fcg"],
+)
 def test_prebuilt_solver_iterations_identical(
     native_prebuilt: MatrixSetupPreconditioner,
     torch_prebuilt: MatrixSetupPreconditioner,
     matrix: torch.Tensor,
     rhs: torch.Tensor,
     solve: Callable[..., tuple[torch.Tensor, SolverResult]],
+    loop: LoopPolicy,
 ) -> None:
-    def iterations(preconditioner: MatrixSetupPreconditioner) -> int:
+    def iterations(preconditioner: MatrixSetupPreconditioner, policy: LoopPolicy) -> int:
         _, info = solve(
-            matrix, rhs, preconditioner=preconditioner, rtol=_SOLVE_RTOL, maxiter=_MAXITER
+            matrix,
+            rhs,
+            preconditioner=preconditioner,
+            rtol=_SOLVE_RTOL,
+            maxiter=_MAXITER,
+            loop=policy,
         )
         return info.iterations
 
-    assert iterations(native_prebuilt) == iterations(torch_prebuilt)
+    # A composite with no single compiled cycle (BootCMatch) has no native loop form.
+    native_loop = loop if _native_pcg.preconditioner_export(native_prebuilt) else LoopPolicy.TORCH
+    assert iterations(native_prebuilt, native_loop) == iterations(torch_prebuilt, LoopPolicy.TORCH)
 
 
 def test_jacobi_prebuilt_apply_matches_the_torch_cycle(

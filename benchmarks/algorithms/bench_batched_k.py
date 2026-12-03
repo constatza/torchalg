@@ -71,6 +71,7 @@ from benchmarks.algorithms.batched_k import (
     amg_block_difference,
     build_preconditioner,
     columns_of,
+    current_loop,
     iteration_cap,
     measured_bandwidth,
     native_batched_seconds,
@@ -205,7 +206,7 @@ def _record_legs(
     )
 
     def whole() -> torch.Tensor:
-        return solver.solve(matrix, block, iterations=iterations)
+        return solver.solve(matrix, block, iterations=iterations, loop=current_loop())
 
     with torch_loop():
         record(

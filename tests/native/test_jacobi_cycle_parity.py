@@ -16,7 +16,7 @@ from types import MappingProxyType
 import pytest
 import torch
 
-from torchalg import _native_pcg, pcg
+from torchalg import LoopPolicy, _native_pcg, pcg
 from torchalg.multigrid import AMGPreconditioner, PreparedHierarchy, VCycle
 from torchalg.preconditioners.implementations.pod import PODCoarseningStrategy
 from torchalg.sparse.preconditioners.amg import _native_cycle as native_cycle_module
@@ -157,7 +157,14 @@ def test_pcg_iterations_identical_in_the_native_loop(
     rhs: torch.Tensor,
     native_pcg_calls: list[int],
 ) -> None:
-    _, torch_info = pcg(grid_csr, rhs, preconditioner=torch_amg, rtol=_SOLVE_RTOL, maxiter=_MAXITER)
+    _, torch_info = pcg(
+        grid_csr,
+        rhs,
+        preconditioner=torch_amg,
+        rtol=_SOLVE_RTOL,
+        maxiter=_MAXITER,
+        loop=LoopPolicy.TORCH,
+    )
     assert native_pcg_calls == []
     _, native_info = pcg(
         grid_csr, rhs, preconditioner=native_amg, rtol=_SOLVE_RTOL, maxiter=_MAXITER

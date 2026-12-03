@@ -8,7 +8,7 @@ from typing import Literal
 import pytest
 import torch
 
-from torchalg import factories
+from torchalg import LoopPolicy, factories
 from torchalg.sparse.kernels.triangular import (
     LibraryTriangularSolve,
     NativeTriangularSolve,
@@ -255,7 +255,9 @@ def test_pcg_iteration_count_matches_library_path(
 
     _, native_info = factories.pcg(matrix, target, preconditioner=preconditioner().setup(matrix))
     request.getfixturevalue("force_library_triangular")
-    _, oracle_info = factories.pcg(matrix, target, preconditioner=preconditioner().setup(matrix))
+    _, oracle_info = factories.pcg(
+        matrix, target, preconditioner=preconditioner().setup(matrix), loop=LoopPolicy.TORCH
+    )
 
     assert native_info.converged
     assert native_info.iterations == oracle_info.iterations

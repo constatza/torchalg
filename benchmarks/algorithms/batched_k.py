@@ -15,9 +15,8 @@ indices), timed by ``bench_batched_k.py``:
   minimised over column panels (``native_batched_seconds``);
 - (d) ``NATIVE_BLOCK``: that loop as built, ``BatchedPCGSolver.solve`` dispatched to
   ``native.pcg_block``, timed whole and per column panel; no model of its own, (c) is its
-  bound. Only methods the dispatch takes (IC(0) and ``amg_gs``, ``runs_native_block``)
-  have it: identity and Jacobi keep the torch loop, so their (d) would be (b). (b) and
-  (b') run inside ``torch_loop`` so they keep timing the torch loop.
+  bound. Every method has it (``runs_native_block``). (b) and (b') run inside
+  ``torch_loop`` so they keep timing the torch loop.
 
 ``iteration_bytes`` counts the compulsory bytes of one iteration pass by pass, ``V = 8``
 bytes per value and ``INDEX = 4`` per index, as ``docs/implementations/cost-model.md`` does.
@@ -42,14 +41,13 @@ from enum import StrEnum
 from functools import cache
 from math import ceil, log2
 from pathlib import Path
-from types import MappingProxyType
 
 import torch
 
 from benchmarks.algorithms.registry import REGISTRY, PreconditionerSpec, Problem, Tree
 from benchmarks.cases import MatrixCase, box3d_case, lap2d_case
 from benchmarks.harness import time_callable
-from torchalg import _native_pcg, pcg
+from torchalg import LoopPolicy, _native_pcg, pcg
 from torchalg.batched_cg import BatchedPCGSolver
 from torchalg.models import SolverResult
 from torchalg.multigrid import AMGPreconditioner
@@ -442,19 +440,27 @@ def predicted_seconds(leg: Leg, shape: SystemShape, k: int, threads: int, iterat
             return iterations * native_batched_seconds(shape, k, threads, assumed_bandwidth)
 
 
+_loop: LoopPolicy = LoopPolicy.AUTO
+
+
+def current_loop() -> LoopPolicy:
+    """The loop policy ``BatchedPCGSolver`` solves here run under: ``TORCH`` inside ``torch_loop``."""
+    return _loop
+
+
 @contextmanager
 def torch_loop() -> Iterator[None]:
     """Keep ``BatchedPCGSolver`` on its torch loop inside the body: legs (b) and (b').
 
-    ``BatchedPCGSolver`` dispatches a CPU CSR call to the native batched loop; emptying
-    the device registry is the one switch it reads.
+    ``BatchedPCGSolver`` dispatches a CPU CSR call to the native batched loop; the solves
+    this module makes pass ``current_loop()``, which is ``LoopPolicy.TORCH`` in the body.
     """
-    registry = _native_pcg.NATIVE_BATCHED_PCG_BY_DEVICE
-    _native_pcg.NATIVE_BATCHED_PCG_BY_DEVICE = MappingProxyType({})
+    global _loop
+    previous, _loop = _loop, LoopPolicy.TORCH
     try:
         yield
     finally:
-        _native_pcg.NATIVE_BATCHED_PCG_BY_DEVICE = registry
+        _loop = previous
 
 
 @contextmanager
@@ -610,7 +616,7 @@ def panelled_solve(
     """Leg (b'): one ``solver.solve`` per panel, its iterates joined back into the block."""
     return torch.cat(
         [
-            solver.solve(matrix, panel, iterations=iterations)
+            solver.solve(matrix, panel, iterations=iterations, loop=current_loop())
             for panel, iterations in zip(panels, panel_iterations, strict=True)
         ],
         dim=1,
@@ -644,7 +650,7 @@ def _block_solves(
 ) -> list[torch.Tensor]:
     """``BatchedPCGSolver`` on the whole block, then once per panel at each of ``widths``."""
     solver = BatchedPCGSolver(preconditioner)
-    solves = [solver.solve(matrix, block, iterations=iterations)]
+    solves = [solver.solve(matrix, block, iterations=iterations, loop=current_loop())]
     for width in widths:
         panels = panels_of(block, width)
         solves.append(panelled_solve(solver, matrix, panels, [iterations] * len(panels)))
@@ -673,7 +679,7 @@ def runs_native_block(
 ) -> bool:
     """Whether ``BatchedPCGSolver`` dispatches this cell to the native batched loop: leg (d)."""
     plan = _native_pcg.batched_pcg_plan(matrix=matrix, b=block, preconditioner=preconditioner)
-    return plan is not None
+    return isinstance(plan, _native_pcg.BatchedPcgPlan)
 
 
 def native_block_equals_columns(

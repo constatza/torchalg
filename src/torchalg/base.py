@@ -47,8 +47,16 @@ class NativeFinal[S]:
     apply: NativeApply
 
 
-type NativeAttempt[S] = NativeFinal[S] | TorchLoop
-"""What ``_native_final_state`` returns: the finished native run, or why torch must run."""
+@dataclass(frozen=True, slots=True)
+class NativeRefusal:
+    """The native loop refused a solve on the native contract: an error, not a torch run."""
+
+    reason: TorchReason
+
+
+type NativeAttempt[S] = NativeFinal[S] | NativeRefusal | TorchLoop
+"""What ``_native_final_state`` returns: the finished native run, a refusal that raises, or
+the torch loop's reason for a solve off the native contract."""
 
 
 class IterativeSolverBase[S: SolverState](ABC):
@@ -360,22 +368,19 @@ class IterativeSolverBase[S: SolverState](ABC):
         x0: torch.Tensor | None,
         maxiter: int,
         policy: LoopPolicy,
-    ) -> NativeAttempt[S]:
+    ) -> NativeFinal[S] | TorchLoop:
         """Apply the loop policy around ``_native_final_state``.
 
         Raises:
-            NativeLoopUnavailable: ``policy`` is ``NATIVE`` and the plan refused the solve.
-                A native run that met a non-finite value and reruns in torch is not a
-                refusal: the native loop did run.
+            NativeLoopUnavailable: The native loop refused a solve on the native contract,
+                or ``NATIVE`` was requested and the solve runs torch.
         """
         if policy is LoopPolicy.TORCH:
             return TorchLoop(TorchReason.FORCED)
         attempt = self._native_final_state(A, b, x0, maxiter)
-        if (
-            policy is LoopPolicy.NATIVE
-            and isinstance(attempt, TorchLoop)
-            and attempt.reason is not TorchReason.NATIVE_NON_FINITE
-        ):
+        if isinstance(attempt, NativeRefusal):
+            raise NativeLoopUnavailable(attempt.reason)
+        if policy is LoopPolicy.NATIVE and isinstance(attempt, TorchLoop):
             raise NativeLoopUnavailable(attempt.reason)
         return attempt
 

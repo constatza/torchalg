@@ -130,9 +130,7 @@ def sparse_strength_of_connection(matrix: torch.Tensor, theta: float) -> torch.T
     Returns:
         torch.Tensor: Sparse CSR boolean strength matrix, shape ``(n, n)``.
     """
-    return dispatch(STRENGTH_BY_DEVICE, matrix.device, "strength", _torch_strength_of_connection)(
-        matrix, theta
-    )
+    return dispatch(STRENGTH_BY_DEVICE, matrix.device, _torch_strength_of_connection)(matrix, theta)
 
 
 def sparse_strength_graph(

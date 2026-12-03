@@ -28,8 +28,15 @@ from dataclasses import dataclass
 
 import torch
 
-from torchalg._native_pcg import batched_pcg_plan, solve_batched_plan, trace_batched_plan
+from torchalg._native_pcg import (
+    BatchedPcgPlan,
+    batched_pcg_plan,
+    on_native_contract,
+    solve_batched_plan,
+    trace_batched_plan,
+)
 from torchalg.base import LinearSystemOperator
+from torchalg.models.execution import LoopPolicy, NativeLoopUnavailable
 from torchalg.preconditioners.base import Identity, Preconditioner
 from torchalg.utils.cg_kernels import cg_update, inner, two_term_direction
 from torchalg.utils.csr_index import compact_csr_indices
@@ -62,9 +69,11 @@ class BatchedPCGSolver:
     computes its step length unconditionally too. Runs under ``torch.inference_mode()``
     on the device of its operands; it does not place them (``torchalg.placement``).
     When ``_native_pcg.batched_pcg_plan`` accepts the call (CPU float64 CSR, an
-    IC(0)/ILU(0)/incomplete-Cholesky pair or a compiled AMG cycle), the whole run is one extension call (``native.pcg_block``)
-    whose column ``j`` is bitwise the native single-column loop on ``B[:, j]``; it lets
-    a breakdown go non-finite in its column the same way.
+    IC(0)/ILU(0)/incomplete-Cholesky pair or a compiled AMG cycle), the whole run is one
+    extension call (``native.pcg_block``) whose column ``j`` is bitwise the native
+    single-column loop on ``B[:, j]``; it lets a breakdown go non-finite in its column the
+    same way. On float64 CPU CSR a refusal raises ``NativeLoopUnavailable``; ``loop=
+    LoopPolicy.TORCH`` runs the column loop instead.
 
     Cost:
         Per iteration, beyond one preconditioner apply on the ``(n, k)`` block, with
@@ -97,7 +106,14 @@ class BatchedPCGSolver:
         self.preconditioner = preconditioner or Identity()
 
     @torch.inference_mode()
-    def solve(self, A: LinearSystemOperator, B: torch.Tensor, *, iterations: int) -> torch.Tensor:
+    def solve(
+        self,
+        A: LinearSystemOperator,
+        B: torch.Tensor,
+        *,
+        iterations: int,
+        loop: LoopPolicy = LoopPolicy.AUTO,
+    ) -> torch.Tensor:
         """Return the iterates after ``iterations`` steps.
 
         Args:
@@ -105,6 +121,10 @@ class BatchedPCGSolver:
                 ``(n, k)`` block.
             B: Right-hand sides, one per column, shape ``(n, k)``.
             iterations: Exact number of iterations, ``>= 0``.
+            loop: Which loop runs; see ``LoopPolicy``.
+
+        Raises:
+            NativeLoopUnavailable: The native batched loop refused a solve that must run it.
 
         Returns:
             ``x_iterations``, shape ``(n, k)``.
@@ -114,14 +134,21 @@ class BatchedPCGSolver:
                 tensor ``A`` is not square, not finite, or has another row count.
         """
         _validate(A, B, iterations)
-        plan = batched_pcg_plan(matrix=A, b=B, preconditioner=self.preconditioner)
+        plan = self._plan(A, B, loop)
         if plan is not None:
             return solve_batched_plan(plan, B, iterations)
         last = deque(self._steps(_as_operator(A), B, iterations), maxlen=1)
         return last[0][1]
 
     @torch.inference_mode()
-    def trace(self, A: LinearSystemOperator, B: torch.Tensor, *, iterations: int) -> BatchedTrace:
+    def trace(
+        self,
+        A: LinearSystemOperator,
+        B: torch.Tensor,
+        *,
+        iterations: int,
+        loop: LoopPolicy = LoopPolicy.AUTO,
+    ) -> BatchedTrace:
         """Return the residual and iterate of every column at every step.
 
         Args:
@@ -129,6 +156,10 @@ class BatchedPCGSolver:
                 ``(n, k)`` block.
             B: Right-hand sides, one per column, shape ``(n, k)``.
             iterations: Exact number of iterations, ``>= 0``.
+            loop: Which loop runs; see ``LoopPolicy``.
+
+        Raises:
+            NativeLoopUnavailable: The native batched loop refused a solve that must run it.
 
         Returns:
             Both histories, shape ``(iterations + 1, n, k)`` each.
@@ -138,7 +169,7 @@ class BatchedPCGSolver:
                 tensor ``A`` is not square, not finite, or has another row count.
         """
         _validate(A, B, iterations)
-        plan = batched_pcg_plan(matrix=A, b=B, preconditioner=self.preconditioner)
+        plan = self._plan(A, B, loop)
         if plan is not None:
             residuals, iterates = trace_batched_plan(plan, B, iterations)
             return BatchedTrace(residuals=residuals, iterates=iterates)
@@ -149,6 +180,24 @@ class BatchedPCGSolver:
             residuals[step] = r
             iterates[step] = x
         return BatchedTrace(residuals=residuals, iterates=iterates)
+
+    def _plan(
+        self, A: LinearSystemOperator, B: torch.Tensor, loop: LoopPolicy
+    ) -> BatchedPcgPlan | None:
+        """The native batched plan for this call, or ``None`` for the torch column loop.
+
+        Raises:
+            NativeLoopUnavailable: ``loop`` is ``NATIVE``, or ``A`` is on the native contract,
+                and the plan refused.
+        """
+        if loop is LoopPolicy.TORCH:
+            return None
+        plan = batched_pcg_plan(matrix=A, b=B, preconditioner=self.preconditioner)
+        if isinstance(plan, BatchedPcgPlan):
+            return plan
+        if loop is LoopPolicy.NATIVE or on_native_contract(A, B):
+            raise NativeLoopUnavailable(plan)
+        return None
 
     def _steps(
         self, op: _Operator, B: torch.Tensor, iterations: int

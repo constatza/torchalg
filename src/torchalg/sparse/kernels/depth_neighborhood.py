@@ -183,7 +183,5 @@ def sparse_ls_candidates(
         ValueError: If ``matrix`` is not sparse CSR.
     """
     _require_csr(matrix, "sparse_ls_candidates")
-    builder = dispatch(
-        LS_CANDIDATES_BY_DEVICE, matrix.device, "ls_candidates", _torch_ls_candidates
-    )
+    builder = dispatch(LS_CANDIDATES_BY_DEVICE, matrix.device, _torch_ls_candidates)
     return builder(matrix, coarse_mask, depth, neighborhood_of)

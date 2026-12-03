@@ -65,10 +65,12 @@ it. Both implementations expose `solve(target)` with results equal to rounding:
   `with_identity_rows` (which rebuilds the copy) are inherited. `.to()` rebuilds the
   copy for the moved triangle or drops it; `copy`/`deepcopy` of the handle share it.
   The copy does not pickle: pickling drops it and a load rebuilds it, as `.to()` does.
-  `native_copy` exposes that handle: `PreparedTriangularPair.native_pcg_preconditioner()`
-  hands both halves' copies to the native PCG loop (`torchalg._native_pcg`) when both
-  halves hold one, and IC(0), ILU(0) and incomplete Cholesky export through it; sparse
-  Jacobi exports its `inv_diag`.
+  `native_copy` exposes that handle; `export_copy()` is what the native PCG loop reads: the
+  handle, or for a host triangle without one (float32) a float64 widening built once and
+  cached until the next move. `PreparedTriangularPair.native_pcg_preconditioner()` hands
+  both halves' `export_copy()` to the native PCG loop (`torchalg._native_pcg`), and IC(0),
+  ILU(0) and incomplete Cholesky export through it; sparse Jacobi exports its `inv_diag`,
+  widened to float64 when it is float32.
 - `PreparedTriangularSolve`: level-scheduled substitution, the default for every
   unregistered device type. It handles zero pivots (row frozen to the target)
   and `active` masks. It is launch-bound (about 13 eager ops per dependency
@@ -333,8 +335,9 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   cycle that reads every level matrix, sweep, transfer and coarse factor once for all
   columns (column groups of 8 on stack accumulators), with column `j` bitwise the
   one-column cycle of `rhs[:, j]` at any pool size (`Hierarchy::apply_block_into`).
-  Autograd and float32 operands, and any hierarchy with a level that does not export,
-  keep the torch cycle. The native cycle is a literal port: the Gauss-Seidel levels
+  Autograd and float32 operands keep the torch cycle; a hierarchy with a level that does not
+  export keeps it too, and on float64 CPU CSR the solve's native loop then raises
+  `NativeLoopUnavailable(NO_EXPORT)` (`export_cycle` returns `None`; no event). The native cycle is a literal port: the Gauss-Seidel levels
   run the very sweep core `NativeSymmetricGaussSeidel` calls, a Jacobi sweep is
   `PreparedJacobi.smooth`'s `x + scale * (rhs - A x)` (from zero first `scale * rhs`),
   and residuals, transfers (CSR rows in storage order, torch does not sort them; a dense

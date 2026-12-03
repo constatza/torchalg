@@ -24,7 +24,6 @@ import torch
 from numpy.typing import NDArray
 
 from torchalg import _rust
-from torchalg.execution import FallbackReason, emit
 from torchalg.utils.csr_index import compact_csr_indices
 from torchalg.utils.grad_mode import tracks_autograd
 
@@ -187,6 +186,18 @@ def host_operand(tensor: torch.Tensor) -> bool:
     return tensor.device.type == "cpu" and eligible(tensor)
 
 
+def widenable(tensor: torch.Tensor) -> bool:
+    """Whether ``tensor`` is on the host outside autograd, so a float64 copy may cross over.
+
+    Args:
+        tensor: A floating operand about to be exported at its float64 widening.
+
+    Returns:
+        bool: ``True`` for a CPU tensor autograd does not record, in any floating dtype.
+    """
+    return tensor.device.type == "cpu" and not tracks_autograd(tensor)
+
+
 def host_column(tensor: torch.Tensor) -> bool:
     """``host_operand`` for one column: shape ``(n,)`` or ``(n, 1)``.
 
@@ -198,6 +209,28 @@ def host_column(tensor: torch.Tensor) -> bool:
     """
     column = tensor.ndim == 1 or (tensor.ndim == 2 and tensor.shape[-1] == 1)
     return column and host_operand(tensor)
+
+
+def native_contract(matrix: torch.Tensor, *vectors: torch.Tensor | None) -> bool:
+    """Whether a solve is on the native contract: float64 CPU CSR throughout.
+
+    The contract is the set of solves the native kernels and loops must serve. The matrix
+    must be CSR; the matrix values and every given vector (``None`` is skipped) must be
+    float64 on the CPU outside autograd. A refusal on the contract raises
+    ``NativeLoopUnavailable``; any other solve (dense, float32, autograd, another device)
+    runs the torch path, its designated implementation.
+
+    Args:
+        matrix: The operator.
+        *vectors: The solve's other tensor operands, such as ``b`` and ``x0``.
+
+    Returns:
+        bool: ``True`` when every operand is on the contract.
+    """
+    if matrix.layout != torch.sparse_csr:
+        return False
+    operands = (matrix.values(), *(v for v in vectors if v is not None))
+    return all(t.device.type == "cpu" and eligible(t) for t in operands)
 
 
 def csr_operand(matrix: torch.Tensor) -> torch.Tensor | None:
@@ -250,12 +283,6 @@ def unless_eligible[**P, R](
             values = operand.values() if operand.layout == torch.sparse_csr else operand
             if eligible(values):
                 return kernel(operand, *args, **kwargs)
-            emit(
-                dispatch.__qualname__,
-                FallbackReason.NOT_FLOAT64
-                if values.dtype != torch.float64
-                else FallbackReason.AUTOGRAD,
-            )
             return fallback(operand, *args, **kwargs)
 
         return dispatch

@@ -34,7 +34,7 @@ from benchmarks.algorithms.registry import (
 )
 from benchmarks.cases import MatrixCase, MatrixFamily, box3d_case, lap2d_case
 from benchmarks.cost.recorder import OpCounts, count_ops
-from torchalg import pcg
+from torchalg import LoopPolicy, pcg
 from torchalg.preconditioners.base import MatrixSetupPreconditioner
 
 DEFAULT_CASES = ("lap2d-n484", "lap2d-n1024")
@@ -110,6 +110,8 @@ def _pcg_counts(
             rtol=NO_TOLERANCE,
             atol=NO_TOLERANCE,
             maxiter=iterations,
+            # The counts are torch ops; the native loop issues none.
+            loop=LoopPolicy.TORCH,
         )
     )
 

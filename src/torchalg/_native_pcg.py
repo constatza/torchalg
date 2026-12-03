@@ -7,14 +7,15 @@ an ``x_exact`` (if any) of ``b``'s shape on its device in float64, a float64 CSR
 outside autograd on a device listed in ``NATIVE_PCG_BY_DEVICE`` whose indices fit 32
 bits, and a preconditioner that exports a ``native.PcgPreconditioner`` (the identity
 directly; others through ``ExportsPcgPreconditioner``, multigrid through the
-``CompiledCycle`` that ``HasCompiledCycle`` hands over). Anything else keeps the torch
-loop.
+``CompiledCycle`` that ``HasCompiledCycle`` hands over). Anything else runs the torch
+loop; on the native contract (``native_operator``) a refusal raises ``NativeLoopUnavailable``.
 
 The operator may be a ``DeflatedOperator`` (``deflated_pcg``): ``P A`` for a float64 CSR
 ``A`` and a ``Deflation`` whose ``A Z``, ``Z`` and Cholesky factor are float64 outside
 autograd on the matrix's device. The plan then carries the deflation and the loop projects
 every product (``q = P A d``) and the initial residual, in the order of
-``Deflation.project``. Any other callable matrix keeps the torch loop.
+``Deflation.project``. A callable matrix is not visible as float64 CSR, so it runs the
+torch loop.
 
 The plan holds int32 indices: ``native.csr_operand`` narrows int64 ones, a no-op when
 placement already narrowed them (every matrix that does not require grad), so the
@@ -28,8 +29,8 @@ natively anyway.
 A ``BatchedPCGSolver`` solve or trace runs in the extension (``native.pcg_block``) when
 ``batched_pcg_plan`` returns a plan: a float64 CSR matrix outside autograd on a device
 listed in ``NATIVE_BATCHED_PCG_BY_DEVICE`` whose indices fit 32 bits, a float64 ``(n, k)``
-block on that device, and a preconditioner that exports as an incomplete factorization's
-triangular pair or a compiled multigrid cycle (``_apply_unsupported``). The batched loop reads
+block on that device, and a preconditioner that exports (identity, Jacobi, an incomplete
+factorization's triangular pair or a compiled multigrid cycle). The batched loop reads
 each matrix once per product or apply for all ``k`` columns (k-wide CSR rows,
 substitutions and multigrid cycle), where ``k`` native single-column solves read it ``k``
 times, and its column ``j`` is bitwise the native single-column loop on ``B[:, j]`` without a
@@ -238,6 +239,29 @@ def native_apply(export: native.PcgPreconditioner) -> NativeApply:
             return NativeApply.CYCLE
 
 
+def on_native_contract(operator: object, *vectors: torch.Tensor | None) -> bool:
+    """Whether a solve with ``operator`` and ``vectors`` is on the native contract.
+
+    A ``DeflatedOperator`` counts with its matrix and its deflation's tensors, so a float32
+    deflation keeps the torch loop. A matvec callable is never on the contract: its matrix is
+    not visible here.
+
+    Args:
+        operator (object): The system operator, a matvec callable or a deflated operator.
+        *vectors (torch.Tensor | None): The solve's other tensor operands (``b``, ``x0``,
+            ``x_exact``, a block).
+
+    Returns:
+        bool: ``True`` when the operator and every vector are float64 CPU operands outside
+            autograd.
+    """
+    if isinstance(operator, DeflatedOperator):
+        deflation = operator.deflation
+        vectors = (*vectors, deflation.operator_basis, deflation.basis, deflation.coarse_factor)
+        operator = operator.matrix
+    return isinstance(operator, torch.Tensor) and native.native_contract(operator, *vectors)
+
+
 def pcg_plan(
     *,
     direction_strategy: DirectionStrategy,
@@ -290,40 +314,19 @@ def pcg_plan(
     return PcgPlan(narrowed, b, x0, export, criterion.rtol, criterion.atol, x_exact, deflation)
 
 
-def _block_unsupported(matrix: torch.Tensor, b: torch.Tensor) -> str | None:
+def _block_unsupported(matrix: torch.Tensor, b: torch.Tensor) -> TorchReason | None:
     """Why the native batched loop cannot take this matrix and block, or ``None``."""
     if matrix.device.type not in NATIVE_BATCHED_PCG_BY_DEVICE:
-        return f"no native batched loop is registered for {matrix.device.type}"
-    if b.ndim != 2:
-        return "B is not an (n, k) block"
-    if not _native_operand(b, matrix.device):
-        return "B is not float64 outside autograd on the matrix's device"
+        return TorchReason.DEVICE
+    if b.ndim != 2 or not _native_operand(b, matrix.device):
+        return TorchReason.OPERANDS
     return None
-
-
-def _apply_unsupported(export: native.PcgPreconditioner) -> str | None:
-    """Why the native batched loop keeps the torch loop for this apply, or ``None``.
-
-    Both loops already run the substitutions and the cycle natively and ``k`` wide, so the
-    native loop saves the torch loop's launches and vector passes, and those grow with the
-    apply (about 6 launches per iteration for IC(0), 51 for a three-level cycle, 1 for
-    Jacobi). Measured against the best torch time (whole block or column panels) at 4 and
-    6 threads, 10 iterations, k 4 and 16, on lap2d n = 10 000 and the 27-point box
-    n = 27 000: IC(0) 0.49 to 1.13 (geometric mean 0.83), the Gauss-Seidel AMG cycle 0.85
-    to 1.00 in 7 of 8 cells (geometric mean 0.92), identity and Jacobi 0.58 to 1.63
-    (geometric mean 1.11, slower in 11 of 16 cells).
-    """
-    match export:
-        case native.PcgIdentity() | native.PcgJacobi():
-            return "an identity or Jacobi apply runs no faster in the native batched loop"
-        case native.PcgTriangularPair() | native.PcgMultigrid():
-            return None
 
 
 def batched_pcg_plan(
     *, matrix: object, b: torch.Tensor, preconditioner: Preconditioner
-) -> BatchedPcgPlan | None:
-    """The native batched loop's plan, or ``None`` to run the torch loop.
+) -> BatchedPcgPlan | TorchReason:
+    """The native batched loop's plan, or the reason to run the torch loop.
 
     Args:
         matrix (object): The system operator.
@@ -331,16 +334,19 @@ def batched_pcg_plan(
         preconditioner (Preconditioner): The solver's preconditioner.
 
     Returns:
-        BatchedPcgPlan | None: The plan when every condition of the module docstring holds.
+        BatchedPcgPlan | TorchReason: The plan when every condition of the module docstring
+            holds, else the first condition that fails.
     """
-    if not isinstance(matrix, torch.Tensor) or _block_unsupported(matrix, b) is not None:
-        return None
+    if not isinstance(matrix, torch.Tensor):
+        return TorchReason.CALLABLE_OPERATOR
+    if (refusal := _block_unsupported(matrix, b)) is not None:
+        return refusal
     narrowed = native.csr_operand(matrix)
     if narrowed is None:
-        return None
+        return TorchReason.CSR_OPERAND
     export = preconditioner_export(preconditioner)
-    if export is None or _apply_unsupported(export) is not None:
-        return None
+    if export is None:
+        return TorchReason.NO_EXPORT
     return BatchedPcgPlan(narrowed, export)
 
 

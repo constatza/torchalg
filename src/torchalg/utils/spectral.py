@@ -21,7 +21,8 @@ from types import MappingProxyType
 
 import torch
 
-from torchalg.execution import FallbackReason, dispatch, emit
+from torchalg.execution import dispatch
+from torchalg.models.execution import NativeLoopUnavailable, TorchReason
 from torchalg.utils import native
 from torchalg.utils.csr_index import compact_csr_indices
 
@@ -120,9 +121,7 @@ def _torch_krylov(
 def _default_torch_krylov(
     matrix: torch.Tensor, first: torch.Tensor, steps: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    orthogonalize = dispatch(
-        ORTHOGONALIZER_BY_DEVICE, matrix.device, "orthogonalizer", _modified_gram_schmidt
-    )
+    orthogonalize = dispatch(ORTHOGONALIZER_BY_DEVICE, matrix.device, _modified_gram_schmidt)
     return _torch_krylov(matrix, first, steps, orthogonalize)
 
 
@@ -131,7 +130,8 @@ def _native_krylov(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     narrowed = native.csr_operand(matrix)
     if narrowed is None:
-        emit("native_krylov", FallbackReason.CSR_OPERAND_REFUSED)
+        if native.native_contract(matrix):
+            raise NativeLoopUnavailable(TorchReason.CSR_OPERAND)
         return _default_torch_krylov(matrix, first, steps)
     return native.arnoldi(narrowed, first, steps)
 
@@ -151,7 +151,7 @@ matrices run the torch loop, whose modified Gram-Schmidt stays bit-identical to 
 
 def _krylov_loop(device: torch.device) -> KrylovLoop:
     """The Arnoldi loop registered for ``device``'s type, else the torch loop (event on a miss)."""
-    return dispatch(KRYLOV_BY_DEVICE, device, "krylov", _default_torch_krylov)
+    return dispatch(KRYLOV_BY_DEVICE, device, _default_torch_krylov)
 
 
 def _arnoldi(

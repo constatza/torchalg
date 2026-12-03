@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from torchalg.execution import FallbackReason, dispatch, emit
+from torchalg.execution import dispatch
 from torchalg.multigrid.coarse_solve import LUCoarseSolve, PseudoInverseCoarseSolve
 from torchalg.sparse.kernels.triangular import ZERO_PIVOT_TOL
 from torchalg.utils import native
@@ -119,7 +119,6 @@ class NativeCycle:
             dtype (torch.dtype): Target floating dtype.
         """
         del device, dtype
-        emit("native_cycle", FallbackReason.NATIVE_CYCLE_DROPPED_ON_MOVE)
 
     def __reduce__(self) -> tuple[type[None], tuple[()]]:
         """Pickle as ``None``: the extension's copy does not pickle and cannot be rebuilt here.
@@ -202,7 +201,8 @@ def export_native_cycle(hierarchy: PreparedHierarchy, shape: CycleShape) -> Nati
         shape (CycleShape): Gamma and smoothing steps of the cycle to compile.
 
     Returns:
-        NativeCycle | None: The compiled cycle, or ``None`` to keep the torch cycle.
+        NativeCycle | None: The compiled cycle, or ``None`` when a level has no native form
+            (the solve then refuses the native loop with ``NO_EXPORT`` on the native contract).
     """
     coarse = _native_coarse(hierarchy.coarsest.coarse_solve)
     if coarse is None:
@@ -236,7 +236,5 @@ def export_cycle(hierarchy: PreparedHierarchy, shape: CycleShape) -> CompiledCyc
     Returns:
         CompiledCycle | None: The compiled cycle, or ``None`` to keep the torch cycle.
     """
-    export = dispatch(
-        CYCLE_EXPORT_BY_DEVICE, hierarchy.levels[0].matrix.device, "cycle_export", None
-    )
+    export = dispatch(CYCLE_EXPORT_BY_DEVICE, hierarchy.levels[0].matrix.device, None)
     return None if export is None else export(hierarchy, shape)

@@ -35,7 +35,7 @@ path = "torchalg.utils.validation"
 depends_on = []
 [[modules]]
 path = "torchalg.utils.spectral"
-depends_on = ["torchalg.execution", "torchalg.utils.csr_index", "torchalg.utils.native"]
+depends_on = ["torchalg.execution", "torchalg.models.execution", "torchalg.utils.csr_index", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.utils.theta_search"
 depends_on = []
@@ -336,7 +336,7 @@ path = "torchalg.base"
 depends_on = ["torchalg.models.execution", "torchalg.models.protocols", "torchalg.models.result", "torchalg.models.state", "torchalg.monitoring", "torchalg.placement", "torchalg.preconditioners.base", "torchalg.strategies", "torchalg.utils.csr_index", "torchalg.utils.grad_mode", "torchalg.utils.validation"]
 [[modules]]
 path = "torchalg._native_pcg"
-depends_on = ["torchalg.deflation", "torchalg.models.execution", "torchalg.monitoring", "torchalg.preconditioners.base", "torchalg.strategies", "torchalg.utils.csr_index", "torchalg.utils.native"]
+depends_on = ["torchalg.deflation", "torchalg.execution", "torchalg.models.execution", "torchalg.monitoring", "torchalg.preconditioners.base", "torchalg.strategies", "torchalg.utils.csr_index", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.conjugate_gradient"
 depends_on = ["torchalg._native_pcg", "torchalg.base", "torchalg.execution", "torchalg.models.diagnostics", "torchalg.models.execution", "torchalg.models.history", "torchalg.models.result", "torchalg.models.state", "torchalg.monitoring", "torchalg.preconditioners.base", "torchalg.strategies", "torchalg.utils.cg_kernels", "torchalg.utils.native", "torchalg.utils.numerics", "torchalg.utils.validation"]
@@ -345,7 +345,7 @@ path = "torchalg.deflation"
 depends_on = ["torchalg.utils.validation"]
 [[modules]]
 path = "torchalg.batched_cg"
-depends_on = ["torchalg._native_pcg", "torchalg.base", "torchalg.preconditioners.base", "torchalg.utils.cg_kernels", "torchalg.utils.csr_index", "torchalg.utils.numerics", "torchalg.utils.validation"]
+depends_on = ["torchalg._native_pcg", "torchalg.base", "torchalg.models.execution", "torchalg.preconditioners.base", "torchalg.utils.cg_kernels", "torchalg.utils.csr_index", "torchalg.utils.numerics", "torchalg.utils.validation"]
 [[modules]]
 path = "torchalg.factories"
 depends_on = ["torchalg.base", "torchalg.conjugate_gradient", "torchalg.deflation", "torchalg.models.execution", "torchalg.models.result", "torchalg.monitoring", "torchalg.preconditioners.base", "torchalg.preconditioners.implementations", "torchalg.strategies", "torchalg.utils.csr_index"]

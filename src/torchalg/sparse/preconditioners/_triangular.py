@@ -20,7 +20,7 @@ from torch import nn
 
 from torchalg.preconditioners.base import PreconditionerNotReadyError
 from torchalg.sparse.kernels.triangular import (
-    NativeTriangularSolve,
+    LibraryTriangularSolve,
     TriangularSolver,
     prepare_triangular_solve,
 )
@@ -84,11 +84,11 @@ class PreparedTriangularPair(nn.Module):
         """
         forward, backward = self.forward_solve, self.backward_solve
         if not (
-            isinstance(forward, NativeTriangularSolve)
-            and isinstance(backward, NativeTriangularSolve)
+            isinstance(forward, LibraryTriangularSolve)
+            and isinstance(backward, LibraryTriangularSolve)
         ):
             return None
-        forward_copy, backward_copy = forward.native_copy, backward.native_copy
+        forward_copy, backward_copy = forward.export_copy(), backward.export_copy()
         if forward_copy is None or backward_copy is None:
             return None
         return native.PcgTriangularPair(forward_copy, backward_copy)

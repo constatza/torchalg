@@ -10,6 +10,7 @@ from benchmarks.algorithms.batched_k import (
     Method,
     SystemShape,
     amg_block_difference,
+    current_loop,
     iteration_bytes,
     native_batched_seconds,
     native_block_equals_columns,
@@ -20,7 +21,8 @@ from benchmarks.algorithms.batched_k import (
     torch_loop,
 )
 
-from torchalg._native_pcg import batched_pcg_plan, preconditioner_export
+from torchalg import LoopPolicy
+from torchalg._native_pcg import preconditioner_export
 from torchalg.preconditioners.base import Preconditioner
 
 AGREEMENT = 1e-12
@@ -28,7 +30,7 @@ BANDWIDTH = 1e10
 CACHE_BYTES = 4e5
 PANEL = 2
 """Splits the fixture's 3 columns into an uneven pair of panels."""
-NATIVE_BATCHED_METHODS = [Method.IC0, Method.AMG_GS]
+NATIVE_BATCHED_METHODS = list(Method)
 """The methods ``BatchedPCGSolver`` dispatches to the native batched loop."""
 
 
@@ -80,20 +82,17 @@ def test_batched_and_per_column_solves_agree(
     assert difference <= AGREEMENT
 
 
-def test_native_block_runs_for_the_dispatched_methods_only(
-    method: Method, matrix: torch.Tensor, preconditioner: Preconditioner, block: torch.Tensor
-) -> None:
-    assert runs_native_block(matrix, preconditioner, block) == (method in NATIVE_BATCHED_METHODS)
-
-
-@pytest.mark.parametrize("method", NATIVE_BATCHED_METHODS, ids=str)
-def test_torch_loop_pins_the_batched_solver_to_torch(
+def test_native_block_runs_for_every_method(
     matrix: torch.Tensor, preconditioner: Preconditioner, block: torch.Tensor
 ) -> None:
-    assert batched_pcg_plan(matrix=matrix, b=block, preconditioner=preconditioner) is not None
+    assert runs_native_block(matrix, preconditioner, block)
+
+
+def test_torch_loop_pins_the_batched_solver_to_torch() -> None:
+    assert current_loop() is LoopPolicy.AUTO
     with torch_loop():
-        assert batched_pcg_plan(matrix=matrix, b=block, preconditioner=preconditioner) is None
-    assert batched_pcg_plan(matrix=matrix, b=block, preconditioner=preconditioner) is not None
+        assert current_loop() is LoopPolicy.TORCH
+    assert current_loop() is LoopPolicy.AUTO
 
 
 @pytest.mark.parametrize("method", NATIVE_BATCHED_METHODS, ids=str)

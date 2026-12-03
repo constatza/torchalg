@@ -16,7 +16,7 @@ from itertools import product
 import pytest
 import torch
 
-from torchalg import pcg
+from torchalg import LoopPolicy, pcg
 from torchalg.preconditioners.base import MatrixSetupPreconditioner
 from torchalg.sparse.kernels import galerkin
 from torchalg.sparse.preconditioners.amg import aggregation
@@ -155,7 +155,16 @@ def _outcome(preset: str, matrix: torch.Tensor, rhs: torch.Tensor) -> Outcome:
         preconditioner.setup(matrix)
     except ValueError as error:
         return str(error)
-    _, info = pcg(matrix, rhs, preconditioner=preconditioner, rtol=_RTOL, maxiter=_MAXITER)
+    # The torch loop for every preset: a BootCMatch composite has no native PCG export, and
+    # the rows under test are the setup kernels, not the loop.
+    _, info = pcg(
+        matrix,
+        rhs,
+        preconditioner=preconditioner,
+        rtol=_RTOL,
+        maxiter=_MAXITER,
+        loop=LoopPolicy.TORCH,
+    )
     return _structure(preconditioner, set(), []), info.iterations
 
 

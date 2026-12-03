@@ -97,9 +97,7 @@ def bootcmatch_parallel_matching(
         ValueError: A round loop made no progress (non-symmetric weights).
     """
     _require_csr(weights, "bootcmatch_parallel_matching")
-    return dispatch(MATCHING_BY_DEVICE, weights.device, "matching", _torch_matching)(
-        weights, fine_only_mask
-    )
+    return dispatch(MATCHING_BY_DEVICE, weights.device, _torch_matching)(weights, fine_only_mask)
 
 
 def _torch_matching(weights: torch.Tensor, fine_only_mask: torch.Tensor) -> torch.Tensor:

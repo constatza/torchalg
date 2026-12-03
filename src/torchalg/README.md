@@ -86,16 +86,21 @@ shape `(iterations + 1, n, k)`. It is a separate class rather than a mode of
 telemetry and `SolverResult` assume one vector. Its preconditioner must accept
 an `(n, k)` block (`Identity`, Jacobi, the IC(0)/ILU triangular solves and the
 compiled AMG cycle do); it does not place its operands on a device. A CPU
-float64 CSR matrix (indices fitting 32 bits) with an IC(0)/ILU(0)/
-incomplete-Cholesky triangular pair or a compiled Gauss-Seidel cycle
+float64 CSR matrix (indices fitting 32 bits) with the identity, sparse Jacobi, an
+IC(0)/ILU(0)/incomplete-Cholesky triangular pair or a compiled Gauss-Seidel cycle
 (`_native_pcg.batched_pcg_plan`) runs the whole solve or trace in one extension
 call, `native.pcg_block`: each product and apply reads its matrices once per
 block, and column `j` is bitwise the native single-column loop on `B[:, j]`
-without a stopping test. Everything else runs the torch loop, the identity and
-sparse Jacobi included: they export to the single-column loop, but with their
-cheap applies the native batched loop measured no faster than torch (0.58 to
-1.63 times the best torch time, against 0.49 to 1.13 for IC(0) and 0.85 to
-1.00 in 7 of 8 cells for the cycle).
+without a stopping test. A refusal on the native contract (for example a
+preconditioner without an export) raises `NativeLoopUnavailable`; every operator
+off the contract, and `loop=LoopPolicy.TORCH`, run the torch column loop.
+
+A float32 preconditioner inside a float64 solve exports at its float64 widening: Jacobi
+widens `inv_diag`, and the triangular pair (`LibraryTriangularSolve.export_copy`) widens
+each float32 triangle once, cached until the next move. The widened values equal the float32
+ones exactly, so the native loop differs from a float64 twin of that preconditioner by
+nothing, and from the float32 torch apply (which cannot take a float64 residual) by
+rounding only. A float32 AMG cycle has no export.
 
 Both solvers share the step arithmetic in `utils/cg_kernels.py`: `inner`
 (per-column dot; `torch.dot` for a vector, so single-RHS results are
@@ -125,26 +130,27 @@ under the CUDA floor. A matvec callable for `A` keeps the operands on `b`'s devi
 `Cost:` section placed before `Args:`: flops `W`, bytes moved `Q`, depth `D`, kernel
 launches `L` and host synchronisations `S`, as formulas, never measured times.
 
-Execution report and fallbacks: `SolverResult.execution` is an `ExecutionReport`
-(`models/execution.py`): a `PlacementDecision` (the solve's `device`; `PlacementSource.CALLER` for
-`device=`, `RESIDENT` for an accelerator-resident matrix or a matvec callable, `POLICY` for
-`choose_device`) and the loop as `NativeLoop(apply)` (`NativeApply` NONE, JACOBI,
-TRIANGULAR, CYCLE) or `TorchLoop(reason)` (`TorchReason`, one member per refusal in
-`pcg_plan`, such as `DEFLATION` for a non-float64 deflation operand, plus `FORCED` and
-`NO_NATIVE_LOOP` for the caller's choice and `NATIVE_NON_FINITE` for the torch rerun).
-`loop=` of `solve()`, `pcg()`, `flexible_cg()` and the solver constructors takes a
-`LoopPolicy`: `AUTO` (native when the plan accepts), `NATIVE` (raises
-`NativeLoopUnavailable(reason)` when the plan refuses; a native run that reruns in torch
-is not a refusal) or `TORCH` (skips the plan). `execution.py` collects every other
-fallback: inside `with record() as log`, `log.events` lists the `FallbackEvent(kernel,
-reason)` of each native kernel that declined an operand (`native.unless_eligible`), each
-`*_BY_DEVICE` lookup that missed the device (the shared `execution.dispatch`), the native
-PCG rerun, the Krylov loop's CSR refusal, a `NativeCycle` dropped by a move or not
-exportable from its hierarchy, and each refusal of the batched PCG loop (`batched_pcg`:
-callable operator, operands, CSR, preconditioner export, or an identity or Jacobi apply that
-runs torch). Outside
-`record()` an emission is one `ContextVar` read and builds nothing.
+Execution report: `SolverResult.execution` is an `ExecutionReport`
+(`models/execution.py`): a `PlacementDecision` (the solve's `device`; `PlacementSource.CALLER`
+for `device=`, `RESIDENT` for an accelerator-resident matrix or a matvec callable, `POLICY`
+for `choose_device`) and the loop as `NativeLoop(apply)` (`NativeApply` NONE, JACOBI,
+TRIANGULAR, CYCLE) or `TorchLoop(reason)` (`TorchReason`: the refusal of the native plan,
+such as `DEFLATION`, `FORCED` for `LoopPolicy.TORCH`, `NO_NATIVE_LOOP` for a solver without
+a native loop, and the torch path's own reasons such as `DEVICE` or `CALLABLE_OPERATOR`).
 
+`loop=` of `solve()`, `pcg()`, `flexible_cg()`, `deflated_pcg()` and the batched solver's
+`solve()`/`trace()` takes a `LoopPolicy`:
+- `AUTO` (default): native on the native contract (`utils.native.native_contract`: float64
+  CPU CSR operator with float64 CPU vectors, outside autograd; the preconditioner's dtype is not part of it). A refusal there raises `NativeLoopUnavailable(reason)`; every
+  other operator (dense, float32, autograd, another device) runs torch as its designated
+  path, reported as `TorchLoop(reason)`.
+- `NATIVE`: native for any operator, or raises `NativeLoopUnavailable(reason)`.
+- `TORCH`: torch for any operator. The explicit choice for a solve the native loop does not
+  serve, such as FCG (`DIRECTION_STRATEGY`) or a non-combined stopping test.
+
+No refusal on the native contract reruns in torch: it is an error the caller sees.
+`utils.native.unless_eligible` kernels run the torch path for non-contract operands
+(float32, autograd) without reporting it.
 System validation accepts dense and PyTorch sparse tensors. For sparse
 matrices it validates stored values, since implicit entries are finite zeros
 and PyTorch does not implement `torch.isfinite` directly for CSR tensors.
@@ -200,8 +206,9 @@ logs them (the errors through `log_iteration(error_norm=...)`) and the final
 `CGState` goes through the same `_build_result`. The plan holds int32 indices:
 `pcg_plan` narrows an int64 matrix once with `compact_csr_indices` (a no-op after
 placement narrowed it; it matters for a grad-requiring matrix solved outside
-autograd, which placement leaves alone) and keeps the torch loop when the indices do
-not fit. FULL tracing stays torch: it would return three vectors per iteration, and
+autograd, which placement leaves alone) and a matrix whose indices do not fit is refused like any other refusal on the native
+contract. FULL tracing is refused on the native contract (`TraceMode.FULL` returns three vectors per
+iteration, and
 its consumers pass a matvec callable, which never runs natively.
 `deflated_pcg()` passes a `deflation.DeflatedOperator(A, deflation)` (a callable `P A v`
 for the torch loop) instead of a bare closure, so `pcg_plan` can read the CSR matrix and
@@ -211,8 +218,9 @@ loop then forms `q = P (A d)` in the order of `Deflation.project` (SpMV, `c = Z^
 one partial vector per chunk added in chunk order, the forward and backward solves with
 the Cholesky factor, `q -= (A Z) c`, and only then `(d, q)`) and `r = b - P (A x0)` for a
 given `x0`; without a deflation the fused product is bitwise unchanged, and with one the
-result is bitwise the same on any pool size. Any other callable matrix, a dense `A` or a
-float32 deflation keeps the torch loop, reported as `TorchLoop(CSR_OPERAND | CALLABLE_OPERATOR | DEFLATION)`; `deflated_pcg(loop=...)` takes the same `LoopPolicy` as `pcg` (`tests/native/test_execution_report.py` covers both paths). `tests/native/test_deflated_pcg_parity.py` takes
+result is bitwise the same on any pool size. A callable matrix, a dense `A` or a float32 deflation runs the torch loop, reported as
+`TorchLoop(CALLABLE_OPERATOR | CSR_OPERAND | DEFLATION)`; a float64 CSR `A` whose deflation
+is not float64 raises `NativeLoopUnavailable(DEFLATION)`. `deflated_pcg(loop=...)` takes the same `LoopPolicy` as `pcg` (`tests/native/test_execution_report.py` covers both paths). `tests/native/test_deflated_pcg_parity.py` takes
 the torch loop as oracle (equal iteration counts, solution rel 1e-10, histories 1e-12
 normwise) for the Identity, Jacobi, IC(0) and Gauss-Seidel AMG preconditioners, an exact
 eigenvector basis and a POD basis, with and without `x0`.
@@ -221,7 +229,8 @@ Iteration counts equal the torch loop's on every benchmark case (box3d n = 2 744
 history to `1e-15` of its largest entry (the late `x_exact` errors, many orders
 smaller, differ entrywise by up to `7e-10` relative, as the torch loop's own do by
 `4e-11` between one and six threads). A loop that meets a non-finite `(r, w)`,
-`(d, q)` or error reruns in torch, which recomputes it with rescaled dots. The extension runs its products, dots and vector updates on a pool of
+`(d, q)` or error raises `NativeLoopUnavailable(NATIVE_NON_FINITE)` on the native contract;
+there is no torch rerun. The extension runs its products, dots and vector updates on a pool of
 `torch.get_num_threads()` threads: rows split freely, dots sum fixed 4096-entry chunks
 in order, so results are bitwise the same on any thread count. It takes every size:
 against torch at the same thread count it wins 1.3-3.7x up to lap2d n = 10 000,

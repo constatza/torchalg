@@ -60,7 +60,7 @@ from tests.support.scipy_reference.models.result import SolverResult as SciPySol
 from tests.support.scipy_reference.preconditioners import CallablePreconditioner
 from tests.support.scipy_reference.preconditioners import Identity as SciPyIdentity
 from tests.support.scipy_reference.scipy_wrapper import SciPyCGSolver
-from torchalg import pcg
+from torchalg import LoopPolicy, pcg
 from torchalg.models import SolverResult
 from torchalg.monitoring import TraceMode
 from torchalg.multigrid.protocols import MultigridSmoother
@@ -549,6 +549,8 @@ def _pcg_iterations(
         rtol=PCG_RTOL,
         atol=0.0,
         trace_mode=TraceMode.MINIMAL,
+        # A matvec-callable preconditioner (PyAMG's cycle) has no native form.
+        loop=LoopPolicy.TORCH,
     )
     assert result.converged
     return result.iterations

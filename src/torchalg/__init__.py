@@ -9,7 +9,6 @@ from .comparison import (
     run_cg_comparison,
     summarize_best_combinations,
 )
-from .execution import FallbackEvent, FallbackLog, FallbackReason, record
 from .factories import flexible_cg, pcg
 from .models.execution import (
     ExecutionReport,
@@ -30,9 +29,6 @@ __all__ = [
     "CGComparisonResult",
     "ComparisonRecommendations",
     "ExecutionReport",
-    "FallbackEvent",
-    "FallbackLog",
-    "FallbackReason",
     "LoopPolicy",
     "LoopReport",
     "NativeApply",
@@ -46,7 +42,6 @@ __all__ = [
     "flexible_cg",
     "format_results_summary",
     "pcg",
-    "record",
     "run_cg_comparison",
     "summarize_best_combinations",
 ]

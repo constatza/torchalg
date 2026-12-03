@@ -3,8 +3,9 @@
 ``SolverResult.execution`` carries an :class:`ExecutionReport` so a caller can read which
 loop and device ran instead of inferring them from timings. The loop is a sum type: the
 native loop names the preconditioner apply it runs, the torch loop names why it ran.
-:class:`LoopPolicy` lets a caller force either loop; a forced native loop that the plan
-refuses raises :class:`NativeLoopUnavailable` rather than silently running torch.
+:class:`LoopPolicy` picks the loop. On the native contract (float64 CPU CSR outside
+autograd) a refusal of the native loop raises :class:`NativeLoopUnavailable`; every other
+operator runs torch as its designated path, reported as :class:`TorchLoop`.
 """
 
 from __future__ import annotations
@@ -57,7 +58,7 @@ class TorchReason(StrEnum):
     NO_EXPORT = "no_export"
     """The preconditioner has no native form."""
     NATIVE_NON_FINITE = "native_non_finite"
-    """The native loop met a non-finite value and the solve reran in torch."""
+    """The native loop met a non-finite value. On the native contract this raises."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,15 +82,21 @@ class LoopPolicy(StrEnum):
     """Which loop a solve may run."""
 
     AUTO = "auto"
-    """Native when the plan accepts the solve, else torch."""
+    """Native on the native contract (float64 CPU CSR outside autograd), where a refusal
+    raises :class:`NativeLoopUnavailable`; torch for every other operator."""
     NATIVE = "native"
-    """Native, or raise :class:`NativeLoopUnavailable`."""
+    """Native for any operator, or raise :class:`NativeLoopUnavailable`."""
     TORCH = "torch"
-    """Torch, skipping the native plan."""
+    """Torch for any operator, skipping the native plan. The explicit choice for a solve
+    the native loop does not serve, such as FCG or a callable preconditioner."""
 
 
 class NativeLoopUnavailable(RuntimeError):
-    """``LoopPolicy.NATIVE`` was requested and the native plan refused the solve."""
+    """The native loop refused a solve that must run it.
+
+    That is ``LoopPolicy.NATIVE`` for any operator, or ``LoopPolicy.AUTO`` on the native
+    contract.
+    """
 
     def __init__(self, reason: TorchReason) -> None:
         """Keep the refusal on the exception.

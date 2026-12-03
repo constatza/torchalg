@@ -89,4 +89,4 @@ def form_sparse_sparse(P: torch.Tensor, A: torch.Tensor) -> torch.Tensor:
         torch.Tensor: Sparse CSR coarse operator, shape
             ``(n_coarse, n_coarse)``.
     """
-    return dispatch(GALERKIN_BY_DEVICE, A.device, "galerkin", _torch_galerkin)(P, A)
+    return dispatch(GALERKIN_BY_DEVICE, A.device, _torch_galerkin)(P, A)

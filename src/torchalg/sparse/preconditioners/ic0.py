@@ -248,9 +248,7 @@ otherwise; an accelerator keeps the level-scheduled torch loop, whose batches su
 
 
 def _factors(matrix: torch.Tensor, held: IC0Pattern | None) -> IC0Factors:
-    return dispatch(IC0_FACTORS_BY_DEVICE, matrix.device, "ic0_factors", _torch_factors)(
-        matrix, held
-    )
+    return dispatch(IC0_FACTORS_BY_DEVICE, matrix.device, _torch_factors)(matrix, held)
 
 
 def sparse_ic0(matrix: torch.Tensor, pattern: IC0Pattern | None = None) -> torch.Tensor:

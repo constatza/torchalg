@@ -125,12 +125,13 @@ class JacobiPreconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
 
         Returns:
             native.PcgJacobi | None: ``None`` before ``setup`` or when ``inv_diag`` is
-                not a float64 CPU tensor outside autograd.
+                not a CPU tensor outside autograd. A float32 ``inv_diag`` is widened to
+                float64, which holds its values exactly.
         """
         inv_diag = self.inv_diag
-        if inv_diag is None or not native.host_operand(inv_diag):
+        if inv_diag is None or not native.widenable(inv_diag):
             return None
-        return native.PcgJacobi(inv_diag)
+        return native.PcgJacobi(inv_diag.to(torch.float64))
 
     def apply(
         self,

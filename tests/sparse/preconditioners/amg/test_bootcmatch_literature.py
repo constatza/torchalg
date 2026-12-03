@@ -13,7 +13,7 @@ from collections.abc import Callable
 import pytest
 import torch
 
-from torchalg import flexible_cg
+from torchalg import LoopPolicy, flexible_cg
 from torchalg.multigrid import KCycle, MultigridCoarsestLevel, MultigridFineLevel, VCycle
 from torchalg.multigrid.bootcmatch_setup import toms_max_coarse
 from torchalg.multigrid.coarse_solve import (
@@ -388,6 +388,8 @@ def test_toms2018_preset_solves_with_fcg1_to_the_paper_tolerance(
         m_max=TOMS2018_KRYLOV.fcg_window,
         rtol=TOMS2018_KRYLOV.rtol,
         maxiter=TOMS2018_KRYLOV.maxiter,
+        # FCG has no native loop yet.
+        loop=LoopPolicy.TORCH,
     )
 
     assert info.converged

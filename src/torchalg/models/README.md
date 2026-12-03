@@ -18,8 +18,8 @@ coupling to adaptive iteration collaborators.
 
 `execution.py` holds the `ExecutionReport` that `SolverResult.execution` carries: the
 device, the `PlacementDecision` and the loop as a `NativeLoop | TorchLoop` sum type,
-with the `LoopPolicy` that constrains it and the `NativeLoopUnavailable` a forced native
-loop raises. It is pure data with no dependency on the solvers that fill it.
+with the `LoopPolicy` that constrains it and the `NativeLoopUnavailable` raised when the
+native loop refuses a solve that must run it. It is pure data with no dependency on the solvers that fill it.
 
 `DirectionHistory` (`history.py`) is the one deliberately mutable record: an
 append-only accumulator, owned by a single solve, holding FCG's last `m`

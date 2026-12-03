@@ -7,7 +7,7 @@ from collections.abc import Callable
 import pytest
 import torch
 
-from torchalg import BatchedPCGSolver, pcg
+from torchalg import BatchedPCGSolver, LoopPolicy, pcg
 from torchalg.monitoring import TraceMode
 from torchalg.preconditioners.base import Preconditioner
 from torchalg.preconditioners.implementations.callable import CallablePreconditioner
@@ -27,7 +27,7 @@ def test_trace_columns_match_single_rhs_pcg(
     batched_iterations: int,
 ) -> None:
     trace = BatchedPCGSolver(batched_preconditioner).trace(
-        batched_operator, batched_rhs, iterations=batched_iterations
+        batched_operator, batched_rhs, iterations=batched_iterations, loop=LoopPolicy.TORCH
     )
 
     for j in range(batched_rhs.shape[1]):
@@ -40,6 +40,8 @@ def test_trace_columns_match_single_rhs_pcg(
             atol=0.0,
             trace_mode=TraceMode.FULL,
             device=torch.device("cpu"),
+            # FULL tracing has no native loop; the torch loop is the oracle here.
+            loop=LoopPolicy.TORCH,
         )
         assert info.iterations == batched_iterations
         torch.testing.assert_close(
@@ -69,9 +71,15 @@ def test_csr_matches_dense(
     batched_iterations: int,
 ) -> None:
     solver = BatchedPCGSolver(batched_preconditioner)
-    dense = solver.trace(batched_spd_matrix, batched_rhs, iterations=batched_iterations)
+    # The dense-built preconditioner has no native form; both runs are the torch loop.
+    dense = solver.trace(
+        batched_spd_matrix, batched_rhs, iterations=batched_iterations, loop=LoopPolicy.TORCH
+    )
     sparse = solver.trace(
-        batched_spd_matrix.to_sparse_csr(), batched_rhs, iterations=batched_iterations
+        batched_spd_matrix.to_sparse_csr(),
+        batched_rhs,
+        iterations=batched_iterations,
+        loop=LoopPolicy.TORCH,
     )
 
     torch.testing.assert_close(
@@ -90,8 +98,10 @@ def test_solve_is_last_traced_iterate(
 ) -> None:
     solver = BatchedPCGSolver(batched_preconditioner)
 
-    solution = solver.solve(batched_operator, batched_rhs, iterations=batched_iterations)
-    trace = solver.trace(batched_operator, batched_rhs, iterations=batched_iterations)
+    # A dense-built preconditioner has no native form on a CSR operator: pin the torch loop.
+    loop = LoopPolicy.TORCH
+    solution = solver.solve(batched_operator, batched_rhs, iterations=batched_iterations, loop=loop)
+    trace = solver.trace(batched_operator, batched_rhs, iterations=batched_iterations, loop=loop)
 
     assert torch.equal(solution, trace.iterates[-1])
 

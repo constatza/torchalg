@@ -329,7 +329,7 @@ BootCMatch estimate each distinct level matrix once. Adaptive SA also estimates
 inside its prolongator smoothing from the shared `draw` stream, so repeated
 estimates of one matrix start from different vectors and differ at the 1e-5
 level; they are not merged (merging changes the hierarchy). The Krylov loop
-of each Arnoldi pass is chosen per device (`utils.spectral.KRYLOV_BY_DEVICE`; a device type it lacks emits `NO_DEVICE_ENTRY`).
+of each Arnoldi pass is chosen per device (`utils.spectral.KRYLOV_BY_DEVICE`; a device type it lacks runs the torch loop).
 On the CPU a float64 CSR matrix outside autograd whose indices fit 32 bits
 (`utils.native.csr_operand`, which narrows int64) runs the
 whole loop in the Rust extension, one call per pass instead of about 530 ATen

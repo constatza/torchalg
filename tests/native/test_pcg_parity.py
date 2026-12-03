@@ -19,7 +19,8 @@ from typing import Any
 import pytest
 import torch
 
-from torchalg import _native_pcg, flexible_cg, pcg
+from torchalg import LoopPolicy, NativeLoopUnavailable, _native_pcg, flexible_cg, pcg
+from torchalg.models.execution import TorchReason
 from torchalg.models.result import SolverResult
 from torchalg.preconditioners.base import Identity, Preconditioner
 from torchalg.sparse.preconditioners.amg import _native_cycle as native_cycle_module
@@ -99,13 +100,13 @@ def native_calls(monkeypatch: pytest.MonkeyPatch) -> list[int]:
 
 
 @pytest.fixture
-def torch_loop(monkeypatch: pytest.MonkeyPatch) -> Callable[..., tuple[torch.Tensor, SolverResult]]:
-    """``pcg`` with the native loop unregistered: the torch reference."""
+def torch_loop() -> Callable[..., tuple[torch.Tensor, SolverResult]]:
+    """``pcg`` forced onto the torch loop: the reference."""
 
-    def solve(*args: Any, **kwargs: Any) -> tuple[torch.Tensor, SolverResult]:
-        with monkeypatch.context() as patch:
-            patch.setattr(_native_pcg, "NATIVE_PCG_BY_DEVICE", {})
-            return pcg(*args, **kwargs)
+    def solve(
+        *args: Any, loop: LoopPolicy = LoopPolicy.TORCH, **kwargs: Any
+    ) -> tuple[torch.Tensor, SolverResult]:
+        return pcg(*args, loop=loop, **kwargs)
 
     return solve
 
@@ -150,6 +151,43 @@ def test_native_loop_matches_torch(
     assert _histories_close(got.residual_history_abs, want.residual_history_abs)
     assert _histories_close(got.energy_decrements, want.energy_decrements)
     assert (got.info, got.stopping_criterion) == (want.info, want.stopping_criterion)
+
+
+@pytest.fixture(params=["jacobi", "ic0", "ilu", "icholesky"])
+def float32_build(request: pytest.FixtureRequest) -> Build:
+    """Builds a preconditioner on a float32 matrix; each call is a fresh, equal one."""
+    builders: dict[str, Build] = {
+        "jacobi": lambda a: JacobiPreconditioner().setup(a),
+        "ic0": lambda a: IC0Preconditioner().setup(a),
+        "ilu": lambda a: ILUPreconditioner().setup(a),
+        "icholesky": lambda a: ICholeskyPreconditioner().setup(sparse_ic0(a)),
+    }
+    return builders[request.param]
+
+
+def test_float32_preconditioner_runs_native_in_a_float64_solve(
+    float32_build: Build,
+    matrix: torch.Tensor,
+    rhs: torch.Tensor,
+    native_calls: list[int],
+    torch_loop: Callable[..., tuple[torch.Tensor, SolverResult]],
+) -> None:
+    """The export widens the float32 factor exactly; only the arithmetic differs by rounding.
+
+    The torch loop cannot apply a float32 triangular solve to a float64 residual, so its
+    oracle is the same preconditioner moved to float64, which holds the same values.
+    """
+    single = matrix.to(torch.float32)
+    narrow = float32_build(single)
+    wide = float32_build(single)
+    assert isinstance(wide, torch.nn.Module)
+    wide = wide.to(torch.float64)
+    want_x, want = torch_loop(matrix, rhs, preconditioner=wide, rtol=_SOLVE_RTOL, maxiter=_MAXITER)
+    got_x, got = pcg(matrix, rhs, preconditioner=narrow, rtol=_SOLVE_RTOL, maxiter=_MAXITER)
+    assert native_calls == [1]
+    assert got.converged and want.converged
+    assert got.iterations == want.iterations
+    assert _relative(got_x, want_x) <= _SOLUTION_REL_TOL
 
 
 _PARALLEL_ITERATIONS = 50
@@ -272,33 +310,26 @@ def _marked(**changes: Any) -> Callable[..., native.PcgRun]:
     return run
 
 
-def test_non_finite_error_norm_reruns_in_torch(
+def test_non_finite_error_norm_is_refused(
     matrix: torch.Tensor,
     exact: torch.Tensor,
     monkeypatch: pytest.MonkeyPatch,
-    torch_loop: Callable[..., tuple[torch.Tensor, SolverResult]],
 ) -> None:
-    """torch rescales a non-finite ``(x_exact - x, r)``; the native loop defers to it."""
+    """A non-finite ``(x_exact - x, r)`` is a refusal on the contract, not a torch rerun."""
     rhs = matrix @ exact
     monkeypatch.setattr(native, "pcg", _marked(error_norms=torch.tensor([torch.inf])))
-    want_x, want = torch_loop(matrix, rhs, rtol=_SOLVE_RTOL, x_exact=exact)
-    got_x, got = pcg(matrix, rhs, rtol=_SOLVE_RTOL, x_exact=exact)
-    assert torch.equal(got_x, want_x)
-    assert got.error_history_a_norm == want.error_history_a_norm
+    with pytest.raises(NativeLoopUnavailable) as raised:
+        pcg(matrix, rhs, rtol=_SOLVE_RTOL, x_exact=exact)
+    assert raised.value.reason is TorchReason.NATIVE_NON_FINITE
 
 
-def test_non_finite_loop_reruns_in_torch(
-    matrix: torch.Tensor,
-    rhs: torch.Tensor,
-    monkeypatch: pytest.MonkeyPatch,
-    torch_loop: Callable[..., tuple[torch.Tensor, SolverResult]],
+def test_non_finite_loop_is_refused(
+    matrix: torch.Tensor, rhs: torch.Tensor, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(native, "pcg", _marked(status=native.PcgStatus.NON_FINITE))
-    want_x, want = torch_loop(matrix, rhs, rtol=_SOLVE_RTOL)
-    got_x, got = pcg(matrix, rhs, rtol=_SOLVE_RTOL)
-    assert got.iterations == want.iterations
-    assert torch.equal(got_x, want_x)
-    assert got.residual_history_abs == want.residual_history_abs
+    with pytest.raises(NativeLoopUnavailable) as raised:
+        pcg(matrix, rhs, rtol=_SOLVE_RTOL)
+    assert raised.value.reason is TorchReason.NATIVE_NON_FINITE
 
 
 @pytest.fixture
@@ -314,7 +345,9 @@ class TestTorchLoopFallbacks:
     """Solves the extension does not take run the torch loop."""
 
     def test_full_trace(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
-        assert pcg(matrix, rhs, rtol=_SOLVE_RTOL, trace_mode="full")[1].converged
+        assert pcg(matrix, rhs, rtol=_SOLVE_RTOL, trace_mode="full", loop=LoopPolicy.TORCH)[
+            1
+        ].converged
 
     def test_float32_x_exact(self, matrix: torch.Tensor, exact: torch.Tensor) -> None:
         _, info = pcg(matrix, matrix @ exact, rtol=_SOLVE_RTOL, x_exact=exact.float())
@@ -330,26 +363,44 @@ class TestTorchLoopFallbacks:
         solution, _ = pcg(matrix, tracked, rtol=_SOLVE_RTOL, differentiable=True)
         assert solution.requires_grad
 
-    def test_preconditioner_without_export(
+    def test_preconditioner_without_export_is_refused(
         self, matrix: torch.Tensor, rhs: torch.Tensor, uncompiled_amg: Preconditioner
     ) -> None:
-        assert pcg(matrix, rhs, preconditioner=uncompiled_amg, rtol=_SOLVE_RTOL)[1].converged
+        with pytest.raises(NativeLoopUnavailable) as raised:
+            pcg(matrix, rhs, preconditioner=uncompiled_amg, rtol=_SOLVE_RTOL)
+        assert raised.value.reason is TorchReason.NO_EXPORT
+
+    def test_preconditioner_without_export_runs_torch_when_forced(
+        self, matrix: torch.Tensor, rhs: torch.Tensor, uncompiled_amg: Preconditioner
+    ) -> None:
+        forced = pcg(
+            matrix, rhs, preconditioner=uncompiled_amg, rtol=_SOLVE_RTOL, loop=LoopPolicy.TORCH
+        )
+        assert forced[1].converged
 
     def test_callable_preconditioner(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
-        assert pcg(matrix, rhs, preconditioner=lambda r: r.clone(), rtol=_SOLVE_RTOL)[1].converged
+        forced = pcg(
+            matrix, rhs, preconditioner=lambda r: r.clone(), rtol=_SOLVE_RTOL, loop=LoopPolicy.TORCH
+        )
+        assert forced[1].converged
 
     def test_dense_matrix(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
         assert pcg(matrix.to_dense(), rhs, rtol=_SOLVE_RTOL)[1].converged
 
     def test_flexible_cg(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
-        assert flexible_cg(matrix, rhs, rtol=_SOLVE_RTOL, m_max=2)[1].converged
+        assert flexible_cg(matrix, rhs, rtol=_SOLVE_RTOL, m_max=2, loop=LoopPolicy.TORCH)[
+            1
+        ].converged
 
     def test_reorthogonalized_pcg(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
-        assert pcg(matrix, rhs, rtol=_SOLVE_RTOL, m_max=2)[1].converged
+        assert pcg(matrix, rhs, rtol=_SOLVE_RTOL, m_max=2, loop=LoopPolicy.TORCH)[1].converged
 
     def test_float32_preconditioner(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
         jacobi = JacobiPreconditioner().setup(matrix.to(torch.float32))
-        assert pcg(matrix, rhs, preconditioner=jacobi, rtol=1e-5)[1].converged
+        # A float32 preconditioner is not on the native contract for a float64 solve.
+        assert pcg(matrix, rhs, preconditioner=jacobi, rtol=1e-5, loop=LoopPolicy.TORCH)[
+            1
+        ].converged
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
     def test_cuda(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:

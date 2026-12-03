@@ -26,7 +26,7 @@ from dataclasses import dataclass, replace
 
 import torch
 
-from torchalg._native_pcg import native_apply, pcg_plan, run_pcg_plan
+from torchalg._native_pcg import native_apply, on_native_contract, pcg_plan, run_pcg_plan
 from torchalg.base import (
     DEFAULT_ATOL,
     DEFAULT_RTOL,
@@ -34,8 +34,8 @@ from torchalg.base import (
     LinearSystemOperator,
     NativeAttempt,
     NativeFinal,
+    NativeRefusal,
 )
-from torchalg.execution import FallbackReason, emit
 from torchalg.models.diagnostics import TerminationDiagnostics
 from torchalg.models.execution import ExecutionReport, LoopPolicy, TorchLoop, TorchReason
 from torchalg.models.history import DirectionHistory
@@ -204,9 +204,10 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
         loop logs them, and the state they form goes through the same ``_build_result``. A
         loop that met a non-finite ``(r, w)`` or ``(d, q)``, or a non-finite error, returns
         ``TorchLoop(NATIVE_NON_FINITE)`` before logging anything, so the solve reruns in
-        torch, which recomputes such a value with rescaled dots; the rerun is emitted as a
-        ``FallbackReason.NATIVE_RERUN`` event.
+        torch, which recomputes such a value with rescaled dots; on the native contract that
+        is a refusal instead.
         """
+        x_exact = self.iteration_history.x_exact
         plan = pcg_plan(
             direction_strategy=self.direction_strategy,
             criterion=self.convergence_criterion,
@@ -218,12 +219,13 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
             x0=x0,
         )
         if isinstance(plan, TorchReason):
+            if on_native_contract(A, b, x0, x_exact):
+                return NativeRefusal(plan)
             return TorchLoop(plan)
         rhs_norm = self.convergence_criterion.norm(b)
         run = run_pcg_plan(plan, float(rhs_norm), maxiter)
         if run.needs_torch_rerun:
-            emit("native_pcg", FallbackReason.NATIVE_RERUN)
-            return TorchLoop(TorchReason.NATIVE_NON_FINITE)
+            return NativeRefusal(TorchReason.NATIVE_NON_FINITE)
         norms = run.residual_norms.tolist()
         energies: list[float | None] = [None, *run.energy_decrements.tolist()]
         errors: list[float | None] = run.error_norms.tolist() or [None] * len(norms)
