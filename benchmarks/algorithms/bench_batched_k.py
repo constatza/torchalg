@@ -89,7 +89,7 @@ from benchmarks.algorithms.batched_k import (
     system_shape,
     torch_loop,
 )
-from benchmarks.cases import MatrixCase
+from benchmarks.cases import MatrixCase, target_csr_cases
 from benchmarks.conftest import Record
 from benchmarks.execution import ExecutionSession
 from benchmarks.harness import DEFAULT_REPEATS, Level, Measurement, Params, ResultSink
@@ -106,7 +106,14 @@ def device() -> torch.device:
     return CPU
 
 
-@pytest.fixture(scope="module", params=CASES, ids=lambda case: case.id)
+@pytest.fixture(
+    scope="module",
+    params=(
+        *CASES,
+        *(pytest.param(case, marks=pytest.mark.slow) for case in target_csr_cases()),
+    ),
+    ids=lambda case: case.id,
+)
 def batched_case(request: pytest.FixtureRequest) -> MatrixCase:
     return request.param
 
