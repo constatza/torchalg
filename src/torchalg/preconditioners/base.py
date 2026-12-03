@@ -214,6 +214,7 @@ class Preconditioner(ABC):
                 raise PreconditionerNotReadyError(
                     f"{type(self).__name__}.setup() must be called before apply()."
                 )
+            reject_autograd(*(a for a in args if isinstance(a, torch.Tensor)))
             return unguarded_apply(self, *args, **inner_kwargs)
 
         cls.apply = guarded_apply  # ty: ignore[invalid-assignment]
@@ -344,7 +345,10 @@ class MatrixSetupPreconditioner(Preconditioner, ABC):
             self: MatrixSetupPreconditioner, matrix: torch.Tensor, *args: object, **inner: object
         ) -> object:
             reject_autograd(matrix)
-            return unchecked_setup(self, matrix, *args, **inner)
+            # Detached so a no_grad setup over a Parameter stores no tracked reference.
+            return unchecked_setup(
+                self, matrix.detach() if matrix.requires_grad else matrix, *args, **inner
+            )
 
         cls.setup = checked_setup  # ty: ignore[invalid-assignment]
 

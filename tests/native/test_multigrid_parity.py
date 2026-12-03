@@ -235,13 +235,6 @@ def test_other_cycle_shape_does_not_export_to_the_pcg_loop(native_amg: AMGPrecon
 class TestTorchCycleOperands:
     """Operands and hierarchies the extension does not take run the torch cycle."""
 
-    def test_rhs_tracked_by_autograd(
-        self, native_amg: AMGPreconditioner, rhs: torch.Tensor
-    ) -> None:
-        tracked = rhs.clone().requires_grad_()
-        native_amg.apply(tracked).sum().backward()
-        assert tracked.grad is not None
-
     def test_float32_hierarchy_does_not_export(
         self,
         preset: Preset,
@@ -271,7 +264,6 @@ class TestTorchCycleOperands:
         with pytest.raises(NativeLoopUnavailable) as raised:
             cycle.apply(hierarchy, rhs)
         assert raised.value.reason is RefusalReason.NO_EXPORT
-        cycle.apply(hierarchy, rhs.clone().requires_grad_())
 
 
 def _pcg_loop(
@@ -308,6 +300,17 @@ def test_preconditioner_set_up_off_the_contract_names_the_cause(
     with pytest.raises(NativeLoopUnavailable) as raised:
         pcg(matrix, rhs, preconditioner=single, rtol=_SOLVE_RTOL)
     assert raised.value.reason is RefusalReason.PRECONDITIONER_OFF_CONTRACT
+
+
+def test_a_kept_torch_cycle_names_its_own_cause(
+    preset: Preset, matrix: torch.Tensor, rhs: torch.Tensor, gauss_seidel: GaussSeidelKind
+) -> None:
+    """``keep_torch_cycle`` on the contract is a choice, not a set-up off the contract."""
+    unset = preset(n_levels=_N_LEVELS, theta=_THETA, smoother=gauss_seidel())
+    kept = with_cycle_export(unset, keep_torch_cycle).setup(matrix)
+    with pytest.raises(NativeLoopUnavailable) as raised:
+        pcg(matrix, rhs, preconditioner=kept, rtol=_SOLVE_RTOL)
+    assert raised.value.reason is RefusalReason.TORCH_CYCLE_KEPT
 
 
 type Prebuilt = Callable[..., MatrixSetupPreconditioner]

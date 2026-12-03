@@ -224,7 +224,7 @@ class CompiledCycle(Protocol):
         """Whether this use runs ``__call__`` on ``rhs``; every other use gets the torch cycle.
 
         The one predicate the cycle's ``apply`` and the native loops share: ``rhs`` on the
-        native contract and, under grad mode, no copied tensor that autograd records.
+        native contract.
         """
         ...
 

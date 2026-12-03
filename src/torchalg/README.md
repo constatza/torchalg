@@ -108,11 +108,12 @@ unchanged), `two_term_direction` and `cg_update`. Each takes a vector or an
 `(n, k)` block, with 0-d or `(k,)` scalars that `addcmul` broadcasts per
 column.
 
-`pcg()` and `flexible_cg()` run under inference mode by default; callers
-request autograd through an unrolled solve with `differentiable=True`.
-Returned `SolverResult` norms and histories are detached scalar telemetry,
-while the returned solution retains its gradient graph in differentiable
-mode.
+Autograd: unsupported (raises `AutogradUnsupported`, `utils/grad_mode.py`). Every solve
+entry point (`solve()`, `pcg()`, `flexible_cg()`, `deflated_pcg()`, the batched solver's
+`solve()`/`trace()`), every `MatrixSetupPreconditioner.setup`, the POD/Ritz basis fits,
+`PODCoarseningStrategy` and `approximate_spectral_radius` raise it when grad mode is on
+and an operand requires grad, and a solve raises it for `differentiable=True`. Solves
+run under inference mode; `SolverResult` norms and histories are detached telemetry.
 
 A solve that passes no `device=` keeps a system matrix already on an accelerator
 there, with `b`, `x0` and a module preconditioner moved to it; moving it to the CPU
@@ -134,18 +135,24 @@ Execution report: `SolverResult.execution` is an `ExecutionReport`
 (`models/execution.py`): a `PlacementDecision` (the solve's `device`; `PlacementSource.CALLER`
 for `device=`, `RESIDENT` for an accelerator-resident matrix or a matvec callable, `POLICY`
 for `choose_device`) and the loop as `NativeLoop(apply)` (`NativeApply` NONE, JACOBI,
-TRIANGULAR, CYCLE) or `TorchLoop(reason)` (`TorchReason`: the refusal of the native plan,
-such as `DEFLATION`, `FORCED` for `LoopPolicy.TORCH`, `NO_NATIVE_LOOP` for a solver without
-a native loop, and the torch path's own reasons such as `DEVICE` or `CALLABLE_OPERATOR`).
+TRIANGULAR, CYCLE) or `TorchLoop(reason)` with a `DesignatedReason`: off the contract
+(`CALLABLE_OPERATOR`, `DEVICE`, `OPERANDS`, `CSR_OPERAND`, `DEFLATION`), `FORCED` for
+`LoopPolicy.TORCH`, `NO_NATIVE_LOOP` for a solver without a native loop, or
+`DIRECTION_STRATEGY`. A `RefusalReason` (`CRITERION_NOT_COMBINED`, `CRITERION_NORM`,
+`INDEX_WIDTH`, `NO_DEVICE_LOOP`, `NO_EXPORT`, `PRECONDITIONER_OFF_CONTRACT`,
+`NATIVE_NON_FINITE`) only ever raises; the two are separate types, so neither can stand in
+for the other.
 
 `loop=` of `solve()`, `pcg()`, `flexible_cg()`, `deflated_pcg()` and the batched solver's
 `solve()`/`trace()` takes a `LoopPolicy`:
-- `AUTO` (default): native on the native contract (`utils.native.native_contract`: float64
-  CPU CSR operator with float64 CPU vectors, outside autograd; the preconditioner's dtype is not part of it). A refusal there raises `NativeLoopUnavailable(reason)`; FCG and reorthogonalized PCG
-  (any non-Fletcher-Reeves direction strategy) run torch as their designated loop,
-  `TorchLoop(DIRECTION_STRATEGY)`, applying native preconditioner leaves (`models.execution.is_designated`
-  splits designated reasons from refusals); every
-  other operator (dense, float32, autograd, another device) runs torch as its designated
+- `AUTO` (default): native on the native contract (`_native_pcg.parse_contract`, once per
+  solve: float64 CPU CSR operator with float64 CPU vectors; the preconditioner's dtype is
+  not part of it). A refusal there raises `NativeLoopUnavailable(reason)`; FCG and
+  reorthogonalized PCG (any non-Fletcher-Reeves direction strategy) are designated to
+  torch before the stopping test and the preconditioner are asked,
+  `TorchLoop(DIRECTION_STRATEGY)`: a native preconditioner runs its native leaves, a
+  callable or neural one runs as a torch leaf, a `Refused` cycle raises in its own apply;
+  every other operator (dense, float32, another device) runs torch as its designated
   path, reported as `TorchLoop(reason)`.
 - `NATIVE`: native for any operator, or raises `NativeLoopUnavailable(reason)`; FCG raises
   `DIRECTION_STRATEGY`, since no native FCG loop exists.
@@ -154,7 +161,7 @@ a native loop, and the torch path's own reasons such as `DEVICE` or `CALLABLE_OP
 
 No refusal on the native contract reruns in torch: it is an error the caller sees.
 `utils.native.unless_eligible` kernels run the torch path for non-contract operands
-(float32, autograd) without reporting it.
+(float32) without reporting it.
 System validation accepts dense and PyTorch sparse tensors. For sparse
 matrices it validates stored values, since implicit entries are finite zeros
 and PyTorch does not implement `torch.isfinite` directly for CSR tensors.
@@ -193,9 +200,9 @@ Native PCG loop (`_native_pcg.py`): after placement, `IterativeSolverBase.solve`
 asks `_native_final_state` for a `NativeFinal` (final state and `NativeApply`) before
 running the torch loop; the other answer is a `TorchLoop(reason)`.
 `ConjugateGradientSolver` answers with a native run when the pure capability check
-`pcg_plan` returns a plan (it returns a `TorchReason` for the first condition that fails): Fletcher-Reeves PCG without reorthogonalization, `CombinedToleranceCriterion`
+`pcg_plan` returns a plan (else a `DesignatedReason` or a `RefusalReason` for the first condition that fails): Fletcher-Reeves PCG without reorthogonalization, `CombinedToleranceCriterion`
 on the Euclidean norm, an `x_exact` (if any) shaped
-as `b` in float64 on its device, a float64 CSR matrix outside autograd whose indices
+as `b` in float64 on its device, a float64 CSR matrix whose indices
 fit 32 bits on a device in `NATIVE_PCG_BY_DEVICE` (`"cpu"`), and a preconditioner that
 exports a `utils.native.PcgPreconditioner` (`Identity`; sparse Jacobi, IC(0), ILU(0)
 and incomplete Cholesky through `native_pcg_preconditioner()`; an `AMGPreconditioner`
@@ -221,8 +228,8 @@ one partial vector per chunk added in chunk order, the forward and backward solv
 the Cholesky factor, `q -= (A Z) c`, and only then `(d, q)`) and `r = b - P (A x0)` for a
 given `x0`; without a deflation the fused product is bitwise unchanged, and with one the
 result is bitwise the same on any pool size. A callable matrix, a dense `A` or a float32 deflation runs the torch loop, reported as
-`TorchLoop(CALLABLE_OPERATOR | CSR_OPERAND | DEFLATION)`; a float64 CSR `A` whose deflation
-is not float64 raises `NativeLoopUnavailable(DEFLATION)`. `deflated_pcg(loop=...)` takes the same `LoopPolicy` as `pcg` (`tests/native/test_execution_report.py` covers both paths). `tests/native/test_deflated_pcg_parity.py` takes
+`TorchLoop(CALLABLE_OPERATOR | CSR_OPERAND | DEFLATION)`: a deflation that is not float64
+on the CPU is off the contract, torch designated, never a refusal. `deflated_pcg(loop=...)` takes the same `LoopPolicy` as `pcg` (`tests/native/test_execution_report.py` covers both paths). `tests/native/test_deflated_pcg_parity.py` takes
 the torch loop as oracle (equal iteration counts, solution rel 1e-10, histories 1e-12
 normwise) for the Identity, Jacobi, IC(0) and Gauss-Seidel AMG preconditioners, an exact
 eigenvector basis and a POD basis, with and without `x0`.

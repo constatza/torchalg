@@ -3,9 +3,8 @@
 ``SolverResult.execution`` carries an :class:`ExecutionReport` so a caller can read which
 loop and device ran instead of inferring them from timings. The loop is a sum type: the
 native loop names the preconditioner apply it runs, the torch loop names why it ran.
-:class:`LoopPolicy` picks the loop. On the native contract (float64 CPU CSR; autograd is
-unsupported, see ``utils.grad_mode.AutogradUnsupported``) a refusal of the native loop raises :class:`NativeLoopUnavailable`; every other
-operator, and a component with no native loop (FCG), runs torch as its designated path,
+:class:`LoopPolicy` picks the loop. On the native contract (float64 CPU CSR) a refusal of the native loop raises
+:class:`NativeLoopUnavailable`; every other operator, and a component with no native loop (FCG), runs torch as its designated path,
 reported as :class:`TorchLoop`. The two kinds of reason are two types, so a refusal cannot
 be reported as a torch run nor a designated path raised as a refusal: a
 :class:`RefusalReason` raises, a :class:`DesignatedReason` runs torch.
@@ -76,6 +75,10 @@ class RefusalReason(StrEnum):
     """The preconditioner was set up off the native contract (another dtype or device), so a
     solve on the contract finds its multigrid cycle uncompiled. Set it up, or move it, onto
     the solve's float64 CPU operands."""
+    TORCH_CYCLE_KEPT = "torch_cycle_kept"
+    """The multigrid cycle was built with ``keep_torch_cycle`` (a torch reference or a
+    setup-time cycle): an explicit choice of the torch cycle, which the native loop
+    does not apply on the contract."""
     NATIVE_NON_FINITE = "native_non_finite"
     """The native loop met a non-finite value."""
 

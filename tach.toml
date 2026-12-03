@@ -65,7 +65,7 @@ path = "torchalg.utils.bootcmatch_options"
 depends_on = []
 [[modules]]
 path = "torchalg.multigrid"
-depends_on = ["torchalg.execution", "torchalg.models.execution", "torchalg.preconditioners.base", "torchalg.utils.bootcmatch_options", "torchalg.utils.device", "torchalg.utils.energy", "torchalg.utils.native", "torchalg.utils.validation"]
+depends_on = ["torchalg.execution", "torchalg.models.execution", "torchalg.preconditioners.base", "torchalg.utils.bootcmatch_options", "torchalg.utils.device", "torchalg.utils.energy", "torchalg.utils.grad_mode", "torchalg.utils.native", "torchalg.utils.validation"]
 [[modules]]
 path = "torchalg.analysis"
 depends_on = []

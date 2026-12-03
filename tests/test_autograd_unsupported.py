@@ -12,6 +12,7 @@ from torchalg.batched_cg import BatchedPCGSolver
 from torchalg.conjugate_gradient import PCGSolver
 from torchalg.deflation import Deflation
 from torchalg.factories import deflated_pcg
+from torchalg.multigrid import AMGPreconditioner, Compiled, PreparedHierarchy, Refused, VCycle
 from torchalg.preconditioners.implementations.pod import PODCoarseningStrategy
 from torchalg.sparse.preconditioners.amg.variants import vcycle_amg
 from torchalg.sparse.preconditioners.jacobi import JacobiPreconditioner
@@ -80,7 +81,7 @@ def solve_calls(
     tracked_rhs: torch.Tensor,
     tracked_basis: torch.Tensor,
 ) -> dict[str, Call]:
-    """Every solve entry point, each given one tracked operand or ``differentiable=True``."""
+    """Every solve entry point, each given one tracked operand ."""
     block = torch.stack([rhs, rhs], dim=1)
     return {
         "pcg-matrix": lambda: pcg(tracked_matrix, rhs),
@@ -93,6 +94,15 @@ def solve_calls(
         "fcg-differentiable": lambda: flexible_cg(matrix, rhs, differentiable=True),
         "deflated-basis": lambda: deflated_pcg(
             matrix, rhs, deflation=Deflation.build(matrix, tracked_basis)
+        ),
+        "deflated-matrix": lambda: deflated_pcg(
+            tracked_matrix, rhs, deflation=Deflation.build(matrix, compute_pod_basis(rhs[None], 1))
+        ),
+        "deflated-x0": lambda: deflated_pcg(
+            matrix,
+            rhs,
+            deflation=Deflation.build(matrix, compute_pod_basis(rhs[None], 1)),
+            x0=tracked_rhs,
         ),
         "batched-solve": lambda: BatchedPCGSolver().solve(tracked_matrix, block, iterations=2),
         "batched-trace": lambda: BatchedPCGSolver().trace(
@@ -113,6 +123,8 @@ def solve_calls(
         "fcg",
         "fcg-differentiable",
         "deflated-basis",
+        "deflated-matrix",
+        "deflated-x0",
         "batched-solve",
         "batched-trace",
     ],
@@ -153,3 +165,44 @@ def test_no_grad_keeps_a_tracked_operand_usable(
         _, result = pcg(tracked_matrix, rhs)
 
     assert result.converged
+
+
+@pytest.fixture
+def amg_over_tracked_matrix(tracked_matrix: torch.Tensor) -> AMGPreconditioner:
+    """A hierarchy set up under ``no_grad`` over a tensor that requires grad."""
+    with torch.no_grad():
+        return vcycle_amg(n_levels=2).setup(tracked_matrix)
+
+
+def test_apply_under_grad_rejects_a_tracked_residual(
+    amg_over_tracked_matrix: AMGPreconditioner, tracked_rhs: torch.Tensor
+) -> None:
+    with pytest.raises(AutogradUnsupported):
+        amg_over_tracked_matrix.apply(tracked_rhs)
+
+
+def test_setup_stores_a_detached_matrix(amg_over_tracked_matrix: AMGPreconditioner) -> None:
+    assert not amg_over_tracked_matrix.matrix.requires_grad
+
+
+@pytest.fixture(params=[Compiled, Refused], ids=["compiled", "refused"])
+def prepared_form(
+    request: pytest.FixtureRequest, matrix: torch.Tensor
+) -> tuple[PreparedHierarchy, VCycle]:
+    """A prepared hierarchy whose form is ``Compiled`` or ``Refused``, with its cycle."""
+    amg = vcycle_amg(n_levels=2).setup(matrix)
+    hierarchy = amg._hierarchy
+    assert hierarchy is not None
+    assert isinstance(hierarchy.form, Compiled)
+    if request.param is Refused:
+        hierarchy = hierarchy.levels.exported(Refused())
+    assert isinstance(amg._cycle, VCycle)
+    return hierarchy, amg._cycle
+
+
+def test_cycle_apply_rejects_a_tracked_rhs(
+    prepared_form: tuple[PreparedHierarchy, VCycle], tracked_rhs: torch.Tensor
+) -> None:
+    hierarchy, cycle = prepared_form
+    with pytest.raises(AutogradUnsupported):
+        cycle.apply(hierarchy, tracked_rhs)

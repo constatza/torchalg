@@ -26,6 +26,7 @@ holds a ``PreparedLevels`` and the form, nothing repeated.
 from __future__ import annotations
 
 from dataclasses import InitVar, dataclass
+from enum import StrEnum
 from typing import TYPE_CHECKING, Literal
 
 from torchalg.utils.device import moved_to
@@ -229,14 +230,24 @@ class Compiled:
         return (Undecided, ())
 
 
+class TorchCycleCause(StrEnum):
+    """Why a cycle runs the torch recursion."""
+
+    OFF_CONTRACT = "off_contract"
+    """The finest matrix is off the native contract (``native.native_contract``)."""
+    KEPT = "kept"
+    """The cycle was built with ``keep_torch_cycle`` (the setup cycles, a torch reference)."""
+
+
 @dataclass(frozen=True, slots=True)
 class TorchCycle:
     """The torch cycle is the designated path: nothing refused the native one.
 
-    The finest matrix is off the native contract (``native.native_contract``: not float64
-    CPU CSR outside autograd), or the cycle was built with ``keep_torch_cycle`` (the setup
-    cycles, a torch reference).
+    Attributes:
+        cause (TorchCycleCause): Off the native contract, or chosen with ``keep_torch_cycle``.
     """
+
+    cause: TorchCycleCause = TorchCycleCause.OFF_CONTRACT
 
     def moved_to(self, device: torch.device, dtype: torch.dtype) -> Undecided:
         """A move may land on the contract: the form is decided again.
@@ -260,7 +271,7 @@ class Refused:
     or the hierarchy was compiled for another cycle shape. The refusal is a property of the
     levels, decided once: ``prepare`` keeps it rather than trying again. A solve on the
     native contract refuses the native loop and an apply to a float64 CPU right-hand side
-    outside autograd raises ``NativeLoopUnavailable`` (``RefusalReason.NO_EXPORT``); any
+    raises ``NativeLoopUnavailable`` (``RefusalReason.NO_EXPORT``); any
     other right-hand side runs the torch cycle.
     """
 

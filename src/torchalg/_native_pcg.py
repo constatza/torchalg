@@ -56,7 +56,7 @@ import torch
 
 from torchalg.deflation import DeflatedOperator, Deflation
 from torchalg.models.execution import DesignatedReason, NativeApply, RefusalReason
-from torchalg.multigrid.hierarchy import Compiled, Refused, TorchCycle
+from torchalg.multigrid.hierarchy import Compiled, Refused, TorchCycle, TorchCycleCause
 from torchalg.preconditioners.base import Identity, Preconditioner
 from torchalg.strategies.convergence import CombinedToleranceCriterion, IConvergenceCriterion
 from torchalg.strategies.direction import DirectionStrategy, TwoTermRecurrenceStrategy
@@ -103,8 +103,14 @@ def _cycle_export(form: DecidedForm) -> Export:
                 return RefusalReason.NO_EXPORT
             export = compiled.native_pcg_preconditioner()
             return RefusalReason.NO_EXPORT if export is None else export
-        case TorchCycle():
-            return RefusalReason.PRECONDITIONER_OFF_CONTRACT
+        case TorchCycle(cause=cause):
+            match cause:
+                case TorchCycleCause.OFF_CONTRACT:
+                    return RefusalReason.PRECONDITIONER_OFF_CONTRACT
+                case TorchCycleCause.KEPT:
+                    return RefusalReason.TORCH_CYCLE_KEPT
+                case unreachable:
+                    assert_never(unreachable)
         case Refused():
             return RefusalReason.NO_EXPORT
         case unreachable:
@@ -267,6 +273,8 @@ def native_apply(export: native.PcgPreconditioner) -> NativeApply:
             return NativeApply.TRIANGULAR
         case native.PcgMultigrid():
             return NativeApply.CYCLE
+        case unreachable:
+            assert_never(unreachable)
 
 
 def pcg_plan(

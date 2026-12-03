@@ -264,10 +264,14 @@ the device registry `CYCLE_EXPORT_BY_DEVICE`, `Refused` for a device with none (
 `PreparedHierarchy` it applies, which holds the `PreparedLevels` and the form and cannot
 be built any other way. A cycle's `apply` takes a `PreparedHierarchy`, runs a `Compiled`
 form for the operands it takes, raises `NativeLoopUnavailable(NO_EXPORT)` for a `Refused`
-form on a float64 CPU right-hand side outside autograd, and otherwise recurses over
-`fine` down to `coarsest` without matching on level kinds; the one runtime
-`HierarchyNotPreparedError` check sits at `apply`'s entry, where a caller can still hand
-in an unprepared hierarchy. `prepare` of a `PreparedHierarchy` returns it unchanged when
+form on a float64 CPU right-hand side, rejects an `Undecided` form (left by a move or a
+load until the next `prepare`) with `HierarchyNotPreparedError`, and otherwise recurses
+over `fine` down to `coarsest` without matching on level kinds; the runtime
+`HierarchyNotPreparedError` checks sit at `apply`'s entry, where a caller can still hand
+in an unprepared hierarchy. `KCycle` decides its form the same way through
+`refuse_on_contract` (`Refused` on the contract, until a native K-cycle exists) or
+`keep_torch_cycle`. Autograd: unsupported (raises `AutogradUnsupported`): every
+`MatrixSetupPreconditioner.setup` checks its matrix at the boundary. `prepare` of a `PreparedHierarchy` returns it unchanged when
 its form is unchanged or `Refused`, and exports its levels again otherwise, so
 `AMGPreconditioner` re-derives the form after every move and pickle load without a new
 setup. `assemble_hierarchy(matrices, transfers,

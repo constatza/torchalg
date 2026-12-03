@@ -23,9 +23,8 @@ that every construction path (presets, ``vcycle_amg``, a hand-built
 the backend that compiles a cycle registers itself (``sparse.preconditioners.amg._native_cycle``
 registers ``"cpu"`` when the sparse AMG package is imported, which every exportable
 smoother's import does). ``apply`` runs a ``Compiled`` form for every right-hand side it
-``takes`` (not under grad mode over tensors autograd records), raises
-``NativeLoopUnavailable`` for a ``Refused`` one on a float64 CPU right-hand side outside
-autograd (no silent torch cycle on the contract), rejects an ``Undecided`` one (a move or a
+``takes``, raises ``NativeLoopUnavailable`` for a ``Refused`` one on a float64 CPU
+right-hand side (no silent torch cycle on the contract), rejects an ``Undecided`` one (a move or a
 load since ``prepare``) and recurses through the torch levels otherwise. Setup-time cycles
 and torch references pass ``keep_torch_cycle``. ``KCycle`` has no native form yet: its
 default export, ``refuse_on_contract``, is ``Refused`` on the contract, so it raises there
@@ -42,6 +41,7 @@ import torch
 from torchalg.execution import dispatch
 from torchalg.models.execution import NativeLoopUnavailable, RefusalReason
 from torchalg.utils import native
+from torchalg.utils.grad_mode import reject_autograd
 
 from .coarse_solve import CoarseSolverFactory, HierarchyNotPreparedError, lu_coarse_solver
 from .hierarchy import (
@@ -53,6 +53,7 @@ from .hierarchy import (
     PreparedLevels,
     Refused,
     TorchCycle,
+    TorchCycleCause,
     Undecided,
     prepare_hierarchy,
 )
@@ -93,7 +94,7 @@ def keep_torch_cycle(levels: PreparedLevels, shape: CycleShape | None = None) ->
     torch reference; a ``CycleExport`` and an ``UncompiledExport`` alike.
     """
     del levels, shape
-    return TorchCycle()
+    return TorchCycle(TorchCycleCause.KEPT)
 
 
 def refuse_on_contract(levels: PreparedLevels) -> TorchCycle | Refused:
@@ -200,12 +201,11 @@ def _compiled_for(form: DecidedForm, rhs: torch.Tensor) -> CompiledCycle | None:
     """The compiled cycle that runs ``rhs``, or ``None`` for the torch recursion.
 
     ``CompiledCycle.takes`` is the one test of whether this use runs native: it refuses an
-    ``rhs`` off the contract and, under grad mode, a compiled copy of tensors autograd
-    records, whose gradient only the torch cycle keeps.
+    ``rhs`` off the contract.
 
     Raises:
         NativeLoopUnavailable: ``NO_EXPORT`` for a ``Refused`` form and a float64 CPU
-            ``rhs`` outside autograd: on the native contract the torch cycle is no fallback.
+            ``rhs``: on the native contract the torch cycle is no fallback.
     """
     match form:
         case Compiled(cycle=compiled) if compiled.takes(rhs):
@@ -349,9 +349,10 @@ class VCycle:
 
         Raises:
             NativeLoopUnavailable: ``NO_EXPORT`` when the hierarchy's form is ``Refused``
-                and ``rhs`` is float64 on the CPU outside autograd.
+                and ``rhs`` is float64 on the CPU.
         """
         prepared = _require_prepared(hierarchy)
+        reject_autograd(rhs)
         compiled = _compiled_for(_form_of(prepared, self._shape), rhs)
         if compiled is not None:
             return compiled(rhs)
@@ -510,9 +511,10 @@ class WCycle:
 
         Raises:
             NativeLoopUnavailable: ``NO_EXPORT`` when the hierarchy's form is ``Refused``
-                and ``rhs`` is float64 on the CPU outside autograd.
+                and ``rhs`` is float64 on the CPU.
         """
         prepared = _require_prepared(hierarchy)
+        reject_autograd(rhs)
         compiled = _compiled_for(_form_of(prepared, self._shape), rhs)
         if compiled is not None:
             return compiled(rhs)
@@ -665,9 +667,10 @@ class KCycle:
 
         Raises:
             NativeLoopUnavailable: ``NO_EXPORT`` when the hierarchy's form is ``Refused``
-                and ``rhs`` is float64 on the CPU outside autograd.
+                and ``rhs`` is float64 on the CPU.
         """
         prepared = _require_prepared(hierarchy)
+        reject_autograd(rhs)
         _compiled_for(self.form(prepared), rhs)
         return self._cycle(prepared, rhs, 0)
 

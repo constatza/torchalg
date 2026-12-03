@@ -345,7 +345,7 @@ def deflated_pcg(
           two-level preconditioners derived from deflation, domain decomposition and
           multigrid methods. J. Sci. Comput. 39(3), 340-370.
     """
-    reject_autograd(deflation.operator_basis, deflation.basis, deflation.coarse_factor)
+    reject_autograd(A, b, x0, deflation.operator_basis, deflation.basis, deflation.coarse_factor)
     deflated_operator = DeflatedOperator(compact_csr_indices(A), deflation)
     # PCG's test is relative to its own right-hand side P b, whose norm differs from
     # ||b||: the absolute bound carries the caller's ||b||-relative tolerance instead.

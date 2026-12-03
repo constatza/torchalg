@@ -344,23 +344,26 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   costs one pass over the level kinds. On the contract it narrows each level CSR once and
   copies the whole prepared hierarchy into the extension
   (`NativeCycle`, `utils.native.multigrid`) when every level exports: float64 CSR level
-  matrices and transfers outside autograd whose indices fit 32 bits (`utils.native.csr_operand`
+  matrices and transfers whose indices fit 32 bits (`utils.native.csr_operand`
   narrows int64) or a float64 dense basis transfer (`DenseTransferOperator`, POD2G), the
   native Gauss-Seidel or the weighted-Jacobi smoother (`PreparedJacobi`'s matrix and
   `omega / diag`), and the dense LU or (pseudo-)inverse coarse solve. BootCMatch exports each
   hierarchy of its composite; the residual products between them stay torch, and its
   setup, which applies the composite, runs the compiled cycles too. `apply` then runs one extension call per
-  float64 `(n,)` column or `(n, k)` block outside autograd; a block runs one k-wide
+  float64 `(n,)` column or `(n, k)` block; a block runs one k-wide
   cycle that reads every level matrix, sweep, transfer and coarse factor once for all
   columns (column groups of 8 on stack accumulators), with column `j` bitwise the
   one-column cycle of `rhs[:, j]` at any pool size (`Hierarchy::apply_block_into`).
-  Autograd and float32 operands keep the torch cycle. A `Refused` hierarchy has no
-  silent torch cycle on the contract: an apply to a float64 CPU right-hand side outside
-  autograd (a direct `apply`, FCG, a forced torch loop) raises
-  `NativeLoopUnavailable(NO_EXPORT)`, as does a native PCG plan; other right-hand sides
-  run the torch cycle, as does a `Compiled` hierarchy applied under grad mode while a level
-  matrix requires grad. A `TorchCycle` preconditioner set up off the contract (float32,
-  another device, autograd) used in an on-contract solve raises
+  Float32 operands keep the torch cycle; autograd: unsupported (raises
+  `AutogradUnsupported` at setup and solve). A `Refused` hierarchy has no silent torch
+  cycle on the contract: an apply to a float64 CPU right-hand side (a direct `apply`, FCG,
+  a forced torch loop) raises `NativeLoopUnavailable(NO_EXPORT)`, as does a native PCG
+  plan; other right-hand sides run the torch cycle. `KCycle` has no native form yet: its
+  default export (`refuse_on_contract`) makes it `Refused` on the contract, so it raises
+  exactly like a V-cycle no compiler takes, in its own `form` and in
+  `AMGPreconditioner.cycle_form`; a torch reference passes `export=keep_torch_cycle`. A
+  `TorchCycle` preconditioner set up off the contract (float32, another device) used in an
+  on-contract solve raises
   `NativeLoopUnavailable(PRECONDITIONER_OFF_CONTRACT)`. The native cycle is a literal port: the Gauss-Seidel levels
   run the very sweep core `NativeSymmetricGaussSeidel` calls, a Jacobi sweep is
   `PreparedJacobi.smooth`'s `x + scale * (rhs - A x)` (from zero first `scale * rhs`),
@@ -381,10 +384,12 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   hands the `Compiled` form to `_native_pcg.preconditioner_export`, which matches the form
   exhaustively and takes the `NativeCycle`'s
   `native_pcg_preconditioner()` (`utils.native.PcgMultigrid`), so a whole PCG solve is
-  one extension call. BootCMatch's composite does not. A move (`.to`) turns `Compiled` into
-  `TorchCycle` (`Compiled.moved_to`), and so does pickling (`Compiled` pickles as
-  `TorchCycle`), but `AMGPreconditioner` (`_apply`, `__setstate__`) and BootCMatch
-  (`_apply`) hand the moved or loaded levels straight back to `cycle.prepare`, which
+  one extension call. BootCMatch's composite does not. A move (`.to`) turns every form into
+  `Undecided` (`CycleForm.moved_to`), and so does pickling a `Compiled` one (it pickles as
+  `Undecided`); `apply`, `form` and the native loops reject `Undecided`
+  (`HierarchyNotPreparedError`), and `AMGPreconditioner` (`_apply`, `__setstate__`) and
+  BootCMatch (`_apply`, and `__setstate__` for the sparse class) hand the moved or loaded
+  levels straight back to `cycle.prepare`, which
   decides the form again without rebuilding a level: a placement round trip
   (cpu, cuda, cpu), `.double()` of a float32-moved preconditioner or a pickle load lands
   on the contract compiled. A cycle applies a compiled cycle only of its own gamma and
