@@ -281,7 +281,8 @@ def approximate_spectral_radius(
             break
         # An exactly real Ritz pair restarts in the matrix's real dtype, so the next pass keeps the
         # native Krylov kernel; ``eig`` returns complex dtype even for real pairs.
-        if bool((ritz_vector.imag == 0).all() & (values[top].imag == 0)):
+        # The numpy view of the host ``eig`` output dispatches no op: no sync or launch.
+        if not (values[top].numpy().imag or vectors[:, top].numpy().imag.any()):
             start = basis[:-1].mT @ ritz_vector.real.to(basis.dtype)
         else:
             start = basis[:-1].mT.to(vectors.dtype) @ ritz_vector

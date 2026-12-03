@@ -68,6 +68,10 @@ class TestValidateMatrix:
         """Integer dtypes cannot hold ``nan``/``inf`` and need no scan."""
         validate_matrix(integer_matrix)
 
+    def test_empty_matrix_passes(self, empty_matrix: torch.Tensor) -> None:
+        """A zero-size scan has no entry to reject (numpy ``max`` of nothing raises)."""
+        validate_matrix(empty_matrix)
+
 
 class TestValidateRhsVector:
     """Tests for ``validate_rhs_vector``."""
