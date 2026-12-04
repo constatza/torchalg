@@ -318,16 +318,16 @@ class _Decorator[**P, R](Protocol):
 
 
 def unless_eligible[**P, R](
-    fallback: Callable[Concatenate[torch.Tensor, P], R],
+    torch_kernel: Callable[Concatenate[torch.Tensor, P], R],
 ) -> _Decorator[P, R]:
-    """Decorate a device registry's ``"cpu"`` kernel to run ``fallback`` on other operands.
+    """Decorate a device registry's ``"cpu"`` kernel to run ``torch_kernel`` on other operands.
 
     The kernel runs when its first argument is ``eligible`` (a sparse operand by its
-    ``values()``); otherwise ``fallback``, the torch path, gets the same arguments, so
+    ``values()``); otherwise ``torch_kernel`` gets the same arguments, so
     float32 operands keep the torch path.
 
     Args:
-        fallback: The torch implementation with the kernel's parameters.
+        torch_kernel: The torch implementation with the kernel's parameters.
 
     Returns:
         A decorator that wraps the native kernel.
@@ -341,7 +341,7 @@ def unless_eligible[**P, R](
             values = operand.values() if operand.layout == torch.sparse_csr else operand
             if eligible(values):
                 return kernel(operand, *args, **kwargs)
-            return fallback(operand, *args, **kwargs)
+            return torch_kernel(operand, *args, **kwargs)
 
         return dispatch
 

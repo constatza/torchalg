@@ -199,8 +199,13 @@ for the other.
   serve, such as a non-combined stopping test.
 
 No refusal on the native contract reruns in torch: it is an error the caller sees.
-`utils.native.unless_eligible` kernels run the torch path for non-contract operands
-(float32) without reporting it.
+`utils.native.unless_eligible` is prepare-time dispatch by operand dtype: float32 has only
+the torch kernel, so a float32 matrix is prepared as a torch object and a float64 CPU matrix
+as a native one. `loop=LoopPolicy.NATIVE` raises for a float32 solve; `loop=LoopPolicy.TORCH`
+selects the loop only and does not force torch kernels inside preconditioners. A prepared
+native component given an operand off what it was prepared for (a float32 right-hand side
+into a float64 smoother, compiled cycle or triangular solve) raises
+`NativeLoopUnavailable(OPERAND_OFF_PREPARED)`: move the component or the operand first.
 System validation accepts dense and PyTorch sparse tensors. For sparse
 matrices it validates stored values, since implicit entries are finite zeros
 and PyTorch does not implement `torch.isfinite` directly for CSR tensors.

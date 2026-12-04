@@ -26,6 +26,7 @@ import torch
 from torch import nn
 
 from torchalg.execution import dispatch
+from torchalg.models.execution import NativeLoopUnavailable, RefusalReason
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.utils import native
 
@@ -696,8 +697,10 @@ class NativeTriangularSolve(LibraryTriangularSolve):
             torch.Tensor: Solution, same shape as ``target``.
         """
         handle = self._handle
-        if handle is None or not self._native_takes(target):
+        if handle is None:
             return super().solve(target)
+        if not self._native_takes(target):
+            raise NativeLoopUnavailable(RefusalReason.OPERAND_OFF_PREPARED)
         column = target if target.ndim == 2 else target.unsqueeze(-1)
         solution = native.triangular_solve(handle, column)
         return solution if target.ndim == 2 else solution.squeeze(-1)

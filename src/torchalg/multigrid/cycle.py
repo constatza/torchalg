@@ -188,19 +188,22 @@ def _form_of(hierarchy: PreparedHierarchy, shape: CycleShape) -> DecidedForm:
 def compiled_for(form: DecidedForm, rhs: torch.Tensor) -> CompiledCycle | None:
     """The compiled cycle that runs ``rhs``, or ``None`` for the torch recursion.
 
-    ``CompiledCycle.takes`` is the one test of whether this use runs native: it refuses an
-    ``rhs`` off the contract.
+    ``CompiledCycle.takes`` is the one test of whether this use runs native.
 
     Raises:
+        NativeLoopUnavailable: ``OPERAND_OFF_PREPARED`` for a ``Compiled`` form and an
+            ``rhs`` off the contract it was compiled for: move the hierarchy or the ``rhs``.
         NativeLoopUnavailable: ``NO_EXPORT`` for a ``Refused`` form and a float64 CPU
             ``rhs``: on the native contract the torch cycle is no fallback.
     """
     match form:
-        case Compiled(cycle=compiled) if compiled.takes(rhs):
+        case Compiled(cycle=compiled):
+            if not compiled.takes(rhs):
+                raise NativeLoopUnavailable(RefusalReason.OPERAND_OFF_PREPARED)
             return compiled
         case Refused() if native.host_operand(rhs):
             raise NativeLoopUnavailable(RefusalReason.NO_EXPORT)
-        case Compiled() | TorchCycle() | Refused():
+        case TorchCycle() | Refused():
             return None
         case unreachable:
             assert_never(unreachable)

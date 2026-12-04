@@ -67,7 +67,8 @@ it. Both implementations expose `solve(target)` with results equal to rounding:
   `u32` indices when they fit), and `solve` runs one sequential faer substitution over
   all `k` columns (CSR read as CSC, so the transpose solves apply with no copy; the
   diagonal is last per row of a lower triangle and first per row of an upper one, which
-  the extension checks). Equal to MKL to rounding (rel <= 1e-12). Inside the native PCG
+  the extension checks). A `solve` target off the host or float64 raises
+  `NativeLoopUnavailable(OPERAND_OFF_PREPARED)`. Equal to MKL to rounding (rel <= 1e-12). Inside the native PCG
   loop at more than one thread, a triangle whose dependency levels average at least 4096
   rows substitutes level by level, rows of a level in parallel, bitwise equal to faer. A target that is not
   float64 takes the inherited path, so the level-scheduled torch solve and
@@ -111,8 +112,10 @@ dependency edge is processed once without per-row device scalar reads.
 
 Sparse IC(0) setup is dispatched through `IC0_FACTORS_BY_DEVICE` (`preconditioners/ic0.py`).
 On the CPU, float64 values (`utils.native.eligible`, applied by the
-`utils.native.unless_eligible` decorator every registry `"cpu"` kernel carries) run the Rust
-extension, which analyzes and factors in one sequential pass over the rows (ascending-`k`
+`utils.native.unless_eligible` decorator every registry `"cpu"` kernel carries: prepare-time
+dispatch by operand dtype, because float32 has only the torch kernel; `loop=LoopPolicy.NATIVE`
+raises for such solves and `loop=LoopPolicy.TORCH` selects the loop only, not the kernels
+inside preconditioners) run the Rust extension, which analyzes and factors in one sequential pass over the rows (ascending-`k`
 dot products, sequential diagonal accumulator) and returns `L` and the structure and
 permutation of `L.T` at the torch path's index width; the result equals the torch path's
 to rounding (about 1e-16 relative). Float32 and accelerators keep
@@ -227,8 +230,8 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   through the registry) and runs every sweep of a single-column `smooth` call in one
   call, row by row over `A` itself. A block of `k > 1` columns is one native block sweep
   that reads each row's entries once for all columns (column `j` bitwise the one-column
-  sweep); under a `rows=` mask the columns sweep one at a time. `torch_sweeps` serves only
-  operands off the host or not float64. Each row reads one half-row product off the previous sweep (the
+  sweep); under a `rows=` mask the columns sweep one at a time. An operand off
+  the host or not float64 raises `NativeLoopUnavailable(OPERAND_OFF_PREPARED)`. Each row reads one half-row product off the previous sweep (the
   backward sweep's `U` row product is the next forward sweep's, the forward sweep's `L`
   row product the backward sweep's), so an iteration streams every stored entry once,
   like the two torch solves. Inside a native cycle or PCG loop at more than one thread,
@@ -241,7 +244,7 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   times faster (2.6 against 20.5 ms at box3d n = 27 000), one iteration 2.9 times faster
   at lap2d n = 484 and 1.2 times at box3d n = 2 744, at parity from n = 10 000, where both
   are bound by streaming `A` once per iteration on one thread. `residual` stays the torch
-  SpMV on the int32-compacted `A`, which is multithreaded. `torch_sweeps`, built on first use, serves only operands off the host or not float64. Either kind moves (`.to()`, through
+  SpMV on the int32-compacted `A`, which is multithreaded. Either kind moves (`.to()`, through
   `moved_to`) by preparing its matrix again through `GAUSS_SEIDEL_BY_DEVICE` on the
   target: a CPU float64 hierarchy moved to CUDA or to float32 gets the torch sweeps, and a
   torch-sweep level moved back to the CPU in float64 gets the native ones. Everything below describes those

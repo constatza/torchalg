@@ -81,6 +81,10 @@ class RefusalReason(StrEnum):
     does not apply on the contract."""
     NATIVE_NON_FINITE = "native_non_finite"
     """The native loop met a non-finite value."""
+    OPERAND_OFF_PREPARED = "operand_off_prepared"
+    """A component prepared for native kernels got an operand of another dtype, device or
+    shape than it was prepared for. Move the component (``moved_to`` or ``.to()``) or the
+    operand first; the component never runs torch in its place."""
 
 
 type TorchReason = DesignatedReason | RefusalReason
@@ -130,7 +134,13 @@ class NativeLoopUnavailable(RuntimeError):
         Args:
             reason (TorchReason): The plan's refusal.
         """
-        super().__init__(f"the native loop cannot run this solve: {reason}")
+        message = f"the native loop cannot run this solve: {reason}"
+        if reason is RefusalReason.OPERAND_OFF_PREPARED:
+            message += (
+                "; move the component (moved_to or .to()) or the operand to the dtype and "
+                "device the component was prepared for"
+            )
+        super().__init__(message)
         self.reason = reason
 
 
