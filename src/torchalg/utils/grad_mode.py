@@ -46,3 +46,20 @@ def reject_autograd(*tensors: torch.Tensor | None) -> None:
             "an operand requires grad with grad mode on: autograd is unsupported; "
             "detach it or run under torch.no_grad()"
         )
+
+
+def reject_autograd_outside_inference(*tensors: torch.Tensor) -> None:
+    """Refuse a per-apply autograd record, skipping the check under inference mode.
+
+    Inference mode records no graph, so a solve that already runs under it needs no
+    per-apply check; direct public ``apply`` calls still reject a tracked operand.
+
+    Args:
+        *tensors (torch.Tensor): The apply call's tensor operands.
+
+    Raises:
+        AutogradUnsupported: Inference mode is off and an operand requires grad with grad mode on.
+    """
+    if torch.is_inference_mode_enabled():
+        return
+    reject_autograd(*tensors)

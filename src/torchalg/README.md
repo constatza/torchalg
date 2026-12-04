@@ -149,9 +149,9 @@ Autograd: unsupported (raises `AutogradUnsupported`, `utils/grad_mode.py`). Ever
 entry point (`solve()`, `pcg()`, `flexible_cg()`, `deflated_pcg()`, the batched solver's
 `solve()`/`trace()`), every `MatrixSetupPreconditioner.setup`, the POD/Ritz basis fits,
 `PODCoarseningStrategy` and `approximate_spectral_radius` raise it when grad mode is on
-and an operand requires grad (`deflated_pcg` also checks `A`, `b` and `x0`); the solves have no
+and an operand requires grad (`deflated_pcg` also checks `A` and its deflation operands); the solves have no
 `differentiable` parameter. Direct `preconditioner.apply` and cycle `apply` raise it for a tracked
-residual, and `MatrixSetupPreconditioner.setup` stores a detached matrix, so a `no_grad` setup
+residual outside inference mode (solves run under it, so their per-apply loop skips the check), and `MatrixSetupPreconditioner.setup` stores a detached matrix, so a `no_grad` setup
 over a `Parameter` keeps no tracked reference. Solves run under inference mode; `SolverResult` norms and histories are detached telemetry.
 
 A solve that passes no `device=` keeps a system matrix already on an accelerator

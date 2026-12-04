@@ -55,7 +55,7 @@ from typing import Protocol, Self, runtime_checkable
 
 import torch
 
-from torchalg.utils.grad_mode import reject_autograd
+from torchalg.utils.grad_mode import reject_autograd, reject_autograd_outside_inference
 
 
 class Placement(Enum):
@@ -221,7 +221,7 @@ class Preconditioner(ABC):
                 raise PreconditionerNotReadyError(
                     f"{type(self).__name__}.setup() must be called before apply()."
                 )
-            reject_autograd(*(a for a in args if isinstance(a, torch.Tensor)))
+            reject_autograd_outside_inference(*(a for a in args if isinstance(a, torch.Tensor)))
             return unguarded_apply(self, *args, **inner_kwargs)
 
         cls.apply = guarded_apply  # ty: ignore[invalid-assignment]

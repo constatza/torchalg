@@ -281,7 +281,7 @@ over `fine` down to `coarsest` without matching on level kinds; the runtime
 `HierarchyNotPreparedError` checks sit at `apply`'s entry, where a caller can still hand
 in an unprepared hierarchy. `KCycle` decides its form the same way, its `CycleShape`
 gamma a `KCycleGamma(threshold)`. Autograd: unsupported (raises `AutogradUnsupported`): every
-`MatrixSetupPreconditioner.setup` checks its matrix at the boundary and stores it detached; every `Preconditioner.apply` and cycle `apply` rejects a tracked residual. `prepare` of a `PreparedHierarchy` returns it unchanged when
+`MatrixSetupPreconditioner.setup` checks its matrix at the boundary and stores it detached; every `Preconditioner.apply` and cycle `apply` rejects a tracked residual outside inference mode (solves skip the per-apply check). `prepare` of a `PreparedHierarchy` returns it unchanged when
 its form is unchanged or `Refused`, and exports its levels again otherwise, so
 `AMGPreconditioner` re-derives the form after every move and pickle load without a new
 setup. `assemble_hierarchy(matrices, transfers,

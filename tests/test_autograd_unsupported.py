@@ -219,3 +219,21 @@ def test_cycle_apply_rejects_a_tracked_rhs(
     hierarchy, cycle = prepared_form
     with pytest.raises(AutogradUnsupported):
         cycle.apply(hierarchy, tracked_rhs)
+
+
+@pytest.fixture
+def jacobi_over_matrix(matrix: torch.Tensor) -> JacobiPreconditioner:
+    """A Jacobi preconditioner set up over the untracked Laplacian."""
+    return JacobiPreconditioner().setup(matrix)
+
+
+def test_apply_rejects_tracked_residual_only_outside_inference_mode(
+    jacobi_over_matrix: JacobiPreconditioner, tracked_rhs: torch.Tensor
+) -> None:
+    with pytest.raises(AutogradUnsupported):
+        jacobi_over_matrix.apply(tracked_rhs)
+
+    with torch.inference_mode():
+        out = jacobi_over_matrix.apply(tracked_rhs)
+
+    assert not out.requires_grad

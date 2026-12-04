@@ -53,7 +53,7 @@ from torchalg.utils.bootcmatch_options import (
     SolveCycle,
 )
 from torchalg.utils.device import moved_to
-from torchalg.utils.grad_mode import reject_autograd
+from torchalg.utils.grad_mode import reject_autograd_outside_inference
 
 from ._native_cycle import compile_native_composite
 from ._presets import prebuilt_cycle, seeded_draw
@@ -381,7 +381,7 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
             NativeLoopUnavailable: ``NO_EXPORT`` when the composite is ``Refused`` and
                 ``residual`` is float64 on the CPU.
         """
-        reject_autograd(residual)
+        reject_autograd_outside_inference(residual)
         compiled = compiled_for(self.cycle_form(), residual)
         if compiled is not None:
             return compiled(residual)

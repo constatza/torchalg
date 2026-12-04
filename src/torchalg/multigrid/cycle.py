@@ -39,7 +39,7 @@ import torch
 from torchalg.execution import dispatch
 from torchalg.models.execution import NativeLoopUnavailable, RefusalReason
 from torchalg.utils import native
-from torchalg.utils.grad_mode import reject_autograd
+from torchalg.utils.grad_mode import reject_autograd_outside_inference
 
 from .coarse_solve import CoarseSolverFactory, HierarchyNotPreparedError, lu_coarse_solver
 from .hierarchy import (
@@ -340,7 +340,7 @@ class VCycle:
                 and ``rhs`` is float64 on the CPU.
         """
         prepared = _require_prepared(hierarchy)
-        reject_autograd(rhs)
+        reject_autograd_outside_inference(rhs)
         compiled = compiled_for(_form_of(prepared, self._shape), rhs)
         if compiled is not None:
             return compiled(rhs)
@@ -502,7 +502,7 @@ class WCycle:
                 and ``rhs`` is float64 on the CPU.
         """
         prepared = _require_prepared(hierarchy)
-        reject_autograd(rhs)
+        reject_autograd_outside_inference(rhs)
         compiled = compiled_for(_form_of(prepared, self._shape), rhs)
         if compiled is not None:
             return compiled(rhs)
@@ -667,7 +667,7 @@ class KCycle:
                 and ``rhs`` is float64 on the CPU.
         """
         prepared = _require_prepared(hierarchy)
-        reject_autograd(rhs)
+        reject_autograd_outside_inference(rhs)
         compiled = compiled_for(self.form(prepared), rhs)
         if compiled is not None:
             return compiled(rhs)
