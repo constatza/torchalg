@@ -76,9 +76,20 @@ def sparse_diagonal(matrix: torch.Tensor) -> torch.Tensor:
     the vectorized torch scatter.
 
     Cost:
-        ``W = nnz`` additions, ``D = O(1)`` on an accelerator (one scatter,
-        no host synchronisation) and ``D = nnz`` on the CPU extension (one
-        pass over the stored entries), ``L = O(1)`` launches.
+        ``W = n``, ``Q = (n + 1) w + z w + 2 V n``, ``D = z``, ``L = 1``, ``S = 0`` on the CPU
+        extension, with ``z = nnz``: one sequential pass adds each stored diagonal entry onto zero
+        (at most ``n`` adds, reading values only there).
+
+        Breakdown: Torch path (accelerator, float32): ``W = z`` (masked ``scatter_add``), ``Q = z (V
+        + w) + (n + 1) w + V n``, ``D = O(1)``, ``L = 5``, ``S = 0``.
+
+        Complexity: ``O(z)`` time, ``O(n)`` memory (``O(z)`` workspace on the torch path).
+
+        Roofline: ``W/Q`` is about ``1 / (6w + 2V)``, 0.025 flop per byte at ``z = 5 n`` and
+        ``w = 4`` (memory-bound); the diagonal is read, not computed.
+
+        Work-depth: ``W/D = n / z`` (sequential on the CPU extension); about ``z`` on the
+        torch path (one scatter).
 
     Args:
         matrix (torch.Tensor): Sparse CSR matrix, shape ``(n, n)``.

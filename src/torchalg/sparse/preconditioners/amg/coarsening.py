@@ -145,39 +145,45 @@ class AggregationCoarsening(AggregationCoarseningCore[SparseTransferOperator]):
         """Build one coarse level from a sparse CSR fine-grid matrix A.
 
         Cost:
-            Per level, ``z = nnz(A)``, ``z_S`` the strong entries, ``m = 15``
-            Arnoldi steps, ``P`` Arnoldi passes (1 to 2 in practice):
-            strength ``W = O(z)`` (a constant number of passes over the
-            ``z``-sized index and value arrays); aggregation ``W = 0``,
-            ``I = O(n + z_S)``, ``D = 3n + z_S`` (``sparse_standard_aggregation``,
-            host-sequential; on the CPU strength and aggregation are one native call with no
-            data-sized strength-filter syncs); tentative ``P0`` ``O(n)``; spectral estimate
-            ``W = P (2zm + 2nm(m + 1) + 25m^3)`` (``jacobi_spectral_radius`` with
-            the CPU's modified Gram-Schmidt and the host eigensolve, paid
-            once per level matrix because the smoother of the same level
-            shares the memoized value); smoothed prolongation ``AP0`` ``W = 2z``
-            (each stored entry of ``A`` meets one entry of ``P0``) plus an
-            ``O(z)`` row scaling; Galerkin ``W = 2 sum nnz(P_k:) + 2 sum
-            nnz((AP)_i:)`` (``form_sparse_sparse``).
-            Totals: ``W = 2z + P (2zm + 2nm(m + 1) + 25m^3) + W_gal + O(z)``;
-            ``D = 3n + z_S + P m (ceil(log2 n) + 1) * O(1) + O(log z)``, dominated by
-            the host-sequential aggregation and the Arnoldi recurrence (the other
-            stages are maps, scans, sorts and sparse products of logarithmic depth),
-            so setup does not speed up with workers; ``L = O(P m)`` Arnoldi kernels
-            (``O(P m^2)`` with the CPU's modified Gram-Schmidt, about 540 per pass
-            at ``m = 15``) plus 81 for the other stages; ``S = P + 11``: on a memo
-            miss the Hessenberg copy of each Arnoldi pass and the row expansion of
-            its scaled matrix, then four data-sized outputs in the strength filter
-            (a row expansion, two mask gathers, a ``bincount``), the two host index
-            copies of the aggregation (native call), three reads sizing the tentative
-            prolongation (a count read and two mask gathers) and the row expansion
-            of the ``AP0`` scaling (a GPU's sparse products and coalesces add their
-            own sizing reads). A fixed ``omega`` or a memo hit drops the ``P + 1``
-            spectral terms (``S = 10``, ``L = 81``).
-            Roofline: every stage has ``W/Q`` below 1 flop per byte (the
-            index work has none), so setup is memory- and host-bound.
-            Work-depth: strength, ``AP0`` and the Galerkin product are
-            parallel (large ``W/D``); aggregation and Arnoldi are not.
+            One coarse level (setup only), ``z = nnz(A)``, ``z_S`` the strong entries, ``m = 15``
+            Arnoldi steps, ``P`` Arnoldi passes (1 to 2 in practice), ``V = 8`` bytes, ``w`` the
+            index width. ``W = 2z + P (2zm + 2nm(m + 1) + 25m^3 + 3n(m + 1)) + 2nm(P - 1) + W_gal +
+            O(z)``, ``Q = O(z(V + w))`` per stage (every stage reads and writes its operands once;
+            the Galerkin product about twice, per ``cost-model.md``), ``D = 3n + z_S + P (m (m + 1)
+            / 2)(ceil(log2 n) + 1) + O(log z)``, dominated by the host-sequential aggregation and
+            the Arnoldi recurrence (the other stages are maps, scans, sorts and sparse products of
+            logarithmic depth), so setup does not speed up with workers; ``L = P (3m(m + 1) / 2 +
+            9m) + 81`` (the CPU's modified Gram-Schmidt Arnoldi, about 530 launches per pass at ``m
+            = 15``, plus 81 for the other stages); ``S = P + 11``: on a memo miss the Hessenberg
+            copy of each Arnoldi pass and the row expansion of its scaled matrix, then four
+            data-sized outputs in the strength filter (a row expansion, two mask gathers, a
+            ``bincount``), the two host index copies of the aggregation (native call), three reads
+            sizing the tentative prolongation (a count read and two mask gathers) and the row
+            expansion of the ``AP0`` scaling (a GPU's sparse products and coalesces add their own
+            sizing reads). A fixed ``omega`` or a memo hit drops the ``P + 1`` spectral reads and
+            the Arnoldi launches (10 reads and 81 launches remain).
+
+            Breakdown: strength (a graph step) ``W = 0``, ``I = O(z)`` (a constant number of passes
+            over the ``z``-sized index and value arrays); aggregation ``W = 0``, ``I = O(n + z_S)``,
+            ``D = 3n + z_S`` (``sparse_standard_aggregation``, host-sequential; on the CPU strength
+            and aggregation are one native call with no data-sized strength-filter syncs); tentative
+            ``P0`` ``I = O(n)``; spectral estimate ``P (2zm + 2nm(m + 1) + 25m^3 + 3n(m + 1)) +
+            2nm(P - 1)`` (``jacobi_spectral_radius`` with the CPU's modified Gram-Schmidt and the
+            host eigensolve, paid once per level matrix because the smoother of the same level
+            shares the memoized value); smoothed prolongation ``AP0`` ``W = 2z`` (each stored entry
+            of ``A`` meets one entry of ``P0``) plus an ``O(z)`` row scaling; Galerkin ``W_gal = 2
+            sum nnz(P_k:) + 2 sum nnz((AP)_i:)`` (``form_sparse_sparse``).
+
+            Complexity: O(z + P m (z + n m)) time, O(z + n m) memory; the
+            coarse level is ``C_op``'s next term, ``z_{l+1} <= z``.
+
+            Roofline: W/Q below 1 flop per byte at every stage (the index work
+            has none: strength and aggregation are integer-bound with
+            ``W = 0``, ``I = O(z + n)``, not a flop roofline), so setup is memory-
+            and host-bound.
+
+            Work-depth: W/D is large for strength, ``AP0`` and the Galerkin
+            product (parallel); aggregation and Arnoldi are sequential.
 
         Args:
             A (torch.Tensor): Fine-grid matrix ``A``, shape ``(n, n)``,
@@ -185,8 +191,8 @@ class AggregationCoarsening(AggregationCoarseningCore[SparseTransferOperator]):
                 protocol's parameter name exactly.
 
         Returns:
-            tuple[torch.Tensor, SparseTransferOperator]: ``(A_coarse,
-                transfer)`` where ``A_coarse`` is a sparse CSR ``(n_c, n_c)``
+            tuple[torch.Tensor, SparseTransferOperator]: ``(A_coarse, transfer)`` where
+                ``A_coarse`` is a sparse CSR ``(n_c, n_c)``
                 tensor (``form_sparse_sparse`` never densifies - see
                 ``torchalg.sparse.kernels.galerkin``'s docstring). Only the
                 coarsest level in a hierarchy is eventually densified, by
@@ -279,19 +285,28 @@ class TargetDimensionCoarsening(TargetDimensionCoarseningCore[SparseTransferOper
         the dense sibling's convention.
 
         Cost:
-            ``T`` dimension probes (the samples of ``adaptive_theta_scan``: a
-            log-spaced coarse pass plus bisection of its jumps, at most 5000) and one
-            full ``AggregationCoarsening.build_transfer`` at the winning ``theta``
-            (``bt``, that method's Cost; a cache hit with ``cache_candidates`` skips
-            it). A probe is one strength filter and one host aggregation, ``z = nnz(A)``,
-            ``z_S`` its strong entries: ``W = O(z)``, ``D = 3n + z_S + O(log z)``,
-            ``L = 37`` and ``S = 7`` (four data-sized strength outputs, two host index
-            copies and the realized-dimension read). Totals:
-            ``W = T O(z) + W_bt``, ``D = T (3n + z_S) + D_bt`` (the probes run one
-            after another, though they are independent), ``L = 37 T + L_bt`` and
-            ``S = 7 T + S_bt``. The probes dominate when ``T`` is large: ``T`` host
-            aggregations cost about ``T`` times the setup of a plain
+            Totals, with ``z = nnz(A)``, ``z_S`` the strong entries of a probe, ``bt`` the full
+            ``AggregationCoarsening.build_transfer`` at the winning ``theta`` (that method's Cost; a
+            cache hit with ``cache_candidates`` skips it) and ``T`` the dimension probes (the
+            samples of ``adaptive_theta_scan``: a log-spaced coarse pass plus bisection of its
+            jumps, at most 5000): ``W = W_bt``, ``I = T O(z) + I_bt``, ``Q = T O(z w) + Q_bt``, ``D
+            = T (3n + z_S) + D_bt`` (the probes run one after another, though they are independent),
+            ``L = 37 T + L_bt`` and ``S = 7 T + S_bt``. The probes dominate when ``T`` is large:
+            ``T`` host aggregations cost about ``T`` times the setup of a plain
             ``AggregationCoarsening`` level without its Galerkin product.
+
+            Breakdown: A probe is one strength filter and one host aggregation (graph steps), ``z =
+            nnz(A)``, ``z_S`` its strong entries: ``W = 0``, ``I = O(z)``, ``D = 3n + z_S + O(log
+            z)``, ``L = 37`` and ``S = 7`` (four data-sized strength outputs, two host index copies
+            and the realized-dimension read).
+
+            Complexity: O(T z) + that of ``bt`` time, O(z) memory beyond ``bt``.
+
+            Roofline: the probes are integer-bound (W = 0, I = O(T z)); not a flop
+            roofline; the final build is ``bt``'s (memory-bound, W/Q below 1).
+
+            Work-depth: W/D = W_bt / D, sequential: the probes and the aggregation
+            host loops dominate ``D``.
 
         Args:
             A (torch.Tensor): Fine-grid matrix ``A``, shape ``(n, n)``,
@@ -299,8 +314,8 @@ class TargetDimensionCoarsening(TargetDimensionCoarseningCore[SparseTransferOper
                 protocol's parameter name exactly.
 
         Returns:
-            tuple[torch.Tensor, SparseTransferOperator]: ``(A_coarse,
-                transfer)`` from the sparse `AggregationCoarsening`
+            tuple[torch.Tensor, SparseTransferOperator]: ``(A_coarse, transfer)`` from the
+                sparse `AggregationCoarsening`
                 candidate whose realized coarse dimension is closest to
                 ``target_coarse_dim``.
         """

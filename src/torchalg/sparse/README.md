@@ -28,16 +28,10 @@ algorithm based on the matrix representation they already own.
   block is one block sweep) and raises `NativeLoopUnavailable(OPERAND_OFF_PREPARED)` on an
   operand off the prepared host float64 matrix; the forward/backward smoother called directly
   runs the torch triangular solves, its native sweeps exist only inside a compiled cycle.
-- Every public sparse preconditioner, smoother and coarsening (and the
-  `vcycle_amg`/`wcycle_amg` factories) documents its cost in a `Cost:` docstring
-  section: work `W`, bytes moved `Q`, depth `D`, kernel launches `L` and, where
-  nonzero, host synchronisations `S`, as formulas in `nnz`, the dependency levels
-  of the triangular solves and the hierarchy sizes, stated separately for `Setup`
-  (the matrix-dependent one-off work) and `Apply` (one application, one sweep for a
-  smoother). `tests/test_cost_docstrings.py` requires `W`, `D` and `L` in each
-  phase. A setup that prepares a triangular solve pays four host reads per
-  direction (one zero-pivot test and three count reads of the masked triangle
-  extraction), so IC(0) setup reads the host 9 times and ILU(0) 8 times.
+- Every public sparse preconditioner, smoother and coarsening documents its cost, per
+  phase, in a `Cost:` docstring section; the convention and the analysis method are in
+  `docs/implementations/cost-model.md`, and the formulas are generated into
+  `docs/implementations/cost-preconditioners.md` and `cost-kernels.md`.
 
 Re-run the opt-in experiments in `benchmarks/sparse_dense/` when a device,
 PyTorch version, or matrix family changes materially.

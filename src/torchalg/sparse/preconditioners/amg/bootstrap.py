@@ -363,53 +363,55 @@ class BAMGCoarsening:
         """Build one Bootstrap AMG coarse level from sparse CSR ``A``.
 
         Cost:
-            Per level, ``z = nnz(A)``, ``k`` test vectors, ``s`` compatible-relaxation
-            stages (data dependent), ``nu`` CR sweeps per stage, ``m`` fine rows,
-            ``m_b`` rows at padded width ``c_b`` in each candidate-count chunk,
-            ``caliber`` the interpolatory-set size, ``d`` the algebraic-distance depth. Stages:
-            algebraic distance ``W = O(zk)`` plus its depth-``d`` neighborhood;
-            compatible relaxation ``(s + 1)(nu W_sweep + O(n))`` with
-            ``W_sweep = 4z + 2n`` (one Gauss-Seidel iteration, see
-            ``compatible_relaxation_coarsening``, which runs one rate pass more than
-            it has stages) and ``D = (s + 1) nu D_sweep + s n``, the ``n`` being the
-            host-sequential
-            independent set, which dominates ``D`` of the whole step; one level
-            product ``A V``, ``W = 2zk``, shared by the weights, the distance's
-            correction and the LSR residual; the LS candidates
-            (``sparse_ls_candidates``: on the CPU one fused native pass over the fine
-            rows' depth ``d + 2`` reach per build; on an accelerator the depth
-            ``d + 2`` neighborhood, memoized per level matrix and setup run so the
-            finest level pays it once, then filtered on device);
-            the interpolatory-set selection ``W = (8 caliber - 1) k sum_b m_b c_b`` over
-            row-width chunks (each chunk padded to its own largest candidate count,
-            not the global maximum) and the row fits ``O(m caliber^2 k)``
-            (``batched_select_interpolatory_set``); the
-            Galerkin product ``W = 2 sum nnz(P_k:) + 2 sum nnz((AP)_i:)``
-            (``form_sparse_sparse``) and the test-vector restriction ``V_C``, a ``ck``
-            gather.
-            Totals: ``W = O(zk) + (s + 1)(nu W_sweep + O(n)) + 2zk + W_sel + W_gal``, ``D = (s + 1) nu D_sweep + s n + O(caliber log z)``,
-            ``L = L_CR + L_nb + L_rest`` with the compatible relaxation's
-            ``L_CR = (s + 1)(nu L_sweep + 15) + 9s + 1`` (GS ``L_sweep = 6``), the
-            depth ``d + 2`` neighborhood ``L_nb = 33`` on a memo miss (0 on a hit) and
-            ``L_rest`` the distance, strength, selection, fits and products, a constant
-            number of batched kernels per candidate-width chunk (measured 487 on
-            levels with one chunk up to 905 on the finest levels of lap2d n = 484 and
-            1024, so ``L = 620`` for ``s = 1`` on most levels), and
-            ``S = 2(s + 1) + 25`` (19 on a neighborhood memo hit), all device reads
-            an accelerator pays: two per CR rate pass (the zero-start test and the
-            rate), 6 per depth neighborhood (two calls: the distance's and the
-            memoized depth ``d + 2`` one), 3 for the strength graph, and 10 in the
-            prolongation: the ``nonzero`` splits into C and F points, the boolean-mask
-            gathers of the candidate packing, the candidate-block width, the trust
-            test of each of the two row fits and one ``nonzero`` sizing the
-            empty-selection fallback rows (whose strongest candidates are one batched
-            ``searchsorted`` lookup), never one read per fallback row. ``I`` is the
-            neighborhood, the independent set and the candidate packing.
-            Roofline: every stage has ``W/Q`` below 1 flop per byte (the index work
-            has none), so the step is memory- and host-bound.
-            Work-depth: the selection, fits and SpGEMMs are parallel (large ``W/D``);
-            the CR coarsening is a host-sequential chain (``W/D`` about 1), so setup
-            does not speed up with workers.
+            Per level, ``z = nnz(A)``, ``k`` test vectors, ``s`` compatible-relaxation stages (data
+            dependent), ``nu`` CR sweeps per stage, ``m`` fine rows, ``m_b`` rows at padded width
+            ``c_b`` in each candidate-count chunk, ``caliber`` the interpolatory-set size, ``d`` the
+            algebraic-distance depth. Totals: ``W = O(zk) + (s + 1)(nu W_sweep + O(n)) + 2zk + W_sel
+            + W_gal``, ``D = (s + 1) nu D_sweep + s n + O(caliber log z)``, ``L = L_CR + L_nb +
+            L_rest`` with the compatible relaxation's ``L_CR = (s + 1)(nu L_sweep + 15) + 9s + 1``
+            (GS ``L_sweep = 6``), the depth ``d + 2`` neighborhood ``L_nb = 33`` on a memo miss (0
+            on a hit) and ``L_rest`` the distance, strength, selection, fits and products, a
+            constant number of batched kernels per candidate-width chunk (measured 487 on levels
+            with one chunk up to 905 on the finest levels of lap2d n = 484 and 1024, so about 620
+            for ``s = 1`` on most levels), and ``S = 2(s + 1) + 25`` (19 on a neighborhood memo
+            hit), all device reads an accelerator pays: two per CR rate pass (the zero-start test
+            and the rate), 6 per depth neighborhood (two calls: the distance's and the memoized
+            depth ``d + 2`` one), 3 for the strength graph, and 10 in the prolongation: the
+            ``nonzero`` splits into C and F points, the boolean-mask gathers of the candidate
+            packing, the candidate-block width, the trust test of each of the two row fits and one
+            ``nonzero`` sizing the empty-selection fallback rows (whose strongest candidates are one
+            batched ``searchsorted`` lookup), never one read per fallback row. ``I`` is the
+            neighborhood, the independent set and the candidate packing. ``Q = O(z (V + w) k)`` per
+            stage (every stage reads and writes its operands once; ``V = 8`` bytes, ``w`` the index
+            width; the Galerkin product about twice the one-pass bytes).
+
+            Breakdown: Stages: algebraic distance ``W = O(zk)`` plus its depth-``d`` neighborhood;
+            compatible relaxation ``(s + 1)(nu W_sweep + O(n))`` with ``W_sweep = 4z + 2n`` (one
+            Gauss-Seidel iteration, see ``compatible_relaxation_coarsening``, which runs one rate
+            pass more than it has stages) and ``D = (s + 1) nu D_sweep + s n``, the ``n`` being the
+            host-sequential independent set, which dominates ``D`` of the whole step; one level
+            product ``A V``, ``W = 2zk``, shared by the weights, the distance's correction and the
+            LSR residual; the LS candidates (``sparse_ls_candidates``: on the CPU one fused native
+            pass over the fine rows' depth ``d + 2`` reach per build; on an accelerator the depth
+            ``d + 2`` neighborhood, memoized per level matrix and setup run so the finest level pays
+            it once, then filtered on device); the interpolatory-set selection ``W = (8 caliber - 1)
+            k sum_b m_b c_b`` over row-width chunks (each chunk padded to its own largest candidate
+            count, not the global maximum) and the row fits ``O(m caliber^2 k)``
+            (``batched_select_interpolatory_set``); the Galerkin product ``W = 2 sum nnz(P_k:) + 2
+            sum nnz((AP)_i:)`` (``form_sparse_sparse``) and the test-vector restriction ``V_C``, a
+            ``ck`` gather.
+
+            Complexity: O(z k + s nu z + m caliber^2 k) time, O(z + n k) memory
+            (the level, the test vectors and the candidate packing).
+
+            Roofline: every flop stage has W/Q below 1 flop per byte; the
+            neighborhood, independent set and candidate packing are integer-bound
+            (W = 0, I = O(s (n log n + z))), not a flop roofline, so the step is
+            memory- and host-bound.
+
+            Work-depth: the selection, fits and SpGEMMs are parallel (large
+            W/D); the CR coarsening is a host-sequential chain (W/D about 1), so
+            setup does not speed up with workers.
 
         Args:
             A (torch.Tensor): Sparse CSR fine-grid matrix, shape ``(n, n)``.
@@ -510,7 +512,7 @@ class BAMGCoarsening:
 
     @staticmethod
     def _strongest_candidate(candidates: torch.Tensor, strengths: torch.Tensor) -> torch.Tensor:
-        """Fallback interpolatory set: the single algebraically closest candidate (dense strengths row).
+        """Fallback interpolatory set: the closest candidate by algebraic distance.
 
         Args:
             candidates (torch.Tensor): Long tensor of candidate ``C``-indices.
@@ -753,43 +755,59 @@ class BootstrapAMGPreconditioner(AMGPreconditioner):
     class's own historical (pre-MGE) default behavior exactly.
 
     Cost:
-        Setup, once per matrix, ``N`` levels with ``n_l`` rows and ``z_l`` stored
-        entries, ``H = n_bootstrap_cycles + 1`` hierarchy builds:
-        ``BootstrapSetup.run``'s Cost with the sparse ``BAMGCoarsening.build_transfer``
-        (``bt``) per level and build, plus ``n_bootstrap_cycles`` improvement passes;
-        the discarded builds are the algorithm's design (the improvement passes refine
-        test vectors, not the kept hierarchy). Each build also relaxes ``k_r`` test
-        vectors by ``eta`` symmetric Gauss-Seidel iterations per level,
-        ``eta (4 z_l + 2 n_l) k_r``, and each improvement pass runs ``eta``
-        GS-smoothed V(1,1) cycles on the ``N - 1`` sub-hierarchies, ``k_r`` sum over
-        sub-hierarchies of ``(9 z_l + 4 nnz(P_l) + O(n_l)) + 2c^2`` per cycle (``c``
-        the coarsest order). Totals: ``W = H sum_l [W_bt,l + eta (4z_l + 2n_l) k_r]
-        + (H - 1) eta W_improve``, ``D = H sum_l [D_bt,l + eta (lv_f,l + lv_b,l)]
-        + (H - 1) eta D_improve`` with ``D_bt,l = O(n_l)`` per CR stage from the
-        host-sequential independent set, ``L = H sum_l (L_bt,l + 6 eta) + M L_gs
-        + (H - 1)(2 + sum_i eta (L_V,i + 2)) + L_solve`` and
-        ``S = H sum_l S_bt,l + M S_gs + S_solve``, with ``M`` the distinct level
-        matrices whose Gauss-Seidel relaxation is prepared (``L_gs = 89``,
-        ``S_gs = 18``, see ``prepare_csr_gauss_seidel``; the finest level is
-        prepared once per run) and ``L_solve``, ``S_solve`` the final solve-cycle
-        prepare, one more Gauss-Seidel ``prepare`` per non-coarsest level
-        (``L_gs``, ``S_gs`` each; the solve smoother does not share the setup's
-        memo). ``BAMGCoarsening`` reads dominate ``S``. Smoothers and transposes
-        used by the setup are prepared once per level matrix and shared across
-        the run. The setup does not speed up with workers and is the largest
-        term of the method's total cost.
-        Apply, one V(``a``, ``b``) cycle with symmetric Gauss-Seidel smoothing
-        (``GaussSeidelSmoother``'s Apply per step), per non-coarsest level ``l``:
-        ``(a + b)(2z_l + 7n_l) + 2(z_l - n_l) + 4 nnz(P_l) + O(n_l)`` flops (the
-        ``U x`` product once per pre- and post-smoothing call) and
-        ``5(a + b) + 4`` launches, plus the coarsest cached-inverse product
-        ``2c^2``: ``W = sum_l [(a + b)(2z_l + 7n_l) + 2(z_l - n_l) + 4 nnz(P_l)
-        + O(n_l)] k + 2c^2 k``, ``L = sum_l [5(a + b) + 4] + 1``, ``S = 0``, and
-        ``D = sum_l [(a + b)(lv_f,l + lv_b,l + 3) + 2 (ceil(log2 m_P) + 1)]
-        + ceil(log2 c) + 1``, with ``lv_f,l``, ``lv_b,l`` the dependency levels
-        of the level's two triangles. The sweeps' recurrence sets the depth; on
-        the CPU a float64 matrix runs the native sweeps, which are
-        single-threaded. Roofline: memory-bound, like every sparse sweep.
+        Setup, once per matrix:
+            ``N`` levels with ``n_l`` rows and ``z_l`` stored entries, ``C_op = Σ z_l / z_0``, ``V =
+            8`` bytes, ``w`` the index width, ``H = n_bootstrap_cycles + 1`` hierarchy builds:
+            ``BootstrapSetup.run``'s Cost with the sparse ``BAMGCoarsening.build_transfer`` (``bt``)
+            per level and build, plus ``n_bootstrap_cycles`` improvement passes; the discarded
+            builds are the algorithm's design (the improvement passes refine test vectors, not the
+            kept hierarchy). Each build also relaxes ``k_r`` test vectors by ``eta`` symmetric
+            Gauss-Seidel iterations per level, ``eta (4 z_l + 2 n_l) k_r``, and each improvement
+            pass runs ``eta`` GS-smoothed V(1,1) cycles on the ``N - 1`` sub-hierarchies, ``k_r``
+            sum over sub-hierarchies of ``(9 z_l + 4 nnz(P_l) + O(n_l)) + 2c^2`` per cycle (``c``
+            the coarsest order). Totals: ``W = H sum_l [W_bt,l + eta (4z_l + 2n_l) k_r] + (H - 1)
+            eta W_improve``, ``D = H sum_l [D_bt,l + eta (lv_f,l + lv_b,l)] + (H - 1) eta
+            D_improve`` with ``D_bt,l = O(n_l)`` per CR stage from the host-sequential independent
+            set, ``L = H sum_l (L_bt,l + 6 eta) + M L_gs + (H - 1)(2 + sum_i eta (L_V,i + 2)) +
+            L_solve`` and ``S = H sum_l S_bt,l + M S_gs + S_solve``, with ``M`` the distinct level
+            matrices whose Gauss-Seidel relaxation is prepared (``L_gs = 89``, ``S_gs = 18``, see
+            ``prepare_csr_gauss_seidel``; the finest level is prepared once per run) and
+            ``L_solve``, ``S_solve`` the final solve-cycle prepare, one more Gauss-Seidel
+            ``prepare`` per non-coarsest level (``L_gs``, ``S_gs`` each; the solve smoother does not
+            share the setup's memo). ``BAMGCoarsening`` reads dominate ``S``. Smoothers and
+            transposes used by the setup are prepared once per level matrix and shared across the
+            run. The setup does not speed up with workers and is the largest term of the method's
+            total cost; ``Q = O(H C_op z_0 (V + w) eta k_r)``.
+
+            Complexity: O(H (C_op z_0 eta k_r + sum_l bt_l)) time, O(C_op z_0)
+            memory (the kept hierarchy; the discarded builds are freed).
+
+            Roofline: W/Q below 1 flop per byte (memory-bound), the CR
+            independent sets and neighborhoods integer-bound (W = 0), not a flop
+            roofline.
+
+            Work-depth: W/D low, host-sequential in the CR step.
+        Apply, per call with ``k`` columns:
+            one V(``a``, ``b``) cycle with symmetric Gauss-Seidel smoothing
+            (``GaussSeidelSmoother``'s Apply per step), per non-coarsest level ``l``: ``(a + b)(2z_l
+            + 7n_l) + 3 z_l - n_l + 4 nnz(P_l) + O(n_l)`` flops (``3 z_l`` is the residual SpMV plus
+            the post-smoothing ``U x``) and ``5(a + b) + 4`` launches, plus the coarsest
+            cached-inverse product ``2c^2``: ``W = sum_l [(a + b)(2z_l + 7n_l) + 3 z_l - n_l + 4
+            nnz(P_l) + O(n_l)] k + 2c^2 k``, ``L = sum_l [5(a + b) + 4] + 1``, ``S = 0``, ``Q =
+            sum_l [(a + b)(z_l + n_l)(V + w) + 2 nnz(P_l) (V + w) + O((a + b) V n_l k)] + V(c^2 +
+            2ck)`` (one matrix read per use; unverified), and ``D = sum_l [(a + b)(lv_f,l + lv_b,l +
+            3) + 2 (ceil(log2 m_P) + 1)] + ceil(log2 c) + 1``, with ``lv_f,l``, ``lv_b,l`` the
+            dependency levels of the level's two triangles. The sweeps' recurrence sets the depth;
+            on the CPU a float64 matrix runs the native sweeps, which are single-threaded.
+
+            Complexity: O(C_op z_0 k) time, O(n_0 k) memory (workspace);
+            about ``(a + b) C_op + 2 sum_l nnz(P_l) / z_0`` WU, ``1 WU = 2 z_0 k``.
+
+            Roofline: W/Q about 0.15 flops per byte, memory-bound like every
+            sparse sweep.
+
+            Work-depth: W/D = W / D, level-limited by the Gauss-Seidel
+            recurrence and sequential over levels.
 
     Args:
         k_r (int): Number of relaxation-derived test vectors.

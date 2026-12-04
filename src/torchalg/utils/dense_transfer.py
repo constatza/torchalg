@@ -24,6 +24,30 @@ class DenseTransferOperator:
     Prolongation: ``P @ coarse`` (inject coarse correction to fine grid).
     Restriction: ``P.T @ fine`` (Galerkin restriction, R = P^T).
 
+    Cost:
+        Setup:
+            ``W = 0``, ``Q = 0``, ``D = 0``, ``L = 0``, ``S = 0``: the constructor keeps ``P`` and
+            its transposed view, with no copy.
+
+            Breakdown: ``moved_to`` copies ``P`` once (``Q = 2 V n_f n_c``, ``L = 1``).
+
+            Complexity: ``O(1)`` time, ``O(1)`` extra memory.
+
+            Roofline: no flops, no traffic.
+
+            Work-depth: ``W/D`` is undefined (no work).
+        Apply, per call with ``k`` columns (``prolongate`` or ``restrict``):
+            ``W = 2 n_f n_c k``, ``Q = V (n_f n_c + (n_f + n_c) k)``, ``D = ceil(log2 max(n_f, n_c))
+            + 1``, ``L = 1``, ``S = 0``, for ``n_f`` fine and ``n_c`` coarse unknowns and ``V = 8``
+            bytes per ``float64``; the transposed view needs no copy.
+
+            Complexity: ``O(n_f n_c k)`` time, ``O((n_f + n_c) k)`` workspace.
+
+            Roofline: ``W/Q`` is about 0.25 flop per byte at ``k = 1``, rising to
+            ``k / 4`` (memory-bound for a vector, compute-bound for a block).
+
+            Work-depth: ``W/D = 2 n_f n_c k / (ceil(log2 max(n_f, n_c)) + 1)`` (parallel).
+
     Args:
         P (torch.Tensor): Prolongation matrix (n_fine x n_coarse), dense.
     """

@@ -37,10 +37,19 @@ class PreparedMulticolorGaussSeidel:
     """Multicolour symmetric Gauss-Seidel bound to one dense matrix (``PreparedSmoother``).
 
     Cost:
-        Apply, one symmetric iteration, dense ``(n, n)`` matrix, ``k`` columns, ``c``
-        colours: per class and direction two dense products over the class's rows (the
-        zero entries included), so ``W = 4n^2 k + O(nk)``, ``Q = V(2n^2 + O(cnk))``,
-        ``D = 2c(ceil(log2 n) + 3)``, ``L = 12c`` and ``S = 0``.
+        Apply:
+            one symmetric iteration, dense ``(n, n)`` matrix, ``k`` columns, ``c`` colours, ``V =
+            8`` bytes: per class and direction two dense products over the class's rows (the zero
+            entries included), so ``W = 8 n^2 k + O(nk)``, ``Q = V (4 n^2 + O(c n k))``, ``D =
+            2c(ceil(log2 n) + 3)``, ``L = 12c`` and ``S = 0``.
+
+            Complexity: ``O(n^2 k)`` time per iteration, ``O(n^2)`` memory (the ``before`` and
+            ``after`` splits are two dense copies of the rows).
+
+            Roofline: ``W/Q = k / 4`` flops per byte (memory-bound for small ``k``).
+
+            Work-depth: ``W/D = 4 n^2 k / (c (ceil(log2 n) + 3))``; parallel inside a class,
+            sequential across the ``2c`` class updates.
 
     Attributes:
         matrix (torch.Tensor): The dense matrix ``A`` (for cycle residuals).
@@ -92,10 +101,17 @@ def prepare_multicolor_gauss_seidel(A: torch.Tensor) -> PreparedMulticolorGaussS
     """Colour the pattern of the dense ``A`` and split each class's rows by column colour.
 
     Cost:
-        Once per matrix, ``c`` colours: one sparse copy of the pattern for the greedy
-        colouring (``W = O(n^2)``, an ``O(nnz)`` host pass), then per class two masked
-        row copies, ``W = O(n^2)`` in all, ``D = O(nnz)`` (the serial
-        colouring pass), ``L = O(c)`` and ``S = c + 1``.
+        Once per matrix, ``c`` colours, ``z = nnz``, ``V = 8`` bytes: ``W = 0``,
+        ``I = O(n^2 + z)`` (the pattern scan and the greedy colouring, an ``O(z)`` host pass),
+        ``Q = O(V n^2)`` (the pattern scan, then per class a row gather and two masked row
+        copies, ``O(V n^2)`` over all classes), ``D = O(z)`` (the serial colouring pass),
+        ``L = O(c)`` and ``S = c + 1``.
+
+        Complexity: ``O(n^2)`` time, ``O(n^2)`` memory (two dense row splits).
+
+        Roofline: integer-bound (``W = 0``, ``I = O(n^2 + z)``); not a flop roofline.
+
+        Work-depth: ``W/D = 0``; the colouring is sequential, the row splits parallel.
 
     Args:
         A (torch.Tensor): Dense square matrix.

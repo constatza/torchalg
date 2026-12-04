@@ -33,6 +33,24 @@ class BasisRoute(StrEnum):
     they are not orthonormal. POD refuses it under the same guard as ``GRAM``. The Ritz trial
     space has floor ``_GRAM_MIN_SIGMA_RATIO`` and its Rayleigh-Ritz vectors are not orthonormal
     (see ``compute_ritz_basis``).
+
+    Cost:
+        ``W = 6 K k^2 + 20 k^3``, ``Q = O(V (n N + k^2))``, ``D = 60 k``, ``L = 1``, ``S = 1`` for
+        ``SVD``, with ``N`` snapshots of ``n`` dofs, ``k = min(N, n)``, ``K = max(N, n)``, ``r``
+        kept modes and ``V = 8`` bytes per ``float64``.
+
+        Breakdown: ``GRAM``: ``W = 2 K k^2 + 9 k^3 + 2 n N r + 3 n r^2 + r^3 / 3`` (Gram product,
+        ``eigh``, back-projection when ``N <= n``, Cholesky-QR), ``D = O(k + r)``, ``L = 5`` and ``S
+        = 3`` (unverified). ``GRAM_UNORTHOGONALIZED``: the same without the Cholesky-QR terms, ``L =
+        3`` and ``S = 2`` (unverified).
+
+        Complexity: ``O(K k^2)`` time, ``O(n N + k^2)`` memory, for every route.
+
+        Roofline: ``W/Q`` is about ``0.75 k`` flop per byte for ``SVD`` and ``0.25 k`` for
+        the Gram routes (compute-bound from ``k`` of a few tens).
+
+        Work-depth: ``W/D = K k / 10`` for ``SVD`` (bidiagonalization chain); the Gram
+        routes are about three times shallower and cost a third to 0.4 of the flops.
     """
 
     SVD = "svd"
@@ -257,11 +275,16 @@ def _gram_basis(snapshots: torch.Tensor, mode_count: _ModeCount) -> torch.Tensor
     """POD basis from the Gram eigenproblem, refused when its modes are too small to trust.
 
     Cost:
-        ``W = 2 M m^2 + 9 m^3 + 2 n N r`` (``N <= n``), with ``M``, ``m``, ``N``, ``n`` as in
-        ``_gram_eigenpairs``. ``Q`` and ``D`` as there; ``L = O(1)``, ``S = O(1)`` (the rank
-        resolution and the accuracy test each read one value).
+        ``W = 2 M m^2 + 9 m^3 + 2 n N r`` (``N <= n``), ``Q = O(V (n N + m^2))``,
+        ``D = O(m)`` (the ``eigh`` chain), ``L = O(1)``, ``S = 2`` (the rank resolution and the
+        accuracy test each read one value), with ``M``, ``m``, ``N``, ``n`` as in
+        ``_gram_eigenpairs`` and ``r`` the kept modes.
+
+        Complexity: ``O(M m^2 + n N r)`` time, ``O(n N + m^2)`` memory.
+
         Roofline: the Gram GEMM has ``W/Q`` of about ``m / 16`` flops per byte, so it is
         compute-bound from ``m`` of a few tens; the back-projection is memory-bound.
+
         Work-depth: ``W/D`` is large in the GEMMs and lowest in ``eigh``'s chain, which
         bounds the parallel speed-up of the fit.
 
@@ -512,20 +535,25 @@ def compute_pod_basis(
       dtype, with no separate ``device`` parameter needed.
 
     Cost:
-        ``N`` = ``n_samples``, ``n`` = ``n_dofs``, ``k`` = ``min(N, n)``, ``K`` =
-        ``max(N, n)``, ``r`` = retained modes. Unweighted, SVD route: ``W ~ 6 K k^2 + 20 k^3``,
-        ``Q = O(V (n N + k^2))`` with ``V = 8`` bytes per ``float64``, ``D`` about ``60 k``
-        (the bidiagonalization chain), ``L = 1``, ``S = O(1)``. Unweighted, Gram route:
-        ``W ~ 2 K k^2 + 9 k^3``, plus ``2 n N r`` for the back-projection when ``N <= n``,
-        plus ``3 n r^2 + r^3 / 3`` for the Cholesky-QR pass (``L = 2``, ``S = 1``), see
-        ``_gram_basis`` for ``Q``, ``D`` and the roofline. The unorthogonalized Gram route
-        is the same without the Cholesky-QR term. Weighted
-        (``inner_product``): ``W = O(n k^2 + k nnz(W))``, ``D = O(k)`` (the thin QR and the
-        ``k x k`` factorizations are chains over ``k``).
+        ``W = 6 K k^2 + 20 k^3``, ``Q = O(V (n N + k^2))``, ``D = 60 k`` (the bidiagonalization
+        chain), ``L = 1``, ``S = 1`` for the unweighted SVD route, with ``N = n_samples``, ``n =
+        n_dofs``, ``k = min(N, n)``, ``K = max(N, n)``, ``r`` retained modes and ``V = 8`` bytes per
+        ``float64``.
+
+        Breakdown: The recorder counts the SVD as ``22 K k^2`` flops, not the Golub-Van Loan ``6 K
+        k^2 + 20 k^3``. Unweighted Gram route: ``W = 2 K k^2 + 9 k^3`` plus ``2 n N r`` for the
+        back-projection when ``N <= n``, plus ``3 n r^2 + r^3 / 3`` for the Cholesky-QR pass; ``S =
+        3`` and ``L = 5`` (unverified); see ``_gram_basis`` for ``Q``, ``D`` and the roofline. The
+        unorthogonalized Gram route is the same without the Cholesky-QR term. Weighted
+        (``inner_product``): ``W = O(n k^2 + k nnz(W))``, ``D = O(k)`` (the thin QR and the ``k x
+        k`` factorizations are chains over ``k``). Fitting is offline, once per family of matrices,
+        and is the dominant offline flop term when ``k`` is large because it grows as ``K k^2``.
+
+        Complexity: ``O(K k^2)`` time, ``O(n N + k^2)`` memory.
+
         Roofline: ``W/Q`` is large for every route (``O(k)`` flops per byte), so the fit is
-        compute-bound; the flop count, not the traffic, is the cost. Fitting is offline,
-        once per family of matrices, and is the dominant offline flop term when ``k`` is
-        large because it grows as ``K k^2``.
+        compute-bound; the flop count, not the traffic, is the cost.
+
         Work-depth: ``W/D`` is large in the BLAS3 stages, bounded by the factorization
         chain (``D = O(k)``).
 
@@ -662,17 +690,25 @@ def compute_ritz_basis(
     iteration counts of ``GRAM`` on every measured cell.
 
     Cost:
-        ``N`` snapshots, ``n`` dofs, ``z = nnz(A)`` (``n^2`` dense), ``K = max(N, n)``,
-        ``m = min(N, n)``, ``r`` = trial dimension (``r <= m``), ``c = rank``, ``V = 8`` bytes
-        per ``float64``. Common to all routes after the basis: ``W = 2 z r + 2 n r^2``
-        (``A Q`` and ``Q^T (A Q)``) ``+ 9 r^3`` (``eigh``) ``+ 2 n r c`` (``Q Y_c``);
-        ``D = O(r)`` for the ``eigh`` chain; ``L = O(1)``; ``S = O(1)`` (the trial dimension
-        is read once).
-        SVD route basis: ``W = 6 K m^2 + 20 m^3``, ``Q = O(V (n N + m^2))``, ``D`` about ``60 m``.
-        Gram-family basis: ``W = 2 K m^2 + 9 m^3`` (Gram product and ``eigh``) ``+ 2 n N r``
-        (back-projection, ``N <= n`` only); ``Q = O(V (n N + m^2))``, ``D = O(m)`` (the ``eigh``
-        chain). ``GRAM`` adds ``2 n r^2 + r^3 / 3`` (Cholesky-QR, see ``_cholesky_qr``) and an
-        ``O(r)`` Cholesky chain; ``GRAM_UNORTHOGONALIZED`` adds nothing.
+        ``W = 2 z r + 2 n r^2 + 9 r^3 + 2 n r c`` plus the route's basis term, ``Q = O(V (n N + m^2
+        + z + n r))``, ``D = O(r)`` plus the route's chain, ``L = O(1)`` and ``S = 4`` (unverified:
+        the finiteness and zero tests, the trial dimension and the symmetry test), with ``N``
+        snapshots, ``n`` dofs, ``z = nnz(A)`` (``n^2`` dense), ``K = max(N, n)``, ``m = min(N, n)``,
+        ``r`` the trial dimension (``r <= m``), ``c = rank`` and ``V = 8`` bytes per ``float64``.
+        The common terms are ``A Q`` and ``Q^T (A Q)``, the ``eigh`` of ``H`` and ``Q Y_c``.
+
+        Breakdown: Basis term: SVD route ``6 K m^2 + 20 m^3`` with ``D = 60 m``; Gram family ``2 K
+        m^2 + 9 m^3 + 2 n N r`` (the back-projection, ``N <= n`` only) with ``D = O(m)`` (the
+        ``eigh`` chain); ``GRAM`` adds ``2 n r^2 + r^3 / 3`` (Cholesky-QR, see ``_cholesky_qr``) and
+        an ``O(r)`` chain, ``GRAM_UNORTHOGONALIZED`` adds nothing. Snapshot generation is offline.
+
+        Complexity: ``O(K m^2 + z r + n r^2)`` time, ``O(n N + n r + z)`` memory.
+
+        Roofline: compute-bound (``W/Q`` grows with ``m`` and ``r``, as for
+        ``compute_pod_basis``), except ``A Q`` at 0.2 flop per byte.
+
+        Work-depth: ``W/D`` is large in the BLAS3 stages, bounded by the ``eigh`` chain
+        (``D = O(r)``) and the SVD's chain on the SVD route.
 
     Args:
         snapshots (torch.Tensor): Snapshot ensemble, shape ``(N, n)``; any row rank.

@@ -131,22 +131,30 @@ class PreparedSymmetricGaussSeidel:
     """Symmetric Gauss-Seidel bound to one matrix (``PreparedSmoother``).
 
     Cost:
-        Apply, one symmetric iteration of ``smooth``, dense ``(n, n)`` matrix, ``k``
-        columns, ``V = 8`` bytes per ``float64``: per direction one dense product with
-        the stored strict triangle (``2n^2 k``, the zero half included), a subtraction
-        and one triangular solve (``n^2 k``), so ``W = 6n^2 k + 2nk``,
-        ``Q = V(3n^2 + 8nk)`` (each strict triangle is stored and read as a full
-        ``n x n`` matrix, each solve reads half of its system),
-        ``D = 2(n + ceil(log2 n) + 2)`` (each solve a substitution recurrence of ``n``
-        steps after the product's row reduction), ``L = 6`` (8 with frozen rows, the
-        ``where`` per direction) and ``S = 0``. The cost is independent of the
-        sparsity of ``A``.
-        ``smooth_from_zero`` with ``s`` iterations skips the first product:
-        ``W = 4n^2 k + nk + (s - 1)(6n^2 k + 2nk)``, ``L = 4 + 6(s - 1)``.
-        Roofline: ``W/Q`` is about 0.25 flop per byte for ``k = 1`` (memory-bound).
-        Work-depth: ``W/D`` is about ``3nk``; the ``2n``-step depth keeps the sweep on
-        the CPU (``Placement.SEQUENTIAL_SWEEP``). The setup is
-        ``prepare_symmetric_gauss_seidel``'s cost.
+        Apply:
+            one symmetric iteration of ``smooth``, dense ``(n, n)`` matrix, ``k`` columns, ``V = 8``
+            bytes per ``float64``: per direction one product with the strict triangle (``n^2 k``
+            on the stored half), a subtraction and one triangular solve (``n^2 k``), so
+            ``W = 4 n^2 k + 2 n k``, ``Q = V (2 n^2 + 8 n k)`` (each strict triangle read once by
+            its product, each solve reads half of its system), ``D = 2 (n + ceil(log2 n) + 2)``
+            (each solve a substitution recurrence of ``n`` steps after the product's row
+            reduction), ``L = 6`` (8 with frozen rows, the ``where`` per direction) and ``S = 0``.
+            The cost is independent of the sparsity of ``A``.
+
+            Breakdown: executed, each strict triangle is stored and read as a full ``n x n``
+            matrix, so the dense product also multiplies the zero half (``2 n^2 k`` per
+            direction): ``W = 6 n^2 k + 2 n k`` and ``Q = V (3 n^2 + 8 n k)``.
+            ``smooth_from_zero`` with ``s`` iterations skips the first product: executed work
+            ``4 n^2 k + n k + (s - 1)(6 n^2 k + 2 n k)`` and ``4 + 6 (s - 1)`` launches.
+
+            Complexity: ``O(n^2 k)`` time per iteration, ``O(n k)`` workspace.
+
+            Roofline: ``W/Q`` is about 0.25 flops per byte for ``k = 1`` (memory-bound).
+
+            Work-depth: ``W/D`` is about ``3 n k``; the ``2n``-step depth keeps the sweep
+            on the CPU (``Placement.SEQUENTIAL_SWEEP``).
+
+        The setup is ``prepare_symmetric_gauss_seidel``'s cost.
 
     Attributes:
         matrix (torch.Tensor): The dense matrix ``A`` (for cycle residuals).
@@ -220,17 +228,25 @@ def prepare_symmetric_gauss_seidel(
     """Build the forward and backward triangular systems of ``matrix`` once.
 
     Cost:
-        Dense ``(n, n)`` matrix, ``V = 8`` bytes per ``float64``. With every row
+        Dense ``(n, n)`` matrix, ``V = 8`` bytes per ``float64``, every row
         updatable: per direction a zero-diagonal test and one strict-triangle copy,
-        ``W = 0`` (no arithmetic beyond ``n`` comparisons), ``Q = 4Vn^2``,
+        ``W = 0`` (no arithmetic beyond ``n`` comparisons), ``Q = 4 V n^2``,
         ``D = 3`` (the two directions are independent), ``L = 8`` (the two reads
-        included) and ``S = 2`` (one
-        ``any`` read per direction decides whether rows are frozen). With frozen rows
-        (a zero diagonal, or ``rows`` given) each direction also builds its masked
-        triangle: ``W = 2n^2`` more per direction (row mask multiply, identity add),
-        ``Q`` about ``8Vn^2`` more per direction, ``D = 7`` and ``L = 20``; ``rows``
-        adds two kernels for the active mask. Each sweep is
-        ``PreparedSymmetricGaussSeidel``'s cost.
+        included) and ``S = 2`` (one ``any`` read per direction decides whether rows are
+        frozen).
+
+        Breakdown: with frozen rows (a zero diagonal, or ``rows`` given) each direction also
+        builds its masked triangle, ``2 n^2`` more flops (row mask multiply, identity add) and
+        about ``8 V n^2`` more bytes per direction, depth 7 and 20 launches in all; ``rows``
+        adds two kernels for the active mask. Each sweep is ``PreparedSymmetricGaussSeidel``'s
+        cost.
+
+        Complexity: ``O(n^2)`` time, ``O(n^2)`` memory (two strict triangles; two more
+        full matrices with frozen rows).
+
+        Roofline: no flops (``W = 0``); a copy bound by ``Q = 4 V n^2`` bytes.
+
+        Work-depth: ``W/D = 0``; the two directions are independent.
 
     Args:
         matrix (torch.Tensor): Dense matrix ``A``, shape ``(n, n)``.
@@ -261,10 +277,16 @@ class PreparedForwardBackwardGaussSeidel:
     symmetric cycle at half the sweeps of symmetric Gauss-Seidel on both sides.
 
     Cost:
-        Apply, one sweep of a dense ``(n, n)`` matrix, ``k`` columns: one strict-triangle
-        product (``2n^2 k``), a subtraction and one triangular solve (``n^2 k``),
-        ``W = 3n^2 k + nk``, ``Q = V(2n^2 + 4nk)``, ``D = n + ceil(log2 n) + 2``,
-        ``L = 3`` and ``S = 0``; the first forward sweep from zero skips the product.
+        Apply, one sweep of a dense ``(n, n)`` matrix, ``k`` columns, ``V = 8`` bytes:
+            one strict-triangle product (``2n^2 k``), a subtraction and one triangular solve (``n^2
+            k``), ``W = 3 n^2 k + n k``, ``Q = V (2 n^2 + 4 n k)``, ``D = n + ceil(log2 n) + 2``,
+            ``L = 3`` and ``S = 0``; the first forward sweep from zero skips the product.
+
+            Complexity: ``O(n^2 k)`` time, ``O(n k)`` workspace.
+
+            Roofline: ``W/Q = 0.19`` flops per byte at ``k = 1`` (memory-bound).
+
+            Work-depth: ``W/D`` is about ``3 n k`` (sequential substitution).
 
     Attributes:
         sweeps (PreparedSymmetricGaussSeidel): The matrix's two prepared directions.

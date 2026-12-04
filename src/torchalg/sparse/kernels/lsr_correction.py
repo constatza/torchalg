@@ -42,6 +42,21 @@ def sparse_lsr_correction(
     ``target_rows``. Pure function: returns a new tensor, never mutates
     ``test_vectors``.
 
+    Cost:
+        ``W = 2 t k``, ``Q = V (2 n k + 3 t k + 2 t)``, ``D = 6``, ``L = 11``, ``S = 0``, for ``t``
+        target rows and ``k`` test vectors. The terms are the clone of ``V`` (``2 n k``), the two
+        row gathers and the scatter of ``t`` rows, and the diagonal of the targets.
+
+        Breakdown: Added by the callees: ``sparse_diagonal`` (all ``n`` entries) and, when
+        ``product`` is not passed, the SpMV ``W = 2 z k``, ``D = ceil(log2 m) + 1``.
+
+        Complexity: ``O(n k + t k)`` time, ``O(n k)`` memory (the corrected copy).
+
+        Roofline: ``W/Q`` is about ``2 t / (V (2 n + 3 t))``, 0.05 flop per byte at
+        ``t = n`` (memory-bound).
+
+        Work-depth: ``W/D = t k / 3`` (parallel: rows are independent).
+
     Args:
         test_vectors (torch.Tensor): Test vectors ``V``, shape ``(n, k)``.
         matrix (torch.Tensor): Sparse CSR matrix ``A``, shape ``(n, n)``.

@@ -39,10 +39,21 @@ PyAMG inverts the diagonal blocks with ``pinv_array`` at this cutoff, so a singu
 def block_pseudo_inverses(blocks: torch.Tensor) -> torch.Tensor:
     """Pseudo-inverse of each diagonal block at PyAMG's cutoff.
 
-    Args:
-        blocks (torch.Tensor): Diagonal blocks, shape ``(nodes, b, b)``, float32 or float64.
+    Cost:
+        ``n_b`` blocks of order ``b`` (``n = n_b b``), ``V = 8`` bytes per ``float64``:
+        ``W = 24 n_b b^3`` (the SVD behind ``pinv``, textbook coefficient), ``Q = 2 V n_b b^2``,
+        ``D = O(b)`` (unverified; blocks are independent, the SVD of each is a chain in
+        ``b``), ``L = O(1)`` (unverified), ``S = 0``.
 
-    Returns:
+        Complexity: O(n b^2) time, O(n b) memory.
+
+        Roofline: W/Q = 12 b / V = 1.5 b flops per byte; memory-bound below the machine
+        balance (``b`` of 1 to 6 for elasticity), compute-bound only for large blocks.
+
+        Work-depth: W/D = 24 n_b b^3 / O(b), large: the blocks are independent.
+
+    Args:
+        blocks (torch.Tensor): Diagonal blocks, shape ``(nodes, b, b)``, float32    Returns:
         torch.Tensor: ``D_I^+`` per node, same shape.
     """
     return torch.linalg.pinv(blocks, rtol=BLOCK_PINV_RTOL[blocks.dtype])
@@ -53,11 +64,25 @@ class PreparedBlockGaussSeidel:
     """Symmetric block Gauss-Seidel bound to one matrix (``PreparedSmoother``).
 
     Cost:
-        Apply, one symmetric iteration, ``k`` columns, ``b`` dofs per node: the pointwise
-        sweeps on ``M`` (``sweeps``' Apply, with ``nnz(M)`` up to ``b`` times the
-        off-block entries of ``A`` plus ``n``) after one batched block product scaling
-        the right-hand side, ``W = 2nbk``, ``D = ceil(log2 b) + 1``, ``L = 1`` and
-        ``S = 0`` per ``smooth`` call. ``residual`` is ``A``'s product and a subtraction.
+        Symbols: ``k`` columns, ``b`` dofs per node, ``n`` rows, ``V = 8`` bytes per
+        ``float64``. The caller pays the setup (``block_pseudo_inverses`` and the pointwise
+        sweeps' own ``prepare`` on ``M``); this record only binds them.
+
+        Apply, per ``smooth`` call with ``k`` columns:
+            One symmetric iteration is one batched block product scaling the right-hand side, then
+            the pointwise sweeps on ``M`` (``sweeps``' Apply, with ``nnz(M)`` up to ``b`` times the
+            off-block entries of ``A`` plus ``n``): ``W = 2 n b k + W_sweeps``, ``Q = V (n b + 2 n
+            k) + Q_sweeps``, ``D = ceil(log2 b) + 1 + D_sweeps``, ``L = 1 + L_sweeps`` and ``S =
+            0``. ``residual`` is ``A``'s product and a subtraction (``level_residual``). Each
+            further step repeats the sweeps only: the scaling is paid once per call.
+
+            Complexity: O(n b k) time plus the sweeps', O(n k) workspace.
+
+            Roofline: the scaling has W/Q = 2 b / (V (b + 2)) flops per byte at ``k = 1``,
+            below 0.25 (memory-bound); the sweeps are as the pointwise smoother's.
+
+            Work-depth: the scaling is parallel (``D = ceil(log2 b) + 1``); the sweeps are
+            level-limited, as ``sweeps``.
 
     Attributes:
         matrix (torch.Tensor): Level matrix ``A``, for cycle residuals.

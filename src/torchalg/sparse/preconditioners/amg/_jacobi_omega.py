@@ -88,13 +88,26 @@ def jacobi_spectral_radius(matrix: torch.Tensor) -> torch.Tensor:
         object instead of once per consumer, so a Jacobi-smoothed,
         aggregation-coarsened level pays one run, not two.
 
-        Per memo miss, ``z = nnz``, ``P`` Arnoldi passes of ``m = 15`` steps:
-        ``W = z + n`` for the diagonal scaling plus ``P (2zm + 4nm(m + 1))``
-        for the estimate, ``D = P m (ceil(log2 n) + 1) * O(1)`` and
-        ``S = P``; a memo hit costs nothing. ``P`` is data dependent
-        (restarting stops once the Ritz pair is within tolerance), usually 1
-        to 2. ``Q`` is the SpMV and basis traffic of those passes, with
-        ``W/Q`` below 0.2 flop per byte (memory-bound).
+        Per memo miss, ``z = nnz``, ``P`` Arnoldi passes of ``m = 15`` steps,
+        ``V = 8`` bytes: ``W = z + n`` for the diagonal scaling plus
+        ``P (2zm + 2nm(m + 1) + 25m^3 + 3n(m + 1)) + 2nm(P - 1)`` for the estimate (CPU
+        modified Gram-Schmidt and host eigensolve; ``4nm(m + 1)`` replaces the second term
+        for the block variant registered for CUDA), ``Q = P (m (z (V + w) + 2Vn) +
+        2Vnm(m + 1))`` (the SpMV and basis traffic of those passes: ``m`` SpMVs plus
+        ``2Vnm(m + 1)`` per pass; ``w = 4``: the estimate narrows a CSR matrix to int32
+        indices once), ``D = P (m (m + 1) / 2)(ceil(log2 n) + 1)`` (CPU modified
+        Gram-Schmidt), ``L = P (3m(m + 1) / 2 + 9m) + O(P)`` on the CPU (``O(P m)`` on a
+        GPU) and ``S = P + 1`` (the Hessenberg copy of each pass and the diagonal scaling's
+        row expansion); a memo hit costs nothing. ``P`` is
+        data dependent (restarting stops once the Ritz pair is within tolerance),
+        usually 1 to 2.
+
+        Complexity: O(P m (z + n m)) time, O(n m) memory (the Krylov basis).
+
+        Roofline: W/Q below 0.2 flops per byte (memory-bound).
+
+        Work-depth: W/D = P (2zm + 2nm(m + 1)) / (P (m (m + 1) / 2)(ceil(log2 n) + 1)),
+        parallel inside each step but a chain of ``P m`` dependent steps.
 
     Args:
         matrix (torch.Tensor): Square sparse CSR matrix ``A``.
@@ -111,20 +124,29 @@ def jacobi_omega(
     """Resolve a Jacobi damping factor: the explicit value, else ``nominal / rho``.
 
     Cost:
-        An explicit ``override`` costs one scalar conversion (``W = 0``, ``L = 1``,
-        ``S = 0``). Otherwise the cost is that of ``jacobi_spectral_radius`` on
-        a memo miss: ``P`` Arnoldi passes of ``m = 15`` steps,
-        ``W = z + n + P (2zm + 2nm(m + 1) + 25m^3)`` (the CPU's modified Gram-Schmidt
-        spends ``4nk`` at basis size ``k``; ``25m^3`` is the host eigensolve),
-        ``D = P m (ceil(log2 n) + 1) * O(1)``, ``S = P + 1`` (the Hessenberg
-        copy of each pass and the diagonal scaling's row expansion; the
-        Ritz-value and error reads of each pass are of host tensors, so they do
-        not wait on the device, though the CPU recorder counts them as ``2P``),
-        with ``z = nnz``; a memo hit (a second consumer of the same level
-        matrix) costs one division. Memory-bound (``W/Q`` below 0.2 flop per byte).
-        The memo outlives a setup, so repeated setups of one matrix object skip the
-        estimate after the first; a benchmark includes it in every timed setup by
-        running each one inside ``torchalg.utils.weak_cache.fresh_memos()``.
+        The cost is that of ``jacobi_spectral_radius`` on a memo miss, ``P`` Arnoldi passes of ``m =
+        15`` steps, ``z = nnz``, ``V = 8`` bytes: ``W = z + n + P (2zm + 2nm(m + 1) + 25m^3 + 3n(m +
+        1)) + 2nm(P - 1)`` (the CPU's modified Gram-Schmidt spends ``4nk`` at basis size ``k``;
+        ``25m^3`` is the host eigensolve), ``Q = P (m (z (V + w) + 2Vn) + 2Vnm(m + 1))`` (the SpMV
+        and basis traffic of those passes), ``D = P (m (m + 1) / 2)(ceil(log2 n) + 1)``, ``L = P
+        (3m(m + 1) / 2 + 9m) + O(P)`` and ``S = P + 1`` (the Hessenberg copy of each pass and the
+        diagonal scaling's row expansion; the Ritz-value and error reads of each pass are of host
+        tensors, so they do not wait on the device, though the CPU recorder counts them as ``2P``).
+        A memo hit (a second consumer of the same level matrix) costs one division. The memo
+        outlives a setup, so repeated setups of one matrix object skip the estimate after the first;
+        a benchmark includes it in every timed setup by running each one inside
+        ``torchalg.utils.weak_cache.fresh_memos()``.
+
+        Breakdown: An explicit ``override`` costs one scalar conversion instead: ``W = 0``, ``Q =
+        V``, ``D = 1``, ``L = 1``, ``S = 0``.
+
+        Complexity: O(P m (z + n m)) time, O(n m) memory on a miss; O(1) with an
+        override or a hit.
+
+        Roofline: W/Q below 0.2 flops per byte (memory-bound).
+
+        Work-depth: W/D = that of ``jacobi_spectral_radius``, a chain of ``P m``
+        dependent steps.
 
     Args:
         matrix (torch.Tensor): Sparse CSR matrix the damping is applied to.

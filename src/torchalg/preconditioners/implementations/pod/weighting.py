@@ -45,6 +45,16 @@ a degenerate (near-zero) snapshot rather than propagating one silently."""
 def l2_row_norms(snapshots: torch.Tensor) -> torch.Tensor:
     """Euclidean norm of each snapshot row.
 
+    Cost:
+        ``s`` snapshots of ``n`` dofs, ``V = 8`` bytes: ``W = 2 s n``, ``Q = V (s n + s)``,
+        ``D = ceil(log2 n) + 1``, ``L = 1``, ``S = 0``.
+
+        Complexity: ``O(s n)`` time, ``O(s)`` memory.
+
+        Roofline: ``W/Q = 0.25`` flops per byte (memory-bound).
+
+        Work-depth: ``W/D = 2 s n / (ceil(log2 n) + 1)`` (parallel row reductions).
+
     Args:
         snapshots (torch.Tensor): Snapshot ensemble, shape (n_samples, n_dofs).
 
@@ -56,6 +66,19 @@ def l2_row_norms(snapshots: torch.Tensor) -> torch.Tensor:
 
 def energy_row_norms(snapshots: torch.Tensor, matrix: torch.Tensor) -> torch.Tensor:
     """Energy (A-inner-product) norm of each snapshot row, ``sqrt(e_k^T A e_k)``.
+
+    Cost:
+        ``energy_dot`` over ``s`` rows plus a clamp and a square root: ``W = 2 s n^2 +
+        2 s n + 2 s``, ``Q = V (n^2 + 3 s n)`` (``V = 8`` bytes),
+        ``D = 2 ceil(log2 n) + 3``, ``L = 5``, ``S = 0``.
+
+        Complexity: ``O(s n^2)`` time, ``O(s n)`` memory.
+
+        Roofline: ``W/Q`` is about ``s / 4`` flops per byte (memory-bound for small ``s``,
+        compute-bound from ``s`` of a few tens).
+
+        Work-depth: ``W/D = s n^2 / (ceil(log2 n) + 1)`` (parallel: rows are
+        independent).
 
     Args:
         snapshots (torch.Tensor): Snapshot ensemble, shape (n_samples, n_dofs).
@@ -81,6 +104,21 @@ def power_norm_scales(
     ``beta=0`` is a no-op (every snapshot voting equally regardless of its
     own magnitude); ``beta=1`` is full normalization by the chosen norm.
     Values in between are a bias-variance interpolation between the two.
+
+    Cost:
+        The chosen norm (``l2_row_norms`` or ``energy_row_norms``) plus a clamp and a power:
+        ``W = W_norm + 2 s``, ``Q = Q_norm + 2 V s``, ``D = D_norm + 2``, ``L = L_norm + 2`` and
+        ``S = 0``.
+
+        Breakdown: ``beta = 0`` is a fill, with no flops, ``V s`` bytes written, depth 1 and one
+        launch.
+
+        Complexity: ``O(s n)`` time for ``l2``, ``O(s n^2)`` for ``energy``; ``O(s)``
+        memory.
+
+        Roofline: that of the chosen norm (memory-bound for small ``s``).
+
+        Work-depth: that of the chosen norm (parallel).
 
     Args:
         snapshots (torch.Tensor): Snapshot ensemble, shape (n_samples, n_dofs).
@@ -126,6 +164,24 @@ def smoother_persistence_scales(
     needs the coarse-grid correction to handle) contribute most - directly
     targeting the smoother the fitted coarsening will run alongside, instead
     of an arbitrary spatial norm.
+
+    Cost:
+        ``s`` snapshots, ``n`` dofs, ``steps`` sweeps, ``V = 8`` bytes:
+        ``apply_jacobi_damping`` plus two row norms: ``W = W_damp + 4 s n + s``,
+        ``Q = Q_damp + V (2 s n + 2 s)``, ``D = D_damp + ceil(log2 n) + 2``,
+        ``L = L_damp + 4`` and ``S = S_damp`` (the Jacobi preparation, see
+        ``JacobiSmoother``).
+
+        Breakdown: the sweeps inside ``W_damp`` cost ``steps (2 n^2 s + 3 n s)`` flops.
+
+        Complexity: ``O(steps n^2 s)`` time plus the preparation, ``O(n s)`` memory
+        beyond the matrix.
+
+        Roofline: ``W/Q`` is about ``s / 4`` flops per byte (memory-bound for small
+        ``s``: the matrix is read once per sweep for all snapshots).
+
+        Work-depth: the sweeps are a dependent chain of ``steps`` parallel GEMMs;
+        ``W/D = 2 n^2 s / (ceil(log2 n) + 4)`` per sweep.
 
     Args:
         snapshots (torch.Tensor): Snapshot ensemble, shape (n_samples, n_dofs).

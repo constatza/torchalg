@@ -70,23 +70,42 @@ class ICholeskyPreconditioner(PreparedTriangularMixin, MatrixSetupPreconditioner
     CSR structure (no factorization, hence no fill-in beyond the caller's ``L``).
 
     Cost:
-        Setup, ``z_L = nnz(L)``, ``w`` the index width, ``V = 8`` bytes per
-        ``float64``: no factorization (``L`` is stored as supplied). The
-        transpose is a COO round trip, a sort of the stored entries
-        (``W = 0``, ``I = O(z_L log z_L)``, ``Q = O(z_L(V + w))``, ``D = O(log z_L)``),
-        and each of the two ``prepare_triangular_solve`` calls extracts its triangle
-        and tests its pivots (``Q = O(z_L(V + w))``, ``D = O(log z_L)``): ``L = 52``
-        in all and ``S = 10`` (per direction one zero-pivot read, and three
-        boolean-mask selects and one bincount sizing the triangle extraction).
-        Apply, ``k`` columns: two sparse triangular solves, ``W = 4 z_L k``,
-        ``Q = 2 [z_L(V + w) + (n + 1)w + 2Vnk]``, ``D = lv_f + lv_b`` (each solve a
-        recurrence over the dependency levels of ``L`` and ``L.T``), ``L = 2``
-        through the vendor solve (CPU and CUDA; ``L = O(lv)`` per solve when
-        level-scheduled) and ``S = 0`` - the same apply as ``IC0Preconditioner``,
-        since both share ``_triangular.PreparedTriangularPair``.
-        Roofline: apply ``W/Q`` is about 0.17 flop per byte (memory-bound).
-        Work-depth: apply ``W/D = 2 z_L k / lv(L)``, low: depth limits parallel
-        speed-up (``Placement.SEQUENTIAL_SWEEP``).
+        Setup:
+            ``z_L = nnz(L)``, ``lv_f`` and ``lv_b`` the dependency levels of ``L`` and ``L.T``,
+            ``w`` the index width, ``V = 8`` bytes per ``float64``: no factorization (``L`` is
+            stored as supplied). ``W = 4n`` (the two prepared solves' zero-pivot tests, ``2n``
+            each), ``Q = O(z_L (V + w))`` (the transpose is a COO round
+            trip, a sort of the stored entries; each of the two ``prepare_triangular_solve`` calls
+            extracts its triangle and tests its pivots), ``D = O(log z_L)``, ``L = 52`` in all and
+            ``S = 10`` (per direction one zero-pivot read, and three boolean-mask selects and one
+            bincount sizing the triangle extraction).
+
+            Breakdown: executed on the torch path, ``W = 2 z_L + 8n`` (the diagonal scatter of
+            each triangle and its row counts on top of the pivot tests).
+
+            Complexity: O(z_L log z_L) time (the transpose sort), O(z_L) memory, a true
+            sparse CSR structure with no fill-in beyond the caller's ``L``.
+
+            Roofline: ``W/Q`` is below 0.01 flop per byte (memory- and latency-bound; the transpose
+            sort is integer work, ``I = O(z_L log z_L)``).
+
+            Work-depth: I/D = z_L, parallel (a sort and a few maps); the host reads set the
+            latency.
+        Apply, per call with ``k`` columns:
+            two sparse triangular solves, ``W = 4 z_L k``, ``Q = 2 [z_L (V + w) + (n + 1) w +
+            2Vnk]``, ``D = lv_f + lv_b`` (a recurrence per solve; Anderson and Saad 1989, Naumov
+            2011), ``L = 2`` through the vendor solve (CPU and CUDA; ``O(lv)`` launches per solve
+            when level-scheduled) and ``S = 0``: the same apply as ``IC0Preconditioner``, since both
+            share ``_triangular.PreparedTriangularPair``.
+
+            Complexity: O(z_L k) time, O(n k) workspace (the intermediate ``y``).
+
+            Roofline: W/Q is about 0.11 flop per byte at ``k = 1``, ``w = 4`` and ``z_L = 3n``
+            (5-point stencil), approaching ``2 / (V + w) = 0.17`` as ``z_L / n`` grows
+            (memory-bound).
+
+            Work-depth: W/D = 4 z_L k / (lv_f + lv_b), low: depth limits parallel speed-up
+            (``Placement.SEQUENTIAL_SWEEP``).
 
     Example:
         >>> import torch

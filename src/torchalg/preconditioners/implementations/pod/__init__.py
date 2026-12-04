@@ -32,8 +32,7 @@ Public API:
           per-snapshot ``row_scales`` for weighted POD and an optional SPD
           ``inner_product`` for energy-weighted POD.
 
-    Snapshot weighting (``.weighting``, for the ``row_scales`` argument
-    above):
+    Snapshot weighting (``.weighting``, for the ``row_scales`` argument):
         - power_norm_scales: Row scale interpolating between raw and
           L2/A-normalized snapshots.
         - smoother_persistence_scales: Row scale by how well each snapshot

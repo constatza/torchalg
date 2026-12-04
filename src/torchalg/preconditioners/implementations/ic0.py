@@ -53,33 +53,49 @@ class IC0Preconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
     structure.
 
     Cost:
-        Setup, dense ``(n, n)`` matrix, ``V = 8`` bytes per ``float64``, ``d_k`` the
-        number of pattern entries of column ``k`` below the diagonal:
-        ``dense_ic0`` is a right-looking Cholesky that at pivot ``k`` scales the
-        stored rows of column ``k`` and applies one masked outer product to the
-        ``d_k x d_k`` block they span. ``W = 2n^2 + sum_k (2 d_k^2 + d_k + 1)``
-        (the pattern scan's absolute value and row count over all ``n^2`` entries;
-        then per pivot the outer product and subtraction over the whole block, of
-        which the mask keeps the lower half, the column scale and the square root),
-        so the ``n^2`` scan dominates a sparse pattern and the sum reaches the dense
-        Cholesky's ``2n^3 / 3`` for a dense one;
-        ``Q`` about ``10Vn^2 + 6V sum_k d_k^2`` (the ``n^2`` pattern scan, then a
-        gather, the outer product, the mask, the block gather and the block scatter
-        per pivot); ``D = 8n`` approximately (the pivots are a dependent chain of
-        about eight kernels each: square root, column gather, scale, scatter, outer
-        product, mask, block subtract, block scatter); ``L = 13n`` approximately (one
-        host-driven step per pivot, three for a pivot with no stored rows below);
-        ``S = 3`` (the row counts and the ``nonzero`` of the pattern split, and the
-        single positive-pivot read after the loop). Setup is launch-bound
-        (``L`` and ``D`` grow with ``n``, not with the pattern).
-        Apply, ``k`` columns: two dense ``solve_triangular`` calls against the full
-        factor, independent of the pattern: ``W = 2n^2 k``, ``Q = V(n^2 + 4nk)``
-        (each solve reads its triangle once), ``D = 2n`` (forward then backward
-        substitution, each a recurrence), ``L = 2`` and ``S = 0``.
-        Roofline: apply ``W/Q`` is about 0.25 flop per byte for ``k = 1``
-        (memory-bound), growing with ``k``.
-        Work-depth: apply ``W/D = nk``; the substitution depth keeps the solve on the
-        CPU (``Placement.SEQUENTIAL_SWEEP``).
+        Setup, once per matrix values:
+            dense ``(n, n)`` matrix, ``c_ij`` the common earlier columns of rows ``i`` and ``j``,
+            ``d_i`` the strictly-lower entries of row ``i``, ``lv_f`` the levels of the
+            factorization's dependency DAG (rows of one level are independent; Anderson and Saad
+            1989), ``V = 8`` bytes per ``float64``: ``W = sum_{(i,j)} (2 c_ij + 1) + sum_i (2 d_i +
+            2)``, ``Q = 2Vn^2`` (read the dense ``A``, write the dense ``L``), ``D = lv_f``, ``L =
+            1`` and ``S = 1`` (the breakdown flag) for a fused kernel.
+
+            Breakdown: executed, float64 on the CPU runs one single-threaded Rust pass (depth
+            ``n``, one launch, no host sync). Otherwise ``dense_ic0`` is a right-looking Cholesky
+            that at pivot ``k`` scales the ``b_k`` stored rows of column ``k`` and applies one
+            masked outer product to the ``b_k x b_k`` block they span: work ``2n^2 + sum_k
+            (2 b_k^2 + b_k + 1)`` (the pattern scan, then per pivot the outer product, the
+            subtraction, the column scale and the square root), so the ``n^2`` scan dominates a
+            sparse pattern and the sum reaches the dense Cholesky's ``2n^3 / 3`` for a dense one;
+            bytes about ``10Vn^2 + 6V sum_k b_k^2``; depth ``8n`` (the pivots are a dependent
+            chain of about eight kernels each); ``13n`` launches (one host-driven step per pivot,
+            three for a pivot with no stored rows below); 3 host syncs (the row counts and the
+            ``nonzero`` of the pattern split, and the single positive-pivot read after the loop).
+            Setup is launch-bound (launches and depth grow with ``n``, not with the pattern).
+
+            Complexity: O(n^2 + sum_i d_i^2) time, O(n^2) memory (a dense masked buffer,
+            entries outside the mask zeroed, not omitted; not a sparse structure).
+
+            Roofline: W/Q = (2 c + 3) z_L / (2V n^2) flop per byte, ``c`` the mean ``c_ij``,
+            ``z_L`` the lower pattern entries: far below 0.1 for a sparse pattern
+            (memory-bound; the ``n^2`` traffic dominates).
+
+            Work-depth: W/D = W / lv_f, level-limited; the executed paths run ``D = n`` or
+            ``8n``.
+        Apply, per call with ``k`` columns:
+            two dense ``solve_triangular`` calls against the full factor, independent of the
+            pattern: ``W = 2n^2 k``, ``Q = V(n^2 + 4nk)`` (each solve reads its triangle once), ``D
+            = 2n`` (forward then backward substitution, each a recurrence; the sparse twin has
+            ``lv_f + lv_b``), ``L = 2`` and ``S = 0``.
+
+            Complexity: O(n^2 k) time, O(n k) workspace (the intermediate ``y``).
+
+            Roofline: W/Q = 0.25 flop per byte at ``k = 1`` (memory-bound), growing with
+            ``k``.
+
+            Work-depth: W/D = nk, depth-limited: the substitution chain keeps the solve on
+            the CPU (``Placement.SEQUENTIAL_SWEEP``).
 
     Breakdown:
         IC(0) is not guaranteed to exist for every SPD matrix (it can

@@ -67,23 +67,39 @@ class BootCMatchPreconditioner(BootCMatchComposite):
         per level (an unshared ``rho(D^-1 A_l)`` estimate ``W_rho,l``) plus the coarse
         LU factorization (``2c^3 / 3``; the pseudo-inverse is ``~ c^3`` on the SPD path,
         ``~ 24c^3`` through ``pinv``).
-        Setup, ``BootCMatchSetup.run``: ``h`` builds and ``R`` power-iteration rounds,
-        ``R = h`` or, once ``h = max_hierarchies``, ``R = h - 1`` (a full composite
-        skips its rate round); round ``j`` runs ``k_max`` sweeps of ``j`` cycles, each
-        with a matvec on ``A``, and two ``A``-norms. With ``C = k_max R(R + 1) / 2``:
-        ``W = h W_build + C (W_cyc + 2n^2 + n) + 4Rn^2``,
-        ``D = h D_build + C (D_cyc + ceil(log2 n) + 2)``,
-        ``L = h L_build + C (L_cyc + 3) + O(h)`` and
-        ``S = h S_build + R`` (one ``rho`` comparison read per round). The power
-        iteration, quadratic in ``R``, dominates once ``h`` exceeds 2.
-        Apply: ``s`` cycles in ``composite_order`` (``s = 2h - 1`` symmetrized, the
-        default; ``s = h`` multiplicative), each with one matvec on ``A``, a
-        subtraction and an addition: ``W = s(W_cyc + 2n^2 + 2n)``,
-        ``Q`` about ``s V(n^2 + Q_cyc / V)``, ``D = s(D_cyc + ceil(log2 n) + 3)``,
-        ``L = 1 + s(L_cyc + 3)`` and ``S = 0``.
-        Roofline: apply is memory-bound (dense matvecs).
-        Work-depth: the ``s`` cycles are sequential (each corrects the previous
-        residual), so ``D`` grows linearly with ``h``.
+
+        Setup, ``BootCMatchSetup.run``:
+            ``h`` builds and ``R`` power-iteration rounds, ``R = h`` or, once ``h =
+            max_hierarchies``, ``R = h - 1`` (a full composite skips its rate round); round ``j``
+            runs ``k_max`` sweeps of ``j`` cycles, each with a matvec on ``A``, and two ``A``-norms.
+            With ``C = k_max R(R + 1) / 2``: ``W = h W_build + C (W_cyc + 2n^2 + n) + 4Rn^2``, ``D =
+            h D_build + C (D_cyc + ceil(log2 n) + 2)``, ``L = h L_build + C (L_cyc + 3) + O(h)`` and
+            ``S = h S_build + R`` (one ``rho`` comparison read per round) and ``Q = h Q_build + C
+            (Q_cyc + V (n^2 + 2n)) + 4 R V n^2`` (one dense matvec on ``A`` per cycle; unverified).
+            The power iteration, quadratic in ``R``, dominates once ``h`` exceeds 2.
+
+            Complexity: ``O(h n^2 c_1 + k_max R^2 nu C_op n^2)`` time, ``O(h C_op n^2)``
+            memory (``h`` dense hierarchies), ``C_op = sum_l n_l^2 / n_0^2``.
+
+            Roofline: ``sum W / sum Q``; the power iteration and cycles are dense GEMVs
+            (about 0.25 flops per byte, memory-bound), the Galerkin products compute-bound.
+
+            Work-depth: the cycles and rounds are sequential chains; the GEMMs inside are
+            parallel.
+        Apply:
+            ``s`` cycles in ``composite_order`` (``s = 2h - 1`` symmetrized, the default; ``s = h``
+            multiplicative), each with one matvec on ``A``, a subtraction and an addition: ``W = s
+            (W_cyc + 2 n^2 + 2 n)``, about ``s (nu C_op + 1)`` WU (``1 WU = 2 n^2``, one fine GEMV;
+            dense operators make an SpMV a GEMV with ``Q_gemv = V (n^2 + 2 n k)`` (about)), ``Q = s
+            V (n^2 + Q_cyc / V)`` (about), ``D = s (D_cyc + ceil(log2 n) + 3)``, ``L = 1 + s (L_cyc
+            + 3)`` and ``S = 0``.
+
+            Complexity: ``O(s nu C_op n^2)`` time, ``O(C_g n)`` workspace.
+
+            Roofline: ``W/Q`` is about 0.25 flops per byte (memory-bound: dense matvecs).
+
+            Work-depth: the ``s`` cycles are sequential (each corrects the previous
+            residual), so ``D`` grows linearly with ``s``.
 
     Args:
         seed (int): Seed of the default random-vector source.
@@ -181,6 +197,36 @@ def toms2018_preconditioner(seed: int = 0) -> BootCMatchPreconditioner:
     inner flexible-CG steps and one forward Gauss-Seidel pre- and one backward
     post-smoothing sweep on every level. Solve with flexible CG under
     ``bootcmatch_options.TOMS2018_KRYLOV`` (FCG(1), ``rtol = 1e-6``, 1000 iterations).
+
+    Cost:
+        Setup:
+            Constructing the preset, ``W = 0``, ``Q = 0``, ``D = 1``, ``L = 0``, ``S = 0``;
+            ``setup()`` is then ``BootCMatchPreconditioner``'s with ``r = 1`` (``nboot = 1``, no
+            rate rounds beyond the first hierarchy).
+
+            Complexity: O(1) time and memory for the construction.
+
+            Roofline: no data is touched (``W = 0``, ``Q = 0``); not a flop roofline.
+
+            Work-depth: W/D = 0, trivial.
+        Apply, per call with ``k`` columns:
+            ``BootCMatchPreconditioner``'s with ``s = 1`` cycle (multiplicative, one hierarchy) and
+            forward/backward Gauss-Seidel sweeps. The symmetric K-cycle's two inner flexible-CG
+            steps visit each coarse level twice per level above it, ``W = k sum_l g_l (6 n_l^2 +
+            4 n_l n_{l+1} + 2 n_l) + 2c^2 k`` with ``g_l = 2^l`` (unverified as a closed form;
+            per visit the forward pre-sweep from zero skips its product, ``n_l^2``, the backward
+            post-sweep of ``PreparedForwardBackwardGaussSeidel`` costs ``3 n_l^2 + n_l``, the
+            residual ``2 n_l^2``, the transfers ``4 n_l n_{l+1}``, the correction ``n_l``),
+            ``Q = V sum_l g_l (n_l^2 + 2 n_l k)`` (one dense GEMV per visit), ``D = sum_l g_l D_l``
+            and ``L = sum_l g_l L_l`` with ``D_l``, ``L_l`` the per-level terms of ``VCycle``'s Cost
+            (unverified), ``S = 0``.
+
+            Complexity: O(k sum_l 2^l n_l^2) time, O(n k) memory (workspace).
+
+            Roofline: W/Q about 0.25 flops per byte (memory-bound: dense matvecs).
+
+            Work-depth: W/D low, level-limited (Gauss-Seidel sweeps) and sequential
+            over levels.
 
     Args:
         seed (int): Seed of the random source (unused by a single component, kept for

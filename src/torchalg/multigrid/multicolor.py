@@ -84,6 +84,29 @@ def multicolor_sweeps(
 ) -> torch.Tensor:
     """Apply ``steps`` symmetric multicolour iterations from ``x``.
 
+    Cost:
+        Symbols: ``C`` colour classes, ``n`` rows, ``z_o`` stored off-diagonal entries (the
+        class split holds them in ``before`` and ``after``), ``k`` columns, ``s = steps``,
+        ``V = 8`` bytes per ``float64``, ``w`` the index width, ``m`` the longest class row.
+        One iteration is a forward and a backward pass over the classes, each class paying
+        two products (``first @ x`` and ``fresh @ x``) and a few elementwise kernels, so
+        each pass touches every off-diagonal entry once.
+        ``W = s (4 z_o + 10 n) k``, ``Q = s (2 z_o (V + w) + O(V n k) + 2 C V n k)``,
+        ``D = 2 s C (ceil(log2 m) + 4)`` (the classes are a dependent chain, the rows of one
+        class are independent), ``L = 2 s C c_u`` with ``c_u`` about 10 kernels per class
+        update (unverified), ``S = 0``. Executed: each class update ``index_copy`` rebuilds
+        all of ``x``, an ``O(V n k)`` copy per class, which the algorithmic minimum (an
+        in-place write of the class rows) does not pay; this is the ``2 C V n k`` term.
+
+        Complexity: O(s (z_o + C n) k) time, O(n k) workspace.
+
+        Roofline: W/Q is below 0.3 flop per byte (memory-bound), lower still from the
+        per-class copies.
+
+        Work-depth: W/D = (4 z_o + 10 n) k / (2 C (ceil(log2 m) + 4)): parallel within a
+        class, sequential across the ``C`` classes, so it beats a level-scheduled sweep
+        when ``C`` is much smaller than the triangular depth.
+
     Args:
         classes (tuple[ColorClass, ...]): The colour classes, ascending.
         rhs (torch.Tensor): Right-hand side, shape ``(n,)`` or ``(n, k)``.

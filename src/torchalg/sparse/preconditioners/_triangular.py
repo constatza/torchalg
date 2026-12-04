@@ -40,6 +40,34 @@ class PreparedTriangularPair(nn.Module):
     old device's implementation along (the CPU library solve faults on ROCm). ``apply``
     never branches on the device.
 
+    Cost:
+        Setup:
+            ``z_T = nnz(lower) + nnz(upper)``, ``w`` the index width, ``V = 8`` bytes per
+            ``float64``: ``W = 0``, ``Q = O(z_T (V + w))`` (each ``prepare_triangular_solve``
+            extracts its triangle and tests its pivots), ``D = O(log z_T)``, ``L = O(1)`` (a
+            constant per direction) and ``S = 10`` (per direction one zero-pivot read, and three
+            boolean-mask selects and one bincount sizing the triangle extraction).
+
+            Complexity: O(z_T) time, O(z_T) memory (the two triangles).
+
+            Roofline: integer-bound (W = 0, I = O(z_T)); not a flop roofline.
+
+            Work-depth: I/D = z_T / log2 z_T, parallel; the host reads set the latency.
+        Apply, per call with ``k`` columns:
+            ``lv_f`` and ``lv_b`` the dependency levels of ``lower`` and ``upper``: ``W = 2 z_T k``
+            (two solves, ``2 nnz(T) k`` each), ``Q = z_T (V + w) + 2 (n + 1) w + 4Vnk``, ``D = lv_f
+            + lv_b`` (one recurrence per solve, Anderson and Saad 1989), ``L = 2`` through the
+            vendor solve (``O(lv)`` per solve when level-scheduled) and ``S = 0``.
+
+            Complexity: O(z_T k) time, O(n k) memory (the intermediate ``y``).
+
+            Roofline: W/Q is about 0.11 flop per byte at ``k = 1``, ``w = 4`` and ``z_T = 3n``
+            (5-point stencil), approaching ``2 / (V + w) = 0.17`` as ``z_T / n`` grows
+            (memory-bound).
+
+            Work-depth: W/D = 2 z_T k / (lv_f + lv_b), level-limited: depth, not flops,
+            limits parallel speed-up.
+
     Args:
         lower: Explicit sparse CSR lower factor.
         upper: Explicit sparse CSR upper factor.
@@ -165,6 +193,20 @@ class PreparedTriangularMixin:
 def transpose_cholesky_factor(factor: torch.Tensor, pattern: IC0Pattern | None) -> torch.Tensor:
     """Materialize ``factor.T`` as sparse CSR.
 
+    Cost:
+        ``z_L = nnz(factor)``, ``w`` the index width, ``V = 8`` bytes per ``float64``. With
+        ``pattern``: one gather of the values by the precomputed permutation, ``W = 0``, ``Q = z_L
+        (2V + w)``, ``D = 1``, ``L = 1``, ``S = 0``.
+
+        Breakdown: Without it, a COO round trip: a sort of the stored entries, ``Q = O(z_L (V +
+        w))``, ``D = O(log z_L)``, ``L = O(1)`` and ``S = O(1)``.
+
+        Complexity: O(z_L) time with ``pattern``, O(z_L log z_L) without; O(z_L) memory.
+
+        Roofline: integer-bound (W = 0, I = z_L); not a flop roofline.
+
+        Work-depth: I/D = z_L with ``pattern`` (a gather, fully parallel).
+
     Args:
         factor: Sparse CSR lower triangular Cholesky-style factor.
         pattern: IC(0) plan whose lower structure ``factor`` has; its precomputed
@@ -190,6 +232,20 @@ def build_sparse_cholesky_solve_cache(
 ) -> PreparedTriangularPair:
     """Materialize ``factor.T`` and prepare both substitutions for repeated application.
 
+    Cost:
+        The transpose (``transpose_cholesky_factor``) then ``PreparedTriangularPair.__init__``,
+        ``z_L = nnz(factor)``, ``w`` the index width: ``W = 0``,
+        ``Q = O(z_L (V + w))``, ``D = O(log z_L)``, ``L = L_T + L_P`` and ``S = 10`` (the
+        pair's reads; the transpose adds none). ``L_T`` and ``L_P`` are the launches of the
+        transpose and of the pair's setup, a constant each (52 in all for the generic
+        transpose).
+
+        Complexity: O(z_L) time with ``pattern``, O(z_L log z_L) without; O(z_L) memory.
+
+        Roofline: integer-bound (W = 0, I = O(z_L)); not a flop roofline.
+
+        Work-depth: I/D = z_L / log2 z_L, parallel; the host reads set the latency.
+
     Args:
         factor: Sparse CSR lower triangular Cholesky-style factor.
         pattern: IC(0) plan whose lower structure ``factor`` has (see
@@ -211,6 +267,19 @@ def build_sparse_lu_solve_cache(
     triangle gets an explicit ``1.0`` diagonal. ``U`` is the combined factor's
     own diagonal-and-upper part. Both are gathered by the pattern's
     precomputed positions.
+
+    Cost:
+        ``z = nnz(factor)``, ``w`` the index width, ``V = 8`` bytes per ``float64``: the unit
+        append and the two gathers move ``z + n`` entries, ``W = 0``,
+        ``Q = 2Vz + (z + n)(2V + w)``, ``D = 1``, ``L = 4 + L_P`` (append, ones, two gathers,
+        plus ``L_P`` of ``PreparedTriangularPair``'s setup) and ``S = 10`` (the pair's reads).
+
+        Complexity: O(z) time, O(z) memory (the two triangles).
+
+        Roofline: integer-bound (W = 0, I = z + n); not a flop roofline.
+
+        Work-depth: I/D = z + n for the gathers (fully parallel); the pair's setup adds
+        ``D = O(log z)`` and its host reads.
 
     Args:
         factor: Combined ``L``/``U`` sparse CSR factor from ``sparse_ilu0``.

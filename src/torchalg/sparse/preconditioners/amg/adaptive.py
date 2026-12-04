@@ -479,43 +479,49 @@ def adaptive_sa_hierarchy(
     this module's docstring.
 
     Cost:
-        Once per matrix. ``q`` = ``num_candidates``, ``s`` = ``candidate_iters``,
-        ``N`` levels with ``n_l`` rows and ``z_l`` stored entries, ``P_l`` the
-        prolongation of level ``l``, ``c`` the order of a dense coarsest block
-        (it grows with the candidate count: coarse nodes times candidates so far).
-        The first candidate costs ``2s`` symmetric Gauss-Seidel iterations per
-        level (down and up), ``W = 2s sum_l (4 z_l + 2 n_l)``, plus one
-        aggregation, prolongation smoothing and Galerkin product per level. Each
-        of the ``q - 1`` later candidates runs ``s`` GS-smoothed V(1,1) trial
-        cycles on the whole hierarchy and ``s`` more on each of its ``N - 2``
-        nested sub-hierarchies, so its work is quadratic in ``N``:
-        ``W = O(s N sum_l (9 z_l + 4 nnz(P_l)))`` for the cycles, plus one
-        smoothed-aggregation rebuild of the hierarchy (per later candidate, and
-        a final one) and one coarsest-level inverse per later candidate (the
+        Once per matrix. ``q`` = ``num_candidates``, ``s`` = ``candidate_iters``, ``N`` levels with
+        ``n_l`` rows and ``z_l`` stored entries, ``P_l`` the prolongation of level ``l``, ``c`` the
+        order of a dense coarsest block (it grows with the candidate count: coarse nodes times
+        candidates so far). Totals, with ``W_SA``, ``D_SA``, ``L_SA`` one smoothed-aggregation build
+        of the hierarchy (strength, aggregation, candidate fit, prolongation smoothing and Galerkin
+        product per level) and ``W_V``, ``D_V``, ``L_V`` one GS V(1,1) trial cycle: ``W = 2s sum_l
+        (4z_l + 2n_l) + (q + 1) W_SA + (q - 1)[s(N - 1)(W_V + 2 z_0) + W_c]``, ``D = 2s sum_l
+        (lv_f,l + lv_b,l) + (q + 1) D_SA + (q - 1)[s(N - 1) D_V + O(c)]``, ``L = 12 s N + (q + 1)
+        L_SA + (q - 1)[s(N - 1)(L_V + 4) + 1]`` (six launches per explicit-product GS iteration;
+        four for the residual product and convergence test around each trial cycle) and ``S = O(N q
+        s)``: one convergence read per trial cycle, one ``nonzero`` per level of each masked
+        back-sweep, and the aggregation and candidate-fit reads per level. ``Q = O(sum_l z_l (V +
+        w))`` per Gauss-Seidel iteration and per smoothed-aggregation build, multiplied by the same
+        counts as ``W``, and ``2Vc^2`` per coarsest inverse (every sparse block is memory-bound; the
+        dense inverse has ``W/Q`` of order ``c``).
+
+        Breakdown: The first candidate costs ``2s`` symmetric Gauss-Seidel iterations per level
+        (down and up), ``W = 2s sum_l (4 z_l + 2 n_l)``, plus one aggregation, prolongation
+        smoothing and Galerkin product per level. Each of the ``q - 1`` later candidates runs ``s``
+        GS-smoothed V(1,1) trial cycles on the whole hierarchy and ``s`` more on each of its ``N -
+        2`` nested sub-hierarchies, so its work is quadratic in ``N``: ``W = O(s N sum_l (9 z_l + 4
+        nnz(P_l)))`` for the cycles, plus one smoothed-aggregation rebuild of the hierarchy (per
+        later candidate, and a final one) and one coarsest-level inverse per later candidate (the
         nested sub-hierarchies share it), each ``W ~ c^3`` for an SPD block or ``~ 24 c^3`` through
-        ``pinv`` (``pseudo_inverse_coarse_solver``). Smoothers are prepared once
-        per level matrix and shared across the stage. ``D`` is the sum of the
-        stage chains, dominated by the Gauss-Seidel triangular recurrences
-        (``lv_f + lv_b`` per iteration, ``s`` iterations, a trial cycle per
-        stage), the coarsest factorization (``D = O(c)``) and the host
-        aggregation (``3 n_l + nnz`` per level); ``I`` is the aggregation.
-        Totals, with ``W_SA``, ``D_SA``, ``L_SA`` one smoothed-aggregation build of
-        the hierarchy (strength, aggregation, candidate fit, prolongation smoothing
-        and Galerkin product per level) and ``W_V``, ``D_V``, ``L_V`` one GS V(1,1)
-        trial cycle: ``W = 2s sum_l (4z_l + 2n_l) + (q + 1) W_SA
-        + (q - 1)[s(N - 1)(W_V + 2 z_0) + W_c]``,
-        ``D = 2s sum_l (lv_f,l + lv_b,l) + (q + 1) D_SA
-        + (q - 1)[s(N - 1) D_V + O(c)]``, ``L = 12 s N + (q + 1) L_SA
-        + (q - 1)[s(N - 1)(L_V + 4) + 1]`` (six launches per explicit-product GS
-        iteration; four for the residual product and convergence test around each
-        trial cycle) and ``S = O(N q s)``: one convergence read per trial cycle, one
-        ``nonzero`` per level of each masked back-sweep, and the aggregation and
-        candidate-fit reads per level. ``Q`` follows each block (every sparse block
-        is memory-bound; the dense inverse has ``W/Q`` of order ``c``).
-        Work-depth: ``W/D`` is high in the SpMV, SpGEMM and dense blocks and low
-        in the Gauss-Seidel and aggregation chains. The setup is by far the
-        largest term of the method's total cost; a smoothed-aggregation setup of
-        one level is the unit it multiplies.
+        ``pinv`` (``pseudo_inverse_coarse_solver``). Smoothers are prepared once per level matrix
+        and shared across the stage. ``D`` is the sum of the stage chains, dominated by the
+        Gauss-Seidel triangular recurrences (``lv_f + lv_b`` per iteration, ``s`` iterations, a
+        trial cycle per stage), the coarsest factorization (``D = O(c)``) and the host aggregation
+        (``3 n_l + nnz`` per level); ``I`` is the aggregation. The setup is by far the largest term
+        of the method's total cost; a smoothed-aggregation setup of one level is the unit it
+        multiplies.
+
+        Complexity: O(q s N sum_l z_l + q c^3) time, O(sum_l z_l + c^2) memory
+        (the hierarchy, its candidates and the coarsest inverse); quadratic in
+        ``N`` for the later candidates, as above.
+
+        Roofline: W/Q = ΣW / ΣQ over the blocks, below 1 flop per byte
+        (memory-bound), except the coarsest inverse, compute-bound at large ``c``;
+        the aggregation is integer-bound (W = 0, I = O(n_l + z_l) per level), not
+        a flop roofline.
+
+        Work-depth: W/D is high in the SpMV, SpGEMM and dense blocks and low in
+        the Gauss-Seidel and aggregation chains.
 
     Args:
         matrix (torch.Tensor): SPD system matrix, sparse CSR, shape ``(n, n)``.
@@ -594,24 +600,42 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
     ``torchalg.multigrid`` engine.
 
     Cost:
-        Setup: ``adaptive_sa_hierarchy`` (its ``W``, ``D``, ``L`` and ``S``), once per
-        matrix, plus the solve-time cycle's preparation (``VCycle``'s Setup: one
-        Gauss-Seidel ``prepare`` per non-coarsest level, ``L_gs = 89``,
-        ``S_gs = 18`` each, see ``prepare_csr_gauss_seidel``; one coarsest
-        pseudo-inverse); it dominates the method's total cost, so
-        ``W = W_aSA + W_prep``, ``D = D_aSA + D_prep``, ``L = L_aSA + L_prep``.
-        Apply, one V(``a``, ``b``) cycle with symmetric Gauss-Seidel smoothing
-        (``GaussSeidelSmoother``'s Apply per step), ``N`` levels, per non-coarsest
-        level ``l``: ``(a + b)(2z_l + 7n_l) + 2(z_l - n_l) + 4 nnz(P_l) + O(n_l)``
-        flops (the ``U x`` product once per pre- and post-smoothing call) and
-        ``5(a + b) + 4`` launches, plus the coarsest cached-inverse product
-        ``2c^2``: ``W = sum_l [(a + b)(2z_l + 7n_l) + 2(z_l - n_l) + 4 nnz(P_l)
-        + O(n_l)] k + 2c^2 k``, ``L = sum_l [5(a + b) + 4] + 1``, ``S = 0``, and
-        ``D = sum_l [(a + b)(lv_f,l + lv_b,l + 3) + 2 (ceil(log2 m_P) + 1)]
-        + ceil(log2 c) + 1``, with ``lv_f,l``, ``lv_b,l`` the dependency levels
-        of the level's two triangles. The sweeps' recurrence sets the depth; on
-        the CPU a float64 matrix runs the native sweeps.
-        Roofline: memory-bound, like every sparse sweep.
+        Setup:
+            ``adaptive_sa_hierarchy`` (its ``W``, ``D``, ``L`` and ``S``), once per matrix, plus the
+            solve-time cycle's preparation (``VCycle``'s Setup: one Gauss-Seidel ``prepare`` per
+            non-coarsest level, ``L_gs = 89``, ``S_gs = 18`` each, see ``prepare_csr_gauss_seidel``;
+            one coarsest pseudo-inverse); it dominates the method's total cost, so ``W = W_aSA +
+            W_prep``, ``Q = Q_aSA + Q_prep``, ``D = D_aSA + D_prep``, ``L = L_aSA + L_prep``, ``S =
+            S_aSA + S_prep``.
+
+            Complexity: that of ``adaptive_sa_hierarchy`` (the preparation adds
+            O(sum_l z_l + c^3) time, O(sum_l z_l + c^2) memory).
+
+            Roofline: W/Q below 1 flop per byte (memory-bound; the aggregation is
+            integer-bound, W = 0, not a flop roofline).
+
+            Work-depth: W/D low, as ``adaptive_sa_hierarchy``.
+        Apply, per call with ``k`` columns:
+            one V(``a``, ``b``) cycle with symmetric Gauss-Seidel smoothing
+            (``GaussSeidelSmoother``'s Apply per step), ``N`` levels, per non-coarsest level ``l``:
+            ``(a + b)(2z_l + 7n_l) + 3 z_l - n_l + 4 nnz(P_l) + O(n_l)`` flops (``3 z_l`` is the
+            residual SpMV plus the post-smoothing ``U x``) and ``5(a + b) + 4`` launches, plus the
+            coarsest cached-inverse product ``2c^2``: ``W = sum_l [(a + b)(2z_l + 7n_l) + 3 z_l -
+            n_l + 4 nnz(P_l) + O(n_l)] k + 2c^2 k`` (about ``(a + b) C_op + 2 sum_l nnz(P_l) / z_0``
+            WU, ``1 WU = 2 z_0 k``), ``L = sum_l [5(a + b) + 4] + 1``, ``S = 0``, and ``D = sum_l
+            [(a + b)(lv_f,l + lv_b,l + 3) + 2 (ceil(log2 m_P) + 1)] + ceil(log2 c) + 1``, with
+            ``lv_f,l``, ``lv_b,l`` the dependency levels of the level's two triangles. The sweeps'
+            recurrence sets the depth; on the CPU a float64 matrix runs the native sweeps. ``Q =
+            sum_l [(a + b)(z_l + n_l)(V + w) + 2 nnz(P_l) (V + w) + O((a + b) V n_l k)] + V(c^2 +
+            2ck)`` (one matrix read per use, plus the coarse product; unverified).
+
+            Complexity: O(C_op z_0 k) time, O(n_0 k) memory (workspace).
+
+            Roofline: W/Q = ΣW / ΣQ, about 0.15 flops per byte (memory-bound, like
+            every sparse sweep).
+
+            Work-depth: W/D = W / D, level-limited by the Gauss-Seidel recurrence and
+            sequential over levels.
 
     Args:
         num_candidates (int): Total number of near-null-space candidates.

@@ -119,6 +119,48 @@ class BootCMatchComposite(MatrixSetupPreconditioner, nn.Module):
     The constructor takes every option explicitly: a subclass restates them with the
     defaults of its tree (the default coarsest-level solve is a storage-format choice).
 
+    Cost:
+        Symbols: ``r`` composite hierarchies, ``z = nnz(A)``, ``m`` the largest row count,
+        ``k`` columns, ``V = 8`` bytes; per hierarchy ``j`` its levels ``l`` with ``z_l``,
+        ``n_l`` and prolongator entries ``p_l``, coarsest order ``c_j``, operator
+        complexity ``C_op,j = sum_l z_l / z`` and grid complexity ``C_g,j = sum_l n_l / n``.
+
+        Setup:
+            ``BootCMatchSetup.run`` (its Cost: ``r`` hierarchy builds and preparations, ``C = k_max
+            R (R + 1) / 2`` power-iteration cycles in all, with ``R = r`` rate rounds, or ``R = r -
+            1`` once ``r = max_hierarchies``) plus, when the setup cycle differs from the solve
+            cycle, one extra ``cycle.prepare`` per hierarchy: ``W = sum_j (W_bt,j + W_prep,j) + C (2
+            z + n + W_cyc) + R (4z + 4n)``, ``Q = sum_j (Q_bt,j + Q_prep,j) + C (z (V + w) + Q_cyc)``, ``D = sum_j
+            (D_bt,j + D_prep,j) + C (D_cyc + ceil(log2 m) + 2)``, ``L = sum_j (L_bt,j + L_prep,j) +
+            C (L_cyc + 2) + 12 R``, ``S = sum_j (S_bt,j + S_prep,j) + R``.
+
+            Complexity: O(r C_op z + C C_op z) time, O(r C_op z) memory (all hierarchies are
+            stored).
+
+            Roofline: ΣW / ΣQ is below 1 flop per byte (memory-bound; the matching is
+            integer-bound, W = 0).
+
+            Work-depth: the matching rounds, the sequential levels and the ``C`` setup cycles
+            chain; W/D is low, the SpMVs inside are parallel.
+        Apply, per call with ``k`` columns:
+            One sweep over the ``s`` cycles of ``composite_order`` (``s = 2r - 1`` symmetrized, the
+            default; ``s = r`` multiplicative), each a product ``A x``, a subtraction, one cycle and
+            a correction (the first product is on the zero iterate). With Jacobi V(1,1) and an LU
+            coarse solve, ``W_cyc,j = sum_l (4 z_l + 6 n_l + 4 p_l) k + 2 c_j^2 k``, so ``W = s (2 z
+            + 2 n) k + sum W_cyc,j`` over the ``s`` cycles (about ``(3 C_op,j + s)`` WU per
+            hierarchy, ``1 WU = 2 z k``), ``Q = s z (V + w) + sum Q_cyc,j`` (one matrix read per
+            use), ``D = sum [D_cyc,j + ceil(log2 m) + 3]`` over the ``s`` cycles (in sequence; the
+            LU solve puts ``2 c_j`` in ``D_cyc,j``), ``L = 1 + sum (3 + L_cyc,j)`` with ``L_cyc,j =
+            10 N_j - 9`` (``N_j`` levels) and ``S = 0``.
+
+            Complexity: O(s C_op z k) time, O(n k) workspace.
+
+            Roofline: ΣW / ΣQ is about 0.15 flop per byte (memory-bound SpMVs), as
+            ``AMGPreconditioner`` per hierarchy.
+
+            Work-depth: as ``AMGPreconditioner`` per hierarchy; the composite multiplies the
+            depth by ``s``.
+
     Args:
         seed (int): Seed of the default random-vector source.
         draw (Callable[[int], torch.Tensor] | None): Explicit uniform ``[0, 1)`` source

@@ -62,7 +62,7 @@ def sparse_standard_aggregation(
     storage order (``src/torchalg/sparse/README.md``).
 
     Cost:
-        With ``s = nnz`` of ``strength``: ``W = 0`` and ``I = O(n + s)`` (the
+        A graph step, ``s = nnz`` of ``strength``: ``W = 0`` and ``I = O(n + s)`` (the
         three passes visit each node and neighbor a constant number of times),
         ``D = 3n + s`` (a pass reads the markers its own earlier picks wrote,
         so each is a sequential recurrence), ``Q = O(s w)`` for the index
@@ -70,7 +70,12 @@ def sparse_standard_aggregation(
         ``L = 1`` native call (the loop is compiled, no per-node tensor or
         interpreter work) and ``S = 0`` host syncs beyond the index copies. The
         step runs on the host at any device placement.
-        Work-depth: ``I/D`` is about 1, essentially no parallelism; a
+
+        Complexity: O(n + s) time, O(n + s) memory.
+
+        Roofline: integer-bound (W = 0, I = O(n + s)); not a flop roofline.
+
+        Work-depth: I/D is about 1, sequential: essentially no parallelism; a
         parallel MIS aggregation is a different algorithm with a different
         hierarchy.
 
@@ -124,10 +129,18 @@ def sparse_strong_aggregation(matrix: torch.Tensor, theta: float) -> torch.Tenso
     strength tensor.
 
     Cost:
-        Strength ``W = O(z)`` for ``z = nnz`` and aggregation ``W = 0``,
-        ``I = O(n + z_S)``, ``D = 3n + z_S`` with ``z_S`` the strong entries, all
-        host-sequential in one pass: ``D = O(z + n)``, ``L = 1`` native call,
-        ``S = 0`` beyond the ``8n``-byte result.
+        A graph step, ``z = nnz``, ``z_S`` the strong entries: ``W = 0`` (the strength test is a
+        comparison, counted in ``I``), ``I = O(z + n + z_S)``, ``Q = z (V + w) + 8n`` (the matrix
+        read once, the ``8n``-byte result), ``D = O(z + n)`` (strength and the three aggregation
+        passes are host-sequential in one pass, ``3n + z_S`` of it the aggregation), ``L = 1``
+        native call and ``S = 0`` beyond the result.
+
+        Complexity: O(z + n) time, O(n + z_S) memory (the torch path builds the
+        strength tensor, the native path never does).
+
+        Roofline: integer-bound (W = 0, I = O(z + n)); not a flop roofline.
+
+        Work-depth: I/D is about 1, sequential.
 
     Args:
         matrix (torch.Tensor): Sparse CSR matrix ``A``, shape ``(n, n)``, symmetric.
@@ -205,6 +218,24 @@ def sparse_smoothed_prolongation(
     (``sparse_row_scale``) instead of dense broadcasting. Dispatched through
     ``SMOOTHED_PROLONGATION_BY_DEVICE``: on the CPU one native call computes
     the same values. Both paths store each row's columns once, ascending.
+
+    Cost:
+        ``z = nnz(A)``, ``z_AP`` the stored entries of ``A P0``, ``z_P`` those of ``P``, ``V = 8``
+        bytes, ``w`` the index width; the tentative ``P0`` has one entry per row, so the SpGEMM ``A
+        P0`` costs ``2 Σ_{a_ik ≠ 0} nnz(P0_k:) = 2z``: ``W = 2z + z_AP + z_P`` (the product, the row
+        scaling, the union subtraction), ``Q = (z + nnz(P0) + 2 z_AP + 2 z_P)(V + w)`` (``A`` and
+        ``P0`` read, the product written and read back, ``P`` written), ``D = ceil(log2 (m_A m_P0))
+        + 3`` (the SpGEMM row, then two elementwise steps), ``L = 1`` (native call; ``O(1)`` on the
+        torch path: COO conversions and a coalesce sort) and ``S = 0`` (native; ``O(1)`` on the
+        torch path: the COO sizes).
+
+        Complexity: O(z) time, O(z_P) memory (``z_P <= z_AP + nnz(P0)``).
+
+        Roofline: W/Q = (2z + z_AP + z_P) / (Q), about 0.1 flops per byte
+        (memory-bound).
+
+        Work-depth: W/D = W / (ceil(log2 (m_A m_P0)) + 3), large (parallel over
+        rows).
 
     Args:
         matrix (torch.Tensor): Sparse CSR fine-grid matrix ``A``, shape

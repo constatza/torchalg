@@ -45,16 +45,39 @@ class Deflation:
     """``P = I - A Z E^-1 Z^T`` and ``Q = Z E^-1 Z^T`` for one matrix and basis.
 
     Cost:
-        Setup (``build``), ``z = nnz`` (``n^2`` dense), ``k`` basis columns, ``V = 8``
-        bytes per ``float64``: ``W = 2zk + 2nk^2 + k^3 / 3 + z + 2nk + O(k^2)`` (``A Z``,
-        ``E = Z^T (A Z)``, its Cholesky factor, the symmetry test's rounding scale
-        ``projection_rounding_scale``, and the ``k x k`` symmetry and pivot checks),
-        ``Q = O(V (z + nk))``, ``D = ceil(log2 n) + O(k)``, ``L = O(1)`` and ``S = 3`` host reads
-        (the symmetry verdict, ``int(info)``, the pivot verdict).
-        Apply, one of ``project``, ``project_transpose`` or ``coarse_correction`` on
-        ``r`` columns: ``W = 4nkr + 2k^2 r + nr`` (two thin products, the two triangular
-        solves, the update), ``Q = V(2nk + O(nr))``, ``D = 2 ceil(log2 n) + 2k + O(1)``,
-        ``L = 5`` and ``S = 0``.
+        Symbols: ``z = nnz`` (``n^2`` dense), ``k`` basis columns, ``r`` applied columns,
+        ``V = 8`` bytes per ``float64``, ``w`` the index width of a sparse matrix.
+
+        Setup (``build``):
+            ``W = 2zk + 2nk^2 + k^3 / 3 + z + 2nk + O(k^2)`` (``A Z``, ``E = Z^T (A Z)``, its
+            Cholesky factor, the symmetry test's rounding scale ``projection_rounding_scale``, and
+            the ``k x k`` symmetry and pivot checks), ``Q = z (V + w) + V (3nk + 2k^2)`` (the matrix
+            read once, ``Z`` twice, ``A Z`` written and read) plus ``O(V k^2)``, ``D = ceil(log2 n)
+            + O(k)`` (the Cholesky chain over ``k`` columns), ``L = O(1)`` and ``S = 3`` host reads
+            (the symmetry verdict, ``int(info)``, the pivot verdict).
+
+            Complexity: O(z k + n k^2 + k^3) time, O(n k + k^2) memory (``Z``, ``A Z`` and
+            the factor are stored).
+
+            Roofline: W/Q is about ``2 z k / (z (V + w))`` = k / 6 flops per byte on
+            the ``A Z`` product (``w = 4``), so memory-bound for small ``k`` and approaching
+            compute-bound as ``k`` grows (the ``n k^2`` Gram product has W/Q = k / 8).
+
+            Work-depth: W/D is large (the products are parallel); the ``k`` Cholesky steps
+            are the only chain.
+        Apply, per call on ``r`` columns:
+            One of ``project``, ``project_transpose`` or ``coarse_correction``: ``W = 4nkr + 2k^2 r
+            + nr`` (two thin products, the two triangular solves, the update), ``Q = V (2nk + O(nr)
+            + k^2)``, ``D = 2 ceil(log2 n) + 2k + O(1)``, ``L = 5`` and ``S = 0``.
+
+            Complexity: O(n k r + k^2 r) time, O(k r + n r) workspace.
+
+            Roofline: W/Q is about ``4nkr / (V (2nk + 3nr))``, which at ``r = 1`` is about
+            ``k / (4k + 6)`` flop per byte (0.25 for ``k >> 1``; memory-bound on the two thin
+            ``n x k`` reads), growing with ``r``.
+
+            Work-depth: W/D = (4nk + 2k^2) r / D is large for ``n >> k``: the thin products
+            are parallel; the ``k x k`` triangular solves are the dependent chain.
 
     Attributes:
         basis: ``Z``, shape ``(n, k)``.

@@ -65,6 +65,22 @@ def bootcmatch_parallel_matching(
 ) -> torch.Tensor:
     """Round-based parallel approximate max-weight matching (dense).
 
+    Cost:
+        ``R`` rounds (data dependent, at most ``n / 2`` for symmetric weights), ``V = 8`` bytes:
+        ``W = 0``, ``I = O(R n^2)`` (each round masks, ``argmax`` es and gathers over the
+        ``(n, n)`` matrix), ideal ``Q = R V n^2`` (one read of the weights per round),
+        ``D = R (ceil(log2 n) + 1)``, ``L = O(R)``, ``S = ceil(R / 4) + 1`` (the progress
+        check reads the active count every fourth round). executed: each round also writes
+        and clones a masked copy, so ``Q`` is about six times the ideal.
+
+        Complexity: ``O(R n^2)`` time, ``O(n^2)`` memory (the ``-inf`` fill and the masked
+        copy).
+
+        Roofline: integer-bound (``W = 0``, ``I = O(R n^2)``); not a flop roofline.
+
+        Work-depth: ``W/D = 0``; each round is parallel but the ``R`` rounds are a
+        dependent chain.
+
     Args:
         weights (torch.Tensor): Dense edge-weight matrix, shape ``(n, n)``.
             Degenerate/absent edges are already ``-inf``; higher is more

@@ -93,6 +93,19 @@ def lsr_correction(
     diagonal normalizer. Pure function: returns a new tensor, never mutates
     ``test_vectors``.
 
+    Cost:
+        ``t`` target rows, ``V = 8`` bytes: ``W = 2 n^2 k + 2 t k`` (one dense product with
+        ``V``, then a divide and a subtract per corrected entry), ``Q = V (n^2 + 3 n k)``
+        (read ``A`` and ``V``, write the product, copy ``V``), ``D = ceil(log2 n) + 1``,
+        ``L = O(1)``, ``S = 0``. executed: the product runs over all ``n`` rows even when
+        ``t < n``, because the only caller passes every row.
+
+        Complexity: ``O(n^2 k)`` time, ``O(n k)`` memory.
+
+        Roofline: ``W/Q`` is about ``k / 4`` flops per byte (memory-bound for small ``k``).
+
+        Work-depth: ``W/D = 2 n^2 k / (ceil(log2 n) + 1)`` (parallel; one GEMM).
+
     Args:
         test_vectors (torch.Tensor): Test vectors ``V``, shape ``(n, k)``.
         matrix (torch.Tensor): Dense matrix ``A``, shape ``(n, n)``.

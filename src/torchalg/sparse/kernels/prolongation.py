@@ -28,6 +28,18 @@ def sparse_piecewise_constant_prolongation(
     ``-1``, see ``sparse_standard_aggregation``) gets no stored entry in its
     row, matching the dense reference's all-zero row.
 
+    Cost:
+        ``W = 0``, ``I = O(n)``, ``Q = 17 n + (16 + V) n_a``, ``D = ceil(log2 n) + 2``,
+        ``L = 8``, ``S = 2`` (the ``max`` read and the boolean-mask compaction), with
+        ``n_a`` the number of assigned rows. The terms are the aggregate vector, the
+        mask, the row pointer and the compacted columns and values.
+
+        Complexity: ``O(n)`` time, ``O(n)`` memory.
+
+        Roofline: integer-bound (``W = 0``, ``I = O(n)``); not a flop roofline.
+
+        Work-depth: ``I/D = n / (ceil(log2 n) + 2)`` (parallel: one prefix sum).
+
     Args:
         aggregate (torch.Tensor): Long tensor of length n mapping each fine
             node to its aggregate index, or ``-1`` if isolated.
@@ -78,6 +90,19 @@ def sparse_interpolation_prolongation(
     construction), triples here may arrive in any order and span multiple
     columns per row, so ``.coalesce()`` is needed before the CSR conversion
     to get the row-major-sorted storage CSR requires.
+
+    Cost:
+        ``W = 0``, ``I = O(t log t)``, ``Q = 2 t (16 + V) + 8 (n + 1)``,
+        ``D = ceil(log2 t)^2`` (a parallel sort, unverified), ``L = 10`` (unverified),
+        ``S = 1``, with ``t`` the number of triples. The conversion stacks the indices,
+        sorts and merges duplicates (``coalesce``, at most ``t`` additions) and builds
+        the row pointer.
+
+        Complexity: ``O(t log t)`` time, ``O(t)`` memory.
+
+        Roofline: integer-bound (``W = 0``, ``I = O(t log t)``); not a flop roofline.
+
+        Work-depth: ``I/D = t / ceil(log2 t)`` (parallel sort).
 
     Args:
         row_indices (torch.Tensor): Long tensor, fine-row index per triple.

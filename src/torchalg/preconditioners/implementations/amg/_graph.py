@@ -20,6 +20,19 @@ type NeighborhoodOf = Callable[[torch.Tensor, int], torch.Tensor]
 def depth_neighborhood(matrix: torch.Tensor, depth: int) -> torch.Tensor:
     """Boolean off-diagonal adjacency of ``matrix`` raised to ``depth``.
 
+    Cost:
+        ``W = 2 (d - 1) n^3 + O(d n^2)`` (``d - 1`` dense ``float32`` products of the
+        adjacency with itself, plus the elementwise masks), ``Q = O(d V_32 n^2)`` with
+        ``V_32 = 4`` bytes (each product reads two converted ``n^2`` operands and writes one),
+        ``D = (d - 1)(ceil(log2 n) + 1) + 1``, ``L = O(d)``, ``S = 0``.
+
+        Complexity: ``O(d n^3)`` time, ``O(n^2)`` memory.
+
+        Roofline: ``W/Q = n / 6`` flops per byte for ``d >= 2`` (compute-bound at large
+        ``n``); ``d = 1`` is elementwise and memory-bound.
+
+        Work-depth: ``W/D = 2 n^3 / (ceil(log2 n) + 1)`` (parallel; GEMM).
+
     Args:
         matrix (torch.Tensor): Dense matrix ``A``, shape ``(n, n)``.
         depth (int): Search depth ``d``, ``>= 1``.
@@ -51,6 +64,17 @@ class NeighborhoodMemo:
 
     def __call__(self, matrix: torch.Tensor, depth: int) -> torch.Tensor:
         """Return the neighborhood of ``matrix`` at ``depth``, evaluating it on first use.
+
+        Cost:
+            First use: one ``depth_neighborhood``. Later uses: ``W = 0``, ``Q = 0``, ``D = 0``,
+            ``L = 0``, ``S = 0`` (a dictionary lookup).
+
+            Complexity: ``O(d n^3)`` time on a miss, ``O(1)`` on a hit; ``O(n^2)`` memory
+            per cached entry.
+
+            Roofline: as ``depth_neighborhood`` on a miss; none on a hit (no work).
+
+            Work-depth: as ``depth_neighborhood`` on a miss.
 
         Args:
             matrix (torch.Tensor): Dense matrix ``A``, shape ``(n, n)``.

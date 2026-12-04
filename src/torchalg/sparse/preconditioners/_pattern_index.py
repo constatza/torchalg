@@ -20,6 +20,17 @@ def structural_index(index: torch.Tensor, extent: int) -> torch.Tensor:
     Only for arrays that merely sit in the pattern (they are gathered once per
     factorization, not per elimination step): the per-step positions stay int64
     because int64 advanced-index gathers measured 10-40% faster than int32 ones.
+
+    Cost:
+        ``W = 0``, ``Q = e (w_in + w_out)``, ``D = 1``, ``L = 1``, ``S = 0``, for ``e`` elements
+        cast from ``w_in = 8`` to ``w_out = 4`` bytes; an array returned unchanged moves no bytes
+        and launches nothing.
+
+        Complexity: O(e) time, O(e) memory (the narrowed copy).
+
+        Roofline: integer-bound (W = 0, I = e); not a flop roofline.
+
+        Work-depth: I/D = e, fully parallel (an elementwise cast).
     """
     return index.to(torch.int32) if extent <= INT32_INDEX_LIMIT else index
 
@@ -32,6 +43,19 @@ def build_lookup(row_index: torch.Tensor, col_index: torch.Tensor, n: int) -> to
     sort needed, just the key computation. Since the factorization's
     sparsity pattern is fixed throughout (zero fill-in), this is computed
     once upfront and reused by every ``lookup`` call.
+
+    Cost:
+        With ``z`` stored entries and ``V = 8`` bytes per int64: ``W = 0``, ``Q = 3Vz``, ``D = 1``,
+        ``L = 2``, ``S = 0``.
+
+        Breakdown: Executed: the multiply and the add are two unfused kernels, ``Q = 5Vz`` (the
+        ``row * n`` temporary is written and read back).
+
+        Complexity: O(z) time, O(z) memory (the key array).
+
+        Roofline: integer-bound (W = 0, I = 2z); not a flop roofline.
+
+        Work-depth: I/D = 2z, fully parallel (elementwise).
 
     Args:
         row_index (torch.Tensor): int64, one row index per stored entry
@@ -60,6 +84,21 @@ def lookup(
     per-level, per-degree-position batching needs (a batch's queries
     routinely span every row active in a level).
 
+    Cost:
+        ``q`` queries against ``z`` stored keys, ``V = 8`` bytes per int64: ``W = 0``,
+        ``Q = 5Vq + q`` (read the two query vectors, the matched key and value, write the
+        gathered values and the found mask; the binary-search probes add ``O(q log z)``
+        cached key reads), ``D = ceil(log2 z) + 1`` (one independent binary search per
+        query), ``L = 11`` and ``S = 0``. Executed: eleven unfused ``q``-sized kernels
+        (key build, search, clamp, compare, two gathers, mask, zero fill, select), each a
+        full pass over its operands.
+
+        Complexity: O(q log z) time, O(q) memory.
+
+        Roofline: integer-bound (W = 0, I = q (log2 z + 8)); not a flop roofline.
+
+        Work-depth: I/D = q, fully parallel across queries.
+
     Args:
         keys (torch.Tensor): int64, sorted ascending, from ``build_lookup``.
         values (torch.Tensor): Values aligned with ``keys`` (same storage
@@ -84,7 +123,21 @@ def lookup(
 
 
 def row_pointer(row_of_entry: torch.Tensor, n: int) -> torch.Tensor:
-    """``crow_indices`` for entries sorted by ``row_of_entry``."""
+    """``crow_indices`` for entries sorted by ``row_of_entry``.
+
+    Cost:
+        ``e`` entries, ``n`` rows, ``V = 8`` bytes per int64: ``W = 0``, ``Q = V(e + 2n)``, ``D =
+        ceil(log2 n) + 1`` (the prefix sum), ``L = 4`` (zero fill, bincount, cumsum, slice copy) and
+        ``S = 1`` (``bincount``'s output size depends on the values).
+
+        Breakdown: Executed: ``Q = V(e + 6n)`` from the four unfused kernels.
+
+        Complexity: O(e + n) time, O(n) memory.
+
+        Roofline: integer-bound (W = 0, I = e + n); not a flop roofline.
+
+        Work-depth: I/D = (e + n) / (log2 n + 1), parallel up to the scan.
+    """
     crow = torch.zeros(n + 1, dtype=torch.int64, device=row_of_entry.device)
     crow[1:] = torch.cumsum(torch.bincount(row_of_entry, minlength=n), 0)
     return crow

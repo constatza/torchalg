@@ -63,7 +63,18 @@ def _overflow_scale_threshold(dtype: torch.dtype) -> float:
 
 
 def is_finite(value: torch.Tensor) -> bool:
-    """Return whether every entry of ``value`` is finite (one host synchronization)."""
+    """Return whether every entry of ``value`` is finite (one host synchronization).
+
+    Cost:
+        ``W = n``, ``Q = V n``, ``D = ceil(log2 n) + 1``, ``L = 3`` (``isfinite``, ``all``,
+        the read), ``S = 1``, for ``n`` entries and ``V = 8`` bytes per ``float64``.
+
+        Complexity: ``O(n)`` time, ``O(n)`` memory (the boolean mask), ``S = 1``.
+
+        Roofline: ``W/Q = 0.125`` flop per byte (memory-bound).
+
+        Work-depth: ``W/D = n / (ceil(log2 n) + 1)`` (parallel reduction).
+    """
     return bool(torch.isfinite(value).all().item())
 
 
@@ -71,12 +82,18 @@ def pair_is_finite(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """Return a 0-d bool tensor that is ``True`` only if two 0-d tensors are both finite.
 
     Cost:
-        Two launches (add, isfinite) and no host synchronization: the caller
-        reads the flag together with other flags in one transfer. The sum of
-        two finite numbers is non-finite only when it overflows, and then this
-        reports ``False`` conservatively: callers treat ``False`` as "take the
-        slow, per-value path", which recomputes each value correctly, so a
-        false negative costs time and never changes a result.
+        ``W = 1``, ``Q = 3 V``, ``D = 2``, ``L = 2`` (add, ``isfinite``), ``S = 0``: no host
+        synchronization, so the caller reads the flag together with other flags in one
+        transfer. The sum of two finite numbers is non-finite only when it overflows, and
+        then this reports ``False`` conservatively: callers treat ``False`` as "take the
+        slow, per-value path", which recomputes each value correctly, so a false negative
+        costs time and never changes a result.
+
+        Complexity: ``O(1)`` time and memory.
+
+        Roofline: ``W/Q`` is about 0.04 flop per byte (launch-bound, not bandwidth-bound).
+
+        Work-depth: ``W/D = 0.5`` (two dependent scalar kernels).
 
     Args:
         a (torch.Tensor): First 0-d tensor.
@@ -92,10 +109,16 @@ def read_flags(first: torch.Tensor, second: torch.Tensor) -> tuple[bool, bool]:
     """Read two 0-d bool tensors with one host synchronization.
 
     Cost:
-        Two launches (``first + 2 * second`` packs both into one integer) and
-        one synchronization, against two synchronizations for two reads. On a
-        GPU each synchronization drains the stream, so the packed read is the
-        one that pays.
+        ``W = 2``, ``Q = 4 V``, ``D = 3``, ``L = 3`` (multiply, add, ``item``), ``S = 1``.
+        ``first + 2 * second`` packs both flags into one integer, so one synchronization
+        replaces the two of two separate reads. On a GPU each synchronization drains the
+        stream, so the packed read is the one that pays.
+
+        Complexity: ``O(1)`` time and memory.
+
+        Roofline: ``W/Q`` is about 0.06 flop per byte (launch-bound).
+
+        Work-depth: ``W/D = 0.7`` (a three-step scalar chain).
 
     Args:
         first (torch.Tensor): 0-d bool tensor.
@@ -112,8 +135,15 @@ def both_finite(a: torch.Tensor, b: torch.Tensor) -> bool:
     """Return whether two 0-d tensors are both finite, with one host synchronization.
 
     Cost:
-        ``pair_is_finite`` (two launches) plus one synchronization to read it,
-        against two synchronizations for two ``is_finite`` calls.
+        ``W = 1``, ``Q = 3 V``, ``D = 3``, ``L = 3`` (add, ``isfinite``, the read), ``S = 1``:
+        ``pair_is_finite`` plus one synchronization to read it, against two synchronizations
+        for two ``is_finite`` calls.
+
+        Complexity: ``O(1)`` time and memory.
+
+        Roofline: ``W/Q`` is about 0.04 flop per byte (launch-bound).
+
+        Work-depth: ``W/D = 0.3`` (a three-step scalar chain).
 
     Args:
         a (torch.Tensor): First 0-d tensor.
@@ -140,27 +170,26 @@ def stable_dot_product(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         just reordered for numerical stability.
 
     Cost:
-        Overflow is absorbing in floating point (an infinite product or
-        partial sum makes the result ``inf`` or ``nan``, never finite again),
-        so a finite ``torch.dot(a, b)`` proves nothing overflowed and is the
-        answer. That is the common path: one dot, one finiteness test and
-        one host synchronization, with no ``n``-sized temporaries. Only a
-        non-finite plain result takes the rescaled path (``max |a_i|, |b_i|``
-        scaled to ``sqrt(sqrt(0.1 * finfo.max))``), which is the previous
-        branch-free formulation; the two paths agree to rounding whenever
-        both are finite.
+        ``W = 2 n``, ``Q = 2 V n``, ``D = ceil(log2 n) + 1``, ``L = 4``, ``S = 1`` on the common
+        path, for length ``n`` and ``V = 8`` bytes per ``float64``. Overflow is absorbing in
+        floating point (an infinite product or partial sum makes the result ``inf`` or ``nan``,
+        never finite again), so a finite ``torch.dot(a, b)`` proves nothing overflowed and is the
+        answer: one dot, one finiteness test and one host synchronization, with no ``n``-sized
+        temporaries (the test reads the 0-d result only).
 
-        Common path, length ``n``, ``V = 8`` bytes per ``float64``: ``W = 2n``,
-        ``Q = 2Vn`` (the finiteness test reads the 0-d result only, so no
-        ``n``-sized pass is added), ``D = ceil(log2 n) + 1``, ``L = 4``
-        (dot, ``isfinite``, ``all``, read) under ``torch.inference_mode`` and
-        ``L = 7`` outside it, where ``isfinite`` decomposes into four 0-d
-        elementwise kernels (``abs``, ``ne``, ``eq``, ``mul``), and ``S = 1``.
-        Roofline: ``W/Q = 0.125`` flops per byte (memory-bound).
-        Work-depth: ``W/D = 2n / (ceil(log2 n) + 1)`` available parallelism.
-        The synchronization, not the flops, is the cost at small ``n``. The
-        rescaled path adds two ``n``-sized ``abs`` passes, two maxima and a
-        few scalar kernels.
+        Breakdown: ``L = 4`` under ``torch.inference_mode`` (dot, ``isfinite``, ``all``, read) and
+        ``7`` outside it, where ``isfinite`` decomposes into four 0-d elementwise kernels. Only a
+        non-finite plain result takes the rescaled path (``max |a_i|, |b_i|`` scaled to
+        ``sqrt(sqrt(0.1 * finfo.max))``): it adds two ``n``-sized ``abs`` passes, two maxima, two
+        scaled copies and a few scalar kernels, about ``W = 6 n`` and ``Q = 8 V n`` more, and the
+        two paths agree to rounding whenever both are finite.
+
+        Complexity: ``O(n)`` time, ``O(1)`` memory (``O(n)`` on the rescaled path).
+
+        Roofline: ``W/Q = 0.125`` flop per byte (memory-bound).
+
+        Work-depth: ``W/D = 2 n / (ceil(log2 n) + 1)`` available parallelism; the
+        synchronization, not the flops, is the cost at small ``n``.
 
     Args:
         a (torch.Tensor): First vector for dot product, shape ``(n,)``.

@@ -16,6 +16,18 @@ import torch
 def sparse_row_scale(matrix: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """Scale each row ``i`` of a sparse CSR matrix by ``scale[i]``.
 
+    Cost:
+        ``W = z``, ``Q = 2 z V + n V + (n + 1) w``, ``D = ceil(log2 n) + 3``, ``L = 6``
+        (unverified), ``S = 1`` (``repeat_interleave`` without ``output_size`` reads the
+        count back), with ``z = nnz``: one multiply per stored value; the column indices
+        are shared with the input.
+
+        Complexity: ``O(z)`` time, ``O(z)`` memory (the new values and the row index).
+
+        Roofline: ``W/Q`` is about ``1 / (2 V) = 0.06`` flop per byte (memory-bound).
+
+        Work-depth: ``W/D = z / (ceil(log2 n) + 3)`` (parallel).
+
     Args:
         matrix (torch.Tensor): Sparse CSR matrix, shape ``(n, m)``.
         scale (torch.Tensor): Dense per-row scale, shape ``(n,)``.

@@ -42,21 +42,38 @@ class JacobiPreconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
         - SPD if A is SPD.
 
     Cost:
-        Setup, ``z = nnz``, ``m`` the largest row count: ``W = z + 4n`` (the
-        masked scatter-add over the stored entries, plus the row-count difference,
-        the zero-pivot guard's ``abs``, the reciprocal and its scaling), ``I = O(z)`` for
-        the row-index expansion, ``Q`` a constant number of passes over the
-        ``z``-sized index and value arrays (the algorithmic minimum is one
-        pass), ``D = m + O(1)`` (the scatter's same-row additions are the only
-        chain; every other kernel is a map), ``L = 15`` (row expansion, masked
-        scatter, guard and reciprocal) and ``S = 0`` (``sparse_diagonal``
-        reads no count back).
-        Apply, ``k`` columns: ``W = nk``, ``Q = 3Vnk`` (read ``r``, write
-        ``z``, plus the ``n``-vector ``inv_diag``), ``D = 1``, ``L = 1``,
-        ``S = 0``, with ``V = 8`` bytes per ``float64``.
-        Roofline: apply ``W/Q`` is about 0.04 flop per byte (memory-bound).
-        Work-depth: ``W/D = nk``, fully parallel; the preconditioner adds no
-        depth to the PCG iteration.
+        Setup:
+            ``z = nnz``, ``m`` the largest row count, ``w`` the index width, ``V = 8`` bytes per
+            ``float64``: ``W = 3n`` (the zero-pivot guard's ``abs``, the reciprocal and its
+            scaling), ``Q = z (V + w) + (n + 1) w + 2Vn`` (read the index and value arrays once,
+            write the diagonal and ``inv_diag``), ``D = ceil(log2 m) + 4`` (a per-row search for the
+            diagonal, then the guard and reciprocal as dependent maps), ``L = 15`` and ``S = 0``
+            (``sparse_diagonal`` reads no count back).
+
+            Breakdown: Executed, torch path: the diagonal is a masked ``scatter_add`` over every
+            stored entry plus a row-count difference, so ``W = z + 4n``, ``I = O(z)`` for the
+            row-index expansion, ``Q`` is a constant number of passes over the ``z``-sized arrays
+            and ``D = m + O(1)`` (the scatter's same-row additions are the only chain). Float64 on
+            the CPU runs the extension in ``sparse_diagonal`` (one sequential pass, ``W = n``, ``L =
+            1``), so its ``W`` and ``L`` drop accordingly (unverified).
+
+            Complexity: O(z) time (the diagonal is read, not computed), O(n) memory
+            (``inv_diag``).
+
+            Roofline: W/Q is about 0.04 flop per byte at ``z = 5n`` (memory-bound).
+
+            Work-depth: W/D = 3n / (ceil(log2 m) + 4), parallel; the setup adds no depth beyond a
+            few maps.
+        Apply, per call with ``k`` columns:
+            ``W = nk``, ``Q = V(2nk + n)`` (read ``r`` and the ``n``-vector ``inv_diag``, write
+            ``z``), ``D = 1``, ``L = 1``, ``S = 0``.
+
+            Complexity: O(n k) time, O(n k) memory (the output).
+
+            Roofline: W/Q = 0.04 flop per byte at ``k = 1`` (memory-bound).
+
+            Work-depth: W/D = nk, fully parallel; the preconditioner adds no depth to the
+            PCG iteration.
 
     Example:
         >>> import torch

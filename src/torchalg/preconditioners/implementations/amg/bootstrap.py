@@ -50,7 +50,7 @@ knob, not to silently hardcode one setting.
   from the papers' numbering). The resulting eigenvector columns are
   appended to the relaxation-improved test vectors at every level
   (``k = k_r + k_e`` total for the LS/LSR fit - [STATUS14] Tables 4-5,
-  confirmed: "k_r = |V^r| = 8 and k_e = |V^e| = 8... combined to form the
+  confirmed: "k_r = ``|V^r|`` = 8 and k_e = ``|V^e|`` = 8... combined to form the
   set of TVs V"). A prior read of this module attributed the same material
   to "[BAMG11] Sec. 4.2"/"Sec. 3, Sec. 5"/"Table 4.4-4.5"; [BAMG11] could
   not be fetched this session, so those specific numbers are unconfirmed
@@ -425,23 +425,33 @@ class BAMGCoarsening:
             Dense ``(n, n)`` matrix, ``k`` test vectors, ``c`` coarse points, ``m`` fine
             rows at padded candidate width ``w``, ``d`` the algebraic-distance depth,
             ``s`` compatible-relaxation stages, ``V = 8`` bytes per ``float64``, once per
-            level. The depth-``d`` and depth-``d + 2`` neighborhoods are ``d - 1`` and
-            ``d + 1`` dense boolean-as-float GEMMs of ``2n^3`` each (memoized per matrix
-            and setup run, so the finest level pays them once); the algebraic distance
-            ``W = O(n^2 k)``; the compatible relaxation as in
-            ``compatible_relaxation_coarsening`` (``W_CR``, ``D_CR = O(s nu n + s n)``);
-            the LSR correction one ``2n^2 k`` product; the interpolatory-set selection
-            ``W`` about ``(8 caliber - 1) m w k`` and the row fits ``O(m caliber^2 k)``
-            on the host (``batched_select_interpolatory_set``); the Galerkin product
-            ``2cn^2 + 2c^2 n``, the test-vector restriction ``V_C`` (a ``ck`` gather)
-            and the composite prolongator product.
-            In total ``W = 2(2d)n^3 + W_CR + 2cn^2 + 2c^2 n + O(n^2 k) + O(mwk caliber)``
+            level: ``W = 2 (2d) n^3 + W_CR + 2 c n^2 + 2 c^2 n + O(n^2 k) + O(m w k caliber)``
             (the neighborhood GEMMs dominate when not memoized),
-            ``Q`` about ``V(2d + 10)n^2`` plus the CR bytes, ``D = D_CR + O(d log n)``
+            ``Q = V (2d + 10) n^2`` (about) plus the CR bytes, ``D = D_CR + O(d log n)``
             (the host-sequential independent sets dominate), ``L = L_CR + O(caliber)``
             and ``S = S_CR + O(1)`` (the coarse and fine point ``nonzero`` reads, the
             candidate packing, the working-tensor copies to the host and the fallback
             test).
+
+            Breakdown: the depth-``d`` and depth-``d + 2`` neighborhoods are ``d - 1`` and
+            ``d + 1`` dense boolean-as-float GEMMs of ``2n^3`` each (memoized per matrix
+            and setup run, so the finest level pays them once); the algebraic distance
+            costs ``O(n^2 k)``; the compatible relaxation is as in
+            ``compatible_relaxation_coarsening`` (``W_CR``, ``D_CR = O(s nu n + s n)``);
+            the LSR correction is one ``2n^2 k`` product; the interpolatory-set selection
+            costs about ``(8 caliber - 1) m w k`` and the row fits ``O(m caliber^2 k)``
+            on the host (``batched_select_interpolatory_set``); then the Galerkin product
+            ``2cn^2 + 2c^2 n``, the test-vector restriction ``V_C`` (a ``ck`` gather)
+            and the composite prolongator product.
+
+            Complexity: ``O(d n^3 + s nu n^2 + c n^2)`` time (``O(c n^2 + s nu n^2)``
+            with memoized neighborhoods), ``O(n^2)`` memory (neighborhoods, distance,
+            dense prolongator).
+
+            Roofline: ``W/Q`` is about ``n / 6`` flops per byte in the neighborhood
+            GEMMs (compute-bound at large ``n``) and about 0.25 elsewhere
+            (memory-bound); the independent sets are integer-bound.
+
             Work-depth: the GEMMs and the selection are parallel; the CR coarsening is a
             host-sequential chain, so the step does not speed up with workers.
 
@@ -736,28 +746,48 @@ class BootstrapAMGPreconditioner(AMGPreconditioner):
     ``AdaptiveSAPreconditioner``.
 
     Cost:
-        Setup, ``BootstrapSetup.run`` (see its cost): ``n_bootstrap_cycles + 1``
-        hierarchy builds of ``BAMGCoarsening.build_transfer`` per level, ``eta``
-        dense Gauss-Seidel iterations of the ``k_r`` test vectors per level per build
-        (``W = eta (6n_l^2 + 2n_l) k_r``, ``D = eta (2n_l + O(log n_l))``) and
-        ``n_bootstrap_cycles`` improvement passes of GS V(1,1) cycles on the
-        sub-hierarchies; then the solve-time cycle's preparation (a Gauss-Seidel
-        ``prepare`` per level, ``W = 0``, ``D = 3``, ``L = 8``, ``S = 2``, and the
-        coarse inverse, ``~ c^3`` SPD or ``~ 24c^3`` ``pinv``):
-        ``W = W_run + 24c^3`` at most, ``D = D_run + 3N + O(c)``,
-        ``L = L_run + 8N + O(N)`` and ``S = S_run + 2N + 1``. The
-        host-sequential compatible relaxation makes it the largest term of the
-        method's total cost.
-        Apply, one dense V(``n_pre``, ``n_post``) cycle with symmetric Gauss-Seidel,
-        ``nu = n_pre + n_post``, the pseudo-inverse coarse product; each step is
-        ``GaussSeidelSmoother``'s Apply (``6n_l^2 + 2n_l`` flops, depth
-        ``2(n_l + ceil(log2 n_l) + 2)``, 6 launches):
-        ``W = sum_l [6 nu n_l^2 + 4n_l n_{l+1} + 2 nu n_l] + 2c^2``,
-        ``Q = V(sum_l [3 nu n_l^2 + 2n_l n_{l+1} + O(nu n_l)] + c^2 + 2c)``,
-        ``D = sum_l [2 nu (n_l + ceil(log2 n_l) + 2) + 3(ceil(log2 n_l) + 4)]
-        + ceil(log2 c) + 1`` approximately, ``L = sum_l (6 nu + 2) + 1`` and ``S = 0``.
-        The sweeps' row recurrence makes the depth linear in ``n_l``, unlike a
-        Jacobi cycle's logarithmic depth.
+        Setup, ``BootstrapSetup.run`` (see its cost):
+            the run's totals ``W_run``, ``D_run``, ``L_run``, ``S_run``, ``Q_run`` plus the
+            solve-time cycle's preparation over its ``N`` levels: ``W = W_run + 24 c^3`` at
+            most, ``D = D_run + 3N + O(c)``, ``L = L_run + 8N + O(N)``, ``S = S_run + 2N + 1``
+            and ``Q = Q_run + O(V c^2)`` (the coarse inverse). The host-sequential compatible
+            relaxation makes it the largest term of the method's total cost.
+
+            Breakdown: the run is ``n_bootstrap_cycles + 1`` hierarchy builds of
+            ``BAMGCoarsening.build_transfer`` per level, ``eta`` dense Gauss-Seidel iterations
+            of the ``k_r`` test vectors per level per build (work ``eta (6n_l^2 + 2n_l) k_r``,
+            depth ``eta (2n_l + O(log n_l))``) and ``n_bootstrap_cycles`` improvement passes of
+            GS V(1,1) cycles on the sub-hierarchies. The preparation is a Gauss-Seidel
+            ``prepare`` per level (no flops, depth 3, 8 launches, 2 host syncs) and the coarse
+            inverse (``~ c^3`` SPD or ``~ 24c^3`` ``pinv``).
+
+            Complexity: ``O((n_bootstrap_cycles + 1) (d n^3 + s nu n^2 + c n^2))`` time,
+            ``O(C_op n^2)`` memory with ``C_op = sum_l n_l^2 / n_0^2``.
+
+            Roofline: ``sum W / sum Q``; the relaxation of the test vectors and the cycles
+            are about 0.25 flops per byte (memory-bound), the neighborhood and Galerkin
+            GEMMs are compute-bound at large ``n``, the independent sets integer-bound.
+
+            Work-depth: the host-sequential compatible relaxation and the Gauss-Seidel
+            recurrences make setup a sequential chain.
+        Apply:
+            one dense V(``n_pre``, ``n_post``) cycle with symmetric Gauss-Seidel, ``nu = n_pre +
+            n_post``, the pseudo-inverse coarse product, ``V = 8`` bytes, ``1 WU = 2 n_0^2`` flops
+            (one fine GEMV); each step is ``GaussSeidelSmoother``'s Apply (executed
+            ``6 n_l^2 + 2 n_l`` flops, ``4 n_l^2 + 2 n_l`` on the stored triangle halves, depth
+            ``2 (n_l + ceil(log2 n_l) + 2)``, 6 launches): ``W = sum_l [6 nu n_l^2 + 4
+            n_l n_{l+1} + 2 nu n_l] + 2 c^2``, about ``3 nu C_op`` WU, ``Q = V (sum_l [3 nu n_l^2 +
+            2 n_l n_{l+1} + O(nu n_l)] + c^2 + 2c)``, ``D = sum_l [2 nu (n_l + ceil(log2 n_l) + 2) +
+            3 (ceil(log2 n_l) + 4)] + ceil(log2 c) + 1`` approximately, ``L = sum_l (6 nu + 2) + 1``
+            and ``S = 0``. The sweeps' row recurrence makes the depth linear in ``n_l``, unlike a
+            Jacobi cycle's logarithmic depth.
+
+            Complexity: ``O(nu C_op n^2)`` time, ``O(C_g n)`` workspace.
+
+            Roofline: ``W/Q`` is about 0.25 flops per byte (dense GEMV intensity;
+            memory-bound).
+
+            Work-depth: ``W/D`` is about ``3 n_0`` (sequential substitution).
 
     Args:
         matrix (torch.Tensor): SPD system matrix A (n x n).

@@ -417,6 +417,23 @@ def build_hierarchy(
     keeps), so trial hierarchies can be built without instantiating an
     ``AMGPreconditioner``.
 
+    Cost:
+        ``N`` = ``n_levels``, ``z_l`` the stored entries and ``n_l`` the rows of level ``l``,
+        ``C_op = sum_l z_l / z_0``, ``C_g = sum_l n_l / n_0``: ``N - 1`` sequential
+        ``coarsening.build_transfer`` calls, each on the previous coarse matrix,
+        ``W = sum_{l < N-1} W_bt,l``, ``I = sum_l I_bt,l``, ``Q = sum_l Q_bt,l``,
+        ``D = sum_l D_bt,l``, ``L = sum_l L_bt,l`` and ``S = sum_l S_bt,l``, with the ``bt``
+        terms the strategy's own Cost. The wrapping dataclasses cost nothing. A strategy
+        implementing ``BuildsHierarchy`` replaces the loop with its own.
+
+        Complexity: O(sum_l T_bt(z_l)) time, O(C_op z_0) memory (every level matrix is kept).
+
+        Roofline: ``sum W / sum Q`` over the levels, memory-bound for the flop stages;
+        graph stages are integer-bound (W = 0).
+
+        Work-depth: levels build one after another, so D sums over levels and the
+        host-sequential aggregation or matching of each level dominates.
+
     Args:
         matrix (torch.Tensor): Finest-level system matrix.
         coarsening (CoarseningStrategy): Strategy that builds each coarse
@@ -445,6 +462,16 @@ def assemble_hierarchy(
     block_sizes: Sequence[int] | None = None,
 ) -> MultigridHierarchy:
     """Hierarchy over level matrices and the transfers between consecutive levels.
+
+    Cost:
+        ``W = 0``, ``I = O(N)``, ``Q = 0``, ``D = 0``, ``L = 0``, ``S = 0``: ``N`` frozen
+        dataclasses over the given tensors, no copy and no kernel.
+
+        Complexity: O(N) time, O(N) memory (references only).
+
+        Roofline: integer-bound (W = 0, I = O(N)); not a flop roofline.
+
+        Work-depth: W/D is undefined (no work).
 
     Args:
         matrices (Sequence[torch.Tensor]): Level matrices, finest first, at least one.
@@ -492,6 +519,22 @@ def prepare_hierarchy(
     smoother with the matrix alone. Idempotent: an already prepared hierarchy gives its
     levels back as is, so repeated preparation never redoes factorizations or
     spectral-radius estimates.
+
+    Cost:
+        Once per hierarchy, ``z_l`` and ``n_l`` of level ``l``, ``c`` the coarsest order: one
+        ``smoother.prepare`` per non-coarsest level and one ``coarse_solver_factory`` call,
+        ``W = sum_l W_sm_prep,l + W_c_prep``, ``Q = sum_l Q_sm_prep,l + Q_c_prep``,
+        ``D = max(max_l D_sm_prep,l, D_c_prep)`` (the levels are independent, though they are
+        prepared one after another), ``L = sum_l L_sm_prep,l + L_c_prep`` and
+        ``S = sum_l S_sm_prep,l + S_c_prep`` (``W_c_prep = 2 c^3 / 3``, ``D_c_prep = c`` for the
+        default LU). All zero for an already prepared hierarchy (idempotent).
+
+        Complexity: O(sum_l T_sm(z_l) + c^3) time, O(sum_l z_l + c^2) memory.
+
+        Roofline: ``sum W / sum Q`` of the smoother setups is below 1 flop per byte; the
+        coarsest factorization has W/Q = c / 24 (compute-bound for large ``c``).
+
+        Work-depth: smoother setups are level-limited; the LU is sequential in ``c``.
 
     Args:
         hierarchy (MultigridHierarchy | PreparedHierarchy): Hierarchy to prepare.

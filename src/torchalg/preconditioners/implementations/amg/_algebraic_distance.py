@@ -109,6 +109,17 @@ def _residual_corrected_vectors(test_vectors: torch.Tensor, matrix: torch.Tensor
     to *every* row, so it delegates there rather than reimplementing eq. 3.2
     (including its near-zero-diagonal guard) a second time.
 
+    Cost:
+        ``lsr_correction`` over all ``n`` rows: ``W = 2 n^2 k + 2 n k``,
+        ``Q = V (n^2 + 3 n k)`` (``V = 8`` bytes), ``D = ceil(log2 n) + 1``, ``L = O(1)``,
+        ``S = 0``.
+
+        Complexity: ``O(n^2 k)`` time, ``O(n k)`` memory.
+
+        Roofline: ``W/Q`` is about ``k / 4`` flops per byte (memory-bound for small ``k``).
+
+        Work-depth: ``W/D = 2 n^2 k / (ceil(log2 n) + 1)`` (parallel; one GEMM).
+
     Args:
         test_vectors (torch.Tensor): Test vectors ``V``, shape ``(n, k)``.
         matrix (torch.Tensor): Dense matrix ``A``, shape ``(n, n)``.
@@ -149,6 +160,22 @@ def algebraic_distance(
     of this SSE decomposition, while ``T`` only enters through ``omega_kappa``
     itself, via ``composite``), avoiding
     both a Python loop over pairs and an ``(n, n, k)`` intermediate.
+
+    Cost:
+        With the neighborhood and the weights supplied: ``W = 4 n^2 k + 5 n^2 + O(n k)``
+        (the residual correction and the cross term ``corrected V^T`` are two GEMMs, then five
+        elementwise passes over ``(n, n)``), ``Q = 5 V n^2`` (``V = 8`` bytes: ``A`` read for
+        the correction, ``cross`` written and read, the distance written; the cross GEMM
+        re-reads ``O(n k)`` operands), ``D = O(ceil(log2 n))``, ``L = O(1)``, ``S = 0``. A
+        missing ``weights`` adds one ``A V`` product (``2 n^2 k``), a missing neighborhood one
+        ``depth_neighborhood``. The corrected vectors and the distance are the algorithmic
+        minimum; there is no ``(n, n, k)`` intermediate.
+
+        Complexity: ``O(n^2 k)`` time, ``O(n^2)`` memory.
+
+        Roofline: ``W/Q = (4k + 5) / 40`` flops per byte (memory-bound for small ``k``).
+
+        Work-depth: ``W/D = (4 n^2 k) / O(log n)`` (parallel; GEMMs and elementwise).
 
     Args:
         test_vectors (torch.Tensor): Test vectors ``V``, shape ``(n, k)``.
@@ -196,6 +223,17 @@ def strength_graph(
     (``fine_mask[i] == fine_mask[j] == True`` means ``i, j in F``, matching
     this module's own naming) and ``distance[i, j]`` exceeds ``theta_ad``
     times ``i``'s strongest connection to any node.
+
+    Cost:
+        ``W = 2 n^2`` (the row maximum and one comparison per entry), ``Q = V n^2 + 2 n^2``
+        (read the distance, write a boolean graph; ``V = 8`` bytes), ``D = ceil(log2 n) + 1``,
+        ``L = O(1)``, ``S = 0``.
+
+        Complexity: ``O(n^2)`` time, ``O(n^2)`` memory.
+
+        Roofline: ``W/Q = 0.2`` flops per byte (memory-bound).
+
+        Work-depth: ``W/D = 2 n^2 / (ceil(log2 n) + 1)`` (parallel).
 
     Args:
         distance (torch.Tensor): Algebraic-distance matrix ``r``, shape

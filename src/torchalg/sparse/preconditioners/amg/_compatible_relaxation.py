@@ -89,13 +89,21 @@ def _independent_set_of(
     as undirected; callers passing a directional graph must symmetrize it themselves.
 
     Cost:
-        Per call, ``a = nnz(adjacency)``: ``W = 0``, ``I = O((n + a d) log n)`` with ``d``
-        the largest degree (the initial weights, then one heap push per weight gain),
-        ``D = n`` (each pick depends on every earlier one), ``Q = O(a w + n V)`` for the
-        host copies, ``S = O(1)`` (one bulk copy per array, no per-node read). The walk runs
-        in the Rust extension over those host arrays on every device.
-        Work-depth: ``I/D = O((1 + a d / n) log n)``, essentially no parallelism; the step is
-        host-bound at any size.
+        A graph step, per call, ``a = nnz(adjacency)``, ``d`` the largest degree:
+        ``W = 0``, ``I = O((n + a d) log n)`` (the initial weights, then one heap push
+        per weight gain), ``D = n`` (each pick depends on every earlier one),
+        ``Q = O(a w + n V)`` for the host copies, ``L = 0`` (host extension call, no
+        torch dispatch beyond the copies) and ``S = O(1)`` (one bulk copy per array, no
+        per-node read). The walk runs in the Rust extension over those host arrays on
+        every device.
+
+        Complexity: O((n + a d) log n) time, O(n + a) memory.
+
+        Roofline: integer-bound (W = 0, I = O((n + a d) log n)); not a flop
+        roofline.
+
+        Work-depth: I/D = O((1 + a d / n) log n), sequential: essentially no
+        parallelism, the step is host-bound at any size.
 
     Args:
         candidates (torch.Tensor): Boolean mask, shape ``(n,)``, the eligible node set
@@ -142,24 +150,29 @@ def compatible_relaxation_coarsening(
     """Compatible-relaxation coarsening outer loop (Algorithm 2.1, [AD11]/[STATUS14]).
 
     Cost:
-        The loop runs ``s`` stages (data dependent: it stops when ``rho_f``
-        reaches ``delta``), each ``nu`` smoother sweeps (``cr_rate``), two
-        norms with two device reads (the zero-start test and the rate), and one
-        ``_independent_set_of``, whose host copies add ``S = O(1)``. With ``W_sweep``, ``D_sweep`` and ``L_sweep``
-        the cost of one smoother sweep on ``matrix``, and one more ``cr_rate``
-        before the loop:
-        ``W = (s + 1)(nu W_sweep + O(n))``,
-        ``D = (s + 1) nu D_sweep + s n`` and
-        ``L = (s + 1)(nu L_sweep + 15) + 9s + 1`` (measured ``54s + 46`` with
-        the Gauss-Seidel ``L_sweep = 6`` and ``nu = 5``), the ``s n`` coming
-        from the sequential independent set, and ``S = 2(s + 1) + O(s)``
-        (measured ``2s + 2`` on CPU, where the set's ``.cpu()`` and ``tolist``
-        copies dispatch nothing). The depth is
-        dominated by the host-sequential set when ``D_sweep`` is small, so
-        the step does not speed up with workers; it is graph work
-        (``I = O(s (n log n + nnz))``), not a flop count.
-        Roofline: ``W/Q`` is that of the smoother (memory-bound).
-        Work-depth: ``W/D`` is low, as above.
+        With ``s`` stages (data dependent: the loop stops when ``rho_f`` reaches ``delta``), ``nu``
+        smoother sweeps per stage, ``W_sweep``, ``D_sweep`` and ``L_sweep`` the cost of one smoother
+        sweep on ``matrix``, and one more ``cr_rate`` before the loop: ``W = (s + 1)(nu W_sweep +
+        O(n))``, ``Q = (s + 1)(nu Q_sweep + O(Vn))`` (the smoother's bytes), ``D = (s + 1) nu
+        D_sweep + s n`` (the ``s n`` from the sequential independent set), ``L = (s + 1)(nu L_sweep
+        + 15) + 9s + 1`` (measured ``54s + 46`` with the Gauss-Seidel ``L_sweep = 6`` and ``nu =
+        5``) and ``S = 2(s + 1) + O(s)`` (measured ``2s + 2`` on CPU, where the set's ``.cpu()`` and
+        ``tolist`` copies dispatch nothing).
+
+        Breakdown: Each stage is ``nu`` smoother sweeps (``cr_rate``), two norms with two device
+        reads (the zero-start test and the rate), and one ``_independent_set_of``, whose host copies
+        add ``O(1)`` reads. The depth is dominated by the host-sequential set when ``D_sweep`` is
+        small, so the step does not speed up with workers; it is graph work (``I = O(s (n log n +
+        nnz))``) besides the sweeps' flops.
+
+        Complexity: O(s (nu z + n log n)) time, O(n) memory beyond the smoother.
+
+        Roofline: W/Q is that of the smoother, about 0.15 flops per byte
+        (memory-bound); the independent set is integer-bound (W = 0,
+        I = O(s (n log n + nnz))), not a flop roofline.
+
+        Work-depth: W/D = (s + 1) nu W_sweep / ((s + 1) nu D_sweep + s n), low:
+        the host-sequential set dominates ``D``.
 
     Args:
         matrix (torch.Tensor): Sparse CSR system matrix ``A``, shape

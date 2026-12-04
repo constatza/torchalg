@@ -24,6 +24,18 @@ def sparse_row_max(matrix: torch.Tensor, *, default: float = 0.0) -> torch.Tenso
     include_self=True)``, which is exactly this: every row starts at
     ``default`` and only grows from there.
 
+    Cost:
+        ``W = z``, ``Q = z V + (n + 1) w + n V``, ``D = ceil(log2 m) + 3``, ``L = 4``,
+        ``S = 0``, with ``z = nnz`` and ``m`` the longest row: one comparison per stored
+        entry, the row index built by ``repeat_interleave`` with a known output size.
+        executed: the materialised row index adds ``16 z`` bytes of traffic.
+
+        Complexity: ``O(z)`` time, ``O(z + n)`` memory.
+
+        Roofline: ``W/Q`` is about ``1 / V = 0.12`` flop per byte (memory-bound).
+
+        Work-depth: ``W/D = z / (ceil(log2 m) + 3)`` (parallel: one segmented reduction).
+
     Args:
         matrix (torch.Tensor): Sparse CSR matrix, shape ``(n, n)``.
         default (float): Value every row starts at - the implicit

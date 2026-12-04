@@ -19,9 +19,23 @@ class CallablePreconditioner(StaticSetupPreconditioner):
     is a plain class - no ``nn.Module`` needed.
 
     Cost:
-        Setup: none (``W = 0``, ``D = 0``, ``L = 0``, ``S = 0``).
-        Apply: exactly the wrapped function's, ``W = W_f``, ``Q = Q_f``, ``D = D_f``,
-        ``L = L_f`` and ``S = S_f``; the wrapper adds one Python call and no kernel.
+        Setup:
+            none, ``W = 0``, ``Q = 0``, ``D = 0``, ``L = 0``, ``S = 0``.
+
+            Complexity: O(1) time and memory (the callable is held by reference).
+
+            Roofline: none; no kernel runs.
+
+            Work-depth: none; nothing to parallelise.
+        Apply, per call:
+            exactly the wrapped function's, ``W = W_f``, ``Q = Q_f``, ``D = D_f``, ``L = L_f`` and
+            ``S = S_f``; the wrapper adds one Python call and no kernel.
+
+            Complexity: that of the wrapped function ``f``, plus O(1).
+
+            Roofline: W_f / Q_f of the wrapped function.
+
+            Work-depth: W_f / D_f of the wrapped function.
 
     Args:
         func (Callable[[torch.Tensor], torch.Tensor]): Function taking a

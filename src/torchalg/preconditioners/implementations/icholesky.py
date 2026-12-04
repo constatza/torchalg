@@ -45,18 +45,27 @@ class ICholeskyPreconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
     ``L`` happens to be sparse in practice).
 
     Cost:
-        Setup: ``_compute_operator`` returns the supplied ``L`` unchanged, so
-        ``W = 0``, ``Q = 0``, ``D = 0``, ``L = 0`` and ``S = 0`` (the factor's own
-        cost is the caller's).
-        Apply, ``k`` columns, ``V = 8`` bytes per ``float64``: two dense
-        ``solve_triangular`` calls against the full factor, shared with
-        ``IC0Preconditioner`` through ``_triangular.cholesky_factor_solve``:
-        ``W = 2n^2 k``, ``Q = V(n^2 + 4nk)``, ``D = 2n`` (forward then backward
-        substitution), ``L = 2`` and ``S = 0``.
-        Roofline: apply ``W/Q`` is about 0.25 flop per byte for ``k = 1``
-        (memory-bound).
-        Work-depth: apply ``W/D = nk``; the substitution depth keeps the solve on the
-        CPU (``Placement.SEQUENTIAL_SWEEP``).
+        Setup:
+            ``_compute_operator`` returns the supplied ``L`` unchanged, so ``W = 0``, ``Q = 0``, ``D
+            = 0``, ``L = 0`` and ``S = 0`` (the factor's own cost is the caller's).
+
+            Complexity: O(1) time and extra memory; ``L`` is held as supplied, ``O(n^2)``.
+
+            Roofline: none; no kernel runs.
+
+            Work-depth: none; nothing to parallelise.
+        Apply, per call with ``k`` columns, ``V = 8`` bytes per ``float64``:
+            two dense ``solve_triangular`` calls against the full factor, shared with
+            ``IC0Preconditioner`` through ``_triangular.cholesky_factor_solve``: ``W = 2n^2 k``, ``Q
+            = V(n^2 + 4nk)``, ``D = 2n`` (forward then backward substitution; the sparse twin has
+            ``lv_f + lv_b``), ``L = 2`` and ``S = 0``.
+
+            Complexity: O(n^2 k) time, O(n k) workspace (the intermediate ``y``).
+
+            Roofline: W/Q = 0.25 flop per byte at ``k = 1`` (memory-bound).
+
+            Work-depth: W/D = nk, depth-limited: the substitution chain keeps the solve on
+            the CPU (``Placement.SEQUENTIAL_SWEEP``).
 
     Example:
         >>> import torch

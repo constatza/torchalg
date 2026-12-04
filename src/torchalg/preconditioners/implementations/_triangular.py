@@ -23,6 +23,21 @@ def cholesky_factor_solve(factor: torch.Tensor, residual: torch.Tensor) -> torch
     upper-triangular view, so no transpose is materialized. A 1D residual is
     promoted to a column for the solve and squeezed back.
 
+    Cost:
+        ``k`` columns, ``V = 8`` bytes per ``float64``: ``W = 2 n^2 k`` (two triangular
+        solves of ``n^2 k`` each; each reads only its own half of the stored factor),
+        ``Q = V (n^2 + 4nk)``, ``D = 2n`` (a recurrence per solve: a dense solve stores the
+        zeros, so it cannot use the ``lv_f + lv_b`` levels of a sparse pattern), ``L = 2``
+        and ``S = 0``.
+
+        Complexity: O(n^2 k) time, O(n k) workspace (the intermediate ``y``).
+
+        Roofline: W/Q = 2k / V = 0.25 flop per byte at ``k = 1`` (memory-bound), growing
+        with ``k``.
+
+        Work-depth: W/D = nk, depth-limited: the substitution chain keeps the solve on
+        the CPU.
+
     Args:
         factor (torch.Tensor): Lower triangular factor ``L``, shape
             ``(n, n)``, such that the preconditioner matrix is

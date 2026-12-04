@@ -45,19 +45,31 @@ class JacobiPreconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
         - SPD if A is SPD.
 
     Cost:
-        Setup, dense ``(n, n)`` matrix, ``V = 8`` bytes per ``float64``: ``W = 3n``
-        (absolute value, reciprocal, the scale of ``1.0 / d``), ``Q = 6Vn`` (the diagonal is
-        a strided view, read with stride ``n + 1``, so each of its ``n`` entries costs a
-        cache line rather than ``V`` bytes; the temporaries are ``n``-vectors),
-        ``D = 5`` (five dependent elementwise kernels), ``L = 6`` (``abs``, ``lt``,
-        ``ones_like``, ``where``, and ``1.0 / d`` dispatched as a reciprocal and a
-        scale) and ``S = 0``. Nothing touches the
-        ``n^2`` off-diagonal entries.
-        Apply, ``k`` columns: ``W = nk``, ``Q = V(2nk + n)`` (read ``r`` and
-        ``inv_diag``, write ``z``), ``D = 1``, ``L = 1`` and ``S = 0``.
-        Roofline: apply ``W/Q`` is about 0.06 flop per byte (memory-bound).
-        Work-depth: ``W/D = nk``, fully parallel; the preconditioner adds no depth to
-        the PCG iteration.
+        Setup, dense ``(n, n)`` matrix, ``V = 8`` bytes per ``float64``:
+            ``W = 3n`` (absolute value, reciprocal, the scale of ``1.0 / d``), ``Q = 2Vn`` (read
+            the ``n`` diagonal entries, write ``inv_diag``), ``D = 5`` (five dependent elementwise
+            kernels), ``L = 6`` (``abs``, ``lt``, ``ones_like``, ``where``, and ``1.0 / d``
+            dispatched as a reciprocal and a scale) and ``S = 0``. Nothing touches the ``n^2``
+            off-diagonal entries.
+
+            Breakdown: executed, the six ``n``-vector kernels move about ``11 V n`` bytes.
+
+            Complexity: O(n) time, O(n) memory (``inv_diag``).
+
+            Roofline: W/Q = 3 / (2V) = 0.19 flop per byte at the minimum, 0.03 executed
+            (memory-bound).
+
+            Work-depth: W/D = 3n / 5, fully parallel.
+        Apply, per call with ``k`` columns:
+            ``W = nk``, ``Q = V(2nk + n)`` (read ``r`` and ``inv_diag``, write ``z``), ``D = 1``,
+            ``L = 1`` and ``S = 0``.
+
+            Complexity: O(n k) time, O(n k) memory (the output).
+
+            Roofline: W/Q = 0.04 flop per byte at ``k = 1`` (memory-bound).
+
+            Work-depth: W/D = nk, fully parallel; the preconditioner adds no depth to the
+            PCG iteration.
 
     Example:
         >>> import torch

@@ -93,6 +93,21 @@ def ls_interpolation_row(
     3's uniqueness condition ``rank(V_{C_i}) = |C_i|`` fails (typically
     ``|interp_set| > k``, or duplicate/collinear rows of ``V_{C_i}``).
 
+    Cost:
+        ``W = 2 c^2 k + 3 c k + 5 c^3`` (unverified), ``Q = V (2 c k + c^2 + k)``, ``D = 3 c +
+        ceil(log2 k) + 4``, ``L = 12``, ``S = 1`` (the rank test), for ``c = |C_i|`` chosen
+        columns and ``k`` test vectors. The terms are the weighted gather, the Gram product,
+        the right-hand side, the rank-revealing SVD and the LU solve (``lstsq`` replaces
+        the solve on a rank-deficient Gram).
+
+        Complexity: ``O(c^2 k + c^3)`` time, ``O(c k + c^2)`` memory.
+
+        Roofline: ``W/Q`` is about ``c / 8`` flop per byte for ``k >> c`` (memory-bound at
+        calibers of 2 to 8).
+
+        Work-depth: ``W/D`` is small (``c`` and ``k`` are small, the factorization is a
+        chain over ``c``); the batched sibling is the parallel path.
+
     Args:
         test_vectors (torch.Tensor): Test vectors ``V``, shape ``(n, k)``.
         target (int): Fine row index ``i``.
@@ -189,6 +204,22 @@ def select_interpolatory_set(
     neighborhood ``N_{d_LS,i}`` ([AD11] eq. 4.5); computing that
     neighborhood (depth ``d_LS = d + 2`` graph connectivity from ``matrix``)
     is ``BAMGCoarsening``'s responsibility, not this function's.
+
+    Cost:
+        ``W = O(m (k c^3 + c^4))``, ``Q = O(V m c k)``, ``D = W`` (a host loop over
+        candidates and steps, nothing runs in parallel), ``L = 14 m c`` (unverified),
+        ``S = m c + 3`` (each trial residual reads one scalar), for ``m`` candidates,
+        caliber ``c`` and ``k`` test vectors: each of up to ``c`` growth steps fits every
+        remaining candidate with ``ls_interpolation_row``. It is the reference for
+        ``batched_select_interpolatory_set``, which replaces the per-trial solves by
+        orthogonal matching pursuit.
+
+        Complexity: ``O(m c (c^2 k + c^3))`` time, ``O(m + c k)`` memory.
+
+        Roofline: ``W/Q`` is about ``c`` flops per byte at ``k >> c``, but the launch and
+        scalar-read latency dominate (launch-bound).
+
+        Work-depth: ``W/D = 1`` (sequential host loop).
 
     Args:
         candidates (torch.Tensor): Long tensor of eligible ``C``-indices
@@ -381,12 +412,17 @@ def padded_candidate_sets(
     read back to the host is the block width, which sizes the output.
 
     Cost:
-        ``p`` candidate pairs, ``m`` rows, block width ``w`` (the largest candidate count,
-        or the coarse-point count when a row falls back). ``W = O(p + m w)``, ``Q = O(p + m
-        w)`` 8-byte indices, ``D = O(log m)`` (the count prefix sum), ``L = O(1)``, ``S = 1``
-        (the width), ``I = O(p + m w)``: the whole step is index work.
-        Roofline: no flops; memory-bound.
-        Work-depth: every pair and slot is independent apart from the prefix sum.
+        ``W = 0``, ``I = O(p + m w)``, ``Q = 8 (3 p + 5 m w)``, ``D = ceil(log2 m) + 8``,
+        ``L = 25`` (unverified), ``S = 1`` (the width), for ``p`` candidate pairs, ``m`` rows
+        and block width ``w`` (the largest candidate count, or the coarse-point count when a
+        row falls back). The ``Q`` terms are 8-byte indices and the padded and mask blocks.
+
+        Complexity: ``O(p + m w)`` time and memory (``m`` times the largest row, not ``p``).
+
+        Roofline: integer-bound (``W = 0``, ``I = O(p + m w)``); not a flop roofline.
+
+        Work-depth: ``I/D = (p + m w) / (ceil(log2 m) + 8)`` (every pair and slot is
+        independent apart from the count prefix sum).
 
     Args:
         local_row (torch.Tensor): Long tensor, shape ``(p,)``, each pair's row in
@@ -470,25 +506,29 @@ def batched_select_interpolatory_set(
     run.
 
     Cost:
-        ``m`` rows in ``B`` width chunks, chunk ``b`` holding ``m_b`` rows at width ``c_b``
-        (the largest real candidate count in the chunk), ``k`` test vectors, ``V = 8`` bytes
-        per ``float64``. Per step the energy, the correlation, the projection and the
-        orthogonalization each make one pass over a chunk's ``(m_b, c_b, k)`` tensor, so
-        ``W = (8 caliber - 1) k sum_b m_b c_b`` (the last step skips the projection and the
-        orthogonalization) and ``Q`` is about ``9 V caliber k sum_b m_b c_b`` (a no-reuse
-        count of those passes plus their temporaries). ``sum_b m_b c_b`` is within a small
-        factor of the real candidate count, where the single full-width run paid
-        ``m max_cand``: on the lap2d n = 10 000 bootstrap setup 965 282 slots against
-        459 539 real, bucketed to 538 545 (44% fewer bytes and flops, same selection).
-        ``D = caliber (ceil(log2 c_max) + ceil(log2 k) + O(1))`` per chunk, chunks run one
-        after another so the depth is ``B`` times that, ``L = O(B caliber)`` launches
-        (``B`` is 2 to 6 per call, chosen so a chunk's launches cost less than the slots it
-        saves, ``_CHUNK_OVERHEAD_SLOTS``) and ``S = 1``: the chunk widths are read back once
-        before the loop, none inside it.
-        Roofline: ``W/Q`` is about ``(8 caliber - 1) / (9 caliber V)``, below
-        0.12 flop per byte (memory-bound).
-        Work-depth: ``W/D`` is large (every row and slot is independent), so the
-        selection parallelizes well within a chunk.
+        ``W = (8 c - 1) k Σ_b m_b c_b``, ``Q = 9 V c k Σ_b m_b c_b``,
+        ``D = B c (ceil(log2 c_max) + ceil(log2 k) + 6)`` (unverified constant),
+        ``L = 40 B c`` (unverified) and ``S = 1``, with ``c`` the caliber, ``m`` rows in
+        ``B`` width chunks, chunk ``b`` holding ``m_b`` rows at width ``c_b`` (the largest
+        real candidate count in the chunk), ``k`` test vectors, ``c_max`` the widest chunk
+        and ``V = 8`` bytes per ``float64``. Per step the energy, the correlation, the
+        projection and the orthogonalization each make one pass over a chunk's
+        ``(m_b, c_b, k)`` tensor (the last step skips the projection and the
+        orthogonalization); ``Q`` is a no-reuse count of those passes plus their temporaries.
+        ``Σ_b m_b c_b`` is within a small factor of the real candidate count, where the
+        single full-width run paid ``m max_cand``: on the lap2d n = 10 000 bootstrap setup
+        965 282 slots against 459 539 real, bucketed to 538 545 (44% fewer bytes and flops,
+        same selection). Chunks run one after another; ``B`` is 2 to 6 per call, chosen so
+        a chunk's launches cost less than the slots it saves (``_CHUNK_OVERHEAD_SLOTS``).
+        The chunk widths are read back once before the loop, none inside it.
+
+        Complexity: ``O(c k Σ_b m_b c_b)`` time, ``O(k max_b m_b c_b)`` memory.
+
+        Roofline: ``W/Q`` is about ``(8 c - 1) / (9 c V)``, below 0.12 flop per byte
+        (memory-bound).
+
+        Work-depth: ``W/D`` is large (every row and slot is independent) within a chunk;
+        the ``B`` chunks and ``c`` steps are the chain.
 
     Args:
         padded_candidates (torch.Tensor): Long tensor, shape
@@ -584,6 +624,22 @@ def batched_ls_interpolation_rows(
     existing single-row call site, which already re-solves independently
     after ``select_interpolatory_set`` returns, so this is the established
     pattern here, not a regression.
+
+    Cost:
+        ``W = m (2 c^2 k + 3 c k + c^3 / 3 + 2 c^2)``, ``Q = V m (3 c k + 3 c^2 + k)``, ``D = 3 c +
+        ceil(log2 k) + 12`` (unverified constant), ``L = 35`` (unverified), ``S = 1``, for ``m``
+        rows, caliber ``c`` and ``k`` test vectors: the weighted gather, the batched Gram product,
+        the right-hand side, one batched Cholesky and its solve.
+
+        Breakdown: ``S = 4`` when a row falls back to ``lstsq`` (the boolean-mask compactions); the
+        fallback adds ``O(c^2 k)`` per such row.
+
+        Complexity: ``O(m (c^2 k + c^3))`` time, ``O(m (c k + c^2))`` memory.
+
+        Roofline: ``W/Q`` is about ``c / 12`` flop per byte for ``k >= c`` (memory-bound).
+
+        Work-depth: ``W/D = m c^2 k / (3 c + ceil(log2 k) + 12)`` (parallel across rows;
+        the Cholesky chain over ``c`` bounds the depth).
 
     Args:
         test_vectors (torch.Tensor): Test vectors ``V``, shape ``(n, k)``.

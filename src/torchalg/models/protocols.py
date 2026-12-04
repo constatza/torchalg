@@ -64,6 +64,7 @@ class HasVectors(Protocol):
 
     Mathematical Context (Notay 2000):
         Krylov methods maintain these vectors at each iteration i:
+
         - u_i: Current solution estimate (Notay 2000).
         - r_i: Residual r_i = b - A u_i.
         - w_i: Preconditioned residual w_i = M^{-1} r_i (Notay 2000).

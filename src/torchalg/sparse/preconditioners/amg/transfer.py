@@ -22,18 +22,29 @@ class SparseTransferOperator:
     Restriction: ``P.T @ fine`` (Galerkin restriction, R = P^T).
 
     Cost:
-        Construction: one CSR transpose, ``W = 0``, ``I = O(nnz(P))``, paid
-        once per level (``moved_to`` moves the stored pair and never
-        retransposes). Each ``prolongate`` or ``restrict`` is one SpMV with
-        ``p = nnz(P)``, ``k`` columns, ``w`` the index width (4 after
-        ``compact_csr_indices``), ``V = 8`` bytes per ``float64``:
-        ``W = 2pk``, ``Q = p(V + w) + (n_r + 1)w + Vk(n_f + n_c)`` (``n_r``
-        rows of the applied matrix, ``n_f`` and ``n_c`` the fine and coarse
-        sizes), ``D = ceil(log2 m_P) + 1`` with ``m_P`` the largest row count,
-        ``L = 1`` and ``S = 0``.
-        Roofline: ``W/Q`` is about 0.15 flop per byte (memory-bound).
-        Work-depth: ``W/D`` is large, so the transfers parallelize well; a
-        cycle applies one of each per non-coarsest level.
+        Setup:
+            ``p = nnz(P)``, ``w`` the index width (4 after ``compact_csr_indices``), ``V = 8`` bytes
+            per ``float64``: one CSR transpose, ``W = 0``, ``I = O(p)``, ``Q = 2p(V + w) + O((n_f +
+            n_c) w)`` (read ``P``, write ``R``), ``D = O(log p)`` (a sort), ``L = O(1)`` and ``S =
+            0``; paid once per level (``moved_to`` moves the stored pair and never retransposes).
+
+            Complexity: O(p log p) time, O(p) memory (the second copy, ``R``).
+
+            Roofline: integer-bound (W = 0, I = O(p)); not a flop roofline.
+
+            Work-depth: W/D = 0, parallel (a sort).
+        Apply, each ``prolongate`` or ``restrict`` is one SpMV, ``k`` columns:
+            ``W = 2pk``, ``Q = p(V + w) + (n_r + 1)w + Vk(n_f + n_c)`` (``n_r`` rows of the applied
+            matrix, ``n_f`` and ``n_c`` the fine and coarse sizes), ``D = ceil(log2 m_P) + 1`` with
+            ``m_P`` the largest row count, ``L = 1`` and ``S = 0``; a cycle applies one of each per
+            non-coarsest level.
+
+            Complexity: O(p k) time, O((n_f + n_c) k) memory (the result).
+
+            Roofline: W/Q is about 0.15 flops per byte (memory-bound).
+
+            Work-depth: W/D = 2pk / (ceil(log2 m_P) + 1) is large, so the transfers
+            parallelize well.
 
     Args:
         P (torch.Tensor): Sparse CSR prolongation matrix (n_fine x

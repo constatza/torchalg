@@ -115,9 +115,21 @@ def sparse_strength_of_connection(matrix: torch.Tensor, theta: float) -> torch.T
     ``_torch_strength_of_connection``.
 
     Cost:
-        ``W = O(z)`` for ``z = nnz``, ``D = O(1)`` in the torch path (maps) and
-        ``D = z`` in the native path (one sequential pass, ``L = 1`` call, ``S = 0``
-        beyond the data-sized outputs).
+        ``W = 0``, ``I = O(z)``, ``Q = z (V + w) + 2 (n + 1) w + n V + z_s w``, ``D = z``, ``L =
+        1``, ``S = 0`` on the CPU extension (one sequential pass, float64), with ``z = nnz`` and
+        ``z_s`` the strong entries kept. The threshold test is about ``3 z`` flops (a product, a
+        square and a compare per entry), counted in ``I``.
+
+        Breakdown: Torch path (accelerator, float32): ``D = ceil(log2 z) + 8``, ``L = 25``
+        (unverified), ``S = 4`` (``repeat_interleave`` count, two boolean-mask compactions,
+        ``bincount``) and ``Q`` about three times larger (temporaries).
+
+        Complexity: ``O(z)`` time, ``O(n + z_s)`` memory (``O(z)`` workspace in torch).
+
+        Roofline: integer-bound (``W = 0``, ``I = O(z)``); not a flop roofline.
+
+        Work-depth: ``I/D`` is about 1 on the CPU extension (sequential) and
+        ``z / (ceil(log2 z) + 8)`` on the torch path (parallel).
 
     Args:
         matrix (torch.Tensor): Sparse CSR fine-grid matrix, shape ``(n, n)``.
@@ -142,6 +154,20 @@ def sparse_strength_graph(
     to any node - evaluated only at ``distance``'s already-stored pattern
     positions, via ``sparse_row_max`` for the per-row threshold instead of
     a dense ``distance.max(dim=1)``.
+
+    Cost:
+        ``W = 0``, ``I = O(z)``, ``Q = z (V + w) + 2 (n + 1) w + n V + 2 z_s w``, ``D = ceil(log2 z)
+        + 8``, ``L = 18`` (unverified), ``S = 3`` (two boolean-mask compactions and the
+        ``bincount``), with ``z = nnz(distance)`` and ``z_s`` the entries kept.
+
+        Breakdown: The threshold test is ``2 z`` flops (a product and a compare per entry), counted
+        in ``I``; ``sparse_row_max`` adds ``W = z``.
+
+        Complexity: ``O(z)`` time, ``O(z)`` memory.
+
+        Roofline: integer-bound (``W = 0``, ``I = O(z)``); not a flop roofline.
+
+        Work-depth: ``I/D = z / (ceil(log2 z) + 8)`` (parallel: edges are independent).
 
     Args:
         distance (torch.Tensor): Sparse CSR algebraic-distance matrix ``r``

@@ -26,6 +26,20 @@ def energy_dot(x: torch.Tensor, y: torch.Tensor, A: torch.Tensor) -> torch.Tenso
     same tensor for ``x`` and ``y`` gives the energy quadratic form
     ``v^T A v``, the argument of the energy norm ``||v||_A``.
 
+    Cost:
+        ``W = 2 k n^2 + 2 k n``, ``Q = V (n^2 + 3 k n)``, ``D = 2 ceil(log2 n) + 2``, ``L = 3``, ``S
+        = 0`` for a full matrix ``A`` and ``k`` row vectors of length ``n`` (``k = 1`` for a vector
+        pair), with ``V = 8`` bytes per ``float64``.
+
+        Breakdown: A diagonal ``A`` costs ``W = 3 k n`` and ``Q = V (2 k n + n + k)``, ``L = 3``.
+
+        Complexity: ``O(k n^2)`` time, ``O(k n)`` memory (dense ``A``); ``O(k n)`` (diagonal).
+
+        Roofline: ``W/Q`` is about 0.25 flop per byte at ``k = 1`` and ``k / 4`` for a block
+        (memory-bound for a vector, compute-bound from ``k`` of a few tens).
+
+        Work-depth: ``W/D = k n^2 / (ceil(log2 n) + 1)`` (parallel: rows are independent).
+
     Args:
         x (torch.Tensor): Either a single vector, shape ``(n,)``, or a batch
             of row vectors, shape ``(k, n)``.

@@ -402,39 +402,56 @@ class VCycle(_GammaCycle):
     then ascends post-smoothing. One recursive call per level.
 
     Cost:
-        Notation: ``N`` levels, ``l = 0 .. N - 2`` the non-coarsest ones with
-        ``n_l`` rows, ``z_l`` stored entries (``z_l = n_l^2`` for a dense level) and
-        ``p_l`` stored entries of the prolongator (``n_l n_{l+1}`` dense), ``m_l``
-        the largest row count, ``c`` the coarsest dimension, ``a = n_pre``,
-        ``b = n_post``, ``k`` right-hand-side columns, ``V = 8`` bytes per
-        ``float64``. The ``sm`` terms are the smoother's own Cost.
-        Setup (``prepare``, once per hierarchy): one ``smoother.prepare`` per
-        non-coarsest level and one ``coarse_solver_factory`` call,
-        ``W = sum_l W_sm_prep,l + W_c_prep`` (``2c^3 / 3`` for the default LU),
-        ``D = max(max_l D_sm_prep,l, D_c_prep)`` (the levels are independent,
-        though they are prepared one after another; ``D_c_prep = c`` for LU),
-        ``L = sum_l L_sm_prep,l + L_c_prep`` (``L_c_prep = 2`` for LU: the
-        factorization and its singularity read) and ``S = sum_l S_sm_prep,l + 1``
-        (the LU singularity read). A Jacobi smoother adds an Arnoldi estimate per level
-        unless the coarsening already paid it on the same matrix.
-        Apply (one cycle from the zero guess): per level ``a`` sweeps from zero, one
-        residual, one restriction, one prolongation, one correction and ``b``
-        sweeps, then one coarse solve:
-        ``W = sum_l [W_sm,l(a, b) + W_res,l + 4 p_l k + n_l k] + 2c^2 k``. With
-        weighted Jacobi (``PreparedJacobi``) the first sweep from zero is one
-        scaling, so ``W = sum_l [2(a + b) z_l + 3(a + b) n_l + 4 p_l] k + 2c^2 k``,
-        ``Q`` the SpMV bytes ``(a + b) z_l(V + w)`` and transfer bytes
-        ``2 p_l(V + w)`` per level plus ``O((a + b) V n_l k)`` vector passes,
-        ``D = sum_l (a + b + 3)(ceil(log2 m_l) + 4) + D_c`` (the cycle is one
-        dependent chain through every level; ``D_c = 2c`` for the LU solve,
-        ``ceil(log2 c) + 1`` for the pseudo-inverse), ``L = sum_l [4(a + b) + 2] + 1``
-        and ``S = 0``. Gauss-Seidel sweeps replace ``ceil(log2 m_l)`` per sweep by
-        the triangular depth ``lv_f,l + lv_b,l``.
-        Roofline: about 0.15 flop per byte on sparse levels (memory-bound); a dense
-        level is a GEMV, also memory-bound at ``k = 1``.
-        Work-depth: ``W`` is dominated by the finest level (operator complexity
-        ``sum_l z_l / z_0`` near 1 to 2); ``D`` grows with ``N`` and the coarse
-        solve, so a cycle has far less parallel slack than a single SpMV.
+        Notation: ``N`` levels, ``l = 0 .. N - 2`` the non-coarsest ones with ``n_l`` rows,
+        ``z_l`` stored entries (``z_l = n_l^2`` for a dense level) and ``p_l`` stored entries
+        of the prolongator (``n_l n_{l+1}`` dense), ``m_l`` the largest row count, ``c`` the
+        coarsest dimension, ``a = n_pre``, ``b = n_post``, ``k`` right-hand-side columns,
+        ``V = 8`` bytes per ``float64``, ``w`` the index width. Operator complexity
+        ``C_op = sum_l z_l / z_0``, grid complexity ``C_g = sum_l n_l / n_0``. One work unit
+        ``1 WU = 2 z_0 k`` is one fine SpMV. The ``sm`` terms are the smoother's own Cost.
+
+        Setup:
+            One ``smoother.prepare`` per non-coarsest level and one ``coarse_solver_factory`` call:
+            ``W = sum_l W_sm_prep,l + W_c_prep`` (``W_c_prep = 2c^3 / 3`` for the default LU), ``Q =
+            sum_l Q_sm_prep,l + Q_c_prep`` (``Q_c_prep = 2 V c^2`` for LU), ``D = max(max_l
+            D_sm_prep,l, D_c_prep)`` (the levels are independent, though they are prepared one after
+            another; ``D_c_prep = c`` for LU), ``L = sum_l L_sm_prep,l + L_c_prep`` (``L_c_prep =
+            2`` for LU: the factorization and its singularity read), ``S = sum_l S_sm_prep,l + 1``
+            (the LU singularity read). A Jacobi smoother adds an Arnoldi estimate per level unless
+            the coarsening already paid it on the same matrix.
+
+            Complexity: O(sum_l z_l + c^3) time, O(sum_l z_l + c^2) memory.
+
+            Roofline: ``sum W / sum Q`` over the smoother setups is below 1 flop per byte
+            (memory-bound); the dense coarsest factorization has W/Q = c / 24 flops per byte
+            (compute-bound for large ``c``).
+
+            Work-depth: W/D is level-limited by the smoother setups; the LU factorization
+            is sequential in ``c`` (``D = c``).
+        Apply, one cycle from the zero guess, per call with ``k`` columns:
+            Per level ``a`` sweeps from zero, one residual, one restriction, one prolongation, one
+            correction and ``b`` sweeps, then one coarse solve. With weighted Jacobi
+            (``PreparedJacobi``) the first sweep from zero is one scaling, so
+            ``W = sum_l [2(a + b) z_l + 3(a + b) n_l + 4 p_l] k + 2 c^2 k``, ``Q = sum_l [(a + b)
+            z_l (V + w) + 2 p_l (V + w) + O((a + b) V n_l k)] + V c^2``, ``D = sum_l (a + b +
+            3)(ceil(log2 m_l) + 4) + D_c`` (one dependent chain through every level; ``D_c = 2c``
+            for the LU solve, ``ceil(log2 c) + 1`` for the pseudo-inverse), ``L = sum_l [4(a + b)
+            + 2] + 1`` and ``S = 0``. In work units the cycle costs about ``(a + b) C_op + 2
+            sum_l p_l / z_0`` WU, so ``C_op`` multiplies the smoothing cost of one fine level.
+
+            Breakdown: for any smoother the work is ``sum_l [W_sm,l(a, b) + W_res,l + 4 p_l k +
+            n_l k] + 2 c^2 k``, ``W_sm,l`` the smoother's own Apply cost. Gauss-Seidel sweeps
+            replace ``ceil(log2 m_l)`` per sweep in the depth by the triangular depth
+            ``lv_f,l + lv_b,l``.
+
+            Complexity: O(C_op z_0 (a + b) k + c^2 k) time, O(C_g n_0 k) workspace.
+
+            Roofline: ``sum W / sum Q`` is about 0.15 flop per byte on sparse levels
+            (memory-bound); a dense level is a GEMV, also memory-bound at ``k = 1``.
+
+            Work-depth: W is dominated by the finest level (``C_op`` near 1 to 2); D grows
+            with ``N`` and the coarse solve, so a cycle has far less parallel slack than one
+            SpMV.
 
     Args:
         smoother (MultigridSmoother): Smoother applied before and after the
@@ -449,7 +466,7 @@ class VCycle(_GammaCycle):
     References:
         - Briggs, W. L., Henson, V. E., & McCormick, S. F. (2000).
           A Multigrid Tutorial (2nd ed.). SIAM. Algorithm 3.7, Section 3.2.
-        - Trottenberg, U., Oosterlee, C. W., & Schuller, A. (2001).
+        - Trottenberg, U., Oosterlee, C. W., & Schüller, A. (2001).
           Multigrid. Academic Press. Section 2.2.1.
     """
 
@@ -466,26 +483,43 @@ class WCycle(_GammaCycle):
     anisotropic or indefinite-leaning problems.
 
     Cost:
-        Notation as in ``VCycle``. Level ``l`` is visited ``2^l`` times and the
-        coarsest level ``2^(N-1)`` times per cycle.
-        Setup (``prepare``) is the same as ``VCycle``'s: one ``smoother.prepare``
-        per non-coarsest level and one coarse factorization,
-        ``W = sum_l W_sm_prep,l + W_c_prep``,
-        ``D = max(max_l D_sm_prep,l, D_c_prep)``, ``L = sum_l L_sm_prep,l + L_c_prep``,
-        ``S = sum_l S_sm_prep,l + 1``.
-        Apply (one cycle from the zero guess): each visit runs ``a`` sweeps from
-        zero, two (residual, restriction, recursion, prolongation, correction)
-        rounds and ``b`` sweeps. With weighted Jacobi a visit costs
-        ``W_l = [(2(a + b) + 2) z_l + (3(a + b) + 2) n_l + 8 p_l] k`` and
-        ``L_l = 4(a + b) + 7``, so
-        ``W = sum_l 2^l W_l + 2^(N-1) 2c^2 k``,
-        ``D = sum_l 2^l (a + b + 5)(ceil(log2 m_l) + 4) + 2^(N-1) D_c`` (the two
-        corrections are sequential: the second restricts the residual after the
-        first), ``L = sum_l 2^l L_l + 2^(N-1)`` and ``S = 0``.
-        Work-depth: with a coarsening ratio ``n_{l+1} / n_l`` below ``1/2`` the work
-        stays dominated by the finest level, but the depth and the launch count
-        double per level, so on a launch-bound device a W-cycle costs about
-        ``2^(N-1)`` V-cycles of latency.
+        Notation as in ``VCycle``. Level ``l`` is visited ``2^l`` times and the coarsest
+        level ``2^(N-1)`` times per cycle (``gamma = 2`` corrections per visit).
+
+        Setup:
+            Same as ``VCycle``'s: one ``smoother.prepare`` per non-coarsest level and one coarse
+            factorization, ``W = sum_l W_sm_prep,l + W_c_prep``, ``Q = sum_l Q_sm_prep,l +
+            Q_c_prep``, ``D = max(max_l D_sm_prep,l, D_c_prep)``, ``L = sum_l L_sm_prep,l +
+            L_c_prep``, ``S = sum_l S_sm_prep,l + 1``.
+
+            Complexity: O(sum_l z_l + c^3) time, O(sum_l z_l + c^2) memory.
+
+            Roofline: as ``VCycle``: memory-bound smoother setups, compute-bound dense
+            coarsest factorization (W/Q = c / 24 flops per byte).
+
+            Work-depth: as ``VCycle``: level-limited, the LU sequential in ``c``.
+        Apply, one cycle from the zero guess, per call with ``k`` columns:
+            Each visit runs ``a`` sweeps from zero, two rounds of (residual, restriction, recursion,
+            prolongation, correction) and ``b`` sweeps. With weighted Jacobi a visit costs ``W_l =
+            [(2(a + b) + 2) z_l + (3(a + b) + 2) n_l + 8 p_l] k`` and ``L_l = 4(a + b) + 7``, so ``W
+            = sum_l 2^l W_l + 2^(N-1) 2 c^2 k``, ``Q = sum_l 2^l Q_V,l (1 + 1/(a + b)) + 2^(N-1) V
+            c^2`` (``Q_V,l`` the V-cycle's per-level bytes; the second residual adds one SpMV per
+            visit), ``D = sum_l 2^l (a + b + 5)(ceil(log2 m_l) + 4) + 2^(N-1) D_c`` (the two
+            corrections are sequential: the second restricts the residual after the first), ``L =
+            sum_l 2^l L_l + 2^(N-1)`` and ``S = 0``. In work units the cycle costs ``sum_l 2^l [(a +
+            b + 1) z_l + 4 p_l] / z_0`` WU, the V-cycle's ``C_op`` replaced by ``C_op^W = sum_l 2^l
+            z_l / z_0``. It stays within ``r / (r - 2)`` of the fine level's term only if the
+            coarsening ratio ``r = z_l / z_{l+1}`` exceeds 2.
+
+            Complexity: O(C_op^W z_0 (a + b) k + 2^(N-1) c^2 k) time, O(C_g n_0 k)
+            workspace.
+
+            Roofline: ``sum W / sum Q`` below 1 flop per byte, memory-bound as ``VCycle``.
+
+            Work-depth: with a coarsening ratio ``n_{l+1} / n_l`` below ``1/2`` the work
+            stays dominated by the finest level, but the depth and the launch count double
+            per level, so on a launch-bound device a W-cycle costs about ``2^(N-1)``
+            V-cycles of latency.
 
     Args:
         smoother (MultigridSmoother): Smoother applied before and after the
@@ -502,7 +536,7 @@ class WCycle(_GammaCycle):
         - Briggs, W. L., Henson, V. E., & McCormick, S. F. (2000).
           A Multigrid Tutorial (2nd ed.). SIAM. Section 3.3, gamma-cycle
           definition.
-        - Trottenberg, U., Oosterlee, C. W., & Schuller, A. (2001).
+        - Trottenberg, U., Oosterlee, C. W., & Schüller, A. (2001).
           Multigrid. Academic Press. Section 2.2.2, Algorithm 2.2 (mu = 2).
         - Stuben, K. (2001). A review of algebraic multigrid.
           J. Comput. Appl. Math., 128(1-2), 281-309.
@@ -536,24 +570,45 @@ class KCycle(_RecursiveCycle):
     ``bcm_GAMGCycle`` with ``cycle_type = 3``, ``bcm_inneritkcycle``).
 
     Cost:
-        Notation as ``VCycle``.
-        Setup (``prepare``, once per hierarchy): ``prepare_hierarchy``, as ``VCycle``
-        (``W = sum_l W_sm_prep,l + W_c_prep``, ``D = max(max_l D_sm_prep,l, D_c_prep)``,
-        ``L = sum_l L_sm_prep,l + L_c_prep``, ``S`` likewise), and the compiled export of
-        ``VCycle`` on the native contract (a ``NativeCycle`` of ``KCycleGamma`` shape).
-        Apply: level ``l`` runs ``a + b`` sweeps, a residual and the two transfers, and
-        below it up to two recursive cycles of level ``l + 1`` plus one product with
-        ``A_{l+1}`` each and five inner products, so the cycles of level ``l`` multiply
-        by at most 2 per intermediate level, so at most ``W = sum_l 2^l W_V,l + 2^{N-2} 2c^2 k``
-        (``W_V,l`` the V-cycle's per-level work). With coarsening ratio ``r >= 4`` the
-        sum stays within ``r / (r - 2)`` of the finest level's term.
-        ``D = sum_l 2^l D_V,l + 2^{N-2} D_c`` and ``L = sum_l 2^l (L_V,l + 12)`` at most (the
-        inner step's product, five inner products and updates), and ``S`` one host
-        read per inner step (the early-stop test), up to ``2^{N-2} - 1`` per apply; the
-        compiled cycle runs the whole apply in one call (``L = 1``, ``S = 0``), a
-        ``k``-column block as ``k`` one-column applies (each column stops on its own).
-        Roofline and work-depth: memory-bound like the V-cycle; the host reads make it
-        latency-bound on an accelerator.
+        Notation as ``VCycle``; ``s_l in {1, 2}`` the inner flexible-CG steps run on level
+        ``l`` per visit (``threshold`` decides, per column).
+
+        Setup:
+            ``prepare_hierarchy``, as ``VCycle`` (``W = sum_l W_sm_prep,l + W_c_prep``, ``Q = sum_l
+            Q_sm_prep,l + Q_c_prep``, ``D = max(max_l D_sm_prep,l, D_c_prep)``, ``L = sum_l
+            L_sm_prep,l + L_c_prep``, ``S = sum_l S_sm_prep,l + S_c_prep``), and the compiled export
+            of ``VCycle`` on the native contract (a ``NativeCycle`` of ``KCycleGamma`` shape).
+
+            Complexity: O(sum_l z_l + c^3) time, O(sum_l z_l + c^2) memory.
+
+            Roofline: as ``VCycle``: memory-bound smoother setups, compute-bound dense
+            coarsest factorization.
+
+            Work-depth: as ``VCycle``.
+        Apply, one cycle from the zero guess, per call with ``k`` columns:
+            Level ``l`` runs ``a + b`` sweeps, a residual and the two transfers, and below it ``s_l
+            <= 2`` recursive cycles of level ``l + 1``, each step adding one product with
+            ``A_{l+1}`` and five inner products. The cycles of level ``l`` multiply by at most 2 per
+            intermediate level, so at most ``W = sum_l 2^l W_V,l + 2^(N-2) 2 c^2 k`` (``W_V,l`` the
+            V-cycle's per-level work; the inner products and updates add ``O(n_l k)`` per step,
+            folded into the ``2^l`` factor), ``Q = sum_l 2^l Q_V,l + 2^(N-2) V c^2``, ``D = sum_l
+            2^l D_V,l + 2^(N-2) D_c``, ``L = sum_l 2^l (L_V,l + 12)`` at most (the inner step's
+            product, five inner products and updates) and ``S = 2^(N-2) - 1`` at most (one host read per
+            inner step, the early-stop test).
+
+            Breakdown: the compiled cycle runs the whole apply in one call (one launch, no host
+            sync), a ``k``-column block as ``k`` one-column applies (each column stops on its
+            own). With coarsening ratio ``r >= 4`` the sum stays
+            within ``r / (r - 2)`` of the finest level's term, so the cycle costs about ``(a + b)
+            C_op^K`` WU, ``C_op^K = sum_l 2^l z_l / z_0`` (at least ``C_op`` when every step stops
+            after one inner step, at most 2 per level otherwise).
+
+            Complexity: O(C_op^K z_0 (a + b) k + 2^(N-2) c^2 k) time, O(C_g n_0 k) workspace.
+
+            Roofline: ``sum W / sum Q`` below 1 flop per byte, memory-bound like the V-cycle.
+
+            Work-depth: as the V-cycle in ``W``; the host reads make it latency-bound on an
+            accelerator.
 
     Args:
         smoother (MultigridSmoother): Smoother applied before and after each coarse

@@ -135,6 +135,22 @@ def composite_transfer_metrics(
     chaining every prolongation from ``l`` to ``0``; ``P_0`` is the identity,
     so ``T_0 = I``.
 
+    Cost:
+        Level orders ``n_0 = n0, ..., n_L``, dense, ``V = 8`` bytes: ``W = 2 n_0^3 +
+        sum_{l=1..L} (2 n_0 n_{l-1} n_l + 2 n_0 n_l^2)`` (the identity start is a full
+        ``n_0 x n_0`` product; per level one chaining product and one Gram product),
+        ``Q = V (3 n_0^2 + sum_l (n_0 n_{l-1} + n_{l-1} n_l + 3 n_0 n_l + n_l^2))``,
+        ``D = (2L + 1)(ceil(log2 n_0) + 1)``, ``L = O(L_l)`` (one launch per product),
+        ``S = 0``.
+
+        Complexity: ``O(n_0^3)`` time, ``O(n_0^2 + sum_l n_l^2)`` memory.
+
+        Roofline: ``W/Q`` is about ``n_0 / 12`` flops per byte at the identity product
+        (compute-bound for large ``n_0``).
+
+        Work-depth: ``W/D = 2 n_0^3 / (ceil(log2 n_0) + 1)`` (parallel; GEMMs chained
+        level by level).
+
     Args:
         prolongations (list[torch.Tensor] | tuple[torch.Tensor, ...]):
             Prolongations, one per level except the coarsest;
@@ -166,6 +182,20 @@ def coarsest_eigenpairs(
     ``w`` satisfies ``A w = mu T w`` by substitution). ``torch.linalg.eigh``
     returns eigenvalues ascending, matching "the smallest-eigenvalue ones"
     ([STATUS14]'s own selection rule for this step) with a plain slice.
+
+    Cost:
+        Coarsest order ``n``, ``k`` kept pairs, ``V = 8`` bytes: ``W = 14 n^3 + 2 n^2 k`` (about)
+        (Cholesky ``n^3/3``, triangular solve against the identity ``n^3``, two products
+        ``4 n^3``, ``eigh`` about ``9 n^3`` (textbook, not counted by the recorder), the back
+        product ``2 n^2 k``) (unverified), ``Q = O(V n^2)`` with a constant near ten passes,
+        ``D = O(n)`` (the factorization and eigensolve are chains), ``L = O(1)``,
+        ``S = 2`` (the Cholesky and ``eigh`` status reads) (unverified).
+
+        Complexity: ``O(n^3)`` time, ``O(n^2)`` memory.
+
+        Roofline: ``W/Q`` grows as ``n`` (compute-bound for large ``n``).
+
+        Work-depth: ``W/D = O(n^2)`` (level-limited by the factorization chains).
 
     Args:
         matrix (torch.Tensor): Coarsest-level SPD matrix ``A_L``, shape
@@ -216,6 +246,23 @@ def refine_eigenpair(
     reaching ``1e99`` within a handful of sweeps with an unnormalized
     multi-sweep call; ``nan`` with ``sweeps=8`` in one batch even with
     post-hoc renormalization only at the end).
+
+    Cost:
+        Level order ``n``, ``eta = sweeps``, symmetric Gauss-Seidel as the relaxation
+        (``W_sw = 6 n^2 + 2 n``, ``Q_sw = 3 V n^2``, ``D_sw = 2n + O(log n)``; preparing it
+        moves ``4 V n^2`` bytes and reads back 2 host values), ``V = 8`` bytes: ``W = (6 + 8 eta) n^2 + O(eta n)``
+        (the shift ``2 n^2``, ``eta`` sweeps each with one ``T`` product ``2 n^2``, two
+        products for the final Rayleigh quotient ``4 n^2``), ``Q = V (9 + 4 eta) n^2``,
+        ``D = eta (2n + O(log n))``, ``L = O(eta)``, ``S = eta + 3`` (one read of the
+        ``T``-norm per sweep, one for the quotient, two for the preparation).
+
+        Complexity: ``O(eta n^2)`` time, ``O(n^2)`` memory (the shifted matrix and its
+        prepared relaxation).
+
+        Roofline: ``W/Q = (6 + 8 eta) / (8 (9 + 4 eta))``, about 0.2 flops per byte
+        (memory-bound).
+
+        Work-depth: ``W/D`` is about ``4 n`` (the sweeps are sequential substitutions).
 
     Args:
         matrix (torch.Tensor): Level matrix ``A_l``, shape ``(n, n)``.
@@ -272,6 +319,25 @@ def multigrid_eigensolver(
     Algorithm 1's starting point, so it has no entry in the returned dict,
     matching ``BootstrapSetup._improve_levels``'s own
     ``range(len(levels) - 1)`` shape for the same reason.
+
+    Cost:
+        Level orders ``n_0, ..., n_{L_l}``, ``eta = sweeps``, ``k_e`` vectors: the sum of
+        ``composite_transfer_metrics``, one ``coarsest_eigenpairs`` at ``n_L``, and per level ``l <
+        L`` one interpolation ``2 n_l n_{l+1} k_e`` plus ``k_e`` calls of ``refine_eigenpair`` at
+        ``n_l``: ``W = 2 n_0^3 + O(n_L^3) + sum_l (2 n_0 n_l^2 + 2 n_0 n_{l-1} n_l) + k_e sum_{l<L}
+        (6 + 8 eta) n_l^2``; ``Q = Q_metrics + Q_eig + sum_{l<L} (V (n_l n_{l+1} + 2 n_l k_e) + k_e
+        Q_refine,l)`` (the sum of those parts' bytes; unverified), ``D = k_e eta sum_{l<L} 2 n_l +
+        O(n_L)`` (the ``k_e`` refinements run one after another), ``L = O(k_e eta L_l)`` and ``S =
+        k_e L_l (eta + 3)``.
+
+        Complexity: ``O(n_0^3 + k_e eta sum_l n_l^2)`` time, ``O(sum_l n_l^2)`` memory.
+
+        Roofline: ``sum W / sum Q``; the cubic metrics and eigensolve are compute-bound
+        at large ``n_0``, the refinements stay memory-bound near 0.2 flops per byte.
+
+        Work-depth: the refinements are a sequential chain of
+        ``k_e eta sum_l 2 n_l`` steps, so ``W/D`` is about ``4 n_0`` for the refinement
+        share.
 
     Args:
         levels (list[torch.Tensor] | tuple[torch.Tensor, ...]): Level

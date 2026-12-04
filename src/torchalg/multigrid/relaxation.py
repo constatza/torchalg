@@ -25,13 +25,32 @@ class RelaxationPreconditioner(MatrixSetupPreconditioner):
     the matrix format: the dense or the sparse ``JacobiSmoother``.
 
     Cost:
-        Setup: the smoother's ``prepare`` and nothing else, ``W = W_prepare``,
-        ``D = D_prepare``, ``L = L_prepare`` (for Jacobi with the default damping this
-        is the ``rho(D^-1 A)`` estimate; ``JacobiSmoother``'s Cost).
-        Apply, ``s`` sweeps of ``smooth_from_zero``: the first sweep skips the product,
-        so with Jacobi ``W = nk + (s - 1)(2z + 3n)k``, ``D = 1 + (s - 1)(ceil(log2 m) + 4)``,
-        ``L = 1 + 4(s - 1)`` and ``S = 0`` (``z = nnz``, ``n^2`` dense; ``m`` the largest
-        row count).
+        Symbols: ``s`` sweeps, ``z = nnz`` (``n^2`` dense), ``m`` the largest row count,
+        ``k`` columns, ``V = 8`` bytes per ``float64``, ``w`` the index width.
+
+        Setup:
+            The smoother's ``prepare`` and nothing else: ``W = W_prepare``, ``Q = Q_prepare``, ``D =
+            D_prepare``, ``L = L_prepare``, ``S = S_prepare`` (for Jacobi with the default damping
+            this is the ``rho(D^-1 A)`` estimate; ``JacobiSmoother``'s Cost).
+
+            Complexity: that of the smoother's ``prepare``, O(z) time and memory for Jacobi
+            plus the Arnoldi estimate.
+
+            Roofline: that of ``prepare`` (Arnoldi: memory-bound, W/Q below 1).
+
+            Work-depth: that of ``prepare``.
+        Apply, ``s`` sweeps of ``smooth_from_zero``, per call with ``k`` columns:
+            The first sweep skips the product, so with Jacobi ``W = n k + (s - 1)(2 z + 3 n) k``,
+            ``Q = (s - 1) (z (V + w) + 11 V n k) + 3 V n k``, ``D = 1 + (s - 1)(ceil(log2 m) + 4)``,
+            ``L = 1 + 4 (s - 1)``, ``S = 0``. In work units (``1 WU = 2 z k``) the apply costs ``s -
+            1`` WU plus ``O(n k)``.
+
+            Complexity: O(s z k) time, O(n k) workspace.
+
+            Roofline: W/Q is about 0.15 flop per byte sparse, 0.25 dense (memory-bound).
+
+            Work-depth: W/D = (s - 1)(2 z + 3 n) k / D, parallel across rows within a sweep;
+            the ``s`` sweeps are a dependent chain.
 
     Args:
         smoother: The smoother whose sweeps define ``M_s``.

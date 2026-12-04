@@ -81,6 +81,21 @@ class ILU0Step:
 class ILU0Pattern:
     """Reusable, values-free ILU(0) plan for every matrix with the same stored structure.
 
+    Cost:
+        Held plan and its reuse test ``matches``, with ``z = nnz(A)``, ``w`` the index
+        width: ``W = 0``, ``Q = 2w(z + n + 1)`` (both index arrays of each side),
+        ``D = ceil(log2 z) + 1`` (the equality reductions), ``L = 2`` (two
+        ``torch.equal``) and ``S = 2`` (each reads one flag). The plan itself is built by
+        ``analyze_ilu0`` and occupies ``O(z + sum_i l_i (l_i + u_i))`` entries.
+
+        Complexity: O(z) time per ``matches``, O(z + sum_i l_i (l_i + u_i)) memory for
+        the plan, ``l_i`` and ``u_i`` the entries of row ``i`` left of and from the
+        diagonal.
+
+        Roofline: integer-bound (W = 0, I = O(z)); not a flop roofline.
+
+        Work-depth: I/D = z / (log2 z + 1), parallel; two host reads set the latency.
+
     Attributes:
         crow (torch.Tensor): Copy of the analyzed matrix's ``crow_indices`` (reuse
             key). A copy, not a reference, so an in-place edit of the matrix's own
@@ -192,6 +207,28 @@ def _analyze_step(
 
 def analyze_ilu0(matrix: torch.Tensor) -> ILU0Pattern:
     """Plan the ILU(0) factorization of every matrix sharing ``matrix``'s stored structure.
+
+    Cost:
+        Once per stored structure. ``z = nnz(A)``, ``l_i`` and ``u_i`` the entries of row
+        ``i`` left of and from the diagonal, ``lv_f`` the levels of the forward dependency
+        DAG (Anderson and Saad 1989), ``D_a = sum_levels max_i (l_i + u_i)`` the elimination
+        steps, ``w`` the index width: ``W = 0``,
+        ``Q = O(w z + V sum_i l_i (l_i + u_i))`` (one lookup per ``L[i,k] U[k,j]`` product,
+        ``sum_i l_i (l_i / 2 + u_i)`` of them, padded per step to its widest row),
+        ``D = lv_f + D_a`` (the schedule, then mutually independent steps issued one after
+        another), ``L = 28 D_a + O(lv_f)`` and ``S = 2.2 D_a + O(lv_f)`` (the masked selects
+        and size reads of each step, plus the level schedule's per-level reads on an
+        accelerator). Executed: the upper-side products are padded to the step's widest lower
+        count, so the lookup count exceeds the algorithmic one.
+
+        Complexity: O(z log z + sum_i l_i (l_i + u_i) log z) time (level schedule, the
+        triangle sorts, one binary search per product), O(z + sum_i l_i (l_i + u_i))
+        memory.
+
+        Roofline: integer-bound (W = 0, I = sum_i l_i (l_i + u_i) log2 z); not a flop
+        roofline.
+
+        Work-depth: I/D = I / (lv_f + D_a), latency-bound: ``L`` and ``D_a`` dominate.
 
     Args:
         matrix (torch.Tensor): Sparse CSR matrix, shape ``(n, n)``, with every

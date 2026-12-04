@@ -87,19 +87,48 @@ class NativeCycle:
     summed in another order.
 
     Cost:
-        Composite handle: the ``s`` cycles' Cost below plus ``s - 1`` residuals ``rhs - A x``
-        (``2z`` each) and corrections (``n`` each), ``L = 1`` and ``S = 0`` per apply instead
-        of the torch composite's ``s`` products and launches per cycle.
+        Setup, ``compile_native_cycle``:
+            ``compile_native_cycle`` (``compile_native_composite`` for the composite handle): the
+            hierarchy's setup is already paid; this only copies it. ``W = 0``, ``Q = Σ_l [z_l (V +
+            w) + n_l w] + stored smoother and transfer data`` (one read and one write of the
+            hierarchy, indices narrowed to 32 bits), ``D = O(Σ_l z_l)`` (sequential copies), ``L =
+            0`` and ``S = 0`` (no torch dispatch, only extension calls).
 
-        Apply, per column, in ``VCycle``'s notation with ``NativeSymmetricGaussSeidel``'s
-        sweeps: ``W = sum_l [(a + b)(2z_l + 2n_l) + (z_l - n_l) + 2z_l + n_l + 4p_l + n_l]
-        + 2c^2`` (sweeps, ``U x`` once for the post-smoothing, residual, both transfers,
-        correction, LU substitutions or the inverse product), ``Q`` one read of each stored entry per use,
-        ``L = 1`` and ``S = 0`` per apply instead of the torch cycle's per-level
-        launches. A ``k``-column block reads each stored entry once for all columns, so
-        ``Q`` keeps one matrix read per use plus ``k`` times the vector traffic. The products run on one thread; a sweep splits its rows over
-        ``torch.get_num_threads()`` threads only when both of its triangles' dependency
-        levels are wide (``LEVEL_WIDTH_MIN`` rows on average), so otherwise ``D = W``.
+            Complexity: O(Σ_l z_l) = O(C_op z_0) time and memory (a second copy of
+            the hierarchy, ``C_op = Σ z_l / z_0`` the operator complexity).
+
+            Roofline: integer-bound (W = 0, I = O(Σ_l z_l)); not a flop roofline.
+
+            Work-depth: W/D = 0, sequential (a copy).
+        Apply, per call with ``k`` columns:
+            in ``VCycle``'s notation (``a`` pre and ``b`` post sweeps, ``p_l`` the stored entries of
+            ``P_l``, ``c`` the coarse order) with ``NativeSymmetricGaussSeidel``'s sweeps, for a
+            V-cycle: ``W = k {sum_l [(a + b)(2z_l + 2n_l) + (z_l - n_l) + 2z_l + n_l + 4p_l + n_l] +
+            2c^2}`` (sweeps, ``U x`` once for the post-smoothing, residual, both transfers,
+            correction, LU substitutions or the inverse product), in work units (``1 WU = 2 z_0 k``)
+            about ``(a + b) C_op + 2 sum_l nnz(P_l) / z_0`` WU plus the transfers (``4 p_l`` per
+            level, unverified as a closed form). ``Q = u Σ_l z_l (V + w) + O(V n_0 k)`` (one read of
+            each stored entry per use, ``u`` the uses of a level matrix per apply; unverified), ``L
+            = 1`` and ``S = 0`` per apply instead of the torch cycle's per-level launches. A
+            ``k``-column block reads each stored entry once for all columns, so ``Q`` keeps one
+            matrix read per use plus ``k`` times the vector traffic. The products run on one thread;
+            a sweep splits its rows over ``torch.get_num_threads()`` threads only when both of its
+            triangles' dependency levels are wide (``LEVEL_WIDTH_MIN`` rows on average), so
+            otherwise ``D = W``.
+
+            Complexity: O(C_op z_0 k) time, O(n_0 k) memory (workspace), the same
+            for a W-cycle up to its visit counts.
+
+            Roofline: W/Q = about 0.15 flops per byte at ``k = 1``
+            (``2 / (V + w)`` per stored entry use; memory-bound), rising with ``k``.
+
+            Work-depth: W/D = 1 when ``D = W`` (sequential), up to ``min(threads,
+            level width)`` when the sweeps split their rows.
+
+        Composite handle: the ``s`` cycles' Cost above plus ``s - 1`` residuals
+        ``rhs - A x`` (``2z`` each) and corrections (``n`` each), ``L = 1`` and
+        ``S = 0`` per apply instead of the torch composite's ``s`` products and
+        launches per cycle.
 
     Attributes:
         shape (CycleShape): The cycle compiled.
@@ -312,6 +341,17 @@ def compile_native_cycle(levels: PreparedLevels, shape: CycleShape) -> Compiled 
     Every level is checked before any index is narrowed or any extension copy is made, so
     a refusal costs one pass over the level kinds.
 
+    Cost:
+        ``W = 0``, ``Q = Σ_l [z_l (V + w) + n_l w]`` for the copy (indices narrowed to 32 bits) plus
+        one registry lookup per level piece, ``D = O(Σ_l z_l)``, ``L = 0`` and ``S = 0`` (a refusal
+        reads only the level kinds and moves no bytes).
+
+        Complexity: O(Σ_l z_l) time and memory, ``Σ_l z_l = C_op z_0``.
+
+        Roofline: integer-bound (W = 0, I = O(Σ_l z_l)); not a flop roofline.
+
+        Work-depth: W/D = 0, sequential (a copy).
+
     Args:
         levels (PreparedLevels): Prepared levels whose finest matrix is on the native
             contract (``multigrid.cycle.export_registered`` decided it).
@@ -350,6 +390,17 @@ def compile_native_composite(
 ) -> Compiled | Refused:
     """Compile the composite of ``cycles`` over ``matrix`` in ``order``, or refuse it.
 
+    Cost:
+        ``W = 0``, ``Q = z_0 (V + w) + n_0 w`` (one copy of the finest matrix; the
+        component handles are shared, not copied), ``D = O(z_0)``, ``L = 0`` and
+        ``S = 0``.
+
+        Complexity: O(z_0) time and memory.
+
+        Roofline: integer-bound (W = 0, I = O(z_0)); not a flop roofline.
+
+        Work-depth: W/D = 0, sequential (a copy).
+
     Args:
         matrix (torch.Tensor): The finest matrix every cycle was compiled over.
         cycles (Sequence[CompiledCycle]): Each hierarchy's compiled cycle, ``B_0 .. B_{r-1}``.
@@ -357,8 +408,8 @@ def compile_native_composite(
 
     Returns:
         Compiled | Refused: ``Compiled`` with the composite ``NativeCycle``; ``Refused`` when a
-            cycle is not a one-hierarchy ``NativeCycle`` (another backend compiled it) or ``matrix`` does
-            not export.
+            cycle is not a one-hierarchy ``NativeCycle`` (another backend compiled it) or ``matrix``
+            does not export.
     """
     natives: list[NativeCycle] = []
     handles: list[native.Multigrid] = []

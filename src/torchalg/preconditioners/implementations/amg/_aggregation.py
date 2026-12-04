@@ -43,6 +43,17 @@ def strength_ratios(matrix: torch.Tensor) -> torch.Tensor:
     ``-inf``, so ``strong_at`` needs a single comparison per ``theta``. A
     search over many ``theta`` values computes this ``(n, n)`` matrix once.
 
+    Cost:
+        ``W = 4 n^2`` (``abs``, the outer product of the diagonal, ``sqrt``, one divide per
+        entry; the masks are free), ``Q = 2 V n^2`` (read ``A``, write the ratios; ``V = 8``
+        bytes), ``D = 1``, ``L = O(1)`` elementwise kernels, ``S = 0``.
+
+        Complexity: ``O(n^2)`` time, ``O(n^2)`` memory (the ratio matrix).
+
+        Roofline: ``W/Q = 0.25`` flops per byte (memory-bound, the dense-tree level).
+
+        Work-depth: ``W/D = 4 n^2`` (parallel; elementwise).
+
     Args:
         matrix (torch.Tensor): Dense fine-grid matrix ``A``, shape ``(n, n)``.
 
@@ -59,6 +70,16 @@ def strength_ratios(matrix: torch.Tensor) -> torch.Tensor:
 
 def strong_at(ratios: torch.Tensor, theta: float) -> torch.Tensor:
     """Binary strength matrix: the connections whose ratio reaches ``theta``.
+
+    Cost:
+        ``W = n^2`` (one comparison per entry), ``Q = V n^2 + n^2`` (read the ratios, write
+        a boolean matrix; ``V = 8`` bytes), ``D = 1``, ``L = 1``, ``S = 0``.
+
+        Complexity: ``O(n^2)`` time, ``O(n^2)`` memory.
+
+        Roofline: ``W/Q = 0.11`` flops per byte (memory-bound).
+
+        Work-depth: ``W/D = n^2`` (parallel; elementwise).
 
     Args:
         ratios (torch.Tensor): Output of ``strength_ratios``.
@@ -78,6 +99,16 @@ def strength_of_connection(matrix: torch.Tensor, theta: float) -> torch.Tensor:
     Mandel & Brezina (1996), surveyed as Eq. 8.9 in Xu & Zikatanov (2017);
     this is *not* Stuben's classical/RS strength measure, which uses a
     different (non-square-root) ratio. Diagonal entries are excluded.
+
+    Cost:
+        ``strength_ratios`` plus ``strong_at``: ``W = 5 n^2``, ``Q = 3 V n^2 + n^2``
+        (``V = 8`` bytes), ``D = 2``, ``L = O(1)``, ``S = 0``.
+
+        Complexity: ``O(n^2)`` time, ``O(n^2)`` memory.
+
+        Roofline: ``W/Q = 0.2`` flops per byte (``sum W / sum Q``; memory-bound).
+
+        Work-depth: ``W/D = 2.5 n^2`` (parallel).
 
     Args:
         matrix (torch.Tensor): Dense fine-grid matrix ``A``, shape ``(n, n)``.
@@ -123,6 +154,19 @@ def standard_aggregation(strength: torch.Tensor) -> torch.Tensor:
     all, rather than a spurious singleton - see
     ``piecewise_constant_prolongation``, which leaves such a node's row of
     the tentative prolongator all-zero.
+
+    Cost:
+        ``W = 0``, ``I = O(n^2 + n + z_s)`` with ``z_s`` the strong entries (one ``n^2`` scan
+        in ``nonzero``, then three host passes over the node lists), ``Q = n^2 + 8 n``
+        (the boolean scan, the result), ``D = n`` (the passes are sequential: a node's
+        state reads earlier nodes), ``L = O(1)``, ``S = 1`` (``nonzero`` plus ``tolist``).
+
+        Complexity: ``O(n^2)`` time (device scan) plus ``O(n + z_s)`` host time,
+        ``O(z_s)`` memory (the neighbour lists).
+
+        Roofline: integer-bound (``W = 0``, ``I = O(n^2 + z_s)``); not a flop roofline.
+
+        Work-depth: ``W/D = 0``; host-sequential greedy traversal.
 
     Args:
         strength (torch.Tensor): Boolean strength-of-connection matrix,
@@ -218,6 +262,18 @@ def piecewise_constant_prolongation(
     convention rather than wrapping ``-1`` into a spurious last-column
     entry.
 
+    Cost:
+        ``W = 0``, ``I = O(n)``, ``Q = V n n_c + 8 n`` with ``n_c`` the coarse order (zero
+        fill of the dense ``(n, n_c)`` matrix, read ``aggregate``; ``V = 8`` bytes), ``D = 1``,
+        ``L = O(1)``, ``S = 3`` (one ``.item()`` and two boolean-mask selections).
+
+        Complexity: ``O(n n_c)`` time, ``O(n n_c)`` memory (dense storage, so ``n_c``
+        times larger than a CSR indicator).
+
+        Roofline: integer-bound (``W = 0``, ``I = O(n)``); not a flop roofline.
+
+        Work-depth: ``W/D = 0``; the scatter is one parallel kernel.
+
     Args:
         aggregate (torch.Tensor): Long tensor of length n mapping each fine
             node to its aggregate index, or ``-1`` if isolated.
@@ -258,6 +314,19 @@ def smoothed_prolongation(
     the fixed default used by ``AggregationCoarsening``. Anisotropic
     problems may need omega computed via power iteration on ``D^{-1}A``.
 
+    Cost:
+        ``W = 2 n^2 n_c + 3 n n_c`` (the dense product ``A P0``, then a divide, a multiply
+        by ``omega`` and a subtract per ``(n, n_c)`` entry), ``Q = V (n^2 + 2 n n_c)`` (read
+        ``A`` and ``P0``, write ``P``; ``V = 8`` bytes), ``D = ceil(log2 n) + 1``, ``L = O(1)``,
+        ``S = 0``.
+
+        Complexity: ``O(n^2 n_c)`` time, ``O(n n_c)`` memory.
+
+        Roofline: ``W/Q = n_c / 4`` flops per byte for ``n_c << n`` (memory-bound
+        below the machine balance, compute-bound above it).
+
+        Work-depth: ``W/D = 2 n^2 n_c / (ceil(log2 n) + 1)`` (parallel; one GEMM).
+
     Args:
         matrix (torch.Tensor): Fine-grid matrix ``A``, shape ``(n, n)``.
         tentative (torch.Tensor): Piecewise-constant tentative prolongation
@@ -265,8 +334,8 @@ def smoothed_prolongation(
         omega (float | torch.Tensor): Jacobi damping factor omega.
 
     Returns:
-        torch.Tensor: Smoothed prolongation matrix ``P = (I - omega D^{-1}
-            A) P0``, shape ``(n, n_coarse)``.
+        torch.Tensor: Smoothed prolongation matrix ``P = (I - omega D^{-1} A) P0``,
+            shape ``(n, n_coarse)``.
     """
     diag = torch.diagonal(matrix)
     diag_safe = torch.where(

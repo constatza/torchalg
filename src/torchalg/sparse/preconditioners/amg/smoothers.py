@@ -55,17 +55,37 @@ class JacobiSmoother:
             Henson & McCormick 2000, §2), the SA presets' default.
 
     Cost:
-        Setup (``prepare``, once per matrix), ``z = nnz``, ``m`` the largest row
-        count: the diagonal, ``omega`` and ``omega / diag`` cost ``W = z + 3n``,
-        ``Q = O(z(V + w))``, ``D = m + O(1)``, ``L = 16`` and ``S = 0`` for a fixed
-        ``omega``. The default ``omega = 1 / rho(D^-1 A)`` adds one Arnoldi estimate
-        on a memo miss (``jacobi_spectral_radius``'s Cost: ``P`` passes of
-        ``m_A = 15`` steps, ``W = z + n + P(2z m_A + 4n m_A(m_A + 1))``,
-        ``D = P m_A (ceil(log2 n) + 1) * O(1)``, ``L = O(P m_A)`` on a GPU and
-        ``O(P m_A^2)`` on the CPU, ``S = P``); an aggregation-coarsened level has
-        already paid it for the same matrix, so its smoother adds nothing.
+        Setup (``prepare``, once per matrix):
+            ``z = nnz``, ``m`` the largest row count, ``V = 8`` bytes, ``w`` the index width: the
+            diagonal, ``omega`` and ``omega / diag`` cost ``W = z + 3n``, ``Q = O(z(V + w))``, ``D =
+            m + O(1)``, ``L = 16`` and ``S = 0`` for a fixed ``omega``.
+
+            Breakdown: The default ``omega = 1 / rho(D^-1 A)`` adds one Arnoldi estimate on a memo
+            miss (``jacobi_spectral_radius``'s Cost: ``P`` passes of ``m_A = 15`` steps,
+            ``W = z + n + P(2z m_A + 2n m_A(m_A + 1) + 25 m_A^3 + 3n(m_A + 1)) + 2n m_A(P - 1)``,
+            ``D = P (m_A (m_A + 1) / 2)(ceil(log2 n) + 1)``, ``L = O(P m_A)`` on a GPU and
+            ``O(P m_A^2)`` on the CPU, ``S = P + 1``); an aggregation-coarsened
+            level has already paid it for the same matrix, so its smoother adds nothing.
+
+            Complexity: O(z) time and memory for a fixed ``omega``; the estimate adds
+            O(P m_A (z + n m_A)) time and O(n m_A) memory.
+
+            Roofline: W/Q = about 0.1 flops per byte (memory-bound; the diagonal
+            gather reads the whole matrix for ``z`` flops).
+
+            Work-depth: W/D = (z + 3n) / m, large (parallel; the estimate is a
+            chain of ``P m_A`` dependent SpMVs and reductions).
         Apply, one sweep of the returned ``PreparedJacobi``, ``k`` columns:
-        ``W = (2z + 3n)k``, ``D = ceil(log2 m) + 4``, ``L = 4``, ``S = 0``.
+            ``W = (2z + 3n)k``, ``Q = z (V + w) + (n + 1) w + V (4nk + n)`` (read ``A``, ``b``,
+            ``x``, ``inv_diag``, write ``x``; executed: four kernels, ``SpMV + 9Vnk``), ``D =
+            ceil(log2 m) + 4``, ``L = 4``, ``S = 0``.
+
+            Complexity: O(z k) time, O(n k) memory (workspace).
+
+            Roofline: W/Q = (2z + 3n)k / (z(V + w) + 9Vnk + ...), about 0.1 flops per
+            byte (memory-bound).
+
+            Work-depth: W/D = (2z + 3n)k / (ceil(log2 m) + 4), large (parallel).
 
     Attributes:
         placement (Placement): ``SPMV_BOUND``; a sweep is one SpMV plus vector updates.
@@ -119,17 +139,33 @@ class GaussSeidelSmoother:
     are the torch sweeps'.
 
     Cost:
-        Setup (``prepare``, once per matrix) is ``prepare_csr_gauss_seidel`` with
-        ``FROM_SOLVES``, ``z = nnz``: ``W = 3z + O(n)`` (three diagonal scatters; the
-        split only moves entries), ``Q = O(z(V + w))``, ``D = O(log z)``, ``L = 89``
-        and ``S = 19`` (the masked selects and bincounts that size the triangle
-        extractions, and the pivot tests).
-        Apply, one symmetric iteration (forward plus backward sweep), ``k`` columns,
-        ``lv_f`` and ``lv_b`` the dependency levels of ``D + L`` and ``D + U``:
-        ``W = (2z + 7n)k`` (two vendor triangular solves and three vector kernels),
-        plus ``(z - n)k`` once per ``smooth`` call for ``U x``, ``D = lv_f + lv_b + 3``,
-        ``L = 5`` (plus one per call for ``U x``) and ``S = 0``; see
-        ``PreparedSymmetricGaussSeidel`` for the bytes and the explicit-product sweep.
+        Setup (``prepare``, once per matrix):
+            ``prepare_csr_gauss_seidel`` with ``FROM_SOLVES``, ``z = nnz``, ``V = 8`` bytes, ``w``
+            the index width: ``W = 3z + O(n)`` (three diagonal scatters; the split only moves
+            entries), ``Q = O(z(V + w))``, ``D = O(log z)``, ``L = 89`` and ``S = 19`` (the masked
+            selects and bincounts that size the triangle extractions, and the pivot tests).
+
+            Complexity: O(z log z) time (level schedules), O(z) memory.
+
+            Roofline: W/Q = about 0.1 flops per byte (memory-bound).
+
+            Work-depth: W/D = 3z / log z, large (parallel; the schedule and the
+            level-sizing syncs, not the flops, set the cost).
+        Apply:
+            one symmetric iteration (forward plus backward sweep), ``k`` columns, ``lv_f`` and
+            ``lv_b`` the dependency levels of ``D + L`` and ``D + U``: ``W = (2z + 7n)k`` (two
+            vendor triangular solves and three vector kernels), plus ``(z - n)k`` once per
+            ``smooth`` call for ``U x``, ``Q = (z + n)(V + w) + O(Vnk)``, ``D = lv_f + lv_b + 3``,
+            ``L = 5`` (plus one per call for ``U x``) and ``S = 0``; see
+            ``PreparedSymmetricGaussSeidel`` for the bytes and the explicit-product sweep.
+
+            Complexity: O(z k) time, O(n k) memory (workspace).
+
+            Roofline: W/Q = (2z + 7n)k / ((z + n)(V + w)), about 0.15 flops per byte
+            at ``k = 1`` (memory-bound).
+
+            Work-depth: W/D = (2z + 7n)k / (lv_f + lv_b + 3), level-limited
+            (sequential on 3D problems).
 
     Attributes:
         placement (Placement): ``SEQUENTIAL_SWEEP``; each sweep is a chain of dependent
@@ -160,12 +196,28 @@ class ForwardBackwardGaussSeidelSmoother:
     the cycle's pre/post role.
 
     Cost:
-        Setup (``prepare``, once per matrix): two strict-triangle extractions and two
-        ``prepare_triangular_solve`` calls, ``W = O(z)``, ``Q = O(z(V + w))``,
-        ``D = O(log z)``, ``L = O(1)`` and ``S = O(1)`` (the masked selects' sizes and
-        the pivot tests, as ``prepare_csr_gauss_seidel``'s torch path).
-        Apply, one sweep: ``PreparedForwardBackwardGaussSeidel``'s, ``W = (2z + 2n)k``,
-        ``D = lv + ceil(log2 m) + 2``, ``L = 3`` and ``S = 0``.
+        Setup (``prepare``, once per matrix):
+            ``z = nnz``, ``V = 8`` bytes, ``w`` the index width: two strict-triangle extractions and
+            two ``prepare_triangular_solve`` calls, ``W = O(z)``, ``Q = O(z(V + w))``, ``D = O(log
+            z)``, ``L = O(1)`` and ``S = O(1)`` (the masked selects' sizes and the pivot tests, as
+            ``prepare_csr_gauss_seidel``'s torch path).
+
+            Complexity: O(z log z) time, O(z) memory.
+
+            Roofline: W/Q = about 0.1 flops per byte (memory-bound).
+
+            Work-depth: W/D = O(z) / O(log z), large (parallel).
+        Apply:
+            one sweep, ``k`` columns, ``lv`` the dependency levels of the direction's triangle:
+            ``PreparedForwardBackwardGaussSeidel``'s, ``W = (2z + 2n)k``, ``Q = z(V + w) + O(Vnk)``,
+            ``D = lv + ceil(log2 m) + 2``, ``L = 3`` and ``S = 0``.
+
+            Complexity: O(z k) time, O(n k) memory (workspace).
+
+            Roofline: W/Q = (2z + 2n)k / (z(V + w)), about 0.15 flops per byte
+            (memory-bound).
+
+            Work-depth: W/D = (2z + 2n)k / (lv + ceil(log2 m) + 2), level-limited.
 
     Attributes:
         placement (Placement): ``SEQUENTIAL_SWEEP``; each sweep is a chain of dependent
@@ -285,15 +337,33 @@ class BlockGaussSeidelSmoother:
     the right-hand side scaled by ``D^+`` in the extension, the residual on ``A``).
 
     Cost:
-        Setup (``prepare_blocks``, once per matrix), ``z = nnz``, ``b`` dofs per node,
-        ``z_o`` the entries outside the diagonal blocks: the diagonal blocks' scatter and
-        pseudo-inverses (``n / b`` SVDs, ``W = O(z + nb^2)``), the entries of ``M``
-        (``W = bz_o + n``, one sort to coalesce them, ``D = O(log(bz_o))``), then
-        ``GaussSeidelSmoother``'s setup on ``M``; ``L = 30`` plus that setup's, ``S = 1``
-        plus its.
-        Apply, one symmetric iteration, ``k`` columns: ``GaussSeidelSmoother``'s on ``M``
-        (``nnz(M) <= bz_o + n``) plus the right-hand-side scaling, ``W = 2nbk``,
-        ``D = ceil(log2 b) + 1``, ``L = 1`` and ``S = 0`` more.
+        Setup (``prepare_blocks``, once per matrix):
+            ``z = nnz``, ``b`` dofs per node, ``z_o`` the entries outside the diagonal blocks, ``V =
+            8`` bytes: ``W = O(z + n b^2 + b z_o)`` plus ``GaussSeidelSmoother``'s setup on ``M``,
+            ``Q = O(z(V + w) + Vnb)``, ``D = O(log(b z_o))`` plus that setup's, ``L = 30`` plus its
+            and ``S = 1`` plus its.
+
+            Breakdown: The diagonal blocks' scatter and pseudo-inverses (``n / b`` SVDs, ``O(z + n
+            b^2)`` flops), the entries of ``M`` (``b z_o + n`` flops, one sort to coalesce them),
+            then ``GaussSeidelSmoother``'s setup on ``M``.
+
+            Complexity: O(z b log z + n b^2) time, O(z b + n b) memory.
+
+            Roofline: W/Q = about 0.1 to 0.5 flops per byte (memory-bound; the SVD
+            of each ``b x b`` block is compute-light at small ``b``).
+
+            Work-depth: W/D = (z + nb^2) / log(bz_o), large (parallel over blocks).
+        Apply, one symmetric iteration, ``k`` columns:
+            ``GaussSeidelSmoother``'s on ``M`` (``nnz(M) <= bz_o + n``) plus the right-hand-side
+            scaling, ``W = 2nbk``, ``Q = V(nb + 2nk)`` (the ``n/b`` inverse blocks and the vectors),
+            ``D = ceil(log2 b) + 1``, ``L = 1`` and ``S = 0`` more.
+
+            Complexity: O((bz_o + n) k) time, O(n k) memory (workspace).
+
+            Roofline: W/Q = about 0.15 flops per byte (memory-bound).
+
+            Work-depth: W/D = Gauss-Seidel's on ``M`` (level-limited), the scaling
+            adds a parallel stage.
 
     Attributes:
         placement (Placement): ``SEQUENTIAL_SWEEP``; each sweep is a chain of dependent
@@ -361,15 +431,37 @@ class MulticolorGaussSeidelSmoother:
           §3.3.3 Algorithm 3.6 (greedy multicolouring), §12.4 (multicolour orderings).
 
     Cost:
-        Setup (``prepare``, once per matrix), ``z = nnz``, ``c`` colours: the greedy
-        colouring, ``W = O(z)`` host work over the indices (``D = O(z)``), plus the
-        native copy that sorts each row's entries by colour, ``W = O(z log(z/n))``,
-        ``L = 4``, ``S = 0``; the torch path builds two row slices per class instead,
-        ``W = O(cz)``, ``L = O(c)``, ``S = O(c)``.
-        Apply, one symmetric iteration, ``k`` columns: ``W = (2(z - n) + 4n)k`` native
-        (each off-diagonal entry once, ``z - n`` more once per ``smooth`` call),
-        ``D = 2c`` parallel steps of one row each, ``L = 1`` per call and ``S = 0``;
-        the torch path ``W = (2z + 6n)k``, ``D = 2c(log2(z/n) + 3)``, ``L = 12c``.
+        Setup (``prepare``, once per matrix), ``z = nnz``, ``c`` colours:
+            ``W = O(z log(z/n))`` (the native copy that sorts each row's entries by colour; the
+            greedy colouring is an integer graph step with ``I = O(z)`` host work), ``Q = O(z(V +
+            w))``, ``D = O(z)`` (the colouring), ``L = 4`` and ``S = 0``, for ``z = nnz`` and ``c``
+            colours.
+
+            Breakdown: The torch path builds two row slices per class instead: ``O(cz)`` flops,
+            ``O(c)`` launches and ``O(c)`` reads.
+
+            Complexity: O(z log(z/n)) time, O(z) memory.
+
+            Roofline: integer-bound (W = 0, I = O(z)); not a flop roofline. The
+            colour sort is memory-bound.
+
+            Work-depth: W/D = O(z log(z/n)) / O(z), sequential (the greedy
+            colouring is a host loop).
+        Apply, one symmetric iteration, ``k`` columns:
+            ``W = (2(z - n) + 4n)k`` native (each off-diagonal entry once, ``z - n`` more once per
+            ``smooth`` call), ``Q = z(V + w) + O(Vnk)``, ``D = 2c`` parallel steps of one row each,
+            ``L = 1`` per call and ``S = 0``.
+
+            Breakdown: The torch path costs ``(4z + 4n)k`` flops
+            (``PreparedMulticolorGaussSeidel``'s class updates read each entry in both sweeps),
+            depth ``2c(log2(z/n) + 3)`` and ``12c`` launches.
+
+            Complexity: O(z k) time, O(n k) memory (workspace).
+
+            Roofline: W/Q = about 0.15 flops per byte (memory-bound).
+
+            Work-depth: W/D = (2(z - n) + 4n)k / 2c, parallel within each of the
+            ``2c`` colour steps (red-black ``c = 2``).
 
     Attributes:
         placement (Placement): ``SPMV_BOUND``; each colour step is a product over the

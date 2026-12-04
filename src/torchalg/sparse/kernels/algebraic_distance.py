@@ -62,6 +62,24 @@ def sparse_algebraic_distance(
 ) -> torch.Tensor:
     """Pairwise caliber-one algebraic distance ``r_ij`` ([AD11] eq. 4.3), sparse CSR.
 
+    Cost:
+        ``W = 3 z_d k + 7 z_d + 6 n k``, ``Q = V (2 z_d k + z_d + 4 n k) + 2 w z_d``,
+        ``D = 2 ceil(log2 k) + 8``, ``L = 35`` (unverified), ``S = 0``, with ``k`` test
+        vectors, ``z = nnz`` and ``z_d`` the stored size of the depth-``d`` neighborhood.
+        These are the kernel's own terms; the callees add ``sparse_depth_neighborhood``
+        (integer work), the product ``2 z k`` when ``product`` is not passed,
+        ``test_vector_weights`` when ``weights`` is not passed, and
+        ``sparse_lsr_correction``.
+
+        Complexity: ``O(z_d k)`` time, ``O(z_d k)`` workspace (the gathered ``(z_d, k)`` rows).
+
+        Roofline: ``W/Q`` is about ``3 / (2 V) = 0.19`` flop per byte for large ``k``
+        (memory-bound). executed: the two row gathers and their product are materialised as
+        ``(z_d, k)`` temporaries, about three times the one-pass traffic.
+
+        Work-depth: ``W/D = z_d k / (2 ceil(log2 k) + 8)`` (parallel: every edge is
+        independent, only the reduction over ``k`` is a chain).
+
     Args:
         test_vectors (torch.Tensor): Test vectors ``V``, shape ``(n, k)``.
         matrix (torch.Tensor): Sparse CSR fine-grid matrix ``A``, shape

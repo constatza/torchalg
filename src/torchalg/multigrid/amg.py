@@ -73,6 +73,55 @@ class AMGPreconditioner(MatrixSetupPreconditioner, nn.Module):
     coarsening strategy) so the bound inputs are available when the hierarchy
     is built.
 
+    Cost:
+        Format-agnostic: the formulas hold for any injected coarsening and cycle, with ``N``
+        = ``n_levels``, ``z_l`` the stored entries of level ``l`` (``n_l^2`` when a dense
+        ``CoarseningStrategy`` keeps every level a dense ``torch.Tensor``, so a level matvec
+        is ``2 n_l^2 k`` regardless of the fine matrix's sparsity; ``nnz(A_l)`` when a sparse
+        one keeps the non-coarsest levels sparse CSR and only the coarsest solve densifies,
+        see ``torchalg.sparse.preconditioners.amg.coarse_solve``), operator complexity
+        ``C_op = sum_l z_l / z_0``, grid complexity ``C_g = sum_l n_l / n_0``, ``c`` the
+        coarsest order and ``k`` right-hand-side columns. One work unit is
+        ``1 WU = 2 z_0 k``, one fine SpMV.
+
+        Setup:
+            ``N - 1`` ``coarsening.build_transfer`` calls in sequence (each coarse matrix is the
+            next call's input) and one ``cycle.prepare``: ``W = sum_{l < N-1} W_bt,l + W_prep``, ``Q
+            = sum_l Q_bt,l + Q_prep``, ``D = sum_l D_bt,l + D_prep``, ``L = sum_l L_bt,l + L_prep``
+            and ``S = sum_l S_bt,l + S_prep``, with the ``bt`` terms the coarsening's
+            ``build_transfer`` Cost and the ``prep`` terms the cycle's Setup Cost (smoother
+            preparation per level plus the coarse factorization, ``2c^3 / 3`` flops for the default
+            LU). Presets that run their own setup algorithm (adaptive, bootstrap, BootCMatch)
+            document theirs. A neural coarsening or transfer adds its network's forward pass to the
+            setup.
+
+            Complexity: O(sum_l (build_transfer cost) + sum_l z_l + c^3) time,
+            O(C_op z_0 + c^2) memory.
+
+            Roofline: ``sum W / sum Q`` over the setup kernels is below 1 flop per byte
+            (memory-bound); the graph steps are integer-bound (``W = 0``); the dense coarsest
+            factorization (W/Q = c / 24) is the one compute-bound kernel.
+
+            Work-depth: W/D is limited by the host-sequential aggregation or matching of each
+            level and by the LU chain ``D = c``; levels build one after another.
+        Apply, per call with ``k`` columns:
+            One ``cycle.apply`` and nothing else: ``W = W_cycle``, ``Q = Q_cycle``, ``D = D_cycle``,
+            ``L = L_cycle`` and ``S = 0``. A neural transfer adds its forward pass to every
+            restriction and prolongation.
+
+            Breakdown: for a ``VCycle`` with weighted Jacobi, in ``VCycle``'s notation, the work
+            is ``sum_l [2(a + b) z_l + 3(a + b) n_l + 4 p_l] k + 2 c^2 k`` and the launch count
+            ``sum_l [4(a + b) + 2] + 1``; in work units about ``(a + b) C_op + 2 sum_l p_l / z_0``
+            WU (``VCycle``, ``WCycle`` and ``KCycle`` give the per-cycle work and depth).
+
+            Complexity: O(C_op z_0 (a + b) k + c^2 k) time, O(C_g n_0 k) workspace.
+
+            Roofline: ``sum W / sum Q`` is below 1 flop per byte, memory-bound on sparse and
+            dense levels alike at ``k = 1``.
+
+            Work-depth: the cycle is one dependent chain through the levels, so W/D is far
+            below a single SpMV's.
+
     Args:
         coarsening (CoarseningStrategy): Strategy that builds each coarse
             level.
@@ -82,33 +131,6 @@ class AMGPreconditioner(MatrixSetupPreconditioner, nn.Module):
         linear (bool): Whether the preconditioner is linear (False for
             neural AMG). A ``KCycle`` is nonlinear whatever this says. Controls
             ``requires_flexible_cg``.
-
-    Cost:
-        Format-agnostic: the formulas hold for any injected coarsening and cycle,
-        with ``z_l`` the stored entries of level ``l`` - ``n_l^2`` when a dense
-        ``CoarseningStrategy`` keeps every level a dense ``torch.Tensor`` (the dense
-        ``torchalg.preconditioners.implementations.amg`` presets, so a level matvec
-        is ``2 n_l^2 k`` regardless of the fine matrix's sparsity, not the textbook
-        ``O(n)`` per cycle), and ``nnz(A_l)`` when a sparse one keeps the
-        non-coarsest levels sparse CSR (only the coarsest solve densifies; see
-        ``torchalg.sparse.preconditioners.amg.coarse_solve``). ``N = n_levels``.
-        Setup: ``N - 1`` ``coarsening.build_transfer`` calls in sequence (each coarse
-        matrix is the next call's input) and one ``cycle.prepare``:
-        ``W = sum_{l < N-1} W_bt,l + W_prep``, ``D = sum_l D_bt,l + D_prep``,
-        ``L = sum_l L_bt,l + L_prep`` and ``S = sum_l S_bt,l + S_prep``, with the
-        ``bt`` terms the coarsening's ``build_transfer`` Cost and the ``prep`` terms
-        the cycle's Setup Cost (smoother preparation per level plus the coarse
-        factorization, ``2c^3 / 3`` flops for the default LU). Presets that run their
-        own setup algorithm (adaptive, bootstrap, BootCMatch) document theirs.
-        Apply: one ``cycle.apply`` and nothing else (``W = W_cycle``,
-        ``D = D_cycle``, ``L = L_cycle``, ``S = 0``); for a ``VCycle`` with weighted
-        Jacobi, in ``VCycle``'s notation, ``W = sum_l [2(a + b) z_l + 3(a + b) n_l + 4 p_l] k + 2c^2 k`` and
-        ``L = sum_l [4(a + b) + 2] + 1`` (``VCycle``'s Cost). A neural coarsening or
-        transfer adds its network's forward pass to the setup and, for a neural
-        transfer, to every restriction and prolongation.
-        Roofline: the apply is memory-bound on sparse and dense levels alike at
-        ``k = 1``; the dense coarsest factorization (``W/Q = c / 24``) is the one
-        compute-bound kernel of a setup.
 
     Attributes:
         placement (Placement): Taken from ``cycle``, i.e. from its smoother: Jacobi
@@ -385,8 +407,7 @@ class AMGPreconditioner(MatrixSetupPreconditioner, nn.Module):
         uniformly. Feature-specific presets may override this presentation.
 
         Returns:
-            str: e.g. ``"AMG(n_levels=2,
-                AggregationCoarsening(theta=0.25, omega=0.67))"``.
+            str: e.g. ``AMG(n_levels=2, AggregationCoarsening(theta=0.25, omega=0.67))``.
         """
         return f"AMG(n_levels={self._n_levels}, {self._coarsening})"
 

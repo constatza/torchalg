@@ -77,6 +77,25 @@ def bootcmatch_parallel_matching(
 ) -> torch.Tensor:
     """Round-based parallel approximate max-weight matching (sparse CSR).
 
+    Cost:
+        ``W = 0``, ``I = O(z)``, ``D = n``, ``L = 1``, ``S = 0`` on the CPU (native, float64): the
+        extension runs the rounds sequentially on a worklist that rescans a vertex's row only after
+        its target was deactivated, so ``I`` is ``O(z)`` for typical graphs and higher only when
+        targets churn (unverified). ``Q = (n + 1) w + z (V + w) + n`` bytes in plus ``8 n`` out.
+
+        Breakdown: With ``R`` rounds (data dependent, at most ``n``), the torch loop (other devices,
+        float32) runs about ten ``O(z)`` passes per round: ``I = 10 R z``, ``D = R (2 ceil(log2 m) +
+        6)`` (two scatter reductions per round), ``L = 14 R + 6`` (unverified) and ``S = ceil(R / 4)
+        + 1`` (the stop test is read back every fourth round).
+
+        Complexity: ``O(z)`` time, ``O(n + z)`` memory (native); ``O(R z)`` time, ``O(z)``
+        workspace (torch).
+
+        Roofline: integer-bound (``W = 0``, ``I = O(z)``); not a flop roofline.
+
+        Work-depth: ``I/D`` is about 1 on the native path (sequential) and ``z / (2 ceil(log2
+        m) + 6)`` per round on the torch path (parallel within a round, ``R`` rounds long).
+
     Args:
         weights (torch.Tensor): Sparse CSR edge-weight matrix, shape
             ``(n, n)``. Non-stored positions are treated as non-edges

@@ -47,6 +47,23 @@ def test_vector_weights(
     states ``omega_kappa`` only via ``||v||_A^2`` (no ``T`` term); see
     ``_mge.py``'s module docstring for the full status of this gap.
 
+    Cost:
+        ``W = 4 n k + 3 k``, ``Q = V (2 n k + k)``, ``D = ceil(log2 n) + 5``, ``L = 11``, ``S = 0``,
+        for ``k`` test vectors of length ``n``: the ``A``-energy ``<A v, v>`` and the numerator
+        ``||v||^2``, each a product and a column sum (``2 n k``), then a guarded divide. ``Q`` is
+        the ideal one-pass traffic; executed, each elementwise step writes an ``n k`` temporary.
+
+        Breakdown: Added when the arguments ask for it: the product ``A V`` (``2 z k``, ``D =
+        ceil(log2 m) + 1``) when ``product`` is ``None``, and for ``composite`` with ``z_C`` entries
+        and ``m`` rows the product ``2 z_C k + 2 m k`` in place of the numerator's ``2 n k``.
+
+        Complexity: ``O(n k)`` time, ``O(n k)`` workspace.
+
+        Roofline: ``W/Q`` is about 0.25 flop per byte (memory-bound).
+
+        Work-depth: ``W/D = 4 n k / (ceil(log2 n) + 5)`` (parallel: columns are
+        independent, the sum over ``n`` is a tree).
+
     Args:
         test_vectors (torch.Tensor): Test vectors ``V``, shape ``(n, k)``.
         matrix (torch.Tensor): Dense or sparse CSR matrix ``A``, shape

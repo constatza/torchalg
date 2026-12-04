@@ -22,6 +22,17 @@ def inner(u: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     block reduces each column with ``torch.linalg.vecdot``, whose summation order can
     differ from ``torch.dot`` by rounding.
 
+    Cost:
+        ``W = 2 n k``, ``Q = 2 V n k + V k``, ``D = ceil(log2 n) + 1``, ``L = 1``, ``S = 0``,
+        for ``k`` columns of length ``n`` (``k = 1`` for a vector) and ``V = 8`` bytes per
+        ``float64``.
+
+        Complexity: ``O(n k)`` time, ``O(k)`` memory.
+
+        Roofline: ``W/Q`` is about 0.125 flop per byte (memory-bound).
+
+        Work-depth: ``W/D = 2 n k / (ceil(log2 n) + 1)`` (parallel reduction per column).
+
     Args:
         u: Vector ``(n,)`` or block ``(n, k)``.
         v: Same shape as ``u``.
@@ -38,6 +49,17 @@ def two_term_direction(
     w: torch.Tensor, d_prev: torch.Tensor, rw: torch.Tensor, rw_prev: torch.Tensor | float
 ) -> torch.Tensor:
     """Fletcher-Reeves direction ``d = w + (rw / rw_prev) d_prev``, one fused ``addcmul``.
+
+    Cost:
+        ``W = 2 n k + k``, ``Q = 3 V n k + 2 V k``, ``D = 2``, ``L = 2`` (the ratio, the fused
+        ``addcmul``), ``S = 0``, for ``k`` columns of length ``n`` and ``V = 8`` bytes per
+        ``float64``.
+
+        Complexity: ``O(n k)`` time, ``O(n k)`` memory (the new direction).
+
+        Roofline: ``W/Q`` is about 0.08 flop per byte (memory-bound).
+
+        Work-depth: ``W/D = (2 n k + k) / 2`` (fully parallel: elementwise).
 
     Args:
         w: Preconditioned residual, vector or block.
@@ -72,6 +94,17 @@ def cg_update(
 
     ``alpha`` is computed unconditionally, as in the published algorithm: a zero
     curvature surfaces as a non-finite column, not as an error.
+
+    Cost:
+        ``W = 4 n k + k``, ``Q = 6 V n k + 3 V k``, ``D = 2``, ``L = 3`` (the step length and
+        two fused ``addcmul``), ``S = 0``, for ``k`` columns of length ``n`` and ``V = 8``
+        bytes per ``float64``.
+
+        Complexity: ``O(n k)`` time, ``O(n k)`` memory (the new iterate and residual).
+
+        Roofline: ``W/Q`` is about 0.08 flop per byte (memory-bound).
+
+        Work-depth: ``W/D = (4 n k + k) / 2`` (fully parallel: elementwise).
 
     Args:
         u: Iterate, vector or block.

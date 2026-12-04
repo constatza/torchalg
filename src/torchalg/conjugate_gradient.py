@@ -330,38 +330,45 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
         of ``w`` at iteration 0.
 
         Cost:
-            Per iteration, beyond the preconditioner apply, the direction
-            strategy and the matvec ``A d``: two plain dots, two fused
+            Symbols: ``z = nnz`` (``n^2`` dense), ``m`` the largest row count, ``V = 8`` bytes
+            per ``float64``, ``w`` the index width; beyond the preconditioner apply, the
+            direction strategy and the matvec ``A d``, one step runs two plain dots, two fused
             ``addcmul`` updates (one launch and one temporary fewer each than
-            multiply-then-add), one residual norm, and one packed host read of
-            the finiteness flag of the dot pair, ANDed with the
-            orthogonalization's projection flag
-            (``OrthogonalizationReport.projections_finite``), together with
-            the stopping test (one synchronization where a read per flag took
-            three for FCG). The ``(r, w)`` and ``(d, q)`` values and the
-            projections are consumed unchecked until that read, so a
-            non-finite one sends the iteration through
-            ``_recompute_overflow_safe`` (the ``stable_dot_product`` rescaled
-            path) and a second stopping read; the results of both paths agree
-            to rounding. The stopping test is folded into ``state.converged``
-            only for the Euclidean norm, whose value is already in hand.
+            multiply-then-add), one residual norm and one packed host read of the finiteness
+            flag of the dot pair, ANDed with the orthogonalization's projection flag
+            (``OrthogonalizationReport.projections_finite``), together with the stopping test
+            (one synchronization where a read per flag took three for FCG). The ``(r, w)``
+            and ``(d, q)`` values and the projections are consumed unchecked until that read,
+            so a non-finite one sends the iteration through ``_recompute_overflow_safe`` (the
+            ``stable_dot_product`` rescaled path) and a second stopping read; the results of
+            both paths agree to rounding. The stopping test is folded into
+            ``state.converged`` only for the Euclidean norm, whose value is already in hand.
 
-            Per iteration, ``z = nnz``, ``m`` the largest row count, ``V = 8``
-            bytes per ``float64``, ``w`` the index width: ``W = 2z + 12n``
-            (SpMV, two dots, three vector updates, one norm), ``Q`` = the
-            SpMV bytes ``z(V + w) + (n + 1)w + 2Vn`` plus ``14Vn`` of vector
-            passes (two dots at ``2Vn``, three fused updates at ``3Vn`` and
-            one norm at ``Vn``),
-            ``D = 3 (ceil(log2 n) + 1) + ceil(log2 m) + 1 + O(1)`` (two dots
-            and the norm are reductions, the SpMV a row reduction, the scalar
-            algebra a constant chain), ``S = 1`` (the packed read; ``S = 2``
-            with a non-Euclidean stopping norm) and ``L`` a small constant
-            independent of ``n`` (26 dispatches for PCG, 52 to 55 for FCG,
-            with a callable Jacobi preconditioner).
-            Roofline: ``W/Q`` is about 0.1 flop per byte at ``nnz/n`` near 37
-            (memory-bound).
-            Work-depth: ``W/D`` is about ``10^3`` to ``10^4`` at ``n = 3000``,
-            so the iteration parallelizes well and its limit is bandwidth.
+            No setup of its own (``W = 0``, ``Q = 0``, ``D = 0``, ``L = 0``, ``S = 0``); the
+            caller initialises the state once.
+
+            Iteration:
+                ``W = 2 z + 12 n`` (SpMV, two dots, three vector updates, one norm), ``Q = z (V + w)
+                + (n + 1) w + 16 V n``, the SpMV bytes ``z (V + w) + (n + 1) w + 2 V n`` plus ``14 V
+                n`` of vector passes (two dots at ``2 V n``, three fused updates at ``3 V n`` and
+                one norm at ``V n``), ``D = 3 (ceil(log2 n) + 1) + ceil(log2 m) + 1 + O(1)`` (two
+                dots and the norm are reductions, the SpMV a row reduction, the scalar algebra a
+                constant chain), ``S = 1`` (the packed read; 2 with a non-Euclidean stopping
+                norm) and ``L = 22`` dispatches for PCG (7 do vector work, 15 are the 0-d scalar algebra
+                and flag packing; ``52`` to ``55`` for FCG, with a callable Jacobi preconditioner;
+                independent of ``n``).
+
+                Breakdown: ``T = T_setup + N_it T_iter`` over ``N_it`` steps, the preconditioner
+                apply in ``T_iter``.
+
+                Complexity: O(z + n) time per step, O(n) workspace; ``N_it = O(sqrt(κ) log(1/ε))``
+                steps in the classical bound.
+
+                Roofline: W/Q is about 0.1 flop per byte at ``nnz/n`` near 37 (memory-bound).
+
+                Work-depth: W/D is about ``10^3`` to ``10^4`` at ``n = 3000``, so the iteration
+                parallelizes well and its limit is bandwidth.
+
         """
         first_iteration = state.iteration == 0
         w = (
@@ -672,17 +679,43 @@ class PCGSolver(ConjugateGradientSolver):
     A-conjugacy from accumulated rounding error.
 
     Cost:
-        Per iteration beyond ``preconditioner.apply``, with ``z = nnz``:
-        ``W = 2z + 12n``, ``D = 3 (ceil(log2 n) + 1) + ceil(log2 m) + 1 + O(1)``
-        and ``S = 1`` host synchronization (a non-Euclidean stopping norm adds
-        one); the ``Q`` and ``L`` breakdown is on ``_iterate_step``. A solve of ``k`` iterations applies the
-        preconditioner and the matrix ``k`` times (``k + 1`` with a nonzero
-        ``x0``) and adds no setup, so its total is
-        ``k (W_apply + 2z + 12n)``.
-        Roofline: ``W/Q`` is about 0.1 flop per byte, so the iteration is
-        memory-bound and the iteration count is the lever, not the flop rate.
-        Work-depth: ``W/D`` is large (SpMV and vector updates), so the solver
-        adds no depth limit of its own; the limit is the preconditioner apply.
+        Symbols: ``N_it`` iterations to convergence, ``z = nnz`` (``n^2`` dense), ``m`` the
+        largest row count, ``V = 8`` bytes per ``float64``, ``w`` the index width, ``κ`` the
+        condition number of ``M^-1 A``, ``ε`` the relative-residual tolerance.
+
+        Setup:
+            None in the solver (``W = 0``, ``Q = 0``, ``D = 0``, ``L = 0``, ``S = 0``): the
+            preconditioner is set up by the caller, ``T_setup`` its cost. The loop starts with one
+            ``preconditioner.apply`` and, for a nonzero ``x0``, one residual product, each once.
+
+            Complexity: O(1) time and memory in the solver.
+
+            Roofline: integer-bound (W = 0, I = 0); not a flop roofline.
+
+            Work-depth: W/D is undefined (no work).
+        Iteration, per step beyond ``preconditioner.apply``:
+            ``W = 2 z + 12 n`` (one SpMV ``2z``, two dots ``4n``, three axpys ``6n``, one residual
+            norm ``2n``), ``Q = z (V + w) + (n + 1) w + 16 V n`` (the SpMV bytes plus the vector
+            passes of ``_iterate_step``), ``D = 3 (ceil(log2 n) + 1) + ceil(log2 m) + 1 + O(1)`` and
+            ``S = 1`` host synchronization (a non-Euclidean stopping norm adds one); ``L = 22`` as
+            on ``_iterate_step`` (7 that do vector work, 15 for the 0-d scalar algebra and flag
+            packing).
+
+            Breakdown: the total is ``T = T_setup + N_it T_iter`` with ``T_iter`` the sum of the
+            SpMV, the preconditioner apply and the vector work: work ``N_it (W_M + 2 z + 12 n)``
+            (``N_it + 1`` applies and products with a nonzero ``x0``), depth
+            ``N_it (D_M + D_iter)``.
+
+            Complexity: O(N_it (z + n + T_M)) time, O(n) workspace (five vectors) plus the
+            preconditioner's; the classical bound is ``N_it = O(sqrt(κ) log(1/ε))``, so the
+            preconditioner's job is to shrink ``κ``, not to speed up one iteration.
+
+            Roofline: W/Q is about 0.1 flop per byte, so the iteration is memory-bound and
+            the iteration count is the lever, not the flop rate.
+
+            Work-depth: W/D is large (SpMV and vector updates), so the solver adds no depth
+            limit of its own per step; the ``N_it`` steps are a dependent chain and the limit
+            is the preconditioner apply.
     """
 
     def __init__(

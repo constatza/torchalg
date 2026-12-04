@@ -138,9 +138,18 @@ def sparse_node_strength(matrix: torch.Tensor, dofs_per_node: int, theta: float)
     """Boolean strong-connection graph between nodes (diagonal excluded), sparse CSR.
 
     Cost:
-        ``W = O(z)`` for ``z = nnz``. The torch path pays a COO coalesce
-        (``D = O(log z)``, about 10 launches); the native path (``dofs_per_node = 1``)
-        is one sequential pass, ``D = z``, ``L = 1``, ``S = 0`` beyond its outputs.
+        A graph step, ``z = nnz``, ``V = 8`` bytes, ``w`` the index width: ``W = 0``, ``I = O(z)``
+        (the squared values, the threshold tests and the block-sum coalesce are counted as integer
+        and comparison work). ``Q = z(V + w) + O(z w)`` for the strong-entry output, ``D = O(log
+        z)`` (torch path: a COO coalesce), ``L = 10`` (about; ``1`` on the native path,
+        ``dofs_per_node = 1``, one sequential pass of depth ``z``) and ``S = 0`` beyond its outputs.
+
+        Complexity: O(z) time (O(z log z) for the torch coalesce), O(z) memory.
+
+        Roofline: integer-bound (W = 0, I = O(z)); not a flop roofline.
+
+        Work-depth: W/D = 0; the torch path is parallel (``D = O(log z)``), the
+        native path sequential.
 
     Args:
         matrix (torch.Tensor): Sparse CSR matrix, shape ``(n_dofs, n_dofs)``.

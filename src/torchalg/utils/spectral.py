@@ -178,10 +178,11 @@ def _arnoldi(
         ``m`` = ``min(n, maxiter)`` Krylov steps, one SpMV each plus the
         orthogonalization against the ``k <= m`` basis vectors. With the block
         variant (four ``n x k`` matvecs per step) W = ``m * (2 nnz + 8 n m)``
-        flops, exactly ``2 nnz m + 4 n m (m + 1)`` summed over the steps, and
+        flops, exactly ``2 nnz m + 4 n m (m + 1)`` summed over the steps (this count is
+        the block variant's only), and
         L = ``O(m)`` launches; the modified variant (CPU default, ``4 n k`` per
         step) sums to ``2 nnz m + 2 n m (m + 1)`` with L = ``O(m^2)``
-        (measured: ``W = 2 nnz m + 2 n m (m + 1) + 25 m^3 + 5 n m`` and 530
+        (measured: ``W = 2 nnz m + 2 n m (m + 1) + 25 m^3 + 3 n (m + 1)`` and 527
         launches per pass at ``m = 15``, host eigensolve included).
         D = ``O(m log n)``; S = 1 (the Hessenberg copy).
 
@@ -230,27 +231,34 @@ def approximate_spectral_radius(
     """Estimate ``rho(matrix)`` with restarted Arnoldi.
 
     Cost:
-        ``P`` passes of ``m = min(n, maxiter)`` steps, ``1 <= P <= restart + 1``
-        (data dependent: restarting stops once the Ritz-pair error is below
-        ``tol``). With ``z = nnz``, ``V = 8`` bytes per ``float64``, per pass:
-        ``W = 2zm + 2nm(m + 1) + O(nm)`` with the CPU's modified Gram-Schmidt
-        (``m`` SpMVs, and ``4 n k`` per step as ``k`` dots and axpys against
-        the growing basis) and ``W = 2zm + 4nm(m + 1) + O(nm)`` with the block
-        variant registered for a GPU (four ``n x k`` products per step), plus a
-        host ``m x m`` eigenproblem of about ``25 m^3`` flops; the recorder
-        measures ``2zm + 2nm(m + 1) + 25m^3 + 5nm`` per pass on CPU,
-        ``Q = m`` SpMV bytes ``+ 2Vnm(m + 1)`` (the basis is re-read by each
-        product, a standard no-reuse upper bound),
-        ``D = m (ceil(log2 n) + 1) * O(1)`` (block variant; the modified variant adds a factor
-        of the basis size), ``L = O(m)`` block against ``O(m^2)`` modified, and ``S = 1`` (the
-        Hessenberg copy), so the call costs ``P`` times these with ``P``
-        usually 1 to 2. A CSR matrix is applied through int32 indices
-        (``compact_csr_indices``), narrowed once per call in ``O(n + nnz)``
-        instead of by each of the ``P m`` SpMVs. A call is independent: two calls on one matrix cost
-        twice, so callers memoize per matrix (``jacobi_spectral_radius``).
+        ``W = P (2 z m + 2 n m (m + 1) + 25 m^3 + 3 n (m + 1)) + 2 n m (P - 1)``, ``Q = P (m (z (V +
+        w) + (n + 1) w + 2 V n) + 2 V n m (m + 1))``, ``D = P (m (m + 1) / 2) (ceil(log2 n) + 1)``,
+        ``L = P (3 m (m + 1) / 2 + 9 m) + O(P)`` (527 per pass at ``m = 15``) and ``S = P`` on an
+        accelerator (the Hessenberg copy of each pass; the Ritz-value and error reads are of host
+        tensors, which the CPU recorder counts as ``2P``), for ``P`` passes of ``m = min(n,
+        maxiter)`` steps, ``1 <= P <= restart + 1`` (data dependent: restarting stops once the
+        Ritz-pair error is below ``tol``, usually 1 to 2), ``z = nnz`` and ``V = 8`` bytes per
+        ``float64``. The ``W`` terms are the CPU's modified Gram-Schmidt (``m`` SpMVs and ``4 n k``
+        per step as ``k`` dots and axpys against the growing basis), a host ``m x m`` eigenproblem
+        of about ``25 m^3`` flops, the norms and divisions of each pass (``3 n (m + 1)``) and one
+        ``2 n m`` product per restart.
+
+        Breakdown: The block variant registered for a GPU has ``W = P (2 z m + 4 n m (m + 1) + O(n
+        m))``, ``D = P m (ceil(log2 n) + 1)`` and ``L = O(P m)``. ``Q`` counts one read of the basis
+        vector per projection (the one-pass minimum of modified Gram-Schmidt); the executed
+        ``vdot``/``mul``/``sub`` triple moves about 3.5 times that. The recorder counts an axpy as
+        one flop per element. A CSR matrix is applied through int32 indices
+        (``compact_csr_indices``), narrowed once per call in ``O(n + z)`` instead of by each of the
+        ``P m`` SpMVs. A call is independent: two calls on one matrix cost twice, so callers memoize
+        per matrix (``jacobi_spectral_radius``). The Rust loop replaces the ATen launches of a pass
+        (about 530 at ``m = 15``) by one call.
+
+        Complexity: ``O(P m (z + n m) + P m^3)`` time, ``O(n m + z)`` memory (the basis).
+
         Roofline: ``W/Q`` is below 0.2 flop per byte (memory-bound).
-        Work-depth: ``W/D`` is large in the basis products; the ``m``-step
-        recurrence and the host eigensolve bound the depth.
+
+        Work-depth: ``W/D`` is large in the basis products; the ``m``-step recurrence and
+        the host eigensolve bound the depth.
 
     Args:
         matrix (torch.Tensor): Square matrix (need not be symmetric).

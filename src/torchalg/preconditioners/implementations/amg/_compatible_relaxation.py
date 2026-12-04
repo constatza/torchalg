@@ -69,12 +69,19 @@ def _independent_set_of(
 
     Cost:
         ``n`` nodes, ``e`` the edges of the adjacency, ``d`` the largest degree, dense
-        ``(n, n)`` adjacency: ``W = n^2`` for the one dense ``nonzero`` scan (comparisons,
-        no flops), plus ``O((n + e d) log n)`` host steps for the heap of weights (one push
-        per weight gain); ``Q`` about ``n^2`` bytes for the boolean scan plus ``O(n + e)``
-        index bytes; ``D = n`` (each pick depends on every earlier one); ``L`` about 8 and
-        ``S = 4`` on an accelerator (the measure, the two masks and the adjacency come to the
-        host once each; none on the CPU).
+        ``(n, n)`` adjacency: ``W = 0``, ``I = O(n^2 + (n + e d) log n)`` (one dense
+        ``nonzero`` scan, then host steps for the heap of weights, one push per weight
+        gain), ``Q = n^2`` (about) bytes for the boolean scan plus ``O(n + e)`` index bytes,
+        ``D = n`` (each pick depends on every earlier one), ``L = 8`` and ``S = 4`` on an
+        accelerator (the measure, the two masks and the adjacency come to the host once each;
+        none on the CPU).
+
+        Complexity: ``O(n^2 + (n + e d) log n)`` time, ``O(n + e)`` host memory.
+
+        Roofline: integer-bound (``W = 0``, ``I = O(n^2 + (n + e d) log n)``); not a flop
+        roofline.
+
+        Work-depth: ``W/D = 0``; a sequential host chain.
 
     Args:
         candidates (torch.Tensor): Boolean mask, shape ``(n,)``, the eligible node set
@@ -161,17 +168,26 @@ def compatible_relaxation_coarsening(
     Cost:
         Dense ``(n, n)`` matrix, ``s`` stages (data dependent, at most
         ``max_iterations``), ``nu`` sweeps per ``cr_rate`` call, symmetric
-        Gauss-Seidel as the relaxation (``W_sw = 6n^2 + 2n``, ``D_sw = 2n + O(log n)``,
-        ``L_sw = 6``, see ``PreparedSymmetricGaussSeidel``). The relaxation is
-        prepared once (``Q = 4Vn^2``, ``S = 2``); each of the ``s + 1`` ``cr_rate``
-        calls runs ``nu`` sweeps with a coarse-point projection after each, two norms
-        and two host reads; each stage adds the candidate test and one
-        ``_independent_set_of`` (``n^2`` scan, depth ``n``).
+        Gauss-Seidel as the relaxation (per sweep ``W_sw = 6n^2 + 2n``, ``D_sw = 2n + O(log n)``,
+        ``L_sw = 6``, see ``PreparedSymmetricGaussSeidel``):
         ``W = (s + 1) nu (W_sw + n) + s n^2 + O(sn)``,
-        ``Q`` about ``(s + 1) nu V(3n^2 + O(n)) + s n^2`` bytes,
+        ``Q = (s + 1) nu V(3n^2 + O(n)) + s n^2`` (about) bytes,
         ``D = (s + 1) nu (D_sw + 1) + s n``, ``L = (s + 1)(nu (L_sw + 1) + 6) + 21s + 13``
-        and ``S = 2(s + 1) + 3s + 2`` (two reads per ``cr_rate``, three per
-        independent set on an accelerator, two for the preparation).
+        and ``S = 2(s + 1) + 3s + 2``.
+
+        Breakdown: the relaxation is prepared once (``4Vn^2`` bytes, 2 host syncs); each of
+        the ``s + 1`` ``cr_rate`` calls runs ``nu`` sweeps with a coarse-point projection after
+        each, two norms and two host reads; each stage adds the candidate test and one
+        ``_independent_set_of`` (``n^2`` scan, depth ``n``, three host reads on an
+        accelerator). The ``s n^2`` term of the work counts the dense scan of each independent
+        set, which is index work (``I``).
+
+        Complexity: ``O(s nu n^2)`` time, ``O(n^2)`` memory (the prepared relaxation and
+        the adjacency).
+
+        Roofline: ``W/Q`` is about 0.25 flops per byte (memory-bound: the sweeps move
+        ``3 V n^2`` bytes for ``6 n^2`` flops); the independent sets are integer-bound.
+
         Work-depth: every sweep is a ``2n``-step substitution and every stage a
         ``n``-step host loop, so the coarsening is a sequential chain; ``W/D`` is
         about ``3n``.

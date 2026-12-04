@@ -10,14 +10,10 @@ defined in `base.py` (the null object a solver defaults to) and re-exported by
 `implementations`, so the solver needs no concrete import. `Identity` exports itself to the
 native PCG loop (`native_pcg_preconditioner()`, exact type only).
 
-Every public dense preconditioner, smoother and coarsening (and the
-`vcycle_amg`/`wcycle_amg`/`pod2g_preconditioner` factories) documents its cost in
-a `Cost:` docstring section: work `W`, bytes moved `Q`, depth `D`, kernel
-launches `L` and, where nonzero, host synchronisations `S`, as formulas for the
-dense representation (an `n x n` matvec is `2n^2` flops, a triangular solve
-`n^2` flops at depth `n`), stated separately for `Setup` (the matrix-dependent
-one-off work) and `Apply` (one application, one sweep for a smoother).
-`tests/test_cost_docstrings.py` requires `W`, `D` and `L` in each phase.
+Every public dense preconditioner, smoother and coarsening documents its cost, per phase,
+in a `Cost:` docstring section; the convention and the analysis method are in
+`docs/implementations/cost-model.md`, and the formulas are generated into
+`docs/implementations/cost-preconditioners.md` and `cost-kernels.md`.
 
 Where a preconditioner's apply runs is fixed by its place in the operation hierarchy
 (`torchalg/README.md`, "Native and torch paths"), not chosen per preconditioner. On the native

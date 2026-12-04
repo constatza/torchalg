@@ -97,6 +97,21 @@ class IC0Level:
 class IC0Pattern:
     """Reusable, values-free IC(0) plan for every matrix with the same pattern.
 
+    Cost:
+        Held plan and its reuse test ``matches``, with ``z = nnz(A)``, ``z_L`` the lower
+        pattern entries, ``d_i`` the strictly-lower entries of row ``i``, ``w`` the index
+        width and ``V = 8`` bytes: ``W = 0``, ``Q = 2w(z + n + 1) + Vz`` (both index
+        arrays and the values once), ``D = ceil(log2 z) + 1`` (the equality reductions),
+        ``L = 7`` (four mask kernels, three ``torch.equal``) and ``S = 3`` (each
+        ``torch.equal`` reads one flag). The plan itself is built by ``analyze_ic0``
+        and occupies ``O(z + sum_i d_i^2)`` entries.
+
+        Complexity: O(z) time per ``matches``, O(z + sum_i d_i^2) memory for the plan.
+
+        Roofline: integer-bound (W = 0, I = O(z)); not a flop roofline.
+
+        Work-depth: I/D = z / (log2 z + 1), parallel; a few host reads set the latency.
+
     Attributes:
         crow (torch.Tensor): Copy of the analyzed matrix's ``crow_indices`` (reuse
             key). A copy, not a reference, so an in-place edit of the matrix's own
@@ -203,6 +218,27 @@ def _analyze_step(
 
 def analyze_ic0(matrix: torch.Tensor) -> IC0Pattern:
     """Plan the IC(0) factorization of every matrix sharing ``matrix``'s pattern.
+
+    Cost:
+        Once per sparsity structure. ``z = nnz(A)``, ``z_L`` the lower pattern entries,
+        ``d_i`` the strictly-lower entries of row ``i``, ``lv_f`` the levels of the lower
+        pattern's dependency DAG (Anderson and Saad 1989), ``D_a = sum_levels max_i d_i``
+        the elimination steps, ``w`` the index width: ``W = 0``,
+        ``Q = O(w (z + z_L) + V sum_i d_i^2)`` (the ``(m, d)`` position and mask arrays
+        of every step, one lookup per ``L[i,k] L[j,k]`` product, ``sum_i d_i (d_i - 1) / 2``
+        of them), ``D = lv_f + D_a`` (the schedule, then the steps issued one after another
+        although mutually independent: a fused plan has depth ``O(log z_L)`` after the
+        schedule), ``L = 17.5 D_a + O(lv_f)`` and ``S = 2.6 D_a + O(lv_f)`` (the masked
+        selects and size reads of each step, plus the level schedule's per-level reads on an
+        accelerator).
+
+        Complexity: O(z + z_L log z_L + sum_i d_i^2 log z_L) time (mask, level
+        schedule, one binary search per product, the transpose sort), O(z + sum_i d_i^2)
+        memory.
+
+        Roofline: integer-bound (W = 0, I = sum_i d_i^2 log2 z_L); not a flop roofline.
+
+        Work-depth: I/D = I / (lv_f + D_a), latency-bound: ``L`` and ``D_a`` dominate.
 
     Args:
         matrix (torch.Tensor): Sparse CSR matrix, shape ``(n, n)``. Only its

@@ -85,22 +85,44 @@ class BatchedPCGSolver:
     LoopPolicy.TORCH`` runs the column loop instead.
 
     Cost:
-        Per iteration, beyond one preconditioner apply on the ``(n, k)`` block, with
-        ``z = nnz``, ``m`` the largest row count, ``V = 8`` bytes per ``float64`` and
-        ``w`` the index width: ``W = k (2z + 10n)`` (one sparse-dense product, two
-        column dots, three fused updates), ``Q`` = the product's
-        ``z (V + w) + (n + 1) w + 2Vnk`` (the matrix is read once for all ``k``
-        columns) plus ``13Vnk`` of block passes (two dots at ``2Vnk``, three updates
-        at ``3Vnk``; ``Vnk`` less with the identity, whose ``(r, w)`` reads ``r``
-        once), and ``4Vnk`` more for ``trace``'s two row copies,
-        ``D = 2 (ceil(log2 n) + 1) + ceil(log2 m) + 1 + O(1)``, ``S = 0`` (no host
-        synchronisation inside the loop; validation reads two flags once per call)
-        and ``L = 8`` (two dots, two scalar divisions, three updates, one product;
-        ``10`` with ``trace``'s copies), independent of ``n`` and ``k``.
-        Roofline: the matrix bytes are shared by the ``k`` columns, so ``W/Q`` rises
-        from about 0.15 flop per byte at ``k = 1`` towards
-        ``(2 nnz/n + 10) / (15V)`` (about 0.7 at ``nnz/n`` near 37) as ``k`` grows:
-        still memory-bound, with the matrix read amortised over the block.
+        Symbols: ``N`` = ``iterations`` (fixed, no stopping test), ``k`` columns, ``z = nnz``,
+        ``m`` the largest row count, ``V = 8`` bytes per ``float64``, ``w`` the index width,
+        ``κ`` the condition number of ``M^-1 A``, ``ε`` the target reduction.
+
+        Setup:
+            None in the solver: ``W = 0``, ``Q = 0``, ``D = 0``, ``L = 0``, ``S = 0`` (the
+            preconditioner is set up by the caller; validation reads two flags once per call).
+            ``T_setup`` is the preconditioner's own setup.
+
+            Complexity: O(1) time and memory in the solver.
+
+            Roofline: integer-bound (W = 0, I = 0); not a flop roofline.
+
+            Work-depth: W/D is undefined (no work).
+        Iteration, per step on the ``(n, k)`` block, beyond one preconditioner apply:
+            ``W = k (2 z + 10 n)`` (one sparse-dense product ``2zk``, two column dots ``4nk``, three
+            fused updates ``6nk``), ``Q = z (V + w) + (n + 1) w + 15 V n k``, the product's ``z (V +
+            w) + (n + 1) w + 2 V n k`` (the matrix read once for all ``k`` columns) plus ``13 V n
+            k`` of block passes (two dots at ``2 V n k``, three updates at ``3 V n k``; ``V n k``
+            less with the identity, whose ``(r, w)`` reads ``r`` once), and ``4 V n k`` more for
+            ``trace``'s two row copies, ``D = 2 (ceil(log2 n) + 1) + ceil(log2 m) + 1 + O(1)``, ``S
+            = 0`` (no host synchronisation inside the loop) and ``L = 8`` (two dots, two scalar
+            divisions, three updates, one product; ``10`` with ``trace``'s copies), independent of
+            ``n`` and ``k``. The preconditioner apply adds its own ``W_M``, ``Q_M``, ``D_M``.
+
+            Complexity: per iteration O(z k + n k) time plus the apply, O(n k) workspace.
+            Total ``T = T_setup + N (T_iter + T_M)``, so O(N (z + n) k) time plus the
+            preconditioner's; for a tolerance-driven run the classical bound is
+            ``N = O(sqrt(κ) log(1/ε))`` (here ``N`` is the caller's fixed count).
+
+            Roofline: the matrix bytes are shared by the ``k`` columns, so W/Q rises from
+            about 0.15 flop per byte at ``k = 1`` towards ``(2 nnz/n + 10) / (15 V)`` (about
+            0.7 at ``nnz/n`` near 37) as ``k`` grows: still memory-bound, with the matrix
+            read amortised over the block.
+
+            Work-depth: W/D = k (2 z + 10 n) / D is large per iteration (SpMV, dots and
+            updates are parallel), but the ``N`` iterations are a dependent chain, so
+            ``D_total = N (D_iter + D_M)``.
     """
 
     def __init__(self, preconditioner: Preconditioner | None = None) -> None:

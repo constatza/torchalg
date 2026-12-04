@@ -22,25 +22,40 @@ class PreparedJacobi:
     """Weighted Jacobi bound to one matrix: ``x <- x + diag_inv * (rhs - A x)``.
 
     Cost:
-        Setup: none of its own (``W = 0``, ``D = 0``, ``L = 0``, ``S = 0``); it is
-        constructed with a ready ``diag_inv`` by ``JacobiSmoother.prepare``, which
-        carries the work.
-        Apply, one sweep of ``smooth``, ``k`` columns, ``V = 8`` bytes per ``float64``,
-        ``w`` the index width of a sparse matrix. Dense ``(n, n)``: ``W = 2n^2 k + 3nk``
-        (the matvec, then subtract, scale and add), ``Q = V(n^2 + 11nk)`` (the matrix
-        read once, the ``n x k`` operands of four kernels), ``D = ceil(log2 n) + 4`` (the
-        matvec's row reduction, then three dependent elementwise kernels). Sparse CSR
-        with ``z = nnz`` and ``m`` the largest row count: ``W = (2z + 3n)k``,
-        ``Q = z(V + w) + (n + 1)w + 11Vnk``, ``D = ceil(log2 m) + 4``. Both: ``L = 4``
-        and ``S = 0``. ``smooth_from_zero`` with ``s`` sweeps skips the first matvec:
-        its first sweep is one scaling (``W = nk``, ``L = 1``) and the others cost as
-        above, ``L = 1 + 4(s - 1)``. ``residual`` is one matvec and a subtraction:
-        ``L = 2``.
-        Roofline: a sweep's ``W/Q`` is about 0.25 flop per byte dense and 0.15 sparse
-        for ``k = 1`` (memory-bound on the matrix read).
-        Work-depth: ``W/D`` is about ``2n^2 k / log2 n`` dense and ``2zk / log2 m``
-        sparse, fully parallel across rows, which is why Jacobi-smoothed cycles are
-        ``SPMV_BOUND`` and may run on a GPU.
+        Symbols: ``k`` columns, ``V = 8`` bytes per ``float64``, ``w`` the index width of a
+        sparse matrix, ``z = nnz``, ``m`` the largest row count.
+
+        Setup:
+            None of its own: ``W = 0``, ``Q = 0``, ``D = 0``, ``L = 0``, ``S = 0``; it is
+            constructed with a ready ``diag_inv`` by ``JacobiSmoother.prepare``, which carries the
+            work.
+
+            Complexity: O(1) time and memory (it holds references).
+
+            Roofline: integer-bound (W = 0, I = 0); not a flop roofline.
+
+            Work-depth: W/D is undefined (no work).
+        Apply, one sweep of ``smooth``, per call with ``k`` columns:
+            Sparse CSR, with ``z = n^2`` for a dense ``(n, n)`` matrix: ``W = (2 z + 3 n) k`` (the
+            matvec, then subtract, scale and add), ``Q = z (V + w) + (n + 1) w + 11 V n k``,
+            ``D = ceil(log2 m) + 4`` (the matvec's row reduction, then three dependent elementwise
+            kernels; ``m = n`` dense), ``L = 4`` and ``S = 0``. A sweep is one work unit
+            (``1 WU = 2 z k``).
+
+            Breakdown: a dense matrix has no index bytes, ``Q = V (n^2 + 11 n k)`` (the matrix
+            read once, the ``n x k`` operands of four kernels). ``smooth_from_zero`` with ``s``
+            sweeps skips the first matvec: its first sweep is one scaling (``n k`` flops, one
+            launch) and the others cost as above, ``1 + 4 (s - 1)`` launches. ``residual`` is one
+            matvec and a subtraction: two launches.
+
+            Complexity: O(z k) time per sweep (O(n^2 k) dense), O(n k) workspace.
+
+            Roofline: a sweep's W/Q is about 0.25 flop per byte dense and 0.15 sparse for
+            ``k = 1`` (memory-bound on the matrix read).
+
+            Work-depth: W/D is about ``2 n^2 k / log2 n`` dense and ``2 z k / log2 m``
+            sparse, fully parallel across rows, which is why Jacobi-smoothed cycles are
+            ``SPMV_BOUND`` and may run on a GPU.
 
     Attributes:
         matrix (torch.Tensor): The level matrix ``A``, shape ``(n, n)``, dense or sparse

@@ -24,6 +24,20 @@ import torch
 def node_strength(matrix: torch.Tensor, dofs_per_node: int, theta: float) -> torch.Tensor:
     """Boolean strong-connection graph between nodes (diagonal excluded).
 
+    Cost:
+        ``n = n_dofs``, ``n_nodes = n / dofs_per_node``, ``V = 8`` bytes. Scalar case:
+        ``W = 4 n^2`` (``abs``, square, the outer product with the diagonal, compare), ideal
+        ``Q = V n^2 + n^2`` (read ``A``, write the boolean graph), ``D = 1``, ``L = O(1)``,
+        ``S = 0``. Block case adds ``2 n^2`` flops (square and block sum) and a
+        ``sqrt`` per node pair. executed: about six ``V n_nodes^2`` temporaries, so ``Q`` is
+        several times the ideal.
+
+        Complexity: ``O(n^2)`` time, ``O(n_nodes^2)`` memory.
+
+        Roofline: ``W/Q = 0.44`` flops per byte (memory-bound).
+
+        Work-depth: ``W/D = 4 n^2`` (scalar case; parallel, elementwise).
+
     Args:
         matrix (torch.Tensor): Dense matrix, shape ``(n_dofs, n_dofs)``.
         dofs_per_node (int): Block size (1 for a scalar matrix).

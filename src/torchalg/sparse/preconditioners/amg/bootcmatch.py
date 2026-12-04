@@ -81,32 +81,50 @@ class BootCMatchPreconditioner(BootCMatchComposite):
 
     Cost:
         ``r`` composite hierarchies, ``z = nnz(A)``, ``m`` the largest row count, ``k``
-        right-hand-side columns; per hierarchy ``j`` its levels ``l`` with ``z_l``,
-        ``n_l`` and prolongator entries ``p_l``, coarsest dimension ``c_j``.
-        Setup is ``BootCMatchSetup.run`` (its Cost: ``r`` hierarchy builds and
-        preparations, ``R`` power-iteration rounds of ``C`` cycles in all, ``S`` one
-        rate read per round plus the coarsening reads), with the sparse
-        ``BootCMatchCoarsening.build_transfer`` per level and the solve-time cycle's
-        preparation (Jacobi: one diagonal and one Arnoldi estimate per level; the
-        coarsest level's LU factorization):
-        ``W = sum_j (W_bt,j + W_prep,j) + C (2z + n + W_cyc)``,
-        ``D = sum_j (D_bt,j + D_prep,j) + C (D_cyc + ceil(log2 m) + 2)``,
-        ``L = sum_j (L_bt,j + L_prep,j) + C (L_cyc + 2) + 12 R`` and
-        ``S = sum_j (S_bt,j + S_prep,j) + R``, with ``R = r``, or ``R = r - 1`` once
-        ``r = max_hierarchies`` (a full composite skips its rate round),
-        ``C = k_max R(R + 1) / 2`` and ``bt`` summed over the levels of hierarchy ``j``.
-        Apply: one sweep over the ``s`` cycles of ``composite_order`` (``s = 2r - 1``
-        symmetrized, the default; ``s = r`` multiplicative), each a product ``A x``, a
-        subtraction, one cycle and a correction (the first product is on the zero
-        iterate). With the default Jacobi V(1,1) and LU coarse solve,
-        ``W_cyc,j = sum_l (4z_l + 6n_l + 4p_l)k + 2c_j^2 k``, so
-        ``W = s(2z + 2n)k + sum W_cyc,j`` over the ``s`` cycles,
-        ``D = sum [D_cyc,j + ceil(log2 m) + 3]`` over the ``s`` cycles (applied in
-        sequence; the LU coarse solve puts ``2c_j`` in ``D_cyc,j``),
-        ``L = 1 + sum (3 + L_cyc,j)`` with ``L_cyc,j = 10 N_j - 9`` (``N_j`` levels)
-        and ``S = 0``.
-        Roofline and work-depth: as ``AMGPreconditioner`` per hierarchy
-        (memory-bound SpMVs); the composite multiplies the depth by ``s``.
+        right-hand-side columns, ``V = 8`` bytes; per hierarchy ``j`` its levels ``l``
+        with ``z_l``, ``n_l`` and prolongator entries ``p_l``, coarsest dimension
+        ``c_j``, operator complexity ``C_op,j = Σ_l z_l / z`` and grid complexity
+        ``C_g,j = Σ_l n_l / n``.
+
+        Setup, ``BootCMatchSetup.run``:
+            ``BootCMatchSetup.run`` (its Cost: ``r`` hierarchy builds and preparations, ``R``
+            power-iteration rounds of ``C`` cycles in all, ``S`` one rate read per round plus the
+            coarsening reads), with the sparse ``BootCMatchCoarsening.build_transfer`` per level
+            (strength is the matching's edge weights; no smoothing of ``P``) and the solve-time
+            cycle's preparation (Jacobi: one diagonal and one Arnoldi estimate per level; the
+            coarsest level's LU factorization): ``W = sum_j (W_bt,j + W_prep,j) + C (2z + n +
+            W_cyc)``, ``Q = sum_j (Q_bt,j + Q_prep,j) + C (z (V + w) + Q_cyc)``, ``D = sum_j (D_bt,j
+            + D_prep,j) + C (D_cyc + ceil(log2 m) + 2)``, ``L = sum_j (L_bt,j + L_prep,j) + C (L_cyc
+            + 2) + 12 R`` and ``S = sum_j (S_bt,j + S_prep,j) + R``, with ``R = r``, or ``R = r -
+            1`` once ``r = max_hierarchies`` (a full composite skips its rate round), ``C = k_max
+            R(R + 1) / 2`` and ``bt`` summed over the levels of hierarchy ``j``.
+
+            Complexity: O(r C_op z + C z) time (the setup cycles dominate for large
+            ``k_max``), O(r C_op z) memory (all hierarchies are stored).
+
+            Roofline: W/Q = ΣW / ΣQ over the kernels, below 1 flop per byte
+            (memory-bound, host-bound in the matching).
+
+            Work-depth: W/D low: the matching rounds, the sequential levels and the
+            ``C`` setup cycles chain; the SpMVs inside are parallel.
+        Apply, per call with ``k`` columns:
+            one sweep over the ``s`` cycles of ``composite_order`` (``s = 2r - 1`` symmetrized, the
+            default; ``s = r`` multiplicative), each a product ``A x``, a subtraction, one cycle and
+            a correction (the first product is on the zero iterate). With the default Jacobi V(1,1)
+            and LU coarse solve, ``W_cyc,j = sum_l (4z_l + 6n_l + 4p_l)k + 2c_j^2 k``, so ``W = s(2z
+            + 2n)k + sum W_cyc,j`` over the ``s`` cycles (about ``(3 C_op,j + s) WU``, ``1 WU =
+            2zk``), ``Q = s (z (V + w) + 2Vnk) + sum Q_cyc,j`` (one matrix read per use;
+            unverified), ``D = sum [D_cyc,j + ceil(log2 m) + 3]`` over the ``s`` cycles (applied in
+            sequence; the LU coarse solve puts ``2c_j`` in ``D_cyc,j``), ``L = 1 + sum (3 +
+            L_cyc,j)`` with ``L_cyc,j = 10 N_j - 9`` (``N_j`` levels) and ``S = 0``.
+
+            Complexity: O(s C_op z k) time, O(n k) memory (workspace).
+
+            Roofline: as ``AMGPreconditioner`` per hierarchy: about 0.15 flops per
+            byte (memory-bound SpMVs).
+
+            Work-depth: as ``AMGPreconditioner`` per hierarchy; the composite
+            multiplies the depth by ``s``.
 
     Args:
         seed (int): Seed of the default random-vector source.
@@ -136,8 +154,8 @@ class BootCMatchPreconditioner(BootCMatchComposite):
         coarse_size_rule (CoarseSizeRule): How each hierarchy's coarse-size bound
             evolves (TOMS Section 7's slow-coarsening rule or a fixed bound).
         coarse_solver (CoarseSolverFactory): Coarsest-level solve; the default
-            ``dense_lu_coarse_solver`` is TOMS Section 7's direct solve, ``dense_pseudo_inverse_coarse_solver``
-            the robust choice for a singular coarsest level.
+            ``dense_lu_coarse_solver`` is TOMS Section 7's direct solve,
+            ``dense_pseudo_inverse_coarse_solver`` the robust choice for a singular coarsest level.
         solve_cycle (SolveCycle): V-cycle (linear, PCG) or K-cycle (flexible CG).
         composite_order (CompositeOrder): Order of the composite's hierarchies.
 
@@ -311,6 +329,36 @@ def toms2018_preconditioner(seed: int = 0) -> BootCMatchPreconditioner:
     inner flexible-CG steps and one forward Gauss-Seidel pre- and one backward
     post-smoothing sweep on every level. Solve with flexible CG under
     ``bootcmatch_options.TOMS2018_KRYLOV`` (FCG(1), ``rtol = 1e-6``, 1000 iterations).
+
+    Cost:
+        Setup:
+            constructing the preset, ``W = 0``, ``Q = 0``, ``D = 1``, ``L = 0``, ``S = 0``;
+            ``setup()`` is then ``BootCMatchPreconditioner``'s with ``r = 1`` (``nboot = 1``, no
+            rate rounds beyond the first hierarchy).
+
+            Complexity: O(1) time and memory for the construction.
+
+            Roofline: no data is touched (W = 0, Q = 0); not a flop roofline.
+
+            Work-depth: W/D = 0, trivial.
+        Apply, per call with ``k`` columns:
+            ``BootCMatchPreconditioner``'s with ``s = 1`` cycle (multiplicative, one hierarchy) and
+            forward/backward Gauss-Seidel sweeps (``PreparedForwardBackwardGaussSeidel``'s per
+            sweep). The symmetric K-cycle's two inner flexible-CG steps visit each coarse level
+            twice per level above it, ``W = k sum_l g_l (2 (z_l + n_l) + 2 z_l + 4 p_l + n_l) + 2c^2
+            k`` (two Gauss-Seidel sweeps, ``(z_l + n_l) k`` each, then the residual, the transfers
+            and the correction) with ``g_l = 2^l`` (unverified as a closed form), ``Q = sum_l g_l (2
+            z_l (V + w) + 2 V n_l k)`` (the level matrices read per visit), ``D = sum_l g_l D_l``
+            and ``L = sum_l g_l L_l`` with ``D_l``, ``L_l`` the per-level terms of ``VCycle``'s Cost
+            (unverified), and ``S = 0`` on the native path.
+
+            Complexity: O(k sum_l 2^l z_l) time, O(n k) memory (workspace); bounded by
+            O(C_op z k) while the coarsening ratio exceeds 2 per level.
+
+            Roofline: W/Q about 0.15 flops per byte (memory-bound).
+
+            Work-depth: W/D low, level-limited (Gauss-Seidel sweeps) and sequential
+            over levels.
 
     Args:
         seed (int): Seed of the random source (unused by a single component, kept for

@@ -33,6 +33,20 @@ def bootcmatch_edge_weights(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-edge BootCMatch weights ``a_hat_ij`` ([BootCMatch18] eq. 10), sparse CSR.
 
+    Cost:
+        ``W = 17 z`` (unverified), ``Q = z (6 V + 2 w)``, ``D = ceil(log2 z) + 8``,
+        ``L = 30`` (unverified), ``S = 4`` (three boolean-mask compactions and the
+        ``bincount``), with ``z = nnz``; the diagonal read adds ``sparse_diagonal``'s cost.
+
+        Complexity: ``O(z)`` time, ``O(z)`` memory (about 15 temporaries of ``z`` entries).
+
+        Roofline: ``W/Q`` is about 0.3 flop per byte at ``w = 4`` (memory-bound);
+        executed: each elementwise step writes a ``z``-sized temporary, so the traffic is
+        several times the one-pass minimum.
+
+        Work-depth: ``W/D = 17 z / (ceil(log2 z) + 8)`` (parallel: edges are independent,
+        the pattern rebuild is a prefix sum).
+
     Args:
         w (torch.Tensor): Smooth vector, shape ``(n,)``.
         matrix (torch.Tensor): Sparse CSR fine-grid matrix ``A``, shape

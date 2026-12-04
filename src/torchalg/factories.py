@@ -296,15 +296,36 @@ def deflated_pcg(
     ``V(nu, nu)`` cycle (Tang, MacLachlan, Nabben & Vuik 2010, Thm 6.1 and Cor 6.2).
 
     Cost:
-        Setup: ``Deflation.build`` (its Cost), paid by the caller once per matrix and
-        basis, plus the preconditioner's own setup.
-        Apply, per iteration: ``pcg``'s iteration with ``A`` replaced by ``P A``, so one
-        ``Deflation.project`` more (``W = 4nk + 2k^2 + n``,
-        ``D = 2 ceil(log2 n) + 2k + O(1)``, ``L = 5``), and once per solve ``P b``,
-        ``Q b`` and ``P^T x_hat`` (three applies). ``S`` is ``pcg``'s. A float64 CSR ``A``
-        on the CPU runs the whole loop, projection included, in the native PCG loop (one
-        extension call per solve; ``L = O(1)`` per solve, not per iteration); a dense or
-        float32 ``A`` keeps the torch loop.
+        Symbols: ``k`` basis columns, ``z = nnz`` (``n^2`` dense), ``m`` the largest row count,
+        ``V = 8`` bytes per ``float64``, ``w`` the index width, ``N_it`` iterations.
+
+        Setup:
+            None in the solver (``W = 0``, ``Q = 0``, ``D = 0``, ``L = 0``, ``S = 0``):
+            ``Deflation.build`` (its Cost) and the preconditioner's setup are paid by the caller
+            once per matrix and basis.
+
+            Complexity: O(1) time and memory in the solver.
+
+            Roofline: integer-bound (W = 0, I = 0); not a flop roofline.
+
+            Work-depth: W/D is undefined (no work).
+        Iteration, per step beyond ``preconditioner.apply``:
+            ``pcg``'s iteration with ``A`` replaced by ``P A``, so one ``Deflation.project`` more:
+            ``W = 2 z + 12 n + 4nk + 2k^2 + n``, ``Q = z (V + w) + (n + 1) w + 16 V n + V (2nk +
+            k^2)`` (``pcg``'s plus the projection's thin reads of the ``n x k`` bases), ``D = 3
+            (ceil(log2 n) + 1) + ceil(log2 m) + 1 + 2 ceil(log2 n) + 2k + O(1)``, ``L = 22 + 5`` and
+            ``S = 1`` as ``pcg``'s. Once per solve ``P b``, ``Q b`` and ``P^T x_hat`` add three more
+            projections. A float64 CSR ``A`` on the CPU runs the whole loop, projection included, in
+            the native PCG loop (one extension call per solve, ``O(1)`` launches per solve, not per
+            iteration); a dense or float32 ``A`` keeps the torch loop.
+
+            Complexity: O(N_it (z + n k + k^2 + T_M)) time, O(n k + k^2) memory beyond ``pcg``'s.
+
+            Roofline: W/Q about 0.1 flop per byte, as ``pcg``: memory-bound, the projection
+            adds two thin ``n x k`` reads.
+
+            Work-depth: as ``pcg``, plus the ``k``-step coarse solve chain per iteration; the
+            ``N_it`` steps are a dependent chain.
 
     Args:
         A (torch.Tensor): SPD system matrix, strided or sparse CSR, the one

@@ -42,23 +42,24 @@ def sparse_depth_neighborhood(matrix: torch.Tensor, depth: int) -> torch.Tensor:
     """Sparse CSR boolean off-diagonal adjacency of ``matrix`` raised to ``depth``.
 
     Cost:
-        Per call, ``z = nnz(matrix)``, ``z_d`` the stored size of the depth-``d``
-        reach. Native host kernel: each row expands a deduplicated frontier
-        ``depth`` times over the pattern, then sorts its reach (``O(z_d log z_d)``
-        in total); the indices cross to the host and the result returns to the
-        device. ``W = 0`` flops of use (integer pattern work), ``I`` is the frontier
-        expansion, ``sum`` over rows and levels of the degrees of the frontier
-        nodes (bounded by ``depth * z_d``-order fill) plus the sort. ``L = 1``
-        native call (plus the host copies on a GPU), no per-product launches and
-        no intermediate CSR products. ``Q`` is the bytes of the input indices and
-        the output reach (``w`` bytes per index in, int64 out; no values). ``D``
-        is the frontier depth ``depth`` times the per-row sort ``O(log z_d)``
-        (rows are independent, expanded in parallel blocks), and ``S = 0``
-        host syncs beyond the index copies. The reach grows toward ``n^2`` with
-        ``depth`` (13% of ``n^2`` at depth 3 on a 3D elasticity matrix of
-        ``n = 2946``), so ``Q`` and ``I`` grow with the fill, not with ``z``.
-        Roofline: ``W/Q`` is below 1 flop per byte (memory-bound).
-        Work-depth: rows are independent, so ``I`` splits across the pool's threads.
+        ``W = 0``, ``I = Σ_rows Σ_{t<d} Σ_{frontier} deg + z_d log2 z_d``, ``Q = (n + z) w + 8 n + 9
+        z_d``, ``D = I_row`` (the integer work of the costliest row), ``L = 1``, ``S = 2``, with ``z
+        = nnz(matrix)``, ``z_d`` the stored size of the depth-``d`` reach, ``w`` the index width and
+        ``d`` the depth.
+
+        Breakdown: The ``Q`` terms are the input indices, then the int64 output and its boolean
+        values (copied back to the device on an accelerator); ``S = 2`` counts the two index copies
+        to the host (zero on the CPU). Each row expands a deduplicated frontier ``d`` times over the
+        pattern, then sorts its reach; rows are independent and run in blocks of 64 on the
+        extension's pool.
+
+        Complexity: ``O(Σ frontier degrees + z_d log z_d)`` time, ``O(n + z_d)`` memory. The
+        reach grows toward ``n^2`` with ``d`` (13% of ``n^2`` at depth 3 on a 3D elasticity
+        matrix of ``n = 2946``), so the cost grows with the fill, not with ``z``.
+
+        Roofline: integer-bound (``W = 0``, ``I`` above); not a flop roofline.
+
+        Work-depth: ``I/D = I / I_row`` (parallel across rows; one row is sequential).
 
     Args:
         matrix (torch.Tensor): Sparse CSR matrix ``A``, shape ``(n, n)``.
@@ -163,10 +164,21 @@ def sparse_ls_candidates(
     ``padded_candidate_sets`` relies on.
 
     Cost:
-        CPU: one native pass expanding only the fine rows, in parallel, ``I`` the fine
-        rows' share of ``sparse_depth_neighborhood``'s, ``L = 1``, ``S = 0``. Other
-        devices: ``neighborhood_of`` (free on a memo hit) plus ``O(z_d)`` gathers and one
-        boolean-mask compaction (one host read).
+        ``W = 0``, ``I = Σ_{fine rows} Σ_{t<d} Σ_{frontier} deg + z_c log2 z_c``, ``Q = (n + z) w +
+        n + 16 z_c``, ``D = I_row``, ``L = 1``, ``S = 0`` on the CPU (one native pass expanding only
+        the fine rows, in parallel blocks of 64), with ``z_c`` the number of ``(fine row, coarse
+        column)`` pairs returned; the ``Q`` terms are the input indices, the coarse mask and the two
+        int64 outputs.
+
+        Breakdown: Other devices run ``neighborhood_of`` (free on a memo hit; see
+        ``sparse_depth_neighborhood``) plus ``O(z_d)`` gathers and two boolean-mask compactions: ``L
+        = 12`` (unverified), ``S = 2`` and ``Q = O(z_d (8 + w))``.
+
+        Complexity: ``O(Σ frontier degrees + z_c log z_c)`` time, ``O(n + z_c)`` memory.
+
+        Roofline: integer-bound (``W = 0``, ``I`` above); not a flop roofline.
+
+        Work-depth: ``I/D = I / I_row`` (parallel across fine rows).
 
     Args:
         matrix (torch.Tensor): Sparse CSR matrix ``A``, shape ``(n, n)``.

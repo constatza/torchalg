@@ -70,6 +70,23 @@ def hcr_operator(
     ``rho < 0.5``); the resulting rate is still a usable CR diagnostic,
     which is all ``cr_rate``/``compatible_relaxation_coarsening`` need.
 
+    Cost:
+        Symbols: ``ν`` = ``sweeps``, ``n`` rows, ``z = nnz(A)``, ``k = 1``, ``V = 8`` bytes
+        per ``float64``, ``W_sw``, ``Q_sw``, ``D_sw``, ``L_sw`` the smoother's own Cost at one
+        step: ``W = ν (W_sw + n)``, ``Q = ν (Q_sw + 2 V n)``, ``D = ν (D_sw + 1)``,
+        ``L = ν (L_sw + 1) + 3`` and ``S = ν S_sw`` (zero for the Jacobi and Gauss-Seidel
+        sweeps).
+
+        Breakdown: per sweep one ``relaxation.smooth`` iteration and one ``masked_fill``
+        (``n`` elementwise ops, ``2 V n`` bytes). The start is one draw and one fill, once.
+
+        Complexity: O(ν z) time for a sparse smoother (O(ν n^2) dense), O(n) memory.
+
+        Roofline: ΣW / ΣQ is the smoother's sweep (about 0.15 flop per byte for symmetric
+        Gauss-Seidel, memory-bound); the fills add bytes but little work.
+
+        Work-depth: the ν sweeps are a dependent chain, so W/D is the smoother's.
+
     Args:
         matrix (torch.Tensor): System matrix ``A``, shape ``(n, n)``.
         coarse_mask (torch.Tensor): Boolean mask, shape ``(n,)``, ``True`` at
@@ -122,6 +139,21 @@ def cr_rate(
     ``compatible_relaxation_coarsening``'s ``while rho_f > delta`` would
     only terminate because ``NaN > delta`` happens to be ``False``.)
 
+    Cost:
+        ``ν`` = ``sweeps``, symbols as ``hcr_operator``:
+        ``W = ν (W_sw + n) + 4 n``, ``Q = ν (Q_sw + 2 V n) + 2 V n``,
+        ``D = ν (D_sw + 1) + 2 (ceil(log2 n) + 1)``, ``L = ν (L_sw + 1) + O(1)`` and ``S = 2``
+        (the ``previous_norm == 0.0`` test and the ``.item()`` of the ratio).
+
+        Breakdown: ``hcr_operator`` for ``ν - 1`` sweeps, one more sweep, then two 2-norms
+        (``2 n`` flops each, depth ``ceil(log2 n) + 1``) and two host reads.
+
+        Complexity: O(ν z) time, O(n) memory.
+
+        Roofline: as ``hcr_operator``: the symmetric Gauss-Seidel sweep, memory-bound.
+
+        Work-depth: as ``hcr_operator`` (a chain of ``ν`` sweeps) plus two reductions.
+
     Args:
         matrix (torch.Tensor): System matrix ``A``, shape ``(n, n)``.
         coarse_mask (torch.Tensor): Boolean mask, shape ``(n,)``, ``True`` at
@@ -170,6 +202,28 @@ def cr_loop(
     ``1 - rho_f`` ([AD11] Remark 4.2) and adds ``independent_set`` of them to ``C``.
     ``max_iterations`` is a defensive cap that Algorithm 2.1 does not have; without it a
     plateaued candidate set would re-run ``cr_rate`` forever.
+
+    Cost:
+        Symbols: ``T`` stages until ``rho_f <= delta`` (at most ``max_iterations``), ``ν`` = ``nu``,
+        ``z = nnz(A)``, ``z_g`` entries of the adjacency the independent set reads. One ``prepare``
+        of the smoother, ``T + 1`` calls of ``cr_rate`` and ``T`` independent sets:
+        ``W = W_prep + (T + 1) W_cr + O(T n)``, ``I = T O(z_g)``,
+        ``Q = Q_prep + (T + 1) Q_cr + T O(z_g w)``, ``D = D_prep + (T + 1) D_cr + T D_is``,
+        ``L = L_prep + (T + 1) L_cr + T L_is + O(T)`` and ``S = S_prep + 2 (T + 1)`` plus the
+        independent set's (``L_is``, ``D_is`` per stage). The hot loop is the ``(T + 1) ν``
+        smoother sweeps.
+
+        Breakdown: the independent set is a greedy graph step (no flops, ``O(z_g)`` index work,
+        depth ``O(n)``, host-sequential, tree-specific). Each stage also forms ``sigma`` and the
+        candidate mask (``O(n)`` elementwise, one ``max`` reduction).
+
+        Complexity: O(z + (T + 1) ν z + T z_g) time, O(n + z) memory.
+
+        Roofline: the sweeps are memory-bound (W/Q below 1); the independent set is
+        integer-bound (W = 0, I = O(T z_g)); not a flop roofline.
+
+        Work-depth: sequential: stages depend on each other, and the independent set and the
+        Gauss-Seidel sweeps are sequential or level-limited.
 
     Args:
         matrix (torch.Tensor): System matrix ``A``, shape ``(n, n)``.

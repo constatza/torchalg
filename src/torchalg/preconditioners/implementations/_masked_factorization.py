@@ -69,6 +69,24 @@ def _torch_ilu0(matrix: torch.Tensor) -> torch.Tensor:
     exactly zero, so skipping them only differs from the scalar loop on
     breakdown inputs where a zero pivot already produced ``inf``/``nan``.)
 
+    Cost:
+        See ``dense_ilu0`` (this is its executed torch path). ``r_k`` and ``c_k`` are the
+        stored entries of column ``k`` below and of row ``k`` right of the diagonal:
+        ``W = 2n^2 + sum_k (r_k + 2 r_k c_k)`` (the two pattern splits' row counts, each a
+        reduction over all ``n^2`` entries; then per pivot the column scale, outer product
+        and subtraction), ``Q = 8Vn^2 + 6V sum_k r_k c_k`` (the ``n^2`` clone and pattern
+        scans, then the gathers, outer product, mask and scatter per pivot),
+        ``D = 8n`` (the ``n - 1`` pivots are a dependent chain of about eight kernels
+        each), ``L = 11n`` (one host-driven step per pivot) and ``S = 4`` (the row counts
+        and the ``nonzero`` of each of the two pattern splits; there is no pivot check).
+
+        Complexity: O(n^2 + sum_k r_k c_k) time, O(n^2) memory.
+
+        Roofline: W/Q is below 0.1 flop per byte for a sparse pattern (memory-bound).
+
+        Work-depth: W/D = W / 8n, launch-bound: ``L`` and ``D`` grow with ``n``, not with
+        the pattern.
+
     Args:
         matrix (torch.Tensor): Dense system matrix ``A``, shape ``(n, n)``.
 
@@ -106,6 +124,22 @@ def ic0_sparsity_mask(matrix: torch.Tensor) -> torch.Tensor:
     breakdown risk, versus ``dense_ic0``'s ``O(n^3)`` elimination that can
     raise ``ValueError`` on an indefinite pivot - a question about pattern
     shouldn't have to survive numerics to get answered.
+
+    Cost:
+        ``V = 8`` bytes per ``float64``: ``W = n^2`` (the absolute value of every entry),
+        ``Q = Vn^2 + n^2`` (read ``A`` once, write the mask), ``D = 3`` (absolute value,
+        comparison, ``&``), ``L = 6`` and ``S = 0``.
+
+        Breakdown: executed, the three ``n x n`` kernels are unfused, so the traffic is
+        ``Q = 3Vn^2 + 5n^2`` (the ``n x n`` triangle mask and the ``|A|`` temporary are
+        written and read back); the two ``arange`` launches are ``O(n)``.
+
+        Complexity: O(n^2) time, O(n^2) memory (the mask).
+
+        Roofline: W/Q = 1/(V + 1) = 0.11 flop per byte (memory-bound); the scan is the
+        term that dominates the dense setup of a sparse pattern.
+
+        Work-depth: W/D = n^2 / 3, fully parallel.
 
     Args:
         matrix (torch.Tensor): Symmetric positive-definite system matrix
@@ -147,6 +181,26 @@ def _torch_ic0(matrix: torch.Tensor) -> torch.Tensor:
     The positive-pivot check runs once after the loop (see
     ``_raise_on_breakdown``) rather than synchronizing with the device at
     every pivot.
+
+    Cost:
+        See ``dense_ic0`` (this is its executed torch path). ``b_k`` is the number of
+        pattern entries of column ``k`` below the diagonal:
+        ``W = 2n^2 + sum_k (2 b_k^2 + b_k + 1)`` (the pattern scan's absolute value and row
+        count over all ``n^2`` entries; then per pivot the outer product and subtraction over
+        the whole ``b_k x b_k`` block, of which the mask keeps the lower half, the column
+        scale and the square root), ``Q = 10Vn^2 + 6V sum_k b_k^2`` (the ``n^2`` pattern
+        scan, then a gather, the outer product, the mask, the block gather and the block
+        scatter per pivot), ``D = 8n`` (the pivots are a dependent chain of about eight
+        kernels each), ``L = 13n`` (one host-driven step per pivot, three for a pivot with
+        no stored rows below) and ``S = 3`` (the row counts and the ``nonzero`` of the
+        pattern split, and the single positive-pivot read after the loop).
+
+        Complexity: O(n^2 + sum_k b_k^2) time, O(n^2) memory.
+
+        Roofline: W/Q is below 0.1 flop per byte for a sparse pattern (memory-bound).
+
+        Work-depth: W/D = W / 8n, launch-bound: ``L`` and ``D`` grow with ``n``, not with
+        the pattern.
 
     Args:
         matrix (torch.Tensor): Symmetric positive-definite system matrix
@@ -206,9 +260,20 @@ def _native_ic0(matrix: torch.Tensor) -> torch.Tensor:
     """Rust IC(0) for float64, else the torch path.
 
     Cost:
-        W: ``sum_k nnz(L[:, k])^2 / 2`` multiply-subtracts over the lower pattern, one per
-        masked entry per pivot, the same work as ``_torch_ic0`` without its per-pivot
-        dispatches. ``D = n`` pivots in order, ``L = 1`` extension call, ``S = 0``.
+        ``b_k`` the pattern entries of column ``k`` below the diagonal, ``V = 8`` bytes per
+        ``float64``: ``W = sum_k b_k^2`` (``sum_k b_k^2 / 2`` multiply-subtracts over the
+        lower pattern, one per masked entry per pivot, the same work as ``_torch_ic0``
+        without its per-pivot dispatches), ``Q = 2Vn^2`` (read ``A``, write the dense
+        ``L``), ``D = n`` (pivots in order on one thread: the extension runs no rayon, so the
+        whole ``W`` is the depth), ``L = 1`` extension call and ``S = 0``. The inner loop
+        also tests pattern membership for all ``sum_k b_k^2 / 2`` pairs, an integer cost.
+
+        Complexity: O(n^2 + sum_k b_k^2) time, O(n^2) memory.
+
+        Roofline: W/Q = sum_k b_k^2 / (2V n^2), far below 0.1 flop per byte for a sparse
+        pattern (memory-bound).
+
+        Work-depth: W/D = W / n, sequential: one core.
 
     Args:
         matrix (torch.Tensor): Symmetric positive-definite CPU matrix, shape ``(n, n)``.
@@ -228,9 +293,20 @@ def _native_ilu0(matrix: torch.Tensor) -> torch.Tensor:
     """Rust ILU(0) for float64, else the torch path.
 
     Cost:
-        W: ``sum_k nnz(L[:, k]) * nnz(U[k, :])`` multiply-subtracts over the pattern, one
-        per masked entry per pivot, the same work as ``_torch_ilu0`` without its per-pivot
-        dispatches. ``D = n`` pivots in order, ``L = 1`` extension call, ``S = 0``.
+        ``r_k`` and ``c_k`` the stored entries of column ``k`` below and of row ``k`` right
+        of the diagonal, ``V = 8`` bytes per ``float64``: ``W = 2 sum_k r_k c_k + sum_k r_k``
+        (one multiply-subtract per masked entry per pivot plus the column scale, the same
+        work as ``_torch_ilu0`` without its per-pivot dispatches), ``Q = 2Vn^2`` (read
+        ``A``, write the packed factor), ``D = n`` (pivots in order on one thread: the
+        extension runs no rayon, so the whole ``W`` is the depth), ``L = 1`` extension call
+        and ``S = 0``.
+
+        Complexity: O(n^2 + sum_k r_k c_k) time, O(n^2) memory.
+
+        Roofline: W/Q = (2 sum_k r_k c_k + sum_k r_k) / (2V n^2), far below 0.1 flop per
+        byte for a sparse pattern (memory-bound).
+
+        Work-depth: W/D = W / n, sequential: one core.
 
     Args:
         matrix (torch.Tensor): Dense CPU system matrix, shape ``(n, n)``.
@@ -254,6 +330,27 @@ def dense_ic0(matrix: torch.Tensor) -> torch.Tensor:
     CPU float64 matrices run the Rust kernel; every other case runs the
     torch elimination (``_torch_ic0``), which is also the oracle the native result matches.
 
+    Cost:
+        ``c_ij`` the common earlier columns of rows ``i`` and ``j``, ``d_i`` the
+        strictly-lower entries of row ``i``, ``lv_f`` the levels of the factorization's
+        dependency DAG (rows of one level are independent; Anderson and Saad 1989), the
+        sparse twin's symbols, ``V = 8`` bytes per ``float64``:
+        ``W = sum_{(i,j)} (2 c_ij + 1) + sum_i (2 d_i + 2)``, ``Q = 2Vn^2`` (read the dense
+        ``A``, write the dense ``L``: the format, not the pattern, sets the traffic),
+        ``D = lv_f``, ``L = 1`` and ``S = 1`` (the breakdown flag) for a fused kernel.
+
+        Breakdown: executed, float64 on the CPU runs ``_native_ic0`` (depth ``n``, one launch,
+        no host sync, single-threaded); otherwise ``_torch_ic0`` (depth ``8n``, ``13n``
+        launches, 3 host syncs, plus an ``n^2`` pattern scan in work and bytes).
+
+        Complexity: O(n^2 + sum_i d_i^2) time, O(n^2) memory.
+
+        Roofline: W/Q = (2 c + 3) z_L / (2V n^2) flop per byte, ``c`` the mean ``c_ij``, far
+        below 0.1 for a sparse pattern (memory-bound: the ``n^2`` traffic dominates).
+
+        Work-depth: W/D = W / lv_f, level-limited; the executed paths run ``D = n`` or
+        ``8n``.
+
     Args:
         matrix (torch.Tensor): Symmetric positive-definite system matrix ``A``, shape
             ``(n, n)``.
@@ -272,6 +369,26 @@ def dense_ilu0(matrix: torch.Tensor) -> torch.Tensor:
 
     CPU float64 matrices run the Rust kernel; every other case runs the
     torch elimination (``_torch_ilu0``), which is also the oracle the native result matches.
+
+    Cost:
+        ``z = nnz(A)``, ``lv_f`` the levels of the forward dependency DAG (rows of one level
+        are independent; Anderson and Saad 1989), ``V = 8`` bytes per ``float64``:
+        ``W = 2 sum_{(i,j)} |{k < min(i, j) : (i,k), (k,j) in pattern}| + nnz(L)``,
+        ``Q = 2Vn^2`` (read the dense ``A``, write the packed factor: the format, not the
+        pattern, sets the traffic), ``D = lv_f``, ``L = 1`` and ``S = 0`` for a fused kernel.
+
+        Breakdown: executed, float64 on the CPU runs ``_native_ilu0`` (depth ``n``, one
+        launch, single-threaded); otherwise ``_torch_ilu0`` (depth ``8n``, ``11n`` launches,
+        4 host syncs, plus an ``n^2`` pattern scan in work and bytes).
+
+        Complexity: O(n^2 + sum_k r_k c_k) time, O(n^2) memory, with ``r_k`` and ``c_k``
+        the stored entries of column ``k`` below and of row ``k`` right of the diagonal.
+
+        Roofline: W/Q = W / (2V n^2), far below 0.1 flop per byte for a sparse pattern
+        (memory-bound: the ``n^2`` traffic dominates).
+
+        Work-depth: W/D = W / lv_f, level-limited; the executed paths run ``D = n`` or
+        ``8n``.
 
     Args:
         matrix (torch.Tensor): Dense system matrix ``A``, shape ``(n, n)``.

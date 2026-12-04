@@ -57,6 +57,16 @@ def scaled_by_inverse_diagonal(matrix: torch.Tensor) -> torch.Tensor:
     for the sparse-CSR sibling: same algorithm, separate implementation,
     tested against the dense result.
 
+    Cost:
+        ``W = n^2 + n`` (a reciprocal per diagonal entry, one multiply per matrix entry),
+        ``Q = V (2 n^2 + 2 n)`` (``V = 8`` bytes), ``D = 1``, ``L = O(1)``, ``S = 0``.
+
+        Complexity: ``O(n^2)`` time, ``O(n^2)`` memory.
+
+        Roofline: ``W/Q = 0.125`` flops per byte (memory-bound).
+
+        Work-depth: ``W/D = n^2 + n`` (parallel; elementwise).
+
     Args:
         matrix (torch.Tensor): Square dense matrix ``A``.
 
@@ -92,10 +102,25 @@ def jacobi_spectral_radius(matrix: torch.Tensor) -> torch.Tensor:
     only channel to share one estimate; an in-place edit of ``A`` invalidates it.
 
     Cost:
-        Algorithmic: one Arnoldi run (see
-        ``torchalg.utils.spectral.approximate_spectral_radius``). Paid once per matrix
-        object instead of once per consumer, so a Jacobi-smoothed,
-        aggregation-coarsened level pays one run, not two.
+        ``P`` Arnoldi passes of ``m`` steps (``approximate_spectral_radius``, dense: the
+        SpMV is a GEMV with ``z = n^2``), ``V = 8`` bytes:
+        ``W = P (2 n^2 m + 2 n m (m + 1) + 25 m^3 + 3 n (m + 1)) + 2 n m (P - 1) + n^2 + n``
+        (CPU modified Gram-Schmidt; ``4 n m (m + 1)`` replaces ``2 n m (m + 1)`` for the block
+        variant registered for CUDA), ``Q = P (m V (n^2 + 2 n) + 2 V n m (m + 1)) + 2 V n^2``,
+        ``D = P (m (m + 1) / 2) (ceil(log2 n) + 1)`` (CPU; ``m (ceil(log2 n) + 1)`` per pass for
+        the block variant), ``L = O(P m^2)`` and ``S = P`` on an accelerator (one Hessenberg copy
+        per pass; the CPU recorder counts ``2P``, see that function). Paid once per matrix
+        object instead of once per consumer, so a Jacobi-smoothed, aggregation-coarsened
+        level pays one run, not two.
+
+        Complexity: ``O(P m n^2)`` time, ``O(n^2 + n m)`` memory (the scaled matrix and
+        the Krylov basis).
+
+        Roofline: ``W/Q`` is about 0.25 flops per byte (memory-bound; dominated by the
+        GEMVs at ``2 n^2 / (V n^2)``).
+
+        Work-depth: ``W/D = 2 n^2 / (ceil(log2 n) + 1)`` per step (parallel GEMV; the
+        ``m`` steps are a dependent chain).
 
     Args:
         matrix (torch.Tensor): Square matrix ``A``.
@@ -112,13 +137,24 @@ def jacobi_omega(
     """Resolve a Jacobi damping factor: the explicit value, else ``nominal / rho``.
 
     Cost:
-        An explicit ``override`` costs one scalar conversion. Otherwise a memo miss
-        costs one ``jacobi_spectral_radius`` run (``n^2`` for the diagonal scaling
-        plus one Arnoldi estimate) and a memo hit (a second consumer of the same
-        level matrix) one division. The memo outlives a setup, so repeated setups
-        of one matrix object skip the estimate after the first; a benchmark
-        includes it in every timed setup by running each one inside
-        ``torchalg.utils.weak_cache.fresh_memos()``.
+        Memo miss: one ``jacobi_spectral_radius`` run plus one division,
+        ``W = W_rho + 1``, ``Q = Q_rho + 2 V``, ``D = D_rho + 1``, ``L = L_rho + 1`` and
+        ``S = S_rho`` (the subscript names that function's totals).
+
+        Breakdown: an explicit ``override`` costs no flops, ``V`` bytes, depth 1, one launch and
+        no host sync. A memo hit (a second consumer of the same level matrix) costs one flop,
+        ``2 V`` bytes, depth 1, one launch and no host sync.
+
+        Complexity: ``O(P m n^2)`` time on a miss, ``O(1)`` otherwise; ``O(1)`` memory
+        beyond the memo.
+
+        Roofline: as ``jacobi_spectral_radius`` on a miss; none otherwise (scalar work).
+
+        Work-depth: as ``jacobi_spectral_radius`` on a miss.
+
+        The memo outlives a setup, so repeated setups of one matrix object skip the estimate
+        after the first; a benchmark includes it in every timed setup by running each one
+        inside ``torchalg.utils.weak_cache.fresh_memos()``.
 
     Args:
         matrix (torch.Tensor): Matrix the damping is applied to.

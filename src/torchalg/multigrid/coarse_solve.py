@@ -29,15 +29,30 @@ class LUCoarseSolve:
     with the rest of a prepared hierarchy.
 
     Cost:
-        One call, ``c`` the coarsest dimension, ``k`` columns, ``V = 8`` bytes per
-        ``float64``: ``W = 2c^2 k`` (two triangular substitutions), ``Q = V(c^2 + 2ck)``,
-        ``D = 2c`` (forward then backward substitution, each a recurrence), ``L = 1`` and
-        ``S = 0``.
-        Roofline: ``W/Q`` is about 0.25 flop per byte for ``k = 1`` (memory-bound) and
-        grows with ``k``.
-        Work-depth: ``W/D = ck`` is low, so the dense coarse solve, not the sparse levels,
-        limits the depth of a cycle when ``c`` is a few hundred. The factorization is
-        ``lu_coarse_solver``'s cost.
+        Symbols: ``c`` the coarsest dimension, ``k`` columns, ``V = 8`` bytes per ``float64``.
+
+        Setup, once per hierarchy (``lu_coarse_solver``):
+            ``W = 2c^3 / 3``, ``Q = 2Vc^2`` (the matrix is read and the factors written once), ``D =
+            c`` (the elimination steps are a dependent chain), ``L = 2``, ``S = 1`` (the singularity
+            read).
+
+            Complexity: O(c^3) time, O(c^2) memory (the factors).
+
+            Roofline: W/Q = c / 24 flops per byte, so the factorization is compute-bound from
+            ``c`` of a few hundred, the one kernel in a setup that is.
+
+            Work-depth: W/D = 2c^2 / 3, ample parallelism inside each elimination step.
+        Apply, per call with ``k`` columns:
+            ``W = 2c^2 k`` (two triangular substitutions), ``Q = V(c^2 + 2ck)``, ``D = 2c`` (forward
+            then backward substitution, each a recurrence), ``L = 1`` and ``S = 0``.
+
+            Complexity: O(c^2 k) time, O(c k) workspace.
+
+            Roofline: W/Q is about 0.25 flop per byte for ``k = 1`` (memory-bound) and grows
+            with ``k``.
+
+            Work-depth: W/D = c k / 1 is low, so the dense coarse solve, not the sparse levels,
+            limits the depth of a cycle when ``c`` is a few hundred.
     """
 
     lu: torch.Tensor
@@ -55,14 +70,32 @@ class PseudoInverseCoarseSolve:
     """Cached inverse (pseudo-inverse when singular) of the coarsest matrix; solves by one product.
 
     Cost:
-        One call, ``c`` the coarsest dimension, ``k`` columns, ``V = 8`` bytes per
-        ``float64``: ``W = 2c^2 k`` (one GEMV or GEMM), ``Q = V(c^2 + 2ck)``,
-        ``D = ceil(log2 c) + 1`` (a row reduction; no recurrence, unlike the LU solve),
-        ``L = 1`` and ``S = 0``.
-        Roofline: ``W/Q`` is about 0.25 flop per byte for ``k = 1`` (memory-bound).
-        Work-depth: ``W/D`` is large, so this apply parallelizes well and is the
-        shallower of the two coarse solves. The factorization is
-        ``pseudo_inverse_coarse_solver``'s cost.
+        Symbols: ``c`` the coarsest dimension, ``k`` columns, ``V = 8`` bytes per ``float64``.
+
+        Setup, once per hierarchy (``pseudo_inverse_coarse_solver``):
+            ``W = 24 c^3`` through ``pinv`` (the SVD path, the one small coarsest levels take; a
+            standard SVD coefficient, not a counted value), ``Q = O(V c^2)`` (about ``2 V c^2``
+            for the SVD), ``D = O(c)``, ``L = O(1)`` (a small constant) and ``S = 2``.
+
+            Breakdown: on the SPD path (Cholesky and its inverse) the work is ``c^3`` flops.
+
+            Complexity: O(c^3) time, O(c^2) memory (the inverse).
+
+            Roofline: W/Q is about ``12 c / V = 1.5 c`` flops per byte for the SVD, so setup
+            is compute-bound beyond tiny ``c``.
+
+            Work-depth: W/D is large inside the dense kernels, but the factorization
+            recurrence bounds the depth at ``O(c)``.
+        Apply, per call with ``k`` columns:
+            ``W = 2c^2 k`` (one GEMV or GEMM), ``Q = V(c^2 + 2ck)``, ``D = ceil(log2 c) + 1`` (a row
+            reduction; no recurrence, unlike the LU solve), ``L = 1`` and ``S = 0``.
+
+            Complexity: O(c^2 k) time, O(c k) workspace.
+
+            Roofline: W/Q is about 0.25 flop per byte for ``k = 1`` (memory-bound).
+
+            Work-depth: W/D is large, so this apply parallelizes well and is the shallower of
+            the two coarse solves.
     """
 
     inverse: torch.Tensor
@@ -99,14 +132,29 @@ def lu_coarse_solver(matrix: torch.Tensor) -> CoarseSolve:
     matrix, now at preparation time instead of on the first cycle).
 
     Cost:
-        Once per hierarchy, ``c`` the coarsest dimension, ``V = 8`` bytes per ``float64``:
-        ``W = 2c^3 / 3``, ``Q = 2Vc^2`` (the matrix is read and the factors written once),
-        ``D = c`` (the elimination steps are a dependent chain), ``L = 2`` and ``S = 1``
-        (the singularity read).
-        Roofline: ``W/Q = c / 24`` flops per byte, so the factorization is compute-bound
-        from ``c`` of a few hundred, the one kernel in a setup that is.
-        Work-depth: ``W/D = 2c^2 / 3``, ample parallelism inside each elimination step.
-        Each later solve is ``LUCoarseSolve``.
+        Symbols: ``c`` the coarsest dimension, ``k`` columns, ``V = 8`` bytes per ``float64``.
+
+        Setup, once per hierarchy:
+            ``W = 2c^3 / 3``, ``Q = 2Vc^2`` (the matrix is read and the factors written once), ``D =
+            c`` (the elimination steps are a dependent chain), ``L = 2``, ``S = 1`` (the singularity
+            read).
+
+            Complexity: O(c^3) time, O(c^2) memory (the factors).
+
+            Roofline: W/Q = c / 24 flops per byte, so the factorization is compute-bound from
+            ``c`` of a few hundred, the one kernel in a setup that is.
+
+            Work-depth: W/D = 2c^2 / 3, ample parallelism inside each elimination step.
+        Apply, per call with ``k`` columns (``LUCoarseSolve``):
+            ``W = 2c^2 k`` (two triangular substitutions), ``Q = V(c^2 + 2ck)``, ``D = 2c`` (forward
+            then backward substitution, each a recurrence), ``L = 1`` and ``S = 0``.
+
+            Complexity: O(c^2 k) time, O(c k) workspace.
+
+            Roofline: W/Q is about 0.25 flop per byte for ``k = 1`` (memory-bound).
+
+            Work-depth: W/D = c k / 1 is low, so the dense coarse solve limits the depth of a
+            cycle when ``c`` is a few hundred.
 
     Args:
         matrix (torch.Tensor): Dense nonsingular coarsest-level matrix.
@@ -157,12 +205,22 @@ def _spd_inverse(matrix: torch.Tensor) -> torch.Tensor | None:
     pivot), or an overflowing bound, fails the test and keeps ``pinv``.
 
     Cost:
-        Cholesky ``c^3 / 3`` plus the triangular inverse and product ``2 c^3 / 3``, so
-        ``W ~ c^3`` against ``~ 24 c^3`` for the SVD in ``pinv``; the symmetry test and
-        the two Frobenius norms add ``O(c^2)``. Two host synchronizations
-        decide the branch (``S = 2``: the symmetry test, then the rest). A symmetric rejected
-        matrix pays the Cholesky and its inverse on top of the ``pinv``. ``Q = O(Vc^2)`` (a constant number of passes over the ``c x c``
-        matrix), ``D = O(c)`` (the factorization is a recurrence over the columns).
+        ``c`` the coarsest dimension, ``V = 8`` bytes per ``float64``: Cholesky
+        ``c^3 / 3`` plus the triangular inverse and product ``2 c^3 / 3``, so ``W = c^3``
+        against about ``24 c^3`` for the SVD in ``pinv``; the symmetry test and the two
+        Frobenius norms add ``O(c^2)``. ``Q = O(V c^2)`` (a constant number of passes over
+        the matrix), ``D = O(c)`` (the factorization is a recurrence over the columns),
+        ``L`` a small constant, ``S = 2`` (the symmetry test, then the rest decide the
+        branch). A symmetric rejected matrix pays the Cholesky and its inverse on top of the
+        ``pinv``; below ``CHOLESKY_MIN_DIMENSION`` the call costs nothing.
+
+        Complexity: O(c^3) time, O(c^2) memory.
+
+        Roofline: W/Q is about ``c / 16`` flops per byte for ``Q = 2 V c^2`` (compute-bound
+        beyond tiny ``c``).
+
+        Work-depth: W/D = c^2, parallel inside the dense kernels; the factorization
+        recurrence bounds the depth at ``O(c)``.
 
     Args:
         matrix (torch.Tensor): Dense square coarsest-level matrix.
@@ -208,19 +266,34 @@ def pseudo_inverse_coarse_solver(matrix: torch.Tensor) -> CoarseSolve:
     the previous per-call ``pinv(matrix) @ rhs``.
 
     Cost:
-        Setup, once per hierarchy, ``c`` the coarsest dimension, ``V = 8`` bytes per
-        ``float64``: ``W ~ c^3`` on the SPD path (Cholesky and its inverse), ``W ~ 24 c^3``
-        through ``pinv`` (a standard SVD coefficient, not a counted value), ``Q = O(Vc^2)``
-        (about ``2Vc^2`` for the SVD), ``D = O(c)``, ``L`` a small constant and ``S = 2``
-        (the symmetry test, then the SPD and condition test; none below ``CHOLESKY_MIN_DIMENSION``). A matrix
-        that fails the test pays the ``~ c^3`` Cholesky attempt on top of the ``pinv``.
-        Apply is one ``c x c``
-        product on both (``PseudoInverseCoarseSolve``).
-        Roofline: ``W/Q`` is about ``1.5c`` flops per byte for the SVD, so setup is
-        compute-bound beyond tiny ``c``; the SVD is the largest single flop term of
-        an adaptive smoothed-aggregation setup.
-        Work-depth: ``W/D`` is large inside the dense kernels, but the factorization
-        recurrence bounds the depth at ``O(c)``.
+        Symbols: ``c`` the coarsest dimension, ``V = 8`` bytes per ``float64``.
+
+        Setup, once per hierarchy:
+            ``W = 24 c^3`` through ``pinv`` (the SVD path, the one small coarsest levels take; a
+            standard SVD coefficient, not a counted value), ``Q = O(V c^2)`` (about ``2 V c^2``
+            for the SVD), ``D = O(c)``, ``L = O(1)`` (a small constant) and ``S = 2`` (the symmetry
+            test, then the SPD and condition test; none below ``CHOLESKY_MIN_DIMENSION``).
+
+            Breakdown: on the SPD path (Cholesky and its inverse) the work is ``c^3`` flops; a
+            matrix that fails the test pays the ``c^3`` Cholesky attempt on top of the ``pinv``.
+
+            Complexity: O(c^3) time, O(c^2) memory.
+
+            Roofline: W/Q is about ``12 c / V = 1.5 c`` flops per byte for the SVD, so setup
+            is compute-bound beyond tiny ``c``; the SVD is the largest single flop term of an
+            adaptive smoothed-aggregation setup.
+
+            Work-depth: W/D is large inside the dense kernels, but the factorization
+            recurrence bounds the depth at ``O(c)``.
+        Apply, per call with ``k`` columns:
+            One ``c x c`` product on both paths (``PseudoInverseCoarseSolve``): ``W = 2 c^2 k``, ``Q
+            = V (c^2 + 2 c k)``, ``D = ceil(log2 c) + 1``, ``L = 1``, ``S = 0``.
+
+            Complexity: O(c^2 k) time, O(c k) workspace.
+
+            Roofline: W/Q is about 0.25 flop per byte at ``k = 1`` (memory-bound).
+
+            Work-depth: W/D is large (a parallel row reduction).
 
     Args:
         matrix (torch.Tensor): Dense coarsest-level matrix, possibly singular.

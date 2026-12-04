@@ -55,28 +55,46 @@ class ILUPreconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
     buffer, not a sparse structure sized by ``nnz(A)``.
 
     Cost:
-        Setup, dense ``(n, n)`` matrix, ``V = 8`` bytes per ``float64``, ``r_k`` and
-        ``c_k`` the stored entries of column ``k`` below and of row ``k`` right of the
-        diagonal: ``_masked_factorization.dense_ilu0`` is a right-looking elimination
-        with one masked rank-1 update of the ``r_k x c_k`` block per pivot.
-        ``W = 2n^2 + sum_k (r_k + 2 r_k c_k)`` (the two pattern splits' row counts,
-        each a reduction over all ``n^2`` entries; then per pivot the column scale,
-        outer product and subtraction), so the ``n^2`` scans dominate a sparse
-        pattern and the sum reaches the dense LU's ``2n^3 / 3`` for a dense one;
-        ``Q`` about ``8Vn^2 + 6V sum_k r_k c_k`` (the ``n^2`` clone and pattern scans,
-        then the gathers, outer product, mask and scatter per pivot);
-        ``D = 8n`` approximately (the ``n - 1`` pivots are a dependent chain of about
-        eight kernels each); ``L = 11n`` approximately (one host-driven step per pivot);
-        ``S = 4`` (the row counts and the ``nonzero`` of each of the two pattern
-        splits; there is no pivot check). Setup is launch-bound.
-        Apply, ``k`` columns: two dense ``solve_triangular`` calls on the packed
-        factor (each reads only its own triangle, the first with a unit diagonal),
-        independent of the pattern: ``W = 2n^2 k``, ``Q = V(n^2 + 4nk)``,
-        ``D = 2n`` (forward then backward substitution), ``L = 2`` and ``S = 0``.
-        Roofline: apply ``W/Q`` is about 0.25 flop per byte for ``k = 1``
-        (memory-bound).
-        Work-depth: apply ``W/D = nk``; the substitution depth keeps the solve on the
-        CPU (``Placement.SEQUENTIAL_SWEEP``).
+        Setup, once per matrix values:
+            dense ``(n, n)`` matrix, ``z = nnz(A)``, ``lv_f`` the levels of the forward dependency
+            DAG (rows of one level are independent; Anderson and Saad 1989), ``V = 8`` bytes per
+            ``float64``: ``W = 2 sum_{(i,j)} |{k < min(i, j) : (i,k), (k,j) in pattern}| + nnz(L)``,
+            ``Q = 2Vn^2`` (read the dense ``A``, write the packed factor), ``D = lv_f``, ``L = 1``
+            and ``S = 0`` for a fused kernel.
+
+            Breakdown: executed, float64 on the CPU runs one single-threaded Rust pass (depth
+            ``n``, one launch). Otherwise ``_masked_factorization.dense_ilu0`` is a right-looking
+            elimination with one masked rank-1 update of the ``r_k x c_k`` block per pivot, ``r_k``
+            and ``c_k`` the stored entries of column ``k`` below and of row ``k`` right of the
+            diagonal: work ``2n^2 + sum_k (r_k + 2 r_k c_k)`` (the two pattern splits' row counts,
+            each a reduction over all ``n^2`` entries; then per pivot the column scale, outer
+            product and subtraction), so the ``n^2`` scans dominate a sparse pattern and the sum
+            reaches the dense LU's ``2n^3 / 3`` for a dense one; bytes about ``8Vn^2 + 6V sum_k
+            r_k c_k``; depth ``8n`` (the ``n - 1`` pivots are a dependent chain of about eight
+            kernels each); ``11n`` launches (one host-driven step per pivot); 4 host syncs (the
+            row counts and the ``nonzero`` of each of the two pattern splits; there is no pivot
+            check). Setup is launch-bound.
+
+            Complexity: O(n^2 + sum_k r_k c_k) time, O(n^2) memory (the combined factor is a
+            dense buffer, not sized by ``nnz(A)``).
+
+            Roofline: W/Q = W / (2V n^2) flop per byte: far below 0.1 for a sparse pattern
+            (memory-bound; the ``n^2`` traffic dominates).
+
+            Work-depth: W/D = W / lv_f, level-limited; the executed paths run ``D = n`` or
+            ``8n``.
+        Apply, per call with ``k`` columns:
+            two dense ``solve_triangular`` calls on the packed factor (each reads only its own
+            triangle, the first with a unit diagonal), independent of the pattern: ``W = 2n^2 k``,
+            ``Q = V(n^2 + 4nk)``, ``D = 2n`` (forward then backward substitution; the sparse twin
+            has ``lv_f + lv_b``), ``L = 2`` and ``S = 0``.
+
+            Complexity: O(n^2 k) time, O(n k) workspace (the intermediate ``y``).
+
+            Roofline: W/Q = 0.25 flop per byte at ``k = 1`` (memory-bound).
+
+            Work-depth: W/D = nk, depth-limited: the substitution chain keeps the solve on
+            the CPU (``Placement.SEQUENTIAL_SWEEP``).
 
     Example:
         >>> import torch

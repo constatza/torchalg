@@ -70,13 +70,28 @@ class ScheduledPreconditioner(
     sub-preconditioner actually needs it (see ``_setup_sub``).
 
     Cost:
-        Setup: both branches are set up, ``W = W_setup(primary) + W_setup(fallback)``,
-        ``D = D_setup(primary) + D_setup(fallback)`` (run one after the other),
-        ``L = L_setup(primary) + L_setup(fallback)``, and likewise ``Q`` and ``S``.
-        Apply: exactly one branch, chosen on the host from ``context.iteration``
-        (no tensor read): ``W = W_apply(branch)``, ``D = D_apply(branch)``,
-        ``L = L_apply(branch)`` and the branch's ``Q`` and ``S``. With the default
-        ``Identity`` fallback, an inactive iteration costs nothing.
+        Setup:
+            both branches are set up, ``W = W_setup(primary) + W_setup(fallback)``, ``D =
+            D_setup(primary) + D_setup(fallback)`` (run one after the other), ``L = L_setup(primary)
+            + L_setup(fallback)``, ``Q = Q_setup(primary) + Q_setup(fallback)`` and ``S =
+            S_setup(primary) + S_setup(fallback)``.
+
+            Complexity: the sum of the two branches' setups.
+
+            Roofline: sum W / sum Q over the two setups, never the mean of their ratios.
+
+            Work-depth: sum W / sum D over the two setups; the branches run sequentially.
+        Apply, per call:
+            exactly one branch, chosen on the host from ``context.iteration`` (no tensor read): ``W
+            = W_apply(branch)``, ``D = D_apply(branch)``, ``L = L_apply(branch)``, ``Q =
+            Q_apply(branch)`` and ``S = S_apply(branch)``. With the default ``Identity`` fallback,
+            an inactive iteration costs nothing.
+
+            Complexity: that of the active branch, plus O(1) for the host test.
+
+            Roofline: that of the active branch.
+
+            Work-depth: that of the active branch.
 
     Args:
         primary (Preconditioner): Main preconditioner to apply.

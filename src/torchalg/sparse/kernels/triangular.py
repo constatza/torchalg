@@ -36,6 +36,17 @@ from torchalg.utils.numerics import ZERO_PIVOT_TOL
 class LevelSchedule:
     """A row partition into independence levels for triangular substitution.
 
+    Cost:
+        ``W = 0``, ``Q = 8 (n + lv)``, ``D = 0``, ``L = 0``, ``S = 0``: a holder of two int64
+        arrays, ``n`` rows in ``lv`` levels; building it is ``level_schedule``.
+
+        Complexity: ``O(n + lv)`` time to store, ``O(n + lv)`` memory.
+
+        Roofline: integer-bound (``W = 0``, ``I = 0``); not a flop roofline.
+
+        Work-depth: ``W/D`` is undefined (no work); the level count ``lv`` is the depth
+        of every solve that uses it.
+
     Attributes:
         row_order (torch.Tensor): int64 ``(n,)``, rows grouped by level,
             ascending.
@@ -169,20 +180,25 @@ def level_schedule(
     by reversal, see module docstring.
 
     Cost:
-        ``W = 0``; the cost is index work. With ``z = nnz``, ``lv`` the number of
-        levels and ``d`` the strict dependencies. CPU (a host recurrence over
-        native integers): ``I = O(n + d)``, ``D = n`` (each row's level reads
-        the levels of earlier rows, a sequential recurrence), ``L = O(1)`` tensor
-        kernels and ``S = O(1)`` bulk host copies. Accelerator (one wavefront
-        per level): ``I = O(d log d)`` (one stable sort of the reverse
-        adjacency plus work proportional to the edges leaving each frontier),
-        ``D = lv`` dependent wavefronts, ``L = O(lv)`` and ``S = O(lv)`` (the
-        frontier size and its unique/nonzero selection are read back per
-        level). ``Q`` is the bytes of the index arrays passed per pass,
-        ``O(z w)``. The schedule is a function of the pattern, so callers
-        build it once per matrix.
-        Work-depth: ``I/D`` is about 1 on CPU (a sequential chain) and
-        ``d/lv`` on an accelerator.
+        ``W = 0``, ``I = O(n + d)``, ``Q = (n + z) w + 8 (n + lv)``, ``D = n``, ``L = 12``
+        (unverified), ``S = 2`` on the CPU, with ``z = nnz``, ``d`` the strict dependencies and
+        ``lv`` the levels. The extension walks the rows once (each row's level reads the levels of
+        earlier rows, a sequential recurrence); the two ``S`` are the boolean-mask selections of the
+        dependency edges.
+
+        Breakdown: Accelerator (one wavefront per level): ``I = O(d log d)`` (one stable sort of the
+        reverse adjacency plus work proportional to the edges leaving each frontier), ``D = lv``,
+        ``L = 20 lv`` and ``S = 5 lv + 2`` (unverified: the unique, nonzero, bincount and
+        ``repeat_interleave`` of each wavefront read their sizes back). The schedule is a function
+        of the pattern, so callers build it once per matrix.
+
+        Complexity: ``O(n + d)`` time and memory on the CPU, ``O(d log d)`` time on an
+        accelerator.
+
+        Roofline: integer-bound (``W = 0``, ``I`` above); not a flop roofline.
+
+        Work-depth: ``I/D`` is about 1 on the CPU (a sequential chain) and ``d / lv`` on an
+        accelerator.
 
     Args:
         matrix (torch.Tensor): Sparse CSR matrix, shape ``(n, n)``.
@@ -267,26 +283,41 @@ class PreparedTriangularSolve(nn.Module):
     The values are captured at construction.
 
     Cost:
-        One ``solve``, ``k`` right-hand-side columns, ``t`` strict entries of the
-        selected triangle, ``lv`` levels, ``m`` the largest strict row count,
-        ``V = 8`` bytes per ``float64``: ``W = (2t + 2n)k`` (a multiply and an
-        add per strict entry, a subtract and a divide per row), ``D = lv
-        (ceil(log2 m) + 1)`` (the levels are a dependent chain, each a segment
-        sum), ``L = O(lv)`` (a constant dozen small kernels per level: gathers,
-        multiply, ``index_add``, subtract, divide, ``where``, scatter) and
-        ``S = 0``. ``Q`` counts the touched entries and rows of each level
-        plus the per-kernel temporaries, so it is a small multiple of
-        ``t (V + 8) k + Vnk``; the kernel count, not the traffic, dominates at
-        small ``n``. A vendor library solve (``LibraryTriangularSolve``) has the
-        same ``W`` with ``L = 1``.
-        Construction: ``I = O(t log t)`` for the schedule and the by-level
-        sort (``level_schedule`` plus one argsort), one host copy of the level
-        sizes and counts (``S = 2``).
-        Roofline: ``W/Q`` is below 0.1 flop per byte (memory- and
-        launch-bound).
-        Work-depth: ``W/D = (2t + 2n)k / (lv (ceil(log2 m) + 1))``, about
-        ``10^3`` for 3D problems: the depth limits parallel speed-up, so this
-        belongs on the CPU or in a library kernel, not on an accelerator.
+        Symbols: ``t`` strict entries of the selected triangle, ``lv`` levels, ``m`` the
+        largest strict row count, ``z = nnz``, ``V = 8`` bytes per ``float64``.
+
+        Setup:
+            ``W = 0``, ``Q = O(z (V + w) + 24 t)``, ``D = ceil(log2 t)^2 + lv``, ``L = 45``, ``S =
+            2``, plus the cost of ``level_schedule``.
+
+            Breakdown: The by-level argsort of the entries is the dominant step; the level sizes and
+            counts reach the host in two copies (``S = 2``), so the solves slice without
+            synchronising. ``L`` is unverified.
+
+            Complexity: ``O(t log t + n)`` time, ``O(t + n)`` memory (the sorted entries).
+
+            Roofline: integer-bound (``W = 0``, ``I = O(t log t)``); not a flop roofline.
+
+            Work-depth: ``I/D = t log t / (ceil(log2 t)^2 + lv)`` (parallel sort, then a
+            chain of ``lv`` only through the schedule).
+        Apply, per call with ``k`` columns:
+            ``W = (2 t + 2 n) k`` (a multiply and an add per strict entry, a subtract and a divide
+            per row), ``Q = O(t (V + 8) k + V n k)`` (the touched entries and rows of each level
+            plus the per-kernel temporaries, a small multiple of that), ``D = lv (ceil(log2 m) +
+            1)`` (the levels are a dependent chain, each a segment sum), ``L = 12 lv + 1`` (gathers,
+            multiply, ``index_add``, subtract, divide, ``where``, scatter per level), ``S = 0``
+            (``1`` when ``active`` is given without ``current``).
+
+            Breakdown: The previous per-call implementation was ``O(lv z)``; a vendor library solve
+            (``LibraryTriangularSolve``) has the same ``W`` with ``L = 1``.
+
+            Complexity: ``O(t k + n k)`` time, ``O(n k)`` workspace.
+
+            Roofline: ``W/Q`` is below 0.1 flop per byte (memory- and launch-bound).
+
+            Work-depth: ``W/D = (2 t + 2 n) k / (lv (ceil(log2 m) + 1))``, about ``10^3``
+            for 3D problems: the depth limits parallel speed-up, so this belongs on the
+            CPU or in a library kernel, not on an accelerator.
 
     Args:
         matrix (torch.Tensor): Sparse CSR matrix, shape ``(n, n)``.
@@ -485,18 +516,33 @@ class LibraryTriangularSolve(nn.Module):
     the solve captures its values at construction, so it is rebuilt on every call.
 
     Cost:
-        One ``solve``, ``k`` columns, ``T`` the stored triangle with
-        ``nnz(T)`` entries, ``w`` the index width, ``V = 8`` bytes per
-        ``float64``: ``W = 2 nnz(T) k``, ``Q = nnz(T)(V + w) + (n + 1)w +
-        2Vnk``, ``L = 1`` (one library call, so the launch count does not
-        grow with the dependency depth) and ``S = 0``. The depth ``D = lv``
-        (the number of dependency levels) is the library's own recurrence and
-        is analytic, not measured; the library hides it inside one kernel.
-        Construction extracts the triangle once: ``W = 0``, ``I = O(nnz)``.
-        Roofline: ``W/Q`` is about 0.17 flop per byte with 4-byte indices
-        (memory-bound).
-        Work-depth: ``W/D = 2 nnz(T) k / lv``, the same depth limit as the
-        level-scheduled solve, but without its per-level launch latency.
+        Symbols: ``T`` the stored triangle with ``nnz(T)`` entries, ``lv`` its dependency
+        levels, ``w`` the index width, ``V = 8`` bytes per ``float64``.
+
+        Setup:
+            ``W = 0``, ``Q = z (V + w) + nnz(T) (V + w)``, ``D = ceil(log2 z) + 6``, ``L = 12``
+            (unverified), ``S = 4`` (three boolean-mask compactions and the ``bincount``),
+            extracting the triangle once.
+
+            Complexity: ``O(z)`` time, ``O(nnz(T))`` memory.
+
+            Roofline: integer-bound (``W = 0``, ``I = O(z)``); not a flop roofline.
+
+            Work-depth: ``I/D = z / (ceil(log2 z) + 6)`` (parallel mask and prefix sum).
+        Apply, per call with ``k`` columns:
+            ``W = 2 nnz(T) k``, ``Q = nnz(T)(V + w) + (n + 1) w + 2 V n k``, ``D = lv`` (the
+            library's own recurrence, analytic and hidden inside one kernel), ``L = 1`` (one library
+            call, so the launch count does not grow with the dependency depth; a strided target adds
+            one copy), ``S = 0``.
+
+            Complexity: ``O(nnz(T) k)`` time, ``O(n k)`` workspace.
+
+            Roofline: ``W/Q`` is about 0.11 flop per byte at ``k = 1``, ``w = 4`` and
+            ``nnz(T) = 3n`` (5-point stencil), approaching ``2 / (V + w) = 0.17`` as
+            ``nnz(T) / n`` grows (memory-bound).
+
+            Work-depth: ``W/D = 2 nnz(T) k / lv``, the same depth limit as the
+            level-scheduled solve, but without its per-level launch latency.
 
     Args:
         matrix (torch.Tensor): Sparse CSR matrix, shape ``(n, n)``.
@@ -627,16 +673,38 @@ class NativeTriangularSolve(LibraryTriangularSolve):
     pickle: pickling drops it and a load rebuilds it, as ``.to()`` does.
 
     Cost:
-        One ``solve``, ``k`` columns, ``T`` the stored triangle with ``nnz(T)``
-        entries, ``w`` the index width, ``V = 8`` bytes per ``float64``: ``W = 2 nnz(T)
-        k``, ``Q = nnz(T)(V + w) + (n + 1)w + 2Vnk`` with ``w = 4`` once the copy is
-        narrowed, ``L = 1`` (one call) and ``S = 0``. The substitution is sequential, so
-        the depth is ``D = n`` rows; the per-row dot is vectorised, not the rows. The
-        call also copies the right-hand side into column-major storage and back:
-        ``Q`` grows by ``4Vnk``. Construction validates and copies the triangle:
-        ``W = 0``, ``I = O(nnz(T))``.
-        Roofline: ``W/Q`` is about 0.17 flop per byte (memory-bound).
-        Work-depth: ``W/D = 2 nnz(T) k / n``, one row's dot per step.
+        Symbols: ``T`` the stored triangle with ``nnz(T)`` entries, ``lv`` its dependency
+        levels, ``w`` the index width (4 once the copy is narrowed), ``V = 8`` bytes per
+        ``float64``.
+
+        Setup:
+            ``W = 0``, ``Q = z (V + w) + 2 nnz(T) (V + w)``, ``D = ceil(log2 z) + 6``, ``L = 13``
+            (unverified), ``S = 4``: the inherited triangle extraction plus the extension's
+            validation and copy of the triangle.
+
+            Complexity: ``O(z)`` time, ``O(nnz(T))`` memory (two copies).
+
+            Roofline: integer-bound (``W = 0``, ``I = O(z)``); not a flop roofline.
+
+            Work-depth: ``I/D = z / (ceil(log2 z) + 6)`` (the copy is sequential, the
+            extraction parallel).
+        Apply, per call with ``k`` columns:
+            ``W = 2 nnz(T) k``, ``Q = nnz(T)(V + w) + (n + 1) w + 6 V n k`` (the call also copies
+            the right-hand side into column-major storage and back), ``D = n`` rows (a sequential
+            substitution; the per-row dot is vectorised, not the rows), ``L = 1`` (one call), ``S =
+            0``.
+
+            Breakdown: When the levels are wide (mean width at least 4096 rows), the pool has more
+            than one thread and ``k = 1``, the rows of each level run in parallel and ``D = lv``.
+
+            Complexity: ``O(nnz(T) k)`` time, ``O(n k)`` workspace.
+
+            Roofline: ``W/Q`` is about 0.07 flop per byte at ``k = 1``, ``w = 4`` and
+            ``nnz(T) = 3n`` (5-point stencil), approaching ``2 / (V + w) = 0.17`` as
+            ``nnz(T) / n`` grows, since the column-major copy adds ``6 V n k`` (memory-bound).
+
+            Work-depth: ``W/D = 2 nnz(T) k / n``, one row's dot per step; ``2 nnz(T) / lv``
+            on the wide-level parallel path.
 
     Args:
         matrix (torch.Tensor): Sparse CSR matrix, shape ``(n, n)``.
@@ -769,6 +837,20 @@ def prepare_triangular_solve(
 
     Resolved once, at setup (or when a holder moves to another device); ``solve`` itself
     never consults the device. See ``TRIANGULAR_SOLVER_BY_DEVICE``.
+
+    Cost:
+        ``W = 2 n``, ``Q = z (V + w) + 3 V n``, ``D = ceil(log2 n) + 6``, ``L = 4``, ``S = 1``,
+        with ``z = nnz``: the zero-pivot test reads the diagonal (``sparse_diagonal``, its
+        own cost added), takes ``abs`` and a compare, and reads one ``any`` back to the host
+        (CPU and CUDA entries only). The chosen class's ``Setup`` is added in full:
+        ``PreparedTriangularSolve`` on a zero pivot or another device,
+        ``LibraryTriangularSolve`` (MKL or cuSPARSE) or ``NativeTriangularSolve`` otherwise.
+
+        Complexity: ``O(n)`` for the test, then the chosen class's setup.
+
+        Roofline: ``W/Q`` is about 0.05 flop per byte (memory-bound).
+
+        Work-depth: ``W/D = 2 n / (ceil(log2 n) + 6)`` (parallel reduction).
 
     Args:
         matrix (torch.Tensor): Sparse CSR matrix, shape ``(n, n)``.

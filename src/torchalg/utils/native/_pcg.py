@@ -166,6 +166,28 @@ def pcg(
     ``sqrt(max((x_exact - x, r), 0))`` after every residual norm, the torch history's
     ``||x - x_exact||_A``; tracking it leaves every other output bitwise unchanged.
 
+    Cost:
+        ``W = T (2 z + 12 n + W_M)``, ``Q = T (z (V + w) + (n + 1) w + 11 V n + Q_M)``,
+        ``D = T (ceil(log2 m) + 3 (ceil(log2 n) + 1) + D_M + 4)``, ``L = 1``, ``S = 0``, for
+        ``T <= maxiter`` iterations (the run ends on the stopping test), ``z = nnz(A)``, ``m``
+        the longest row and ``W_M``, ``Q_M``, ``D_M`` the cost of one preconditioner apply. Per
+        iteration: the product ``q = A d`` (``2 z``), the dots ``(r, w)``, ``(d, q)``,
+        ``(r, r)`` (``6 n``), the updates of ``x``, ``r`` and ``d`` (``6 n``). Three or four
+        passes over fixed-size chunks run on ``torch.get_num_threads()`` threads, each finishing
+        with its dot partial; a Jacobi or identity preconditioner runs inside the update pass, a
+        triangular or multigrid one keeps its own pass. A deflation adds per iteration
+        ``4 n r_d + 2 r_d^2`` flops and ``2 V n r_d`` bytes for ``r_d`` deflation vectors. The
+        loop never leaves the extension, so no launches or host syncs occur.
+
+        Complexity: ``O(T (z + n))`` time plus the preconditioner, ``O(n)`` workspace.
+
+        Roofline: ``W/Q`` is about ``(2 z + 12 n) / (z (V + w) + 11 V n)``, 0.1 to 0.15 flop per
+        byte (memory-bound).
+
+        Work-depth: ``W/D`` is parallel within an iteration (chunks) and the ``T`` iterations
+        are the chain; a sequential preconditioner (natural-order Gauss-Seidel, triangular
+        solve) dominates ``D_M``.
+
     Args:
         matrix: float64 CPU CSR system matrix with int32 or int64 indices.
         b: float64 right-hand side, shape ``(n,)``.
@@ -232,6 +254,22 @@ def pcg_block(
     ``b[:, j]`` run for ``iterations`` steps without a stopping test. Runs on the
     extension's pool of ``torch.get_num_threads()`` threads, bitwise the same on any count.
 
+    Cost:
+        ``W = T (2 z k + 12 n k + W_M k)``, ``Q = T (z (V + w) + (n + 1) w + 11 V n k + Q_M)``,
+        ``D = T (ceil(log2 m) + 3 (ceil(log2 n) + 1) + D_M + 4)``, ``L = 1``, ``S = 0``, for
+        exactly ``T = iterations`` steps and ``k`` columns (no stopping test). The matrix and
+        the preconditioner's matrices are read once per iteration for the whole block, so the
+        block raises the intensity: ``W/Q`` tends to ``(2 z + 12 n) / (11 V n)`` as ``k`` grows.
+        Per-column dots keep the chunk order of ``pcg``.
+
+        Complexity: ``O(T (z + n) k)`` time plus the preconditioner, ``O(n k)`` workspace.
+
+        Roofline: ``W/Q`` rises from about 0.12 flop per byte at ``k = 1`` toward
+        ``(2 z + 12 n) k / (z (V + w) + 11 V n k)``, so it leaves the memory-bound regime as
+        ``k`` grows.
+
+        Work-depth: as ``pcg``; the ``k`` columns add parallelism within each pass.
+
     Args:
         matrix: float64 CPU CSR system matrix with int32 or int64 indices.
         b: float64 right-hand sides, shape ``(n, k)``.
@@ -264,6 +302,19 @@ def pcg_block_trace(
     matrix: torch.Tensor, b: torch.Tensor, preconditioner: PcgPreconditioner, iterations: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``pcg_block`` recording the residual and iterate block of every step.
+
+    Cost:
+        ``W = T (2 z k + 12 n k + W_M k)``, ``Q = T (z (V + w) + (n + 1) w + 13 V n k + Q_M)``,
+        ``D = T (ceil(log2 m) + 3 (ceil(log2 n) + 1) + D_M + 4)``, ``L = 1``, ``S = 0``:
+        ``pcg_block`` plus the residual and iterate blocks of every step written out
+        (``2 V n k`` per iteration).
+
+        Complexity: ``O(T (z + n) k)`` time plus the preconditioner, ``O(T n k)`` memory (the
+        histories).
+
+        Roofline: as ``pcg_block``, with the history writes adding to ``Q``.
+
+        Work-depth: as ``pcg_block``.
 
     Args:
         matrix: float64 CPU CSR system matrix with int32 or int64 indices.

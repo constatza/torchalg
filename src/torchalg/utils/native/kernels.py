@@ -160,6 +160,19 @@ def level_schedule(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Rows by ascending dependency level (stable) and the number of rows per level.
 
+    Cost:
+        ``W = 0``, ``I = O(n + d)``, ``Q = 2 d w + 8 (n + lv)``, ``D = n``, ``L = 1``,
+        ``S = 0``, for ``d`` strict dependencies, ``lv`` levels and index width ``w``. The
+        extension walks the rows once in order, each row's level reading the levels of earlier
+        rows (``level(i) = 1 + max level(j)``), then sorts the rows stably by level; nothing in
+        it is parallel.
+
+        Complexity: ``O(n + d)`` time, ``O(n)`` memory.
+
+        Roofline: integer-bound (``W = 0``, ``I = O(n + d)``); not a flop roofline.
+
+        Work-depth: ``I/D = (n + d) / n``, about 1 (a sequential recurrence).
+
     Args:
         dep_row: Row of each strict dependency, non-decreasing, on the CPU.
         dep_col: Column of each strict dependency; ``dep_row`` is cast to its index dtype.
@@ -178,6 +191,19 @@ def depth_neighborhood(
     crow: torch.Tensor, col: torch.Tensor, n: int, depth: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Off-diagonal pattern of the boolean matrix power ``A ** depth`` as CSR indices.
+
+    Cost:
+        ``W = 0``, ``I = Σ_rows Σ_{t<d} Σ_{frontier} deg + z_d log2 z_d``,
+        ``Q = (n + z) w + 8 n + 8 z_d``, ``D = I_row`` (the integer work of the costliest row),
+        ``L = 1``, ``S = 0``, for ``z = nnz``, ``z_d`` the stored size of the reach and depth
+        ``d``. Each row expands a deduplicated frontier ``d`` times and sorts its reach; rows
+        are independent and run in blocks of 64 on ``torch.get_num_threads()`` threads.
+
+        Complexity: ``O(Σ frontier degrees + z_d log z_d)`` time, ``O(n + z_d)`` memory.
+
+        Roofline: integer-bound (``W = 0``, ``I`` above); not a flop roofline.
+
+        Work-depth: ``I/D = I / I_row`` (parallel across rows; one row is sequential).
 
     Args:
         crow: CSR row pointer of ``A``, on the CPU.
@@ -201,6 +227,19 @@ def ls_candidates(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Each fine row's coarse columns of the depth-``depth`` reach, as sorted pairs.
 
+    Cost:
+        ``W = 0``, ``I = Σ_{fine rows} Σ_{t<d} Σ_{frontier} deg + z_c log2 z_c``,
+        ``Q = (n + z) w + n + 16 z_c``, ``D = I_row``, ``L = 1``, ``S = 0``, for ``z_c``
+        returned ``(fine row, coarse column)`` pairs and depth ``d``. Only the fine rows expand,
+        in blocks of 64 on ``torch.get_num_threads()`` threads; the coarse rows' reach is never
+        stored.
+
+        Complexity: ``O(Σ frontier degrees + z_c log z_c)`` time, ``O(n + z_c)`` memory.
+
+        Roofline: integer-bound (``W = 0``, ``I`` above); not a flop roofline.
+
+        Work-depth: ``I/D = I / I_row`` (parallel across fine rows).
+
     Args:
         crow: CSR row pointer of ``A``, on the CPU.
         col: CSR column indices of ``A`` (strictly ascending per row), same dtype as ``crow``.
@@ -220,6 +259,20 @@ def ls_candidates(
 
 def ic0_factor(crow: torch.Tensor, col: torch.Tensor, values: torch.Tensor, n: int) -> Ic0Arrays:
     """IC(0) factor of the lower triangle of a CSR matrix, with the transpose's structure.
+
+    Cost:
+        ``W = Σ_{(i,j)} (2 c_ij + 1) + Σ_i (2 d_i + 2)`` over the lower pattern, with ``c_ij``
+        the common columns of rows ``i`` and ``j`` before ``j`` and ``d_i`` the entries of row
+        ``i`` before its diagonal, ``Q = z (V + w) + z_L (V + 24) + 16 (n + 1) + (n + 1) w``,
+        ``D = W``, ``L = 1``, ``S = 0``, for ``z_L`` lower entries. One sequential pass analyses
+        and factors; the transpose structure and its permutation come out of the same call.
+
+        Complexity: ``O(z m)`` time with ``m`` the longest row, ``O(z)`` memory.
+
+        Roofline: ``W/Q`` is below 0.1 flop per byte (memory-bound).
+
+        Work-depth: ``W/D = 1`` (sequential; the level-scheduled torch factorization has
+        ``D = lv`` instead).
 
     Args:
         crow: CSR row pointer, on the CPU.
@@ -244,6 +297,18 @@ def standard_aggregation(
 ) -> torch.Tensor:
     """Greedy three-pass aggregate index per node of a strength graph.
 
+    Cost:
+        ``W = 0``, ``I = O(n + z)``, ``Q = (n + 1) w + z w + 8 n``, ``D = n``, ``L = 1``,
+        ``S = 0``, for ``z`` stored entries of the strength graph. Three sequential passes
+        (seed, attach, number); the second reads each unassigned node's neighbours in storage
+        order, so the result depends on that order.
+
+        Complexity: ``O(n + z)`` time, ``O(n)`` memory.
+
+        Roofline: integer-bound (``W = 0``, ``I = O(n + z)``); not a flop roofline.
+
+        Work-depth: ``I/D = (n + z) / n`` (a sequential greedy chain).
+
     Args:
         crow: CSR row pointer of the strength graph, on the CPU.
         col: CSR column indices, same dtype as ``crow``; strictly ascending per row under
@@ -263,6 +328,19 @@ def standard_aggregation(
 def dense_ic0_factor(matrix: torch.Tensor) -> torch.Tensor:
     """Dense lower IC(0) factor of a square float64 CPU matrix.
 
+    Cost:
+        ``W = Σ_k r_k (r_k + 1)``, at most ``n^3 / 3`` for a full lower pattern,
+        ``Q = 2 V n^2``, ``D = W``, ``L = 1``, ``S = 0``, with ``r_k`` the stored entries below
+        pivot ``k``: a square root and ``r_k`` scalings per pivot, then one multiply-subtract
+        per stored lower pair among them. The factor is a dense ``n x n`` buffer.
+
+        Complexity: ``O(n^3)`` time, ``O(n^2)`` memory.
+
+        Roofline: ``W/Q`` is at most ``n / 48`` flops per byte (compute-bound for a full pattern
+        at large ``n``, though one thread).
+
+        Work-depth: ``W/D = 1`` (sequential right-looking loop).
+
     Args:
         matrix: Dense system matrix ``A``, shape ``(n, n)``.
 
@@ -278,6 +356,19 @@ def dense_ic0_factor(matrix: torch.Tensor) -> torch.Tensor:
 def dense_ilu0_factor(matrix: torch.Tensor) -> torch.Tensor:
     """Dense packed ILU(0) factor of a square float64 CPU matrix.
 
+    Cost:
+        ``W = Σ_k (r_k + 2 r_k c_k)``, at most ``2 n^3 / 3`` for a full pattern,
+        ``Q = 3 V n^2``, ``D = W``, ``L = 1``, ``S = 0``, with ``r_k`` the stored entries below
+        pivot ``k`` and ``c_k`` those right of the diagonal in row ``k``: scalings, then one
+        multiply-subtract per stored pair. The factor starts as a copy of ``A``.
+
+        Complexity: ``O(n^3)`` time, ``O(n^2)`` memory.
+
+        Roofline: ``W/Q`` is at most ``n / 36`` flops per byte (compute-bound for a full pattern
+        at large ``n``, though one thread).
+
+        Work-depth: ``W/D = 1`` (sequential right-looking loop).
+
     Args:
         matrix: Dense system matrix ``A``, shape ``(n, n)``.
 
@@ -291,6 +382,18 @@ def bootcmatch_matching(
     crow: torch.Tensor, col: torch.Tensor, values: torch.Tensor, fine_only: torch.Tensor
 ) -> torch.Tensor:
     """Round-based locally-dominant-edge matching of a CSR weight matrix.
+
+    Cost:
+        ``W = 0``, ``I = O(z)``, ``Q = (n + 1) w + z (V + w) + 9 n``, ``D = n``, ``L = 1``,
+        ``S = 0``. The extension runs the torch loop's rounds sequentially on a worklist that
+        recomputes a vertex only after its target was deactivated, so ``I`` is ``O(z)`` for
+        typical graphs and larger only when targets churn (unverified).
+
+        Complexity: ``O(z)`` time, ``O(n + z)`` memory.
+
+        Roofline: integer-bound (``W = 0``, ``I = O(z)``); not a flop roofline.
+
+        Work-depth: ``I/D = z / n`` (sequential).
 
     Args:
         crow: CSR row pointer, on the CPU.
@@ -308,6 +411,19 @@ def bootcmatch_matching(
 
 def ilu0_factor(crow: torch.Tensor, col: torch.Tensor, values: torch.Tensor, n: int) -> Ilu0Arrays:
     """ILU(0) of a CSR matrix on its full stored pattern, with both solve triangles.
+
+    Cost:
+        ``W = Σ_{(i,k), k<i} (1 + 2 c_ik)`` over the stored strictly-lower entries, with
+        ``c_ik`` the stored columns ``j > k`` that rows ``i`` and ``k`` share,
+        ``Q = z (2 V + w) + (z + n)(V + 8) + 17 (n + 1) w``, ``D = W``, ``L = 1``, ``S = 0``.
+        One sequential pass analyses and factors; the unit-lower and upper triangles come out of
+        the same call.
+
+        Complexity: ``O(z m)`` time with ``m`` the longest row, ``O(z)`` memory.
+
+        Roofline: ``W/Q`` is below 0.1 flop per byte (memory-bound).
+
+        Work-depth: ``W/D = 1`` (sequential).
 
     Args:
         crow: CSR row pointer, on the CPU.
@@ -333,6 +449,18 @@ def csr_diagonal(
 ) -> torch.Tensor:
     """Diagonal of a CSR matrix; a row with no stored diagonal entry reads ``0.0``.
 
+    Cost:
+        ``W = n``, ``Q = (n + 1) w + z w + 2 V n``, ``D = z``, ``L = 1``, ``S = 0``: one
+        sequential pass adds each stored diagonal entry onto zero (at most ``n`` adds, reading
+        values only there).
+
+        Complexity: ``O(z)`` time, ``O(n)`` memory.
+
+        Roofline: ``W/Q`` is about ``1 / (6w + 2V)``, 0.025 flop per byte at ``z = 5 n`` and
+        ``w = 4`` (memory-bound).
+
+        Work-depth: ``W/D = n / z`` (sequential).
+
     Args:
         crow: CSR row pointer, on the CPU.
         col: CSR column indices, same dtype as ``crow``.
@@ -354,6 +482,18 @@ def independent_set(
     col: torch.Tensor,
 ) -> torch.Tensor:
     """Compatible-relaxation independent set: fine-neighbour count plus measure, heaviest first.
+
+    Cost:
+        ``W = 0``, ``I = O((n + z) log n)``, ``Q = (n + z) w + 10 n``, ``D = n``, ``L = 1``,
+        ``S = 0``. A max-heap yields the heaviest open node each step; selecting a node closes
+        its fine neighbours and raises the weight of each open node next to one of them, one
+        heap push per raise.
+
+        Complexity: ``O((n + z) log n)`` time, ``O(n + z)`` memory.
+
+        Roofline: integer-bound (``W = 0``, ``I`` above); not a flop roofline.
+
+        Work-depth: ``I/D = (n + z) log n / n`` (a sequential selection chain).
 
     Args:
         measure: float64 ``(n,)`` candidate measure, on the CPU.
@@ -380,6 +520,18 @@ def strength_of_connection(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Strong off-diagonal pattern ``|a_ij| >= theta sqrt(|a_ii a_jj|)`` of a CSR matrix.
 
+    Cost:
+        ``W = 0``, ``I = O(z)``, ``Q = z (V + w) + 2 (n + 1) w + n V + 8 z_s + 8 (n + 1)``,
+        ``D = z``, ``L = 1``, ``S = 0``, for ``z_s`` strong entries. One sequential pass tests
+        ``|a_ij| >= theta sqrt(|a_ii a_jj|)`` per stored entry (about ``3 z`` flops, counted in
+        ``I``).
+
+        Complexity: ``O(z)`` time, ``O(n + z_s)`` memory.
+
+        Roofline: integer-bound (``W = 0``, ``I = O(z)``); not a flop roofline.
+
+        Work-depth: ``I/D = 1`` (sequential).
+
     Args:
         crow: CSR row pointer, on the CPU.
         col: CSR column indices (strictly ascending per row), same dtype as ``crow``.
@@ -398,6 +550,18 @@ def node_strength(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Strong node pattern ``a_ij^2 >= theta^2 |a_ii| |a_jj|`` of a one-dof-per-node CSR matrix.
 
+    Cost:
+        ``W = 0``, ``I = O(z)``, ``Q = z (V + w) + 2 (n + 1) w + n V + 8 z_s + 8 (n + 1)``,
+        ``D = z``, ``L = 1``, ``S = 0``, for ``z_s`` strong entries. One sequential pass tests
+        ``a_ij^2 >= theta^2 |a_ii| |a_jj|`` per stored entry (about ``3 z`` flops, counted in
+        ``I``).
+
+        Complexity: ``O(z)`` time, ``O(n + z_s)`` memory.
+
+        Roofline: integer-bound (``W = 0``, ``I = O(z)``); not a flop roofline.
+
+        Work-depth: ``I/D = 1`` (sequential).
+
     Args:
         crow: CSR row pointer, on the CPU.
         col: CSR column indices (strictly ascending per row), same dtype as ``crow``.
@@ -415,6 +579,18 @@ def strength_aggregation(
     crow: torch.Tensor, col: torch.Tensor, values: torch.Tensor, n: int, theta: float
 ) -> torch.Tensor:
     """Aggregate index per node of the strength graph of a CSR matrix, graph never built.
+
+    Cost:
+        ``W = 0``, ``I = O(z)``, ``Q = z (V + w) + 2 (n + 1) w + n V + 8 n``, ``D = n``,
+        ``L = 1``, ``S = 0``. The strength test of ``strength_of_connection`` is re-evaluated at
+        each of the three aggregation passes (about three tests per entry, unverified) instead
+        of storing the graph, which saves the ``O(z_s)`` graph write and read.
+
+        Complexity: ``O(z)`` time, ``O(n)`` memory.
+
+        Roofline: integer-bound (``W = 0``, ``I = O(z)``); not a flop roofline.
+
+        Work-depth: ``I/D = z / n`` (sequential greedy chain).
 
     Args:
         crow: CSR row pointer, on the CPU.
@@ -435,6 +611,19 @@ def triangular_solver(
     triangle: torch.Tensor, direction: Literal["forward", "backward"]
 ) -> TriangularSolver:
     """Native copy of a CSR triangle that stores every diagonal entry.
+
+    Cost:
+        ``W = 0``, ``I = O(z_T)``, ``Q = 2 z_T (V + w) + 2 (n + 1) w``, ``D = n``, ``L = 1``,
+        ``S = 0``, for the triangle's ``z_T`` entries: one sequential pass validates the
+        structure (every diagonal stored at the row's end for a lower triangle, its start for an
+        upper one) while copying it. The level schedule of the solve is built lazily at the
+        first solve that could split it.
+
+        Complexity: ``O(z_T)`` time, ``O(z_T)`` memory (the copy).
+
+        Roofline: integer-bound (``W = 0``, ``I = O(z_T)``); not a flop roofline.
+
+        Work-depth: ``I/D = z_T / n`` (sequential).
 
     Args:
         triangle: float64 sparse CSR lower (``"forward"``) or upper (``"backward"``)
@@ -457,6 +646,25 @@ def triangular_solver(
 
 def triangular_solve(solver: TriangularSolver, rhs: torch.Tensor) -> torch.Tensor:
     """Solve ``T x = rhs`` for every column of ``rhs``.
+
+    Cost:
+        ``W = 2 z_T k``, ``Q = z_T (V + w) + (n + 1) w + 4 V n k``, ``D = n``, ``L = 1``, ``S = 0``,
+        for the triangle's ``z_T`` entries and ``k`` columns: each row is one dot over its stored
+        entries (faer's expression), the block copied into a work array and back (``4 V n k``). Rows
+        resolve in sequence.
+
+        Breakdown: When the dependency levels are wide (mean width at least 4096 rows), the pool has
+        more than one thread and the schedule is built, the rows of each level run in parallel and
+        ``D = lv`` levels.
+
+        Complexity: ``O(z_T k)`` time, ``O(n k)`` workspace.
+
+        Roofline: ``W/Q`` is about 0.08 flop per byte at ``k = 1``, ``w = 4`` and ``z_T = 3n``
+        (5-point stencil), approaching ``2 / (V + w) = 0.17`` as ``z_T / n`` grows, since the
+        work-array copy adds ``4 V n k`` (memory-bound).
+
+        Work-depth: ``W/D = 2 z_T k / n`` (sequential rows), ``2 z_T k / lv`` on the
+        level-parallel path.
 
     Args:
         solver: Handle from ``triangular_solver``.
@@ -483,6 +691,19 @@ def gauss_seidel(
     matrix: torch.Tensor, zero_pivot_tol: float, order: SweepOrder = SweepOrder.NATURAL
 ) -> GaussSeidel:
     """Native copy of a square CSR matrix for symmetric Gauss-Seidel sweeps.
+
+    Cost:
+        ``W = 0``, ``I = O(z)``, ``Q = 2 z (V + w) + 3 (n + 1) w``, ``D = n``, ``L = 1``,
+        ``S = 0``: one sequential pass validates and copies the matrix, splits each row at its
+        diagonal and, for the level schedule of the sweeps, scans the dependency chains once.
+        ``SweepOrder.MULTICOLOR`` adds the greedy colouring (``I = O(z)``, sequential) and
+        stores each row in sweep order.
+
+        Complexity: ``O(z)`` time, ``O(z)`` memory (the copy).
+
+        Roofline: integer-bound (``W = 0``, ``I = O(z)``); not a flop roofline.
+
+        Work-depth: ``I/D = z / n`` (sequential).
 
     Args:
         matrix: float64 sparse CSR matrix on the CPU, columns strictly ascending per row.
@@ -512,6 +733,18 @@ def greedy_coloring(matrix: torch.Tensor) -> torch.Tensor:
     ascending order takes the smallest colour its coloured neighbours leave free. Only the
     indices cross, copied to the host when ``matrix`` lives elsewhere.
 
+    Cost:
+        ``W = 0``, ``I = O(z)``, ``Q = 3 z w + 3 (n + 1) w + 8 n``, ``D = n``, ``L = 1``, ``S = 2``
+        (the two index copies to the host; none on the CPU). The transposed pattern is built by
+        counting (``O(z)``), then each row in ascending order takes the smallest colour its coloured
+        neighbours leave free. The colour count is at most one more than the largest degree.
+
+        Complexity: ``O(z)`` time, ``O(n + z)`` memory.
+
+        Roofline: integer-bound (``W = 0``, ``I = O(z)``); not a flop roofline.
+
+        Work-depth: ``I/D = z / n`` (sequential greedy chain).
+
     Args:
         matrix: Square sparse CSR matrix.
 
@@ -538,6 +771,24 @@ def gauss_seidel_smooth(
     or of one wide dependency level, update in parallel; the result does not depend on
     the thread count.
 
+    Cost:
+        ``W = steps (2 (z + n) + 5 n) k`` plus ``(z - n) k`` once for a nonzero start, ``Q = steps
+        (z + n)(V + w) + O(V n k)``, ``D = steps (lv_f + lv_b)``, ``L = 1``, ``S = 0`` (unverified:
+        the per-iteration terms are the solve-time smoother of ``cost-model.md``), for ``k`` columns
+        and ``lv_f``, ``lv_b`` the dependency levels of the two triangles.
+
+        Breakdown: Natural order is a sequential recurrence, ``D = 2 n steps``. When both schedules
+        are wide (mean width at least 4096 rows) and the pool has more than one thread, each level's
+        rows run in parallel; with the multicolour order each colour class is one parallel step and
+        ``D = 2 steps c_g`` for ``c_g`` colours, whatever the level widths.
+
+        Complexity: ``O(steps (z + n) k)`` time, ``O(n k)`` workspace.
+
+        Roofline: ``W/Q`` is about 0.17 flop per byte at ``k = 1`` (memory-bound).
+
+        Work-depth: ``W/D = (2 (z + n) + 5 n) k / (lv_f + lv_b)`` per iteration (level-limited
+        in natural order, parallel in colour classes for multicolour).
+
     Args:
         handle: Handle from ``gauss_seidel``.
         rhs: float64 right-hand sides, shape ``(n, k)``.
@@ -558,6 +809,23 @@ def arnoldi(
     matrix: torch.Tensor, first: torch.Tensor, steps: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``steps`` Arnoldi steps on ``torch.get_num_threads()`` threads, modified Gram-Schmidt.
+
+    Cost:
+        ``W = 2 z m + 2 n m (m + 1) + 5 n m``,
+        ``Q = m (z (V + w) + (n + 1) w + 2 V n) + 2 V n m (m + 1)``,
+        ``D = m (m + 1) / 2 (ceil(log2 n) + 1)``, ``L = 1``, ``S = 0``, for ``m = steps`` Krylov
+        steps: one SpMV per step plus modified Gram-Schmidt against the growing basis (a dot and
+        an axpy per basis vector). The SpMV rows, the chunked dots and the vector updates run on
+        ``torch.get_num_threads()`` threads; the projections against successive basis vectors
+        are sequential, which sets the depth. The host eigensolve of the Hessenberg matrix is
+        not included.
+
+        Complexity: ``O(m (z + n m))`` time, ``O(n m)`` memory (the basis).
+
+        Roofline: ``W/Q`` is below 0.2 flop per byte (memory-bound).
+
+        Work-depth: ``W/D = (2 z + 2 n (m + 1) + 5 n) / ((m + 1) / 2 (ceil(log2 n) + 1))``,
+        large per step and bounded by the ``m^2`` projection chain.
 
     Args:
         matrix: Square float64 CSR matrix with int32 or int64 indices.

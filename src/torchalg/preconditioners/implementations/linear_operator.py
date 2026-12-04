@@ -59,11 +59,27 @@ class LinearOperatorPreconditioner(StaticSetupPreconditioner):
     is a plain class - no ``nn.Module`` needed.
 
     Cost:
-        Setup: none (``W = 0``, ``D = 0``, ``L = 0``, ``S = 0``).
-        Apply: the wrapped operator's, ``W = W_op``, ``Q = Q_op``, ``D = D_op``,
-        ``L = L_op`` and ``S = S_op``, plus a shape check on the host. An output whose
-        shape differs from the residual's is reshaped: a free view when it is
-        contiguous, otherwise one copy (``Q = 2Vnk`` more, ``L = L_op + 1``).
+        Setup:
+            none, ``W = 0``, ``Q = 0``, ``D = 0``, ``L = 0``, ``S = 0``.
+
+            Complexity: O(1) time and memory (the callable is held by reference).
+
+            Roofline: none; no kernel runs.
+
+            Work-depth: none; nothing to parallelise.
+        Apply, per call:
+            the wrapped operator's, ``W = W_op``, ``Q = Q_op``, ``D = D_op``, ``L = L_op`` and ``S =
+            S_op``, plus a shape check on the host.
+
+            Breakdown: an output whose shape differs from the residual's is reshaped, a free view
+            when it is contiguous, otherwise one copy (``2Vnk`` more bytes, one more launch), with
+            ``V = 8`` bytes per ``float64`` and ``k`` columns.
+
+            Complexity: that of the wrapped operator, plus O(n k) for the rare copy.
+
+            Roofline: W_op / Q_op of the wrapped operator.
+
+            Work-depth: W_op / D_op of the wrapped operator.
 
     Args:
         operator (Callable[[torch.Tensor], torch.Tensor]): Callable applying

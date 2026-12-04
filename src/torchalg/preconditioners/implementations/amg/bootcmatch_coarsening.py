@@ -137,25 +137,35 @@ class BootCMatchCoarsening:
             Dense ``(n, n)`` matrix, ``c`` the coarse dimension (about ``n / 2``,
             one column per matched pair or singleton), ``R`` the matching rounds
             (data dependent; the loop runs ``R`` rounded up to a multiple of 4),
-            ``V = 8`` bytes per ``float64``, once per level. Edge weights (eq. 10,
-            every ``(i, j)`` position, then masked to the stored edges):
-            ``W`` about ``10n^2``, ``Q`` about ``20Vn^2``, about 20 kernels of
-            constant depth. Matching: per round an ``n^2`` mask, ``where``, copy and
-            row ``argmax`` (``n^2`` comparisons, ``Q`` about ``5Vn^2``, depth
-            ``ceil(log2 n) + O(1)``, about 18 kernels), with one host read of the
-            stop condition every fourth round. Aggregates: ``O(n)`` vectorized work
-            and one host read of ``c``. Prolongator scatter into a dense ``n x c``
-            tensor, Galerkin ``(P^T A) P`` and the coarse smooth vector ``P^T w``.
-            In total ``W = 2cn^2 + 2c^2 n + 2nc + (10 + R)n^2 + O(n)``,
-            ``Q`` about ``V(20 + 5R)n^2 + 2Vn c``,
-            ``D = R(ceil(log2 n) + O(1)) + O(log n)``, ``L = 22R + 70`` approximately and
+            ``V = 8`` bytes per ``float64``, once per level:
+            ``W = 2 c n^2 + 2 c^2 n + 2 n c + 10 n^2 + O(n)`` and
+            ``I = R n^2`` (the matching comparisons are not flops),
+            ``Q = V (20 + 5R) n^2 + 2 V n c`` (about),
+            ``D = R (ceil(log2 n) + O(1)) + O(log n)``, ``L = 22R + 70`` approximately and
             ``S = R / 4 + 2`` (the stop checks at rounds ``0, 4, ..., R`` and the coarse
             dimension).
-            Roofline: the Galerkin GEMMs are compute-bound; the weight and matching
-            passes are memory-bound ``n^2`` sweeps.
+
+            Breakdown: edge weights (eq. 10, every ``(i, j)`` position, then masked to the
+            stored edges) cost about ``10 n^2`` flops and ``20 V n^2`` bytes in about 20
+            kernels of constant depth. Matching: per round an ``n^2`` mask, ``where``, copy and
+            row ``argmax`` (``n^2`` comparisons, about ``5 V n^2`` bytes, depth
+            ``ceil(log2 n) + O(1)``, about 18 kernels), with one host read of the stop
+            condition every fourth round. Aggregates: ``O(n)`` vectorized work and one host
+            read of ``c``. Prolongator scatter into a dense ``n x c`` tensor, Galerkin
+            ``(P^T A) P`` and the coarse smooth vector ``P^T w``.
+
+            Complexity: ``O((c + R) n^2)`` time, ``O(n^2)`` memory (the weights, the
+            masked copies and the dense ``n x c`` prolongator).
+
+            Roofline: ``W/Q`` is about ``(2c + 10) / (8 (20 + 5R))`` flops per byte over
+            the phase; the Galerkin GEMMs are compute-bound at large ``n``, the weight
+            and matching passes are memory-bound ``n^2`` sweeps (the matching itself
+            is integer-bound, ``W = 0``).
+
             Work-depth: every round is fully parallel over the ``n^2`` positions, so
             the depth is set by ``R``, not by ``n`` (unlike the host-sequential
             aggregation of ``AggregationCoarsening``).
+
             Sweeps: with ``s = matching_sweeps`` the steps above repeat on each
             successive coarse matrix (each about half the previous size) and ``s - 1``
             products chain the prolongators (one entry per row, ``W = O(n)``), so every

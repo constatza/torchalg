@@ -29,6 +29,18 @@ from torchalg.sparse.kernels.triangular import _require_csr
 def sparse_make_bridge(tentative: torch.Tensor, dofs_per_node: int) -> torch.Tensor:
     """Extend ``T`` by one always-zero dof per node, sparse CSR input.
 
+    Cost:
+        An index remap, ``W = 0``, ``I = O(n)`` (one scatter, one cumulative sum over the new row
+        counts), ``Q = w (2n + 2n_new)`` for the row-count and offset arrays (``w`` the index width,
+        ``n_new = n + n_nodes``); ``col_indices()`` and ``values()`` are shared, not copied, ``D =
+        O(log n)``, ``L = O(1)`` (about 8) and ``S = 0``.
+
+        Complexity: O(n) time and memory (independent of ``nnz``).
+
+        Roofline: integer-bound (W = 0, I = O(n)); not a flop roofline.
+
+        Work-depth: W/D = 0; the scan is parallel, ``D = O(log n)``.
+
     Args:
         tentative (torch.Tensor): Sparse CSR ``T``, shape
             ``(n_nodes * dofs_per_node, n_coarse)``.

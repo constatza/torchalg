@@ -130,6 +130,20 @@ def adaptive_theta_scan(
     is called a finite, predictable number of times no matter how
     pathological it is.
 
+    Cost:
+        ``W = 0``, ``I = O(E log E)``, ``Q = 0``, ``D = E`` (each ``evaluate`` call waits for
+        the previous one), ``L = 0``, ``S = 0`` for the scan itself, with ``E`` the number of
+        ``evaluate`` calls: ``E = min(max(round((theta_max - theta_min) / step) + 1, 2),
+        max_coarse_samples)`` coarse samples plus one per bisection, at most
+        ``max_total_samples``. The total cost is ``E`` times the cost of ``evaluate`` (one
+        coarsening and its dimension read), plus the host bookkeeping above.
+
+        Complexity: ``O(E log E)`` time and ``O(E)`` memory beyond the ``evaluate`` calls.
+
+        Roofline: integer-bound (``W = 0``, ``I = O(E log E)``); not a flop roofline.
+
+        Work-depth: ``I/D`` is about ``log E`` (a sequential host loop).
+
     Args:
         theta_min (float): Lower bound of the search range.
         theta_max (float): Upper bound of the search range.

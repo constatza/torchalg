@@ -427,40 +427,49 @@ def adaptive_sa_hierarchy(
     ``candidate_iters=5``, ``max_levels=max_coarse=10``, ``num_candidates=1``.
 
     Cost:
-        Once per matrix, dense levels ``n_0 = n > ... > n_{N-1} = c`` (``N`` levels;
-        ``c`` grows with the candidate count, coarse nodes times candidates so far),
-        ``q`` = ``num_candidates``, ``s`` = ``candidate_iters``, ``V = 8`` bytes per
-        ``float64``. Building blocks, per level ``l``: a dense symmetric Gauss-Seidel
-        iteration ``W = 6n_l^2 + 2n_l``, ``D = 2n_l + O(log n_l)``, ``L = 6`` (see
-        ``PreparedSymmetricGaussSeidel``); a smoothed-aggregation level
-        ``W_SA,l = 4n_l^2 n_{l+1} + 2n_l n_{l+1}^2 + 3n_l^2 + W_rho,l`` (node strength,
-        host aggregation of depth ``3n_l``, ``fit_candidates``, the prolongator GEMM
-        ``D^-1 A T``, the Galerkin product, and an Arnoldi estimate ``W_rho,l`` of
-        ``rho(D^-1 A_l)``, ``P`` passes of ``2n_l^2 m + 4n_l m(m + 1)`` flops, never
-        memoized here); a GS-smoothed V(1,1) trial cycle
-        ``W_cyc = sum_l (12n_l^2 + 4n_l n_{l+1} + 5n_l) + 2c^2``,
-        ``D_cyc = sum_l 4n_l + O(N log n)``, ``L_cyc = 14N`` approximately.
-        The initial stage relaxes ``s`` iterations per level going down and again
-        coming up, with one SA level per step. Each of the ``q - 1`` general stages
-        rebuilds the SA hierarchy on the fixed aggregation, prepares it (one GS
-        preparation per level, ``S = 2`` each, and the coarse inverse, ``~ c^3`` on the
-        SPD path or ``~ 24c^3`` through ``pinv``), runs ``s`` trial cycles on the whole
-        hierarchy and ``s`` on each of the ``N - 2`` nested sub-hierarchies (each refit
-        costs two more Arnoldi estimates), then relaxes up with an indexed GS per
-        level. A final SA rebuild closes the setup.
-        In total ``W = 12s sum_l n_l^2 + (q + 1) sum_l W_SA,l
-        + (q - 1)[s N W_cyc + 24c^3 + 2N W_rho]`` approximately (quadratic in ``N``
-        through the nested sub-hierarchy solves), ``Q`` about ``V`` times the
-        dense matrix reads of those blocks (``n_l^2`` per GS triangle product and
-        solve, per Galerkin GEMM, per Arnoldi matvec),
-        ``D = 4s sum_l n_l + (q - 1) s N D_cyc + (q + 1) sum_l (3n_l + D_rho,l)
-        + (q - 1) O(c)`` approximately (the substitution recurrences, the host
-        aggregations and the coarse factorizations are all sequential),
-        ``L = (q - 1) s N L_cyc + O((q + 1) sum_l L_rho,l)`` and
-        ``S = O(q s N)`` (one residual-norm read per trial cycle, the GS
-        frozen-row tests, the aggregation, ``fit_candidates`` and Arnoldi reads, one
-        ``nonzero`` per indexed GS). The ``n_l^2``-sized dense GS triangles make every
-        trial cycle cost ``O(n^2)`` whatever the sparsity of ``A``.
+        Once per matrix, dense levels ``n_0 = n > ... > n_{N-1} = c`` (``N`` levels; ``c`` grows
+        with the candidate count, coarse nodes times candidates so far), ``q`` = ``num_candidates``,
+        ``s`` = ``candidate_iters``, ``V = 8`` bytes per ``float64``; the building blocks
+        ``W_SA,l``, ``W_cyc``, ``D_cyc``, ``L_cyc`` and the ``rho`` estimates are defined below.
+        In total ``W = 12s sum_l n_l^2 + (q + 1) sum_l W_SA,l + (q - 1)[s N W_cyc + 24c^3 + 2N
+        W_rho]`` approximately (quadratic in ``N`` through the nested sub-hierarchy solves),
+        ``Q = V sum_b r_b n_b^2`` (about; the sum runs over the blocks ``b`` below, each with
+        ``r_b`` dense matrix reads of ``n_b^2`` entries: per GS triangle product and solve, per
+        Galerkin GEMM, per Arnoldi matvec), ``D = 4s sum_l n_l + (q - 1) s N D_cyc + (q + 1)
+        sum_l (3n_l + D_rho,l) + (q - 1) O(c)`` approximately (the substitution recurrences, the
+        host aggregations and the coarse factorizations are all sequential),
+        ``L = (q - 1) s N L_cyc + O((q + 1) sum_l L_rho,l)`` and ``S = O(q s N)`` (one
+        residual-norm read per trial cycle, the GS frozen-row tests, the aggregation,
+        ``fit_candidates`` and Arnoldi reads, one ``nonzero`` per indexed GS).
+
+        Breakdown: per level ``l`` a dense symmetric Gauss-Seidel iteration costs
+        ``6n_l^2 + 2n_l`` flops, depth ``2n_l + O(log n_l)`` and 6 launches (see
+        ``PreparedSymmetricGaussSeidel``); a smoothed-aggregation level costs
+        ``W_SA,l = 4n_l^2 n_{l+1} + 2n_l n_{l+1}^2 + 3n_l^2 + W_rho,l`` (node strength, host
+        aggregation of depth ``3n_l``, ``fit_candidates``, the prolongator GEMM ``D^-1 A T``, the
+        Galerkin product, and an Arnoldi estimate ``W_rho,l`` of ``rho(D^-1 A_l)``, ``P`` passes of
+        ``2n_l^2 m + 2n_l m(m + 1) + 25m^3 + 3n_l(m + 1)`` flops with CPU modified Gram-Schmidt,
+        never memoized here); a GS-smoothed V(1,1) trial cycle costs
+        ``W_cyc = sum_l (12n_l^2 + 4n_l n_{l+1} + 5n_l) + 2c^2``, ``D_cyc = sum_l 4n_l + O(N log
+        n)``, ``L_cyc = 14N`` approximately. The initial stage relaxes ``s`` iterations per level
+        going down and again coming up, with one SA level per step. Each of the ``q - 1`` general
+        stages rebuilds the SA hierarchy on the fixed aggregation, prepares it (one GS preparation
+        per level, 2 host syncs each, and the coarse inverse, ``~ c^3`` on the SPD path or
+        ``~ 24c^3`` through ``pinv``), runs ``s`` trial cycles on the whole hierarchy and ``s`` on
+        each of the ``N - 2`` nested sub-hierarchies (each refit costs two more Arnoldi
+        estimates), then relaxes up with an indexed GS per level. A final SA rebuild closes the
+        setup. The ``n_l^2``-sized dense GS triangles make every trial cycle cost ``O(n^2)``
+        whatever the sparsity of ``A``. Operator and grid complexity of the final hierarchy:
+        ``C_op = sum_l n_l^2 / n_0^2``, ``C_g = sum_l n_l / n_0``; dense operators make a SpMV a
+        GEMV (``2 n^2 k`` flops, about ``V (n^2 + 2 n k)`` bytes).
+
+        Complexity: ``O((q - 1) s N C_op n^2 + (q + 1) n^2 n_1)`` time, ``O(C_op n^2)``
+        memory (the dense levels, the trial hierarchies and the GS triangles).
+
+        Roofline: ``sum W / sum Q`` is about 0.25 flops per byte for the relaxation and
+        matvec terms (memory-bound); the Galerkin and prolongator GEMMs are
+        compute-bound at large ``n_{l+1}``; aggregation is integer-bound.
+
         Work-depth: depth, not flops, limits the setup: every GS iteration is a
         ``2n_l``-step recurrence.
 
@@ -534,23 +543,41 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
     ``apply()`` many times).
 
     Cost:
-        Setup: ``adaptive_sa_hierarchy`` (see its cost: ``W``, ``D``, ``L`` and ``S``
-        there) plus the preparation of the solve-time cycle, one Gauss-Seidel
-        ``prepare`` per non-coarsest level (``W = 0``, ``D = 3``, ``L = 8``, ``S = 2``)
-        and the coarse inverse (``~ c^3`` SPD, ``~ 24c^3`` ``pinv``):
-        ``W = W_adaptive + 24c^3`` at most, ``D = D_adaptive + 3N + O(c)``,
-        ``L = L_adaptive + 8N + O(N)`` and ``S = S_adaptive + 2N + 1``. It
-        dominates the method's total cost.
-        Apply, one dense V(``n_pre``, ``n_post``) cycle with symmetric Gauss-Seidel,
-        ``nu = n_pre + n_post``, the pseudo-inverse coarse product; each step is
-        ``GaussSeidelSmoother``'s Apply (``6n_l^2 + 2n_l`` flops, depth
-        ``2(n_l + ceil(log2 n_l) + 2)``, 6 launches):
-        ``W = sum_l [6 nu n_l^2 + 4n_l n_{l+1} + 2 nu n_l] + 2c^2``,
-        ``Q = V(sum_l [3 nu n_l^2 + 2n_l n_{l+1} + O(nu n_l)] + c^2 + 2c)``,
-        ``D = sum_l [2 nu (n_l + ceil(log2 n_l) + 2) + 3(ceil(log2 n_l) + 4)]
-        + ceil(log2 c) + 1`` approximately, ``L = sum_l (6 nu + 2) + 1`` and ``S = 0``.
-        Roofline: apply is memory-bound (dense triangular sweeps and matvecs).
-        Work-depth: the sweeps' row recurrence makes the depth linear in ``n_l``.
+        Setup:
+            ``adaptive_sa_hierarchy`` (totals ``W_adaptive``, ``D_adaptive``, ``L_adaptive``,
+            ``S_adaptive``, ``Q_adaptive``, see its cost) plus the preparation of the solve-time
+            cycle: ``W = W_adaptive + 24c^3`` at most, ``D = D_adaptive + 3N + O(c)``,
+            ``L = L_adaptive + 8N + O(N)``, ``S = S_adaptive + 2N + 1`` and
+            ``Q = Q_adaptive + O(V c^2)`` (the coarse inverse). It dominates the method's total
+            cost.
+
+            Breakdown: the preparation is one Gauss-Seidel ``prepare`` per non-coarsest level
+            (no flops, depth 3, 8 launches, 2 host syncs) and the coarse inverse (``~ c^3`` SPD,
+            ``~ 24c^3`` ``pinv``).
+
+            Complexity: that of ``adaptive_sa_hierarchy`` plus ``O(c^3)``; ``O(C_op n^2)``
+            memory.
+
+            Roofline: that of ``adaptive_sa_hierarchy``.
+
+            Work-depth: that of ``adaptive_sa_hierarchy`` (sequential recurrences).
+        Apply:
+            one dense V(``n_pre``, ``n_post``) cycle with symmetric Gauss-Seidel, ``nu = n_pre +
+            n_post``, the pseudo-inverse coarse product, ``V = 8`` bytes, ``C_op = sum_l n_l^2 /
+            n_0^2``, ``1 WU = 2 n_0^2`` flops (one fine GEMV); each step is
+            ``GaussSeidelSmoother``'s Apply (executed ``6 n_l^2 + 2 n_l`` flops, ``4 n_l^2 + 2 n_l`` on
+            the stored triangle halves; depth ``2 (n_l + ceil(log2 n_l) + 2)``, 6 launches): ``W = sum_l [6 nu n_l^2 + 4 n_l n_{l+1} + 2 nu n_l] + 2 c^2``,
+            about ``3 nu C_op`` WU, ``Q = V (sum_l [3 nu n_l^2 + 2 n_l n_{l+1} + O(nu n_l)] + c^2 +
+            2c)``, ``D = sum_l [2 nu (n_l + ceil(log2 n_l) + 2) + 3 (ceil(log2 n_l) + 4)] +
+            ceil(log2 c) + 1`` approximately, ``L = sum_l (6 nu + 2) + 1`` and ``S = 0``.
+
+            Complexity: ``O(nu C_op n^2)`` time, ``O(C_g n)`` workspace.
+
+            Roofline: ``W/Q`` is about 0.25 flops per byte (memory-bound: dense triangular
+            sweeps and matvecs).
+
+            Work-depth: the sweeps' row recurrence makes the depth linear in ``n_l``;
+            ``W/D`` is about ``3 n_0``.
 
     Args:
         matrix (torch.Tensor): SPD system matrix A (n x n).
@@ -697,8 +724,7 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
         class's generic wrapping doesn't apply here.
 
         Returns:
-            str: e.g. ``"alpha-SA(n_levels=3, num_candidates=3,
-                coarse_dim=5)"``.
+            str: A summary such as ``"alpha-SA(n_levels=3, num_candidates=3, coarse_dim=5)"``.
         """
         if self._result is None:
             return "alpha-SA(not set up)"

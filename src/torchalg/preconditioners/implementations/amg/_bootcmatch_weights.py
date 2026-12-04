@@ -44,6 +44,20 @@ def bootcmatch_edge_weights(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-edge BootCMatch weights ``a_hat_ij`` ([BootCMatch18] eq. 10), dense.
 
+    Cost:
+        ``W = 10 n^2`` (a broadcast add, three multiplies, a divide and a subtract for the
+        weight; an add, a ``sqrt`` and a compare for the degeneracy test), ideal
+        ``Q = 2 V n^2`` (read ``A``, write the weights; ``V = 8`` bytes), ``D = 1``,
+        ``L = O(1)``, ``S = 0``. executed: about ten ``(n, n)`` temporaries, so ``Q`` is
+        roughly six times the ideal.
+
+        Complexity: ``O(n^2)`` time, ``O(n^2)`` memory.
+
+        Roofline: ``W/Q = 0.6`` flops per byte at the ideal ``Q``, about 0.1 as executed
+        (memory-bound either way).
+
+        Work-depth: ``W/D = 10 n^2`` (parallel; elementwise).
+
     Args:
         w (torch.Tensor): Smooth vector, shape ``(n,)``.
         matrix (torch.Tensor): Dense fine-grid matrix ``A``, shape ``(n, n)``.

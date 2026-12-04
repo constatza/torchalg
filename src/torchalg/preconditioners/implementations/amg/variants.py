@@ -62,33 +62,52 @@ def vcycle_amg(
     ``wcycle_amg`` when the convergence factor is poor.
 
     Cost:
-        Dense levels ``n_0 = n > n_1 > ... > n_{N-1} = c`` (``N = n_levels``), one
-        right-hand side, ``nu = n_pre + n_post``, ``V = 8`` bytes per ``float64``,
+        Dense levels ``n_0 = n > n_1 > ... > n_{N-1} = c`` (``N = n_levels``, ``L_l = N``),
+        one right-hand side, ``nu = n_pre + n_post``, ``V = 8`` bytes per ``float64``,
         weighted Jacobi with the default spectral damping (an explicit ``smoother``
-        replaces the sweep terms with its own cost).
-        Setup, ``AMGPreconditioner.setup``: one ``AggregationCoarsening.build_transfer``
-        per non-coarsest level (``W_agg,l = 4n_l^2 n_{l+1} + 2n_{l+1}^2 n_l + 5n_l^2 +
-        W_rho,l``, see that method), one Jacobi ``prepare`` per non-coarsest level
-        (``O(n_l)``: the ``rho`` estimate is memoized on the level matrix and shared
-        with the prolongator smoothing when both dampings are spectral), then the LU
-        factor of the coarsest matrix (``2c^3 / 3``).
-        ``W = sum_l W_agg,l + 2c^3 / 3 + O(sum_l n_l)``,
-        ``D = sum_l (3n_l + D_rho,l) + c`` (each level's host aggregation and Arnoldi
-        chain, then the elimination), ``L = sum_l (40 + L_rho,l) + 2`` approximately
-        and ``S = sum_l (5 + P_l) + 1`` (per level the aggregation reads and ``P_l``
-        Hessenberg copies; the singularity read of the LU).
-        Apply, one V-cycle: per non-coarsest level ``nu`` dense matvecs (``n_pre - 1``
-        sweeps from zero, the residual, ``n_post`` sweeps) and one restriction and one
-        prolongation with the dense ``n_l x n_{l+1}`` prolongator, then one LU solve:
-        ``W = sum_l [2 nu n_l^2 + 4n_l n_{l+1} + 3 nu n_l] + 2c^2``,
-        ``Q = V(sum_l [nu n_l^2 + 2n_l n_{l+1} + O(nu n_l)] + c^2)``,
-        ``D = sum_l (nu + 3)(ceil(log2 n_l) + 4) + 2c`` approximately (the levels are
-        visited one after the other, then the coarse substitutions),
-        ``L = sum_l (4 nu + 2) + 1`` and ``S = 0``.
-        Roofline: apply is memory-bound (``W/Q`` about 0.25 flop per byte), the finest
-        level's matvecs dominate.
-        Work-depth: every term but the ``2c``-step coarse solve is a parallel matvec or
-        vector update; with ``c`` in the hundreds the coarse solve sets the depth.
+        replaces the sweep terms with its own cost). Dense operators: an SpMV is a dense
+        GEMV, ``W = 2 n^2 k`` and ``Q = V (n^2 + 2 n k)`` (about), so the dense tree is
+        memory-bound at about 0.25 flops per byte for ``k = 1``. The operator and grid
+        complexities are ``C_op = sum_l n_l^2 / n_0^2`` and ``C_g = sum_l n_l / n_0``;
+        ``1 WU = 2 n^2`` flops, one fine GEMV.
+
+        Setup:
+            ``AMGPreconditioner.setup``: one ``AggregationCoarsening.build_transfer`` per
+            non-coarsest level (``W_agg,l = 4 n_l^2 n_{l+1} + 2 n_{l+1}^2 n_l + 5 n_l^2 + W_rho,l``,
+            see that method), one Jacobi ``prepare`` per non-coarsest level (``O(n_l)``: the ``rho``
+            estimate is memoized on the level matrix and shared with the prolongator smoothing when
+            both dampings are spectral), then the LU factor of the coarsest matrix (``2 c^3 / 3``).
+            ``W = sum_l W_agg,l + 2 c^3 / 3 + O(sum_l n_l)``, ``Q = sum_l Q_agg,l + 2 V c^2`` with
+            ``Q_agg,l = V (12 n_l^2 + 4 n_l n_{l+1})``, ``D = sum_l (3 n_l + D_rho,l) + c`` (each
+            level's host aggregation and Arnoldi chain, then the elimination), ``L = sum_l (40 +
+            L_rho,l) + 2`` approximately and ``S = sum_l (5 + P_l) + 1`` (per level the aggregation
+            reads and ``P_l`` Hessenberg copies; the singularity read of the LU).
+
+            Complexity: ``O(sum_l n_l^2 n_{l+1} + c^3)`` time, ``O(C_op n^2)`` memory (the
+            dense level matrices and prolongators).
+
+            Roofline: ``sum W / sum Q``; the Galerkin and smoothing GEMMs are
+            compute-bound once ``n_{l+1}`` exceeds the machine balance, the strength and
+            Arnoldi steps are memory-bound near 0.25; the aggregation is integer-bound.
+
+            Work-depth: the host aggregation (``3 n_l`` steps), the Arnoldi chain and the
+            ``c``-step elimination bound the depth; the GEMMs are parallel.
+        Apply, one V-cycle:
+            per non-coarsest level ``nu`` dense matvecs (``n_pre - 1`` sweeps from zero, the
+            residual, ``n_post`` sweeps) and one restriction and one prolongation with the dense
+            ``n_l x n_{l+1}`` prolongator, then one LU solve: ``W = sum_l [2 nu n_l^2 + 4 n_l
+            n_{l+1} + 3 nu n_l] + 2 c^2``, about ``nu C_op`` WU, ``Q = V (sum_l [nu n_l^2 + 2 n_l
+            n_{l+1} + O(nu n_l)] + c^2)``, ``D = sum_l (nu + 3)(ceil(log2 n_l) + 4) + 2c``
+            approximately (the levels are visited one after the other, then the coarse
+            substitutions), ``L = sum_l (4 nu + 2) + 1`` and ``S = 0``.
+
+            Complexity: ``O(nu C_op n^2)`` time, ``O(C_g n)`` workspace.
+
+            Roofline: ``W/Q = sum W / sum Q`` is about 0.25 flops per byte (memory-bound);
+            the finest level's matvecs dominate.
+
+            Work-depth: every term but the ``2c``-step coarse solve is a parallel matvec or
+            vector update; with ``c`` in the hundreds the coarse solve sets the depth.
 
     Args:
         n_levels (int): Number of hierarchy levels; must be at least 2.
@@ -171,22 +190,40 @@ def wcycle_amg(
     fewer than V-cycle.
 
     Cost:
-        Notation and setup as in ``vcycle_amg`` (the coarsening and preparation are
-        identical, only the cycle differs).
-        Setup: ``W = sum_l W_agg,l + 2c^3 / 3 + O(sum_l n_l)``,
-        ``D = sum_l (3n_l + D_rho,l) + c``, ``L = sum_l (40 + L_rho,l) + 2``
-        approximately and ``S = sum_l (5 + P_l) + 1``.
-        Apply, one W-cycle (``gamma = 2``): fine level ``l`` is visited ``2^l`` times
-        and the coarsest ``2^{N-1}`` times; each visit pre-smooths, then twice forms the
-        residual, restricts, recurses and prolongates, then post-smooths:
-        ``W = sum_l 2^l [2(nu + 1) n_l^2 + 8n_l n_{l+1} + (3 nu + 2) n_l]
-        + 2^{N-1} 2c^2``,
-        ``Q = V(sum_l 2^l [(nu + 1) n_l^2 + 4n_l n_{l+1} + O(nu n_l)] + 2^{N-1} c^2)``,
-        ``D = sum_l 2^l (nu + 4)(ceil(log2 n_l) + 4) + 2^{N-1} 2c`` approximately (every
-        visit is sequential), ``L = sum_l 2^l (4 nu + 7) + 2^{N-1}`` and ``S = 0``.
-        Against the V-cycle the finest level costs one extra matvec and two extra
-        transfers per cycle; the coarse work doubles per level, so the coarsest solve's
-        ``2^{N-1}`` repetitions dominate the depth for deep hierarchies.
+        Notation, dense-operator convention (GEMV intensity about 0.25 flops per byte),
+        ``C_op``, ``C_g``, WU and setup as in ``vcycle_amg`` (the coarsening and
+        preparation are identical, only the cycle differs).
+
+        Setup:
+            ``W = sum_l W_agg,l + 2 c^3 / 3 + O(sum_l n_l)``, ``Q = sum_l Q_agg,l + 2 V c^2``, ``D =
+            sum_l (3 n_l + D_rho,l) + c``, ``L = sum_l (40 + L_rho,l) + 2`` approximately and ``S =
+            sum_l (5 + P_l) + 1``.
+
+            Complexity: ``O(sum_l n_l^2 n_{l+1} + c^3)`` time, ``O(C_op n^2)`` memory.
+
+            Roofline: ``sum W / sum Q`` as in ``vcycle_amg`` (GEMMs compute-bound at large
+            ``n_{l+1}``, the rest memory-bound).
+
+            Work-depth: as in ``vcycle_amg`` (host aggregation and the elimination bound the
+            depth).
+        Apply, one W-cycle (``gamma = 2``):
+            fine level ``l`` is visited ``2^l`` times and the coarsest ``2^{N-1}`` times; each visit
+            pre-smooths, then twice forms the residual, restricts, recurses and prolongates, then
+            post-smooths: ``W = sum_l 2^l [2 (nu + 1) n_l^2 + 8 n_l n_{l+1} + (3 nu + 2) n_l] +
+            2^{N-1} 2 c^2``, about ``(nu + 1) sum_l 2^l n_l^2 / n_0^2`` WU, ``Q = V (sum_l 2^l [(nu
+            + 1) n_l^2 + 4 n_l n_{l+1} + O(nu n_l)] + 2^{N-1} c^2)``, ``D = sum_l 2^l (nu +
+            4)(ceil(log2 n_l) + 4) + 2^{N-1} 2c`` approximately (every visit is sequential), ``L =
+            sum_l 2^l (4 nu + 7) + 2^{N-1}`` and ``S = 0``. Against the V-cycle the finest level
+            costs one extra matvec and two extra transfers per cycle; the coarse work doubles per
+            level, so the coarsest solve's ``2^{N-1}`` repetitions dominate the depth for deep
+            hierarchies.
+
+            Complexity: ``O((nu + 1) sum_l 2^l n_l^2)`` time, ``O(C_g n)`` workspace.
+
+            Roofline: ``W/Q`` is about 0.25 flops per byte (memory-bound).
+
+            Work-depth: every visit is a sequential chain; ``W/D`` is that of the V-cycle
+            divided by the repeated visits.
 
     Args:
         n_levels (int): Number of hierarchy levels; must be at least 2.

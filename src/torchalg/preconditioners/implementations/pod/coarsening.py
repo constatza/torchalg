@@ -31,6 +31,23 @@ class PODCoarseningStrategy(nn.Module):
         >>> strategy = PODCoarseningStrategy(compute_pod_basis(snapshots, rank=10))
         >>> a_coarse, transfer = strategy.build_transfer(A)  # A strided or CSR
 
+    Cost:
+        Per application (``prolongate`` or ``restrict``, one right-hand side),
+        ``V = 8`` bytes per ``float64``: a dense matrix-vector product with ``Phi_r``,
+        ``W = 2 n r``, ``Q = V (n r + n + r)``, ``D = ceil(log2 n) + 1`` for
+        ``restrict`` and ``ceil(log2 r) + 1`` for ``prolongate`` (a row reduction),
+        ``L = 1``, ``S = 0``. The one-off ``build_transfer`` cost is on that method.
+
+        Complexity: ``O(n r)`` time per application, ``O(n r)`` memory (the dense basis).
+
+        Roofline: ``W/Q`` is about 0.25 flops per byte (memory-bound, the dense-tree
+        level).
+
+        Work-depth: ``W/D`` is large, so the transfers parallelize well; a sparse
+        aggregation transfer costs ``O(n)`` instead of ``O(n r)`` because the basis is
+        dense by construction; beside the dense ``n^2`` matvecs of the dense tree they are a
+        small share of the cycle, but about half of a sparse-level cycle at ``r`` in the tens.
+
     Args:
         basis (torch.Tensor): Fitted basis ``Phi_r``, shape ``(n_dofs, r)``, strided.
 
@@ -44,17 +61,6 @@ class PODCoarseningStrategy(nn.Module):
           Methods in Engineering, 125(2), e7372. doi:10.1002/nme.7372 (preprint
           arXiv:2207.02543, 2022).
 
-    Cost:
-        Per application (``prolongate`` or ``restrict``, one right-hand side),
-        ``V = 8`` bytes per ``float64``: a dense matrix-vector product with ``Phi_r``,
-        ``W = 2 n r``, ``Q = V (n r + n + r)``, ``D = ceil(log2 n) + 1`` for
-        ``restrict`` and ``ceil(log2 r) + 1`` for ``prolongate`` (a row reduction),
-        ``L = 1``, ``S = 0``. Roofline: ``W/Q`` is about 0.25 flop per byte
-        (memory-bound). Work-depth: ``W/D`` is large, so the transfers parallelize
-        well; a sparse aggregation transfer costs ``O(n)`` instead of ``O(n r)``
-        because the basis is dense by construction, and these transfers are a large share
-        of the V-cycle at ``r`` in the tens. The one-off ``build_transfer`` cost is on
-        that method.
     """
 
     def __init__(self, basis: torch.Tensor) -> None:
@@ -101,17 +107,26 @@ class PODCoarseningStrategy(nn.Module):
             ``n`` = ``n_dofs``, ``r`` = ``rank``, ``z = nnz(A)`` (``n^2`` if dense),
             ``V = 8`` bytes per ``float64``, ``w`` the index width, once per matrix.
             Executed: ``W = 2 z r + 2 n r^2`` (one SpMM, one GEMM),
-            ``Q = z (V + w) + (n + 1) w + 2 V n r`` for a CSR ``A``'s SpMM (``V (n^2 + 2 n r)`` for dense ``A``) plus ``V (2 n r + r^2)``
-            for the GEMM, ``D = ceil(log2 m) + 1 + ceil(log2 n) + 1`` with ``m`` the
-            largest row count of ``A``, ``L = 2`` and ``S = 0``. Algorithmic minimum for
-            the GEMM: ``n r^2``, since ``Phi^T (A Phi)`` is symmetric for symmetric ``A``;
-            a symmetric-panel product cuts ``W`` by a fraction but adds launches, and
-            the full product stays until a triangular-output GEMM kernel exists.
-            Roofline: the SpMM has ``W/Q`` of order 1 (memory-bound), the GEMM about
-            ``r / 8`` flops per byte, so the step leans compute-bound for ``r`` in the tens.
-            Work-depth: ``W/D`` is large (about ``10^6``), the most parallel stage of the
-            POD setup; the spectral estimate for the smoother, not this step, is its
-            long chain.
+            ``Q = z (V + w) + (n + 1) w + 2 V n r + V (2 n r + r^2)`` for a CSR ``A``'s SpMM
+            plus the GEMM, ``D = ceil(log2 m) + 1 + ceil(log2 n) + 1`` with ``m`` the largest
+            row count of ``A``, ``L = 2`` and ``S = 0``.
+
+            Breakdown: for dense ``A`` the SpMM is a GEMM with ``z = n^2`` and the bytes are
+            ``V (n^2 + 2 n r) + V (2 n r + r^2)``. The algorithmic minimum for the GEMM is
+            ``n r^2``, since ``Phi^T (A Phi)`` is
+            symmetric for symmetric ``A``; a symmetric-panel product cuts ``W`` by a fraction
+            but adds launches, and the full product stays until a triangular-output GEMM
+            kernel exists.
+
+            Complexity: ``O(z r + n r^2)`` time, ``O(n r + r^2)`` memory.
+
+            Roofline: the SpMM has ``W/Q`` of order 1 for CSR (about 0.25 for dense
+            ``A``, memory-bound), the GEMM about ``r / 8`` flops per byte, so the step
+            leans compute-bound for ``r`` in the tens.
+
+            Work-depth: ``W/D`` is large (about ``10^6``), the most parallel stage of
+            the POD setup; the spectral estimate for the smoother, not this step, is
+            its long chain.
 
         Args:
             A (torch.Tensor): Fine-grid matrix, shape ``(n_dofs, n_dofs)``, strided or

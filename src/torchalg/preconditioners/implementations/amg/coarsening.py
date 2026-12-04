@@ -171,30 +171,41 @@ class AggregationCoarsening(AggregationCoarseningCore[DenseTransferOperator]):
 
         Cost:
             Dense ``(n, n)`` matrix, ``c`` the realized coarse dimension, ``s`` the
-            number of strong connections, ``V = 8`` bytes per ``float64``, once per
-            level. Strength ratios and threshold: ``W = 5n^2`` (absolute values,
-            the outer product of the diagonal and its square root, the division,
-            the comparison), ``Q`` about ``10Vn^2``, about 10 kernels. Aggregation:
-            one ``nonzero`` of the strength matrix copied to the host, then three
-            sequential Python passes over the ``n`` nodes and ``s`` neighbor
-            entries (``O(n + s)`` host steps, depth ``3n``, no flops). Tentative
-            prolongator: one host read of the aggregate count, then an ``n x c``
-            scatter. Damping: ``W_rho`` of ``jacobi_spectral_radius`` (see
-            ``JacobiSmoother``'s cost; ``P`` Arnoldi passes of ``2n^2 m + 4nm(m + 1)``
-            flops), memoized per matrix and so shared with a Jacobi smoother on the
-            same level, or none for an explicit ``omega``. Smoothed prolongator
-            ``P = P0 - omega D^-1 A P0``: one dense GEMM, ``2n^2 c + 3nc``. Galerkin
-            ``(P^T A) P``: ``2cn^2 + 2c^2 n``.
-            In total ``W = 4n^2 c + 2c^2 n + 5n^2 + W_rho + O(nc)``,
-            ``Q`` about ``V(12n^2 + 4nc)`` plus the Arnoldi bytes,
-            ``D = 3n + O(log n) + D_rho`` (the host aggregation passes dominate),
+            number of strong connections, ``nu_c`` the ``improve_candidates`` sweeps (four by
+            default), ``V = 8`` bytes per ``float64``, once per level:
+            ``W = 4 n^2 c + 2 c^2 n + 5 n^2 + W_rho + nu_c (6 n^2 + 2 n) + O(n c)``,
+            ``Q = V (12 n^2 + 4 n c)`` (about) plus the Arnoldi bytes,
+            ``D = 3 n + O(log n) + D_rho`` (the host aggregation passes dominate),
             ``L = 31 + L_rho`` approximately and ``S = 5 + P`` (the ``nonzero`` and its
             host copy, the aggregate count, the two boolean-mask gathers of the
             tentative prolongator scatter, one Hessenberg copy per Arnoldi pass).
-            Roofline: the two GEMMs are compute-bound (``W/Q`` about ``c / 4``
-            flops per byte); the rest is memory- or host-bound.
+
+            Breakdown: strength ratios and threshold cost ``5 n^2`` flops (absolute values, the
+            outer product of the diagonal and its square root, the division, the comparison)
+            and about ``10 V n^2`` bytes in about 10 kernels. Aggregation: one ``nonzero`` of
+            the strength matrix copied to the host, then three sequential Python passes over
+            the ``n`` nodes and ``s`` neighbor entries (``I = O(n^2 + n + s)`` index steps,
+            depth ``3n``, no flops). Tentative prolongator: one host read of the aggregate
+            count, then an ``n x c`` scatter. Damping: ``W_rho`` of ``jacobi_spectral_radius``
+            (see ``JacobiSmoother``'s cost; ``P`` Arnoldi passes of ``2 n^2 m + 2 n m (m + 1)
+            + 25 m^3 + 3 n (m + 1)`` flops with CPU modified Gram-Schmidt), memoized per matrix
+            and so shared with a Jacobi smoother on the same level, or none for an explicit
+            ``omega``. Smoothed prolongator ``P = P0 - omega D^-1 A P0``: one dense GEMM,
+            ``2 n^2 c + 3 n c``. Galerkin ``(P^T A) P``: ``2 c n^2 + 2 c^2 n``. The candidate
+            improvement runs ``nu_c`` dense symmetric Gauss-Seidel iterations on the fine
+            level, ``nu_c (6 n^2 + 2 n)``.
+
+            Complexity: ``O(n^2 c)`` time, ``O(n^2 + n c + c^2)`` memory (the strength
+            matrix, ``P`` and ``A_c``).
+
+            Roofline: ``W/Q`` is about ``(4c + 5) / 96`` flops per byte over the
+            phase; the two GEMMs are compute-bound once ``c`` exceeds the machine
+            balance (each ``W/Q`` about ``c / 4``), the strength and scatter steps are
+            memory- or host-bound; the aggregation is integer-bound (``W = 0``).
+
             Work-depth: the ``3n``-step host aggregation and the Arnoldi recurrence
-            bound the depth; the GEMMs parallelize fully.
+            bound the depth; the GEMMs parallelize fully (``W/D`` about
+            ``4 n^2 c / log n``).
 
         Args:
             A (torch.Tensor): Dense fine-grid matrix ``A``, shape
@@ -203,9 +214,9 @@ class AggregationCoarsening(AggregationCoarseningCore[DenseTransferOperator]):
                 parameter names for positional-or-keyword parameters).
 
         Returns:
-            tuple[torch.Tensor, DenseTransferOperator]: ``(A_coarse,
-                transfer)`` where ``A_coarse`` is a dense ``(n_c, n_c)``
-                tensor (the coarse dimension is small by construction).
+            tuple[torch.Tensor, DenseTransferOperator]: ``(A_coarse, transfer)``, where
+                ``A_coarse`` is a dense ``(n_c, n_c)`` tensor (the coarse dimension is
+                small by construction).
         """
         return super().build_transfer(A)
 
@@ -326,18 +337,26 @@ class TargetDimensionCoarsening(TargetDimensionCoarseningCore[DenseTransferOpera
             Dense ``(n, n)`` matrix, ``T`` the number of ``theta`` probes the
             adaptive scan takes (coarse grid plus bisections, set by ``step`` and
             the plateau boundaries found), ``s_t`` the strong connections at probe
-            ``t``. The strength ratios are computed once (``W = 4n^2``, about 9
-            kernels); each probe is one ``n^2`` comparison plus a host aggregation
-            (``O(n + s_t)`` host steps, depth ``3n``) and one count read, and the
-            winning ``theta`` gets one full ``AggregationCoarsening.build_transfer``
-            (``W_agg``, ``D_agg``, ``L_agg``, ``S_agg`` as documented there).
-            ``W = 4n^2 + T n^2 + W_agg``, ``Q`` about ``8Vn^2 + T(n^2 + 8s_t)``
-            bytes plus the build's, ``D = 3nT + D_agg`` (the probes run one after
-            the other on the host), ``L = 9 + 3T + L_agg`` and ``S = 3T + S_agg``
-            (each probe's ``nonzero``, its host copy and the count read). With
-            ``cache_candidates`` a repeated ``(A, theta, omega)`` skips the full
-            build. The search is host-bound: ``T`` sequential aggregations, not the
-            one Galerkin product, set its time for large ``T``.
+            ``t``, ``V = 8`` bytes. The strength ratios are computed once (``4 n^2``
+            flops, about 9 kernels); each probe is one ``n^2`` comparison plus a host
+            aggregation (``I = O(n^2 + n + s_t)`` index steps, depth ``3n``) and one count
+            read, and the winning ``theta`` gets one full
+            ``AggregationCoarsening.build_transfer`` (``W_agg``, ``D_agg``, ``L_agg``,
+            ``S_agg`` as documented there).
+            ``W = 4 n^2 + T n^2 + W_agg``, ``Q = 8 V n^2 + T (n^2 + 8 s_t)`` (about) bytes
+            plus the build's, ``D = 3 n T + D_agg`` (the probes run one after the other on
+            the host), ``L = 9 + 3 T + L_agg`` and ``S = 3 T + S_agg`` (each probe's
+            ``nonzero``, its host copy and the count read). With ``cache_candidates`` a
+            repeated ``(A, theta, omega)`` skips the full build.
+
+            Complexity: ``O(T n^2 + n^2 c)`` time, ``O(n^2)`` memory.
+
+            Roofline: ``W/Q`` is below 0.5 flops per byte over the probes (memory- and
+            host-bound; the aggregation is integer-bound), then the build's roofline.
+
+            Work-depth: the search is host-bound: ``T`` sequential aggregations, not the
+            one Galerkin product, set its time for large ``T``; ``W/D`` is about
+            ``n / 3`` over the probes.
 
         Args:
             A (torch.Tensor): Fine-grid matrix ``A``, shape ``(n, n)``. Named
@@ -417,23 +436,30 @@ class NeuralCoarseningStrategy:
     def build_transfer(self, A: torch.Tensor) -> tuple[torch.Tensor, NeuralTransferOperator]:
         """Build neural transfer operator for this coarse level.
 
+        Cost:
+            Until the forward pass is wired the call raises before any tensor
+            work: ``W = 0``, ``Q = 0``, ``D = 0``, ``L = 0`` and ``S = 0``. Once wired,
+            it is one prolongator forward pass (``W_net``, ``D_net``, ``L_net``) plus
+            the dense Galerkin product ``P^T A P``, ``2 c n^2 + 2 c^2 n`` flops for a
+            coarse dimension ``c``.
+
+            Complexity: ``O(1)`` time now; ``O(W_net + c n^2)`` once wired.
+
+            Roofline: no work now (``W = 0``); the wired Galerkin product is
+            ``W/Q`` about ``c / 4`` flops per byte.
+
+            Work-depth: ``W/D = 0`` now; the wired product is a parallel GEMM chain.
+
         Args:
             A (torch.Tensor): Fine-grid matrix ``A``, shape ``(n, n)``. Named
                 to match the ``CoarseningStrategy`` protocol's parameter
                 name exactly (structural typing checks parameter names for
                 positional-or-keyword parameters).
 
-        Cost:
-            Until the forward pass is wired the call raises before any tensor
-            work: ``W = 0``, ``Q = 0``, ``D = 0``, ``L = 0`` and ``S = 0``. Once wired,
-            it is one prolongator forward pass (``W_net``, ``D_net``, ``L_net``) plus
-            the dense Galerkin product ``P^T A P``, ``2cn^2 + 2c^2 n`` flops for a
-            coarse dimension ``c``.
-
         Returns:
-            tuple[torch.Tensor, NeuralTransferOperator]: ``(A_coarse,
-                transfer)`` - A_coarse uses Galerkin projection; transfer
-                applies the neural P/R operators.
+            tuple[torch.Tensor, NeuralTransferOperator]: ``(A_coarse, transfer)``;
+                ``A_coarse`` uses Galerkin projection, ``transfer`` applies the neural
+                P/R operators.
 
         Raises:
             NotImplementedError: Until the neural forward pass is wired to

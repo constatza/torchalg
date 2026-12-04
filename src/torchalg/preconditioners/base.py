@@ -566,16 +566,27 @@ class Identity(StaticSetupPreconditioner):
         - No computational overhead.
 
     Cost:
-        Setup: none. Apply: ``W = 0``, ``Q = 0``, ``D = 0``, ``L = 0``,
-        ``S = 0``; the input tensor itself is returned. No solver writes ``r``
-        or ``z`` in place (the CG updates are out of place, and the first
-        direction and an empty FCG window still copy), so a defensive clone
-        would only add a ``2Vn`` memory pass per iteration: measured 6-15% of
-        a plain-CG iteration (129 to 120 us at ``n = 10^4``, 214 to 184 us at
-        ``n = 9 * 10^4``), with bit-identical iterates.
-        Roofline and work-depth: nothing to bound; the cost of an
-        unpreconditioned solve is the PCG iteration alone, which the
-        iteration count multiplies.
+        Setup:
+            none, ``W = 0``, ``Q = 0``, ``D = 0``, ``L = 0``, ``S = 0``.
+
+            Complexity: O(1) time and memory.
+
+            Roofline: none; no kernel runs.
+
+            Work-depth: none; nothing to parallelise.
+        Apply, per call:
+            ``W = 0``, ``Q = 0``, ``D = 0``, ``L = 0``, ``S = 0``; the input tensor itself is
+            returned. No solver writes ``r`` or ``z`` in place (the CG updates are out of place, and
+            the first direction and an empty FCG window still copy), so a defensive clone would only
+            add a ``2Vn`` memory pass per iteration: measured 6-15% of a plain-CG iteration (129 to
+            120 us at ``n = 10^4``, 214 to 184 us at ``n = 9 * 10^4``), with bit-identical iterates.
+
+            Complexity: O(1) time and memory.
+
+            Roofline: none; nothing to bound. The cost of an unpreconditioned solve is the
+            PCG iteration alone, which the iteration count multiplies.
+
+            Work-depth: none; the preconditioner adds no depth to the PCG iteration.
 
     Stateless, so it is always ready - construction alone satisfies the
     ``setup()``-before-``apply()`` contract (``setup()`` is still provided,

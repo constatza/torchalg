@@ -49,6 +49,37 @@ def gs_setup_cycle(stage: GaussSeidelMemo) -> VCycle:
     because the coarsest-level matrix here is still sparse CSR until that one
     deliberate densification.
 
+    Cost:
+        Setup:
+            constructing the cycle object, ``W = 0``, ``Q = 0``, ``D = 1``, ``L = 0``, ``S = 0``
+            (the hierarchy and its smoothers are prepared later, by the engine).
+
+            Complexity: O(1) time and memory.
+
+            Roofline: no data is touched (W = 0, Q = 0); not a flop roofline.
+
+            Work-depth: W/D = 0, trivial.
+        Apply, per call with ``k`` columns:
+            one V(1, 1) cycle (``a = b = 1``, Gauss-Seidel sweeps) over ``L_l`` levels (``z_l``,
+            ``n_l`` the nnz and order of level ``l``, ``p_l`` the nnz of its prolongator, ``C_op = Σ
+            z_l / z_0``, ``C_g = Σ n_l / n_0``, ``c`` the coarse order): per level ``a`` pre and
+            ``b`` post sweeps, one residual, one restriction, one prolongation and a correction,
+            then the coarse solve. ``W = k {Σ_l [(a + b) W_sweep,l + 2z_l + 4p_l + n_l] + 2c^2}``,
+            about ``(a + b) C_op + 2 sum_l nnz(P_l) / z_0`` WU plus the transfers (``1 WU = 2 z_0
+            k``, one fine SpMV), ``Q = Σ_l [(a + b) Q_sweep,l + 2 (z_l + p_l)(V + w)] + V c^2`` (the
+            sum of the kernels' bytes, one matrix read per use), ``D = Σ_l [(a + b) D_sweep,l +
+            O(log m)] + 2c`` (levels in sequence), ``L = Σ_l [(a + b) L_sweep,l + 6] + 1``
+            (``L_sweep,l`` the smoother's launches, 6 for the residual and transfers; unverified)
+            and ``S = 0`` (in the apply).
+
+            Complexity: O(C_op z_0 k) time, O(C_g n_0 k) memory (workspace).
+
+            Roofline: W/Q = ΣW / ΣQ over the cycle's kernels, about 0.15 flops per
+            byte (memory-bound).
+
+            Work-depth: W/D = W / D, level-limited for Gauss-Seidel sweeps and large
+            for Jacobi; the levels are sequential.
+
     Args:
         stage (GaussSeidelMemo): The stage's Gauss-Seidel memo.
 
@@ -77,6 +108,36 @@ def prebuilt_cycle(
     default and rationale, ``dense_pseudo_inverse_coarse_solver`` coarse solver. Like every
     ``VCycle`` it exports through the device registry (``multigrid.cycle.export_registered``):
     on the CPU a Gauss-Seidel smoothed float64 hierarchy runs as one extension call.
+
+    Cost:
+        Setup:
+            constructing the cycle object, ``W = 0``, ``Q = 0``, ``D = 1``, ``L = 0``, ``S = 0``
+            (the engine prepares the levels and, through ``export``, compiles the cycle later).
+
+            Complexity: O(1) time and memory.
+
+            Roofline: no data is touched (W = 0, Q = 0); not a flop roofline.
+
+            Work-depth: W/D = 0, trivial.
+        Apply, per call with ``k`` columns:
+            one V(``a``, ``b``) cycle over ``L_l`` levels (``z_l``, ``n_l`` the nnz and order of
+            level ``l``, ``p_l`` the nnz of its prolongator, ``C_op = Σ z_l / z_0``, ``C_g = Σ n_l /
+            n_0``, ``c`` the coarse order): per level ``a`` pre and ``b`` post sweeps, one residual,
+            one restriction, one prolongation and a correction, then the coarse solve. ``W = k {Σ_l
+            [(a + b) W_sweep,l + 2z_l + 4p_l + n_l] + 2c^2}``, about ``(a + b) C_op + 2 sum_l
+            nnz(P_l) / z_0`` WU plus the transfers (``1 WU = 2 z_0 k``, one fine SpMV), ``Q = Σ_l
+            [(a + b) Q_sweep,l + 2 (z_l + p_l)(V + w)] + V c^2`` (the sum of the kernels' bytes, one
+            matrix read per use), ``D = Σ_l [(a + b) D_sweep,l + O(log m)] + 2c`` (levels in
+            sequence), ``L = Σ_l [(a + b) L_sweep,l + 6] + 1`` (``L_sweep,l`` the smoother's
+            launches, 6 for the residual and transfers; unverified) and ``S = 0`` (in the apply).
+
+            Complexity: O(C_op z_0 k) time, O(C_g n_0 k) memory (workspace).
+
+            Roofline: W/Q = ΣW / ΣQ over the cycle's kernels, about 0.15 flops per
+            byte (memory-bound).
+
+            Work-depth: W/D = W / D, level-limited for Gauss-Seidel sweeps and large
+            for Jacobi; the levels are sequential.
 
     Args:
         smoother (MultigridSmoother): Solve-time smoothing strategy.
@@ -139,6 +200,16 @@ class PrebuiltCoarsening:
 
     def build_transfer(self, A: torch.Tensor) -> tuple[torch.Tensor, SparseTransferOperator]:
         """Always raises: the hierarchy is prebuilt by the preset's setup algorithm.
+
+        Cost:
+            ``W = 0``, ``Q = 0``, ``D = 1``, ``L = 0``, ``S = 0`` (raises before
+            touching ``A``).
+
+            Complexity: O(1) time and memory.
+
+            Roofline: no data is touched (W = 0, Q = 0); not a flop roofline.
+
+            Work-depth: W/D = 0, trivial.
 
         Args:
             A (torch.Tensor): Unused.

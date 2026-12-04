@@ -172,29 +172,34 @@ class PreparedSymmetricGaussSeidel:
             strict-triangle products.
 
     Cost:
-        Apply, one symmetric iteration (forward plus backward sweep), ``k`` columns,
-        ``z = nnz``, ``V = 8`` bytes per ``float64``, ``w`` the index width,
-        ``lv_f`` and ``lv_b`` the dependency levels of ``D + L`` and ``D + U``.
-        Products from the solves: ``W = (2(z + n) + 5n)k`` per iteration (two
-        triangular solves plus three ``O(n)`` vector kernels: one subtraction and
-        two ``addcmul``), plus ``(z - n)k`` once per ``smooth`` call for ``U x``;
-        ``smooth_from_zero`` applies no strict product. ``Q = (z + n)(V + w)`` per
-        iteration plus ``O(Vnk)`` vector passes, ``D = lv_f + lv_b + 3`` (each solve
-        is a recurrence over its levels), ``L = 5`` per iteration plus one per
-        ``smooth`` call, and ``S = 0``.
-        Explicit products (setup stages, zero pivots): two strict-triangle products
-        per iteration, ``W = (4z + 2n)k``, ``Q = 2z(V + w)`` per iteration,
-        ``D = lv_f + lv_b + 2 ceil(log2 m) + O(1)`` (``m`` the largest row count),
-        ``L = 6`` per iteration, one product fewer for ``smooth_from_zero``.
-        A masked call (``rows=``) masks the values of its two triangles once
-        (``W = 0``, ``Q = O(z(V + w))``, ``L = 18``, no sort) and then sweeps at
-        ``L = 8`` per iteration.
-        Roofline: ``W/Q`` is about 0.16 flop per byte (memory-bound).
-        Work-depth: ``W/D = (2z + 7n)k / (lv_f + lv_b)``, about ``10^3`` at
-        ``nnz/n`` near 37, far below SpMV and Jacobi: the depth, not the flops,
-        limits parallel speed-up. The library solves keep ``L`` independent of the
-        depth; on a device without a registered library solve each solve is
-        level-scheduled (``PreparedTriangularSolve``, ``L = O(lv)``).
+        Apply:
+            one symmetric iteration (forward plus backward sweep), ``k`` columns, ``z = nnz``, ``V =
+            8`` bytes per ``float64``, ``w`` the index width, ``lv_f`` and ``lv_b`` the dependency
+            levels of ``D + L`` and ``D + U``. Products from the solves: ``W = (2(z + n) + 5n)k``
+            per iteration (two triangular solves plus three ``O(n)`` vector kernels: one subtraction
+            and two ``addcmul``), plus ``(z - n)k`` once per ``smooth`` call for ``U x``;
+            ``smooth_from_zero`` applies no strict product. ``Q = (z + n)(V + w)`` per iteration
+            plus ``O(Vnk)`` vector passes, ``D = lv_f + lv_b + 3`` (each solve is a recurrence over
+            its levels), ``L = 5`` per iteration plus one per ``smooth`` call, and ``S = 0``.
+
+            Breakdown: Explicit products (setup stages, zero pivots): two strict-triangle products
+            per iteration, ``W = (4z + 2n)k``, ``Q = 2z(V + w)`` per iteration, ``D = lv_f + lv_b +
+            2 ceil(log2 m) + O(1)`` (``m`` the largest row count), ``L = 6`` per iteration, one
+            product fewer for ``smooth_from_zero``. A masked call (``rows=``) masks the values of
+            its two triangles once (``W = 0``, ``Q = O(z(V + w))``, ``L = 18``, no sort) and then
+            sweeps at ``L = 8`` per iteration.
+
+            Complexity: O(z k) time, O(n k) memory (workspace; the prepared
+            triangles are persistent, O(z), built by ``prepare_csr_gauss_seidel``).
+
+            Roofline: W/Q = (2z + 7n)k / ((z + n)(V + w)), about 0.16 flops per byte
+            (memory-bound); the explicit products give the same ratio.
+
+            Work-depth: W/D = (2z + 7n)k / (lv_f + lv_b + 3), about ``10^3`` at
+            ``nnz/n`` near 37 (level-limited), far below SpMV and Jacobi: the depth,
+            not the flops, limits parallel speed-up. The library solves keep ``L``
+            independent of the depth; on a device without a registered library solve
+            each solve is level-scheduled (``PreparedTriangularSolve``, ``L = O(lv)``).
     """
 
     matrix: torch.Tensor
@@ -391,6 +396,25 @@ class PreparedMulticolorGaussSeidel:
     rounding (the products sum in another order). A different linear operator from the
     natural-order ``PreparedSymmetricGaussSeidel``.
 
+    Cost:
+        Apply:
+            one symmetric iteration, ``k`` columns, ``z = nnz``, ``c`` colour classes, ``m`` the
+            longest row, ``V = 8`` bytes, ``w`` the index width: each class update takes its
+            ``before`` and ``after`` products, so each sweep streams every off-diagonal entry once
+            and one iteration twice, ``W = (4z + 4n)k`` (unverified: the elementwise part is counted
+            as four kernels per row), ``Q = 2z(V + w)`` plus ``O(Vnk)``, ``D = 2c(ceil(log2 m) +
+            3)``, ``L = 12c`` and ``S = 0``. The native sweeps (``NativeSymmetricGaussSeidel`` with
+            ``order="multicolor"``) stream each entry once per iteration. Setup is
+            ``prepare_csr_gauss_seidel``.
+
+            Complexity: O(z k) time, O(n k) memory (workspace; the two row slices per
+            class are persistent, O(z)).
+
+            Roofline: W/Q = about 0.17 flops per byte (memory-bound).
+
+            Work-depth: W/D = (4z + 4n)k / (2c(ceil(log2 m) + 3)), parallel within a
+            class, a chain of ``2c`` classes.
+
     Attributes:
         matrix (torch.Tensor): The sparse CSR matrix ``A``, int32 indices where they fit.
         classes (tuple[ColorClass, ...]): The colour classes, ascending.
@@ -539,15 +563,23 @@ class NativeSymmetricGaussSeidel:
     the one-column sweep; under a ``rows=`` mask it sweeps the columns one at a time.
 
     Cost:
-        Apply, one symmetric iteration of ``k`` columns, ``z = nnz``, ``V = 8`` bytes per
-        ``float64``, ``w`` the index width: ``W = k(2(z - n) + 4n)`` (each off-diagonal
-        entry once per column, plus the row updates), plus ``k(z - n)`` once per
-        ``smooth`` call for ``U x``; ``Q = zw + kzV`` per iteration (the structure once,
-        the values per column) plus ``O(Vnk)`` copies in and out, ``D = 2n`` (the rows are
-        a sequential recurrence), ``L = 1`` per call and ``S = 0``. Masking ``rows=`` adds
-        one ``O(n)`` boolean scatter and reads the matrix once per column.
-        Roofline: ``W/Q`` is about 0.17 flop per byte (memory-bound).
-        Work-depth: ``W/D = (z - n) / n``, one row's dot per step.
+        Apply:
+            one symmetric iteration of ``k`` columns, ``z = nnz``, ``V = 8`` bytes per ``float64``,
+            ``w`` the index width: ``W = k(2(z - n) + 4n)`` (each off-diagonal entry once per
+            column, plus the row updates), plus ``k(z - n)`` once per ``smooth`` call for ``U x``;
+            ``Q = zw + kzV`` per iteration (the structure once, the values per column) plus
+            ``O(Vnk)`` copies in and out, ``D = 2n`` (the rows are a sequential recurrence), ``L =
+            1`` per call and ``S = 0``. Masking ``rows=`` adds one ``O(n)`` boolean scatter and
+            reads the matrix once per column.
+
+            Complexity: O(z k) time, O(n k) memory (workspace).
+
+            Roofline: W/Q = k(2z + 2n) / (zw + kzV), about 0.17 flops per byte at
+            ``k = 1`` (memory-bound).
+
+            Work-depth: W/D = k(z + n) / n, sequential: one row's dot product per
+            dependent step (``multicolor`` order instead runs ``2c`` parallel steps,
+            one per colour class, ``c`` colours).
 
     Attributes:
         matrix (torch.Tensor): The sparse CSR matrix ``A`` with int32 indices where it
@@ -797,23 +829,31 @@ def prepare_csr_gauss_seidel(
     See ``GAUSS_SEIDEL_BY_DEVICE`` for the implementations.
 
     Cost:
-        Once per matrix, ``z = nnz``, ``w`` the index width, ``V = 8`` bytes per
-        ``float64``. Native (``"cpu"``, float64): one validation and
-        copy of ``A`` in the extension plus the int32 compaction kept for ``residual``,
-        ``W = 0``, ``Q = O(z(V + w))``, ``D = O(z)`` (one host pass), ``L = 3`` and ``S
-        = 0``. Torch sweeps (other devices and operands): four triangle extractions
-        (strict ``L`` and ``U`` here, ``D + L`` and ``D + U`` in
-        ``prepare_triangular_solve``), each a comparison, a bincount, a cumulative sum
-        and three masked selects over the stored entries, plus three masked diagonal
-        scatters. ``W = 3z + O(n)`` (the split itself only moves entries; the library
-        solve has no separate analysis to pay here), ``Q = O(z(V + w))``, ``D = O(log
-        z)`` (a constant chain of maps, scans and compactions), ``L = 89`` and ``S =
-        19`` with ``FROM_SOLVES``: per masked triangle extraction three boolean-mask
-        selects and one bincount, whose output sizes are read back, one zero-pivot read
-        per ``prepare_triangular_solve`` and one here (``L = 87``, ``S = 18`` for
-        ``EXPLICIT``, which skips that read). A device without a registered library
-        solve builds a level schedule per direction instead (``level_schedule``'s Cost,
-        an ``O(n + nnz)`` host recurrence).
+        Once per matrix, ``z = nnz``, ``w`` the index width, ``V = 8`` bytes per ``float64``. Native
+        (``"cpu"``, float64): one validation and copy of ``A`` in the extension plus the int32
+        compaction kept for ``residual``, ``W = 0``, ``Q = O(z(V + w))``, ``D = O(z)`` (one host
+        pass), ``L = 3`` and ``S = 0``. Torch sweeps (other devices and operands): four triangle
+        extractions (strict ``L`` and ``U`` here, ``D + L`` and ``D + U`` in
+        ``prepare_triangular_solve``), each a comparison, a bincount, a cumulative sum and three
+        masked selects over the stored entries, plus three masked diagonal scatters.
+
+        Breakdown: ``W = 3z + O(n)`` (the split itself only moves entries; the library solve has no
+        separate analysis to pay here), ``Q = O(z(V + w))``, ``D = O(log z)`` (a constant chain of
+        maps, scans and compactions), ``L = 89`` and ``S = 19`` with ``FROM_SOLVES``: per masked
+        triangle extraction three boolean-mask selects and one bincount, whose output sizes are read
+        back, one zero-pivot read per ``prepare_triangular_solve`` and one here (``L = 87``, ``S =
+        18`` for ``EXPLICIT``, which skips that read). A device without a registered library solve
+        builds a level schedule per direction instead (``level_schedule``'s Cost, an ``O(n + nnz)``
+        host recurrence).
+
+        Complexity: O(z) time and memory native; O(z log z) time, O(z) memory
+        torch (the compactions sort), plus the level schedules where used.
+
+        Roofline: W/Q = about 0.1 flops per byte torch (memory-bound); native
+        W = 0, a copy.
+
+        Work-depth: W/D = 3z / log z torch (parallel); the native copy is
+        sequential (``D = O(z)``).
 
     Args:
         matrix (torch.Tensor): Sparse CSR matrix ``A``, shape ``(n, n)``.
@@ -850,12 +890,20 @@ class PreparedForwardBackwardGaussSeidel:
     (``_native_cycle``), equal to these solves to rounding.
 
     Cost:
-        Apply, one sweep, ``k`` columns, ``z = nnz``, ``V = 8`` bytes per ``float64``,
-        ``w`` the index width, ``lv`` the dependency levels of the solved triangle: one
-        strict-triangle product, a subtraction and one triangular solve,
-        ``W = (2z + 2n)k``, ``Q = (z + n)(V + w)`` plus ``O(Vnk)``, ``D = lv +
-        ceil(log2 m) + 2``, ``L = 3`` and ``S = 0``; the first forward sweep from zero
-        skips the product (``W = (z + n)k``, ``L = 1``).
+        Apply:
+            one sweep, ``k`` columns, ``z = nnz``, ``V = 8`` bytes per ``float64``, ``w`` the index
+            width, ``lv`` the dependency levels of the solved triangle: one strict-triangle product,
+            a subtraction and one triangular solve, ``W = (2z + 2n)k``, ``Q = (z + n)(V + w)`` plus
+            ``O(Vnk)``, ``D = lv + ceil(log2 m) + 2``, ``L = 3`` and ``S = 0``; the first forward
+            sweep from zero skips the product (``(z + n)k`` flops, one launch).
+
+            Complexity: O(z k) time, O(n k) memory (workspace; the prepared triangles
+            are persistent, O(z), built by ``prepare_forward_backward_gauss_seidel``).
+
+            Roofline: W/Q = (2z + 2n)k / ((z + n)(V + w)), about 0.17 flops per byte
+            at ``k = 1`` (memory-bound).
+
+            Work-depth: W/D = (2z + 2n)k / (lv + ceil(log2 m) + 2), level-limited.
 
     Attributes:
         matrix (torch.Tensor): The sparse CSR matrix ``A`` with int32 indices where it
@@ -921,6 +969,20 @@ def prepare_forward_backward_gauss_seidel(
     matrix: torch.Tensor,
 ) -> PreparedForwardBackwardGaussSeidel:
     """Split ``matrix`` into its strict triangles and prepare both substitutions.
+
+    Cost:
+        ``z = nnz``, ``V = 8`` bytes, ``w`` the index width: two strict-triangle
+        extractions (``_split_triangles``) and two ``prepare_triangular_solve``
+        calls, ``W = O(z)``, ``Q = O(z(V + w))``, ``D = O(log z)``, ``L = O(1)`` and
+        ``S = O(1)`` (the masked selects' sizes and the pivot tests, as
+        ``prepare_csr_gauss_seidel``'s torch path).
+
+        Complexity: O(z log z) time, O(z) memory.
+
+        Roofline: W/Q = about 0.1 flops per byte (memory-bound).
+
+        Work-depth: W/D = O(z) / O(log z), parallel (a constant chain of maps,
+        scans and compactions).
 
     Args:
         matrix (torch.Tensor): Sparse CSR matrix ``A`` with a nonzero diagonal.

@@ -65,6 +65,16 @@ def prebuilt_cycle(
     count eta = 2, 4, 6, 8; V(2,2) is a reported configuration, not a
     required setting) - callers may override the historical V(1,1) default.
 
+    Cost:
+        ``W = 0``, ``Q = 0``, ``D = 0``, ``L = 0``, ``S = 0``: the cycle only stores its
+        configuration; the matrix-dependent work happens in its ``prepare``.
+
+        Complexity: ``O(1)`` time, ``O(1)`` memory.
+
+        Roofline: no work (``W = 0``); not a flop roofline.
+
+        Work-depth: ``W/D = 0``; nothing runs.
+
     Args:
         smoother (MultigridSmoother): Solve-time smoothing strategy.
         n_pre (int): Pre-smoothing steps.
@@ -86,6 +96,16 @@ def prebuilt_cycle(
 
 def seeded_draw(seed: int) -> Callable[[int], torch.Tensor]:
     """Stateful uniform ``[0, 1)`` source seeded for reproducibility.
+
+    Cost:
+        Per draw of length ``n``: ``W = 0``, ``I = O(n)`` (host random numbers),
+        ``Q = 8 n`` bytes written, ``D = 1``, ``L = 0`` (a host generator), ``S = 0``.
+
+        Complexity: ``O(n)`` time, ``O(n)`` memory.
+
+        Roofline: integer-bound (``W = 0``, ``I = O(n)``); not a flop roofline.
+
+        Work-depth: ``W/D = 0``; sequential generator.
 
     Args:
         seed (int): Generator seed.
@@ -120,6 +140,15 @@ class PrebuiltCoarsening:
 
     def build_transfer(self, A: torch.Tensor) -> tuple[torch.Tensor, DenseTransferOperator]:
         """Always raises: the hierarchy is prebuilt by the preset's setup algorithm.
+
+        Cost:
+            ``W = 0``, ``Q = 0``, ``D = 0``, ``L = 0``, ``S = 0``: raises before any work.
+
+            Complexity: ``O(1)`` time and memory.
+
+            Roofline: no work (``W = 0``); not a flop roofline.
+
+            Work-depth: ``W/D = 0``; nothing runs.
 
         Args:
             A (torch.Tensor): Unused.

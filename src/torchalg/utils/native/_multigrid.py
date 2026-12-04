@@ -131,6 +131,19 @@ def _csr_tensor(
 def galerkin(prolongation: torch.Tensor, matrix: torch.Tensor) -> torch.Tensor:
     """The Galerkin operator ``P^T A P``, summed in the torch product's order.
 
+    Cost:
+        ``W = 2 Σ_{a_ik ≠ 0} nnz(P_k:) + 2 Σ_{p_ji ≠ 0} nnz((AP)_i:)``,
+        ``Q = V (z + z_P + z_c) + w (z + z_P + z_c + 3 n) + 8 z_c``, ``D = W``, ``L = 1``,
+        ``S = 0``: two SpGEMMs by Gustavson's row method, ``AP`` then ``P^T (AP)``, with
+        ``z_P = nnz(P)`` and ``z_c`` the coarse operator's entries; faer runs sequentially
+        (``Par::Seq``), rows sorted afterwards.
+
+        Complexity: ``O(z m_P + z_P m_AP)`` time, ``O(z + z_P + z_AP + z_c)`` memory.
+
+        Roofline: ``W/Q`` is about 0.5 flop per byte (memory-bound).
+
+        Work-depth: ``W/D = 1`` (sequential).
+
     Args:
         prolongation: float64 CSR ``P``, shape ``(n, c)``, int32 or int64 indices.
         matrix: Square float64 CSR ``A``, shape ``(n, n)``, int32 or int64 indices.
@@ -150,6 +163,19 @@ def smoothed_prolongation(
     matrix: torch.Tensor, tentative: torch.Tensor, omega: float, near_zero: float
 ) -> torch.Tensor:
     """``P0 - omega D^-1 A P0`` in the torch path's operation order.
+
+    Cost:
+        ``W = 2 Σ_{a_ik ≠ 0} nnz(P0_k:) + 2 z_P``,
+        ``Q = V (z + z_0 + z_P) + w (z + z_0 + z_P + 3 n) + 8 z_P``, ``D = W``, ``L = 1``,
+        ``S = 0``, with ``z_0 = nnz(P0)`` and ``z_P`` the entries of the union pattern: the
+        SpGEMM ``A P0`` by Gustavson's row method, then per entry one scaling by the row's
+        inverse diagonal and one subtraction. Sequential.
+
+        Complexity: ``O(z m_P0 + z_P)`` time, ``O(z + z_0 + z_P)`` memory.
+
+        Roofline: ``W/Q`` is about 0.3 flop per byte (memory-bound).
+
+        Work-depth: ``W/D = 1`` (sequential).
 
     Args:
         matrix: Square float64 CSR ``A``, shape ``(n, n)``, int32 or int64 indices.
@@ -233,6 +259,21 @@ def multigrid(
 ) -> Multigrid:
     """Native copy of a hierarchy and the cycle that applies it.
 
+    Cost:
+        ``W = 0``, ``I = O(Σ_l z_l)``, ``Q = 2 Σ_l (z_l + z_T,l)(V + w) + 2 V c^2``,
+        ``D = Σ_l z_l``, ``L = 1``, ``S = 0``, for hierarchy levels ``l`` with
+        ``z_l = nnz(A_l)``, ``z_T,l = nnz(P_l)`` (``R_l`` the same) and coarse order ``c``: one
+        sequential pass validates each level's CSR, checks that the dimensions chain and copies
+        every operand. Smoother preparation (colouring, level schedules) is counted by
+        ``gauss_seidel`` on the same matrices.
+
+        Complexity: ``O(C_op z_0)`` time, ``O(C_op z_0 + c^2)`` memory, with
+        ``C_op = Σ z_l / z_0``.
+
+        Roofline: integer-bound (``W = 0``, ``I = O(Σ z_l)``); not a flop roofline.
+
+        Work-depth: ``I/D = 1`` (sequential).
+
     Args:
         levels: Non-coarsest levels, finest first.
         coarse: The coarsest solve.
@@ -263,6 +304,18 @@ def k_cycle_multigrid(
     n_post: int,
 ) -> Multigrid:
     """Native copy of a hierarchy and the K-cycle (``multigrid.KCycle``) that applies it.
+
+    Cost:
+        ``W = 0``, ``I = O(Σ_l z_l)``, ``Q = 2 Σ_l (z_l + z_T,l)(V + w) + 2 V c^2``,
+        ``D = Σ_l z_l``, ``L = 1``, ``S = 0``: identical to ``multigrid``; the K-cycle differs
+        only in how the compiled hierarchy is applied (``multigrid_apply``).
+
+        Complexity: ``O(C_op z_0)`` time, ``O(C_op z_0 + c^2)`` memory, with
+        ``C_op = Σ z_l / z_0``.
+
+        Roofline: integer-bound (``W = 0``, ``I = O(Σ z_l)``); not a flop roofline.
+
+        Work-depth: ``I/D = 1`` (sequential).
 
     Args:
         levels: Non-coarsest levels, finest first.
@@ -295,6 +348,17 @@ def multigrid_composite(
     From ``x = 0`` each visit adds its cycle of the current residual,
     ``x = x + cycle_j(rhs - A x)``, as ``BootCMatchPreconditioner.apply`` does.
 
+    Cost:
+        ``W = 0``, ``I = O(z_0)``, ``Q = 2 z_0 (V + w)``, ``D = z_0``, ``L = 1``, ``S = 0``: one
+        pass validates and copies the shared finest matrix; the components are shared, not
+        copied.
+
+        Complexity: ``O(z_0)`` time, ``O(z_0)`` memory.
+
+        Roofline: integer-bound (``W = 0``, ``I = O(z_0)``); not a flop roofline.
+
+        Work-depth: ``I/D = 1`` (sequential).
+
     Args:
         matrix: Square float64 CSR ``A``, the finest matrix of every component.
         components: Compiled hierarchies over ``A``, shared with the composite.
@@ -312,6 +376,30 @@ def multigrid_composite(
 
 def multigrid_apply(handle: Multigrid | MultigridComposite, rhs: torch.Tensor) -> torch.Tensor:
     """One cycle of ``handle`` from the zero guess, on ``torch.get_num_threads()`` threads.
+
+    Cost:
+        ``W = k (Σ_l γ^l W_l + 2 γ^{L_l} c^2)``, with ``W_l = ν (2 z_l + 7 n_l) + 2 z_l + 4 z_T,l``
+        ``+ 2 n_l``,
+        ``Q = Σ_l γ^l (z_l (V + w) (ν + 1) + 2 z_T,l (V + w)) + O(V k Σ_l γ^l n_l)``,
+        ``D = Σ_l γ^l (ν D_gs,l + 3 (ceil(log2 m_l) + 1) + 4) + γ^{L_l} (ceil(log2 c) + 1)``,
+        ``L = 1``, ``S = 0``, for one cycle of ``L_l`` levels with visit factor ``γ = 1`` (V),
+        ``2`` (W) and, for the K-cycle, up to two corrections per intermediate level plus three
+        dots and a product per inner step (unverified), ``ν = ν_pre + ν_post`` symmetric
+        Gauss-Seidel iterations (the solve-time smoother of ``cost-model.md``),
+        ``z_T,l = nnz(P_l)``, ``k`` columns and ``D_gs,l`` the smoother's depth: ``2 n_l``
+        natural, ``lv_f + lv_b`` on wide levels, ``2 c_g`` multicolour. Per level: the residual
+        ``2 z_l k``, restriction and prolongation ``4 z_T,l k``, the correction ``n_l k``. In
+        work units (``1 WU = 2 z_0 k``) the cycle is about ``C_op (ν + 1 + 2 z_T,0 / z_0)`` WU
+        for a V-cycle, with ``C_op = Σ z_l / z_0``. A composite applies its components in
+        sequence, each on the residual left by the previous ones, adding one residual SpMV per
+        component; a block of columns runs column by column for the K-cycle only.
+
+        Complexity: ``O(C_op z_0 ν k)`` time, ``O(k Σ_l n_l)`` workspace.
+
+        Roofline: ``W/Q`` is about 0.17 flop per byte (memory-bound, the SpMV regime).
+
+        Work-depth: ``W/D`` is level-limited in natural order (sequential Gauss-Seidel dominates
+        the depth) and parallel for multicolour or Jacobi smoothing.
 
     Args:
         handle: Handle from ``multigrid`` or ``multigrid_composite``.

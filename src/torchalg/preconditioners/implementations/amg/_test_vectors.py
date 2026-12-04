@@ -31,6 +31,22 @@ def apply_jacobi_damping(
     arbitrary window of intermediate sweeps instead of just the final one
     should call ``apply_jacobi_damping_trajectory`` below.
 
+    Cost:
+        ``k`` vectors, ``n`` dofs, ``s = steps``, ``V = 8`` bytes: one ``JacobiSmoother``
+        ``prepare`` plus ``s`` sweeps of ``k`` columns: ``W = W_prepare + s (2 n^2 k + 3 n k)``,
+        ``Q = Q_prepare + s V (n^2 + 9 n k)``, ``D = D_prepare + s (ceil(log2 n) + 4)``,
+        ``L = L_prepare + 4 s`` and ``S = S_prepare`` (the preparation is the estimate
+        ``P (2 n^2 m + O(n m^2))`` with ``omega = None``, see ``JacobiSmoother``).
+
+        Complexity: ``O(s n^2 k)`` time plus the preparation, ``O(n k)`` memory beyond
+        the matrix.
+
+        Roofline: ``W/Q`` is about ``k / 4`` flops per byte (memory-bound for small
+        ``k``: the matrix is read once per sweep for all columns).
+
+        Work-depth: ``W/D = 2 n^2 k / (ceil(log2 n) + 4)`` per sweep (parallel; sweeps
+        are a dependent chain).
+
     Args:
         vectors (torch.Tensor): Batch of vectors to damp, shape
             (n_vectors, n_dofs).
@@ -69,6 +85,20 @@ def apply_jacobi_damping_trajectory(
     regardless of how much of the returned trajectory a caller ultimately
     keeps: this loops one prepared-smoother sweep ``steps`` times rather than
     reimplementing the sweep or over-running it.
+
+    Cost:
+        As ``apply_jacobi_damping`` plus the trajectory: ``W = W_prepare + s (2 n^2 k +
+        3 n k)``, ``Q = Q_prepare + s V (n^2 + 9 n k) + 2 V n k (s + 1)`` (the stack and the
+        permuted copy), ``D = D_prepare + s (ceil(log2 n) + 4)``, ``L = L_prepare + 4 s +
+        O(1)`` and ``S = S_prepare``; the trajectory is ``O(s n k)`` memory.
+
+        Complexity: ``O(s n^2 k)`` time plus the preparation, ``O(s n k)`` memory.
+
+        Roofline: ``W/Q`` is about ``k / 4`` flops per byte (memory-bound for small
+        ``k``).
+
+        Work-depth: ``W/D = 2 n^2 k / (ceil(log2 n) + 4)`` per sweep (parallel; sweeps
+        are a dependent chain).
 
     Args:
         vectors (torch.Tensor): Batch of vectors to damp, shape

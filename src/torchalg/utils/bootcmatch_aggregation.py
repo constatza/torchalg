@@ -44,6 +44,20 @@ def bootcmatch_aggregates_from_matching(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
     """Flat ``(row, col, value)`` triples for the BootCMatch tentative prolongator ``P``.
 
+    Cost:
+        ``W = 5 n``, ``Q = 64 n``, ``D = ceil(log2 n) + 8``, ``L = 25`` (unverified),
+        ``S = 1`` (the aggregate count), for ``n`` vertices: five flops per vertex for the pair
+        value ``w / sqrt(w^2 + w_partner^2)``; the rest is index work, ``I = O(n)`` (one
+        prefix sum and four gathers). ``Q`` counts the vector, the partner gathers and the
+        three output triples at ``V = 8``.
+
+        Complexity: ``O(n)`` time, ``O(n)`` memory.
+
+        Roofline: ``W/Q`` is about 0.08 flop per byte (memory-bound).
+
+        Work-depth: ``W/D = 5 n / (ceil(log2 n) + 8)`` (parallel: one prefix sum, then
+        independent gathers).
+
     Args:
         w (torch.Tensor): Smooth vector, shape ``(n,)``.
         match_of (torch.Tensor): Long tensor, shape ``(n,)``, from

@@ -172,6 +172,18 @@ class AggregationCoarseningCore[T: TransferOperator]:
     def build_transfer(self, A: torch.Tensor) -> tuple[torch.Tensor, T]:
         """Build one coarse level from a fine-grid matrix A.
 
+        Cost:
+            ``fine_candidates`` (the relaxation of the candidates) plus one ``build_level``; ``W =
+            W_fc + W_bl``, ``D = D_fc + D_bl``, ``Q = Q_fc + Q_bl``, ``L = L_fc + L_bl`` and ``S =
+            S_fc + S_bl``.
+
+            Complexity: that of ``build_level`` plus O(ν_c z k) for the candidates.
+
+            Roofline: ΣW / ΣQ over both parts; memory-bound, integer-bound in the graph
+            stages (``W = 0``).
+
+            Work-depth: sequential in the aggregation (``D = 3 n + z_S``), as ``build_level``.
+
         Args:
             A (torch.Tensor): Fine-grid matrix ``A``, shape ``(n, n)``. Named to match the
                 ``CoarseningStrategy`` protocol's parameter name exactly.
@@ -186,8 +198,19 @@ class AggregationCoarseningCore[T: TransferOperator]:
         """The fine level's candidates: given or ``kron(1, I_d)``, then relaxed on ``A x = 0``.
 
         Cost:
-            ``improve_candidates`` symmetric Gauss-Seidel iterations on ``k`` columns
-            (``GaussSeidelSmoother``'s Cost) plus its ``prepare``; nothing when it is 0.
+            ``ν_c`` = ``improve_candidates`` symmetric Gauss-Seidel sweeps on the ``k``
+            candidate columns of a level with ``n`` rows and ``z`` stored entries (the
+            smoother's own Cost plus its ``prepare``); all quantities are 0 when ``ν_c`` is 0.
+            ``W = ν_c (2 z + 7 n) k + (z - n) k``, ``Q = ν_c (z + n) (V + w) + O(ν_c V n k)``,
+            ``D = ν_c (lv_f + lv_b + 3)``, ``L = 5 ν_c + O(1)`` (unverified), ``S = 0``.
+
+            Complexity: O(ν_c z k) time, O(n k) memory.
+
+            Roofline: W/Q = 2 z k / (z (V + w)) = about 0.17 flops per byte for ``k = 1``,
+            ``w = 4`` (memory-bound).
+
+            Work-depth: W/D = ν_c (2 z + 7 n) k / D, level-limited: the triangular sweeps
+            run ``lv_f + lv_b`` dependent levels per iteration.
 
         Args:
             A (torch.Tensor): Fine-grid matrix ``(n, n)``.
@@ -223,18 +246,43 @@ class AggregationCoarseningCore[T: TransferOperator]:
     ) -> tuple[torch.Tensor, T, NearNullSpace]:
         """Build one coarse level of ``A`` against ``candidates``.
 
-        Cost: ``build_transfer``'s, with the tentative step ``fit_candidates`` (or, for
-        one scalar candidate with ``ScalarTentative.INDICATOR``, the indicator scaled by
-        the candidate), after node strength and standard aggregation when there are
-        several candidates or dofs per node.
+        Cost:
+            One coarse level, setup only. ``n`` rows, ``z = nnz(A)``, ``z_S`` strong entries,
+            ``k`` candidate columns, ``a`` aggregates, ``P_a`` Arnoldi passes of ``m = 15``
+            steps (1 to 2; 0 with a fixed ``omega`` or a memo hit), ``W_fit`` the tentative
+            prolongator's work and ``W_gal`` the Galerkin product's:
+            ``W = W_fit + P_a (2 z m + 2 n m (m + 1) + 25 m^3 + 3 n (m + 1)) + 2 n m (P_a - 1)
+            + 2 z + W_gal`` (CPU modified Gram-Schmidt in the Arnoldi term),
+            ``Q = O(z (V + w))`` per stage (the Galerkin product about twice),
+            ``D = 3 n + z_S + P_a (m (m + 1) / 2) (ceil(log2 n) + 1) + O(log z)``,
+            ``L = O(P_a m^2) + O(1)``, ``S = O(1)`` plus ``P_a`` spectral reads (unverified: the
+            totals follow the sparse tree's ``build_transfer`` Cost, which the recorder checks).
+
+            Breakdown: strength and aggregation are graph steps (no flops, ``I = O(n + z)`` index
+            work, depth ``3 n + z_S``, host-sequential; node strength first when there are
+            several candidates or dofs per node); tentative ``T`` by ``fit_candidates`` costs
+            ``a s k (2 k + 3)`` flops, ``s`` the largest aggregate (algorithmic ``n k (2 k +
+            3)``) or, for one scalar candidate with ``ScalarTentative.INDICATOR``, the indicator
+            scaled by the candidate (no flops, ``I = O(n)``); smoothed prolongation
+            ``(I - ω D^-1 A) T`` costs ``2 z`` (each entry of ``A`` meets one entry of ``T``);
+            Galerkin ``W_gal = 2 Σ nnz(P_k:) + 2 Σ nnz((AP)_i:)``.
+
+            Complexity: O(z + P_a m (z + n m) + W_gal) time, O(z + n k) memory; the coarse
+            level is the next term of ``C_op``, ``z_{l+1} <= z``.
+
+            Roofline: the integer stages (``W = 0``, ``I = O(z + n)``) are integer-bound, not
+            a flop roofline; the flop stages have W/Q below 1 flop per byte (memory-bound).
+
+            Work-depth: W/D is large for strength, smoothing and the Galerkin product
+            (parallel); aggregation is sequential (``D = 3 n + z_S``) and bounds ``D``.
 
         Args:
             A (torch.Tensor): Level matrix ``(n, n)``.
             candidates (NearNullSpace): The level's near-null-space candidates.
 
         Returns:
-            tuple[torch.Tensor, T, NearNullSpace]: ``(A_coarse,
-                transfer, coarse_candidates)``.
+            tuple[torch.Tensor, T, NearNullSpace]: The coarse matrix, the transfer and the
+                coarse candidates.
         """
         kernels = self._KERNELS
         vectors = candidates.vectors
@@ -284,7 +332,20 @@ class AggregationCoarseningCore[T: TransferOperator]:
     def build_hierarchy(self, matrix: torch.Tensor, n_levels: int) -> MultigridHierarchy:
         """Build ``n_levels`` levels, each aggregating against its finer level's ``R``.
 
-        Cost: ``fine_candidates`` once, then ``build_level`` per coarse level.
+        Cost:
+            ``fine_candidates`` once, then ``build_level`` for each of the ``L_l - 1`` coarse
+            levels, ``l = 0 .. L_l - 2``: ``W = W_fc + Σ_l W_bl(z_l, n_l)``; ``Q = Q_fc + Σ_l
+            Q_bl``, ``D = D_fc + Σ_l D_bl``, ``L = L_fc + Σ_l L_bl`` and ``S = S_fc + Σ_l S_bl``
+            (each ``bl`` term at level ``l``). The operator complexity ``C_op = Σ z_l / z_0`` and
+            grid complexity ``C_g = Σ n_l / n_0`` bound the sum when levels shrink geometrically.
+
+            Complexity: O(C_op z_0 (1 + P_a m)) time, O(C_op z_0) memory.
+
+            Roofline: ΣW / ΣQ over levels, memory-bound (W/Q below 1); the aggregation
+            is integer-bound (``W = 0``).
+
+            Work-depth: levels build one after another, so ``D`` sums over levels
+            (sequential).
 
         Args:
             matrix (torch.Tensor): Finest matrix.
@@ -415,8 +476,8 @@ class TargetDimensionCoarseningCore[T: TransferOperator]:
         """Human-readable structural summary.
 
         Returns:
-            str: e.g. ``"TargetDimensionCoarsening(target_coarse_dim=3,
-                realized_coarse_dim=3)"``, or a "not yet built" variant
+            str: e.g. ``TargetDimensionCoarsening(target_coarse_dim=3, realized_coarse_dim=3)``,
+                or a "not yet built" variant
                 before the first ``build_transfer``/``realized_coarse_dim``
                 call.
         """
@@ -433,6 +494,26 @@ class TargetDimensionCoarseningCore[T: TransferOperator]:
         The winning `theta` and its realized coarse dimension are cached as
         ``self._theta``/``self._realized_coarse_dim`` afterward, so callers that already
         have this object can read the result instead of triggering a second search.
+
+        Cost:
+            ``T`` dimension probes (the samples of ``adaptive_theta_scan``, at most 5000) plus one
+            ``AggregationCoarseningCore.build_transfer`` (``bt``) at the winning ``theta`` with
+            ``improve_candidates=0`` (skipped on a ``cache_candidates`` hit), ``z = nnz(A)``,
+            ``z_S`` strong entries: ``W = W_bt``, ``I = T O(z) + I_bt``, ``Q = T O(z w) + Q_bt``,
+            ``D = T (3 n + z_S) + D_bt`` (probes run one after another although they are
+            independent), ``L = T L_probe + L_bt`` (``L_probe`` the launches of one strength and
+            aggregation probe) and ``S = T S_probe + S_bt`` (``S_probe`` about 7: the realized
+            dimension read and data-sized strength outputs).
+
+            Breakdown: a probe is strength plus aggregation, no flops, ``O(z)`` index work and
+            depth ``3 n + z_S``.
+
+            Complexity: O(T z) plus that of ``bt`` time, O(z) memory beyond ``bt``.
+
+            Roofline: probes are integer-bound (``W = 0``, ``I = O(T z)``); not a flop
+            roofline. The final build is ``bt``'s (memory-bound).
+
+            Work-depth: sequential; the probes and the aggregation loops set ``D``.
 
         Args:
             A (torch.Tensor): Fine-grid matrix ``A``, shape ``(n, n)``. Named to match the

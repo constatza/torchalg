@@ -252,6 +252,27 @@ def fit_candidates(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fit candidates to a dense tentative prolongator ``Q`` and coarse candidates ``R``.
 
+    Cost:
+        Symbols: ``n_d`` rows of ``vectors``, ``m`` candidates, ``a`` aggregates,
+        ``s`` dofs of the largest aggregate (every aggregate is padded to it) and ``V = 8``
+        bytes per ``float64``.
+        ``W = a s m (2 m + 3)``, ``Q = V (a s (2 m^2 + 4 m) + n_d a m)``,
+        ``D = m^2 (ceil(log2 s) + 3) / 2 + 5 m ceil(log2 s)``, ``L = 4 m^2 + 12 m + 35``
+        (unverified), ``S = 1`` (the three sizing integers). The batched modified
+        Gram-Schmidt dominates: per column ``j`` a norm, ``j`` dot-and-axpy projections and a
+        normalisation, ``a s (4 j + 5)`` flops. The algorithmic minimum is ``n_d m (2 m + 3)``;
+        executed: every aggregate is padded to ``s`` rows, so ``a s / n_d`` of the work is
+        paid, and the dense ``Q`` write ``V n_d a m`` is quadratic in ``n_d``. The index
+        work is ``I = O(n_d log n_d)`` (one stable argsort of the dof aggregates).
+
+        Complexity: ``O(a s m^2 + n_d log n_d + n_d a m)`` time, ``O(n_d a m)`` memory
+        (the dense ``Q``).
+
+        Roofline: ``W/Q`` is about ``1 / V = 0.125`` flop per byte (memory-bound).
+
+        Work-depth: ``W/D = a s m (2 m + 3) / D``, large (aggregates and rows are
+        independent); the ``m^2`` projection chain bounds the depth.
+
     Args:
         aggregate (torch.Tensor): Long tensor of length ``n_nodes`` giving each
             node's aggregate, ``-1`` if isolated (row of ``Q`` left zero).
@@ -277,6 +298,25 @@ def fit_candidates_csr(
     exact zeros dropped) without the dense ``(n_dofs, m * n_aggregates)``
     intermediate, which is quadratic in n: at n = 90 000 the dense build and its
     conversion took 11.6 of a 15 s adaptive SA setup.
+
+    Cost:
+        Symbols: ``n_d`` rows of ``vectors``, ``m`` candidates, ``a`` aggregates,
+        ``s`` dofs of the largest aggregate (every aggregate is padded to it) and ``V = 8``
+        bytes per ``float64``.
+        ``W = a s m (2 m + 3)``, ``Q = V (a s (2 m^2 + 4 m) + 2 n_d m) + 8 (n_d m + n_d)``,
+        ``D = m^2 (ceil(log2 s) + 3) / 2 + 5 m ceil(log2 s) + ceil(log2 n_d)``,
+        ``L = 4 m^2 + 12 m + 50`` (unverified), ``S = 4`` (the sizing read and three
+        boolean-mask compactions dropping exact zeros). Same fit as ``fit_candidates``,
+        without the dense ``Q``: ``n_d m`` stored entries, ``I = O(n_d m + n_d log n_d)``
+        for the compaction and the by-row stable sort. The algorithmic minimum is
+        ``n_d m (2 m + 3)``; executed: aggregates are padded to ``s`` rows.
+
+        Complexity: ``O(a s m^2 + n_d m log n_d)`` time, ``O(a s m + n_d m)`` memory.
+
+        Roofline: ``W/Q`` is about ``1 / V = 0.125`` flop per byte (memory-bound).
+
+        Work-depth: ``W/D`` is large (aggregates and rows are independent); the ``m^2``
+        projection chain bounds the depth.
 
     Args:
         aggregate (torch.Tensor): Long tensor of length ``n_nodes`` giving each

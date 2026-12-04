@@ -29,6 +29,22 @@ def jacobi_prolongation(
     ``D^-1`` has zeros where the diagonal of ``S`` is zero (PyAMG's
     ``get_diagonal(inv=True)``).
 
+    Cost:
+        ``n_c`` coarse columns, ``rho`` estimated by the injected callable (the dense
+        Arnoldi estimate costs ``P (2 n^2 m + O(n m^2))``), ``V = 8`` bytes:
+        ``W = n^2 + n + 2 n^2 n_c + 2 n n_c`` plus the estimate (the scaling ``D^-1 S``, one
+        product with ``T``, a scale and a subtract),
+        ``Q = V (3 n^2 + 3 n n_c)`` plus the estimate's, ``D = ceil(log2 n) + 3`` plus the
+        estimate's, ``L = O(1)`` plus the estimate's, ``S = 0`` plus the estimate's.
+
+        Complexity: ``O(n^2 n_c)`` time plus the estimate, ``O(n^2)`` memory (the scaled
+        matrix).
+
+        Roofline: ``W/Q`` is about ``n_c / 12`` flops per byte (memory-bound for small
+        ``n_c``, compute-bound above the machine balance).
+
+        Work-depth: ``W/D = 2 n^2 n_c / (ceil(log2 n) + 3)`` (parallel; one GEMM).
+
     Args:
         matrix (torch.Tensor): System matrix ``S = A`` on this level.
         tentative (torch.Tensor): Tentative prolongator ``T``.
@@ -47,6 +63,17 @@ def jacobi_prolongation(
 
 def make_bridge(tentative: torch.Tensor, dofs_per_node: int) -> torch.Tensor:
     """Extend ``T`` by one always-zero dof per node (the new candidate's dof).
+
+    Cost:
+        ``V = 8`` bytes: ``W = 0``, ``Q = V n (K + 2) n_c / K`` (zero fill of the extended
+        matrix, one copy of ``T``; ``n = n_nodes K``, ``K = dofs_per_node``, ``n_c`` coarse
+        columns), ``D = 1``, ``L = O(1)``, ``S = 0``.
+
+        Complexity: ``O(n n_c)`` time and memory.
+
+        Roofline: no flops (``W = 0``); a copy bound by ``Q`` bytes.
+
+        Work-depth: ``W/D = 0``; parallel copy.
 
     Args:
         tentative (torch.Tensor): ``T``, shape ``(n_nodes * dofs_per_node, n_coarse)``.

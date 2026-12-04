@@ -76,21 +76,42 @@ class JacobiSmoother(SmootherBase):
     stay below ``2 / rho(D^{-1}A)`` for the iteration to converge.
 
     Cost:
-        Setup, ``prepare`` on a dense ``(n, n)`` matrix, ``V = 8`` bytes per
-        ``float64``: with the default ``omega = None`` the damping is ``1 / rho``,
-        estimated by ``jacobi_spectral_radius``: ``D^-1 A`` (``W = n^2 + n``,
-        ``Q = 2Vn^2``), then ``P`` Arnoldi passes of ``m = min(n, 15)`` steps
-        (``P`` usually 1 to 2, see ``utils.spectral.approximate_spectral_radius``), so
-        ``W = n^2 + P(2n^2 m + 4nm(m + 1)) + O(n)``, ``Q`` about ``V n^2 (2 + Pm)``,
-        ``D = O(P m log n)`` (the Krylov steps are a dependent chain),
-        ``L = O(P m)`` on a GPU (block Gram-Schmidt) and ``O(P m^2)`` on the CPU
-        (modified), and ``S = P`` (one Hessenberg copy per pass). The estimate is
-        memoized per matrix object, so a level whose aggregation coarsening already
-        smoothed its prolongator with the same estimate pays none of it here.
-        An explicit ``omega`` leaves the damped diagonal inverse: ``W = 2n``
-        (comparison, division), ``Q = 5Vn``, ``D = 3``, ``L = 5`` and ``S = 0``.
-        Apply, one sweep: ``PreparedJacobi``'s, ``W = 2n^2 k + 3nk``,
-        ``D = ceil(log2 n) + 4``, ``L = 4`` and ``S = 0``.
+        Setup:
+            ``prepare`` on a dense ``(n, n)`` matrix, ``V = 8`` bytes per ``float64``, with the
+            default ``omega = None``: the damping is ``1 / rho``, estimated by
+            ``jacobi_spectral_radius`` over ``P`` Arnoldi passes of ``m = min(n, 15)`` steps
+            (``P`` usually 1 to 2, see ``utils.spectral.approximate_spectral_radius``),
+            ``W = n^2 + P (2 n^2 m + 2 n m (m + 1) + 25 m^3 + 3 n (m + 1)) + 2 n m (P - 1) +
+            O(n)`` (CPU modified Gram-Schmidt; ``4 n m (m + 1)`` for the block variant registered
+            for CUDA), ``Q = V n^2 (2 + P m)`` (about), ``D = O(P m^2 log n)`` on the CPU
+            (``O(P m log n)`` for the block variant; the Krylov steps are a dependent chain),
+            ``L = O(P m)`` on a GPU (block Gram-Schmidt) and ``O(P m^2)`` on the CPU (modified),
+            and ``S = P`` on an accelerator (one Hessenberg copy per pass). The estimate is
+            memoized per matrix object, so a level whose aggregation coarsening already smoothed
+            its prolongator with the same estimate pays none of it here.
+
+            Breakdown: the estimate starts from ``D^-1 A`` (``n^2 + n`` flops, ``2 V n^2``
+            bytes). An explicit ``omega`` leaves only the damped diagonal inverse: ``2 n`` flops
+            (comparison, division), ``5 V n`` bytes, depth 3, 5 launches and no host sync.
+
+            Complexity: ``O(P m n^2)`` time, ``O(n^2)`` memory (the matrix itself is shared;
+            the Krylov basis is ``O(n m)``).
+
+            Roofline: ``W/Q`` is about 0.25 flops per byte (memory-bound: the Arnoldi
+            passes are dense GEMVs).
+
+            Work-depth: ``W/D = 2 n^2 / (ceil(log2 n) + 1)`` per Krylov step (parallel
+            GEMV, a dependent chain of ``P m`` steps).
+        Apply, per sweep with ``k`` columns:
+            ``PreparedJacobi``'s dense sweep, a GEMV with ``W = 2 n^2 k + 3 n k`` and ``Q = V (n^2 +
+            9 n k)`` (the matrix read once), ``D = ceil(log2 n) + 4``, ``L = 4`` and ``S = 0``.
+
+            Complexity: ``O(n^2 k)`` time, ``O(n k)`` workspace.
+
+            Roofline: ``W/Q`` is about 0.25 flops per byte (memory-bound, the dense-tree
+            level).
+
+            Work-depth: ``W/D = 2 n^2 k / (ceil(log2 n) + 4)`` (parallel).
 
     Args:
         omega (float | torch.Tensor | None): Damping factor. ``None``
@@ -164,12 +185,29 @@ class GaussSeidelSmoother(SmootherBase):
     diagonal are left unchanged.
 
     Cost:
-        Setup, ``prepare`` on a dense ``(n, n)`` matrix: ``prepare_symmetric_gauss_seidel``,
-        with no zero diagonal ``W = 0`` (two strict-triangle copies),
-        ``Q = 4Vn^2``, ``D = 3``, ``L = 8`` and ``S = 2`` (one frozen-row test per
-        direction); see that function for frozen rows.
-        Apply, one symmetric iteration, ``k`` columns: ``PreparedSymmetricGaussSeidel``'s,
-        ``W = 6n^2 k + 2nk``, ``D = 2(n + ceil(log2 n) + 2)``, ``L = 6`` and ``S = 0``.
+        Setup:
+            ``prepare`` on a dense ``(n, n)`` matrix, ``V = 8`` bytes:
+            ``prepare_symmetric_gauss_seidel``, with no zero diagonal ``W = 0`` (two strict-triangle
+            copies), ``Q = 4 V n^2``, ``D = 3``, ``L = 8`` and ``S = 2`` (one frozen-row test per
+            direction); see that function for frozen rows.
+
+            Complexity: ``O(n^2)`` time, ``O(n^2)`` memory (two strict triangles).
+
+            Roofline: no flops (``W = 0``); a copy bound by ``Q = 4 V n^2`` bytes.
+
+            Work-depth: ``W/D = 0``; the two copies are independent and parallel.
+        Apply, one symmetric iteration with ``k`` columns:
+            ``PreparedSymmetricGaussSeidel``'s, ``W = 4 n^2 k + 2 n k``, ``Q = V (2 n^2 + 8 n k)``,
+            ``D = 2 (n + ceil(log2 n) + 2)``, ``L = 6`` and ``S = 0``.
+
+            Breakdown: executed, the products also multiply the zero half of each stored
+            triangle: ``6 n^2 k + 2 n k`` flops and ``V (3 n^2 + 8 n k)`` bytes.
+
+            Complexity: ``O(n^2 k)`` time, ``O(n k)`` workspace.
+
+            Roofline: ``W/Q = 0.25`` flops per byte at ``k = 1`` (memory-bound).
+
+            Work-depth: ``W/D`` is about ``3 n k`` (sequential substitution).
 
     Attributes:
         placement (Placement): ``SEQUENTIAL_SWEEP``; each sweep is a chain of dependent
@@ -199,10 +237,25 @@ class ForwardBackwardGaussSeidelSmoother(SmootherBase):
     the cycle's pre/post role.
 
     Cost:
-        Setup, ``prepare`` on a dense ``(n, n)`` matrix: ``prepare_symmetric_gauss_seidel``,
-        ``W = 0``, ``Q = 4Vn^2``, ``D = 3``, ``L = 8`` and ``S = 2``.
-        Apply, one sweep, ``k`` columns: ``PreparedForwardBackwardGaussSeidel``'s,
-        ``W = 3n^2 k + nk``, ``D = n + ceil(log2 n) + 2``, ``L = 3`` and ``S = 0``.
+        Setup:
+            ``prepare`` on a dense ``(n, n)`` matrix, ``V = 8`` bytes:
+            ``prepare_symmetric_gauss_seidel``, ``W = 0``, ``Q = 4 V n^2``, ``D = 3``, ``L = 8`` and
+            ``S = 2``.
+
+            Complexity: ``O(n^2)`` time, ``O(n^2)`` memory.
+
+            Roofline: no flops (``W = 0``); a copy bound by ``Q = 4 V n^2`` bytes.
+
+            Work-depth: ``W/D = 0``; parallel copies.
+        Apply, one sweep with ``k`` columns:
+            ``PreparedForwardBackwardGaussSeidel``'s, ``W = 3 n^2 k + n k``, ``Q = V (2 n^2 + 4 n
+            k)``, ``D = n + ceil(log2 n) + 2``, ``L = 3`` and ``S = 0``.
+
+            Complexity: ``O(n^2 k)`` time, ``O(n k)`` workspace.
+
+            Roofline: ``W/Q = 0.19`` flops per byte at ``k = 1`` (memory-bound).
+
+            Work-depth: ``W/D`` is about ``3 n k`` (sequential substitution).
 
     Attributes:
         placement (Placement): ``SEQUENTIAL_SWEEP``; each sweep is a chain of dependent
@@ -235,14 +288,33 @@ class BlockGaussSeidelSmoother(SmootherBase):
     ``D^+ b`` (``multigrid.block_relaxation``), ``D^+`` the block pseudo-inverses.
 
     Cost:
-        Setup, ``prepare_blocks`` on a dense ``(n, n)`` matrix, ``b`` dofs per node: the
-        block pseudo-inverses (``n / b`` SVDs, ``W = O(nb^2)``, ``D = O(b^2)``), the
-        block-row product ``D^+ A`` (``W = 2n^2 b``, ``D = ceil(log2 b) + 1``), the
-        identity blocks and ``prepare_symmetric_gauss_seidel`` on ``M``; ``L = 14``,
-        ``S = 2``.
-        Apply, one symmetric iteration, ``k`` columns: ``GaussSeidelSmoother``'s on ``M``
-        plus the right-hand-side scaling, ``W = 6n^2 k + 2nk + 2nbk``,
-        ``D = 2(n + ceil(log2 n) + 2) + ceil(log2 b) + 1``, ``L = 7`` and ``S = 0``.
+        Setup:
+            ``prepare_blocks`` on a dense ``(n, n)`` matrix, ``b`` dofs per node, ``V = 8`` bytes:
+            the block pseudo-inverses (``n / b`` SVDs), the block-row product ``D^+ A``, the
+            identity blocks and ``prepare_symmetric_gauss_seidel`` on ``M``. ``W = 2 n^2 b + O(n
+            b^2)``, ``Q = 6 V n^2 + O(V n b)`` (unverified), ``D = O(b^2) + ceil(log2 b) + 1 + 3``,
+            ``L = 14`` and ``S = 2``.
+
+            Complexity: ``O(n^2 b)`` time, ``O(n^2)`` memory (the scaled matrix ``M`` and its
+            triangles).
+
+            Roofline: ``W/Q`` is about ``b / 24`` flops per byte (memory-bound for small
+            ``b``).
+
+            Work-depth: ``W/D = 2 n^2 b / O(b^2 + log b)`` (parallel across blocks and rows).
+        Apply, one symmetric iteration with ``k`` columns:
+            ``GaussSeidelSmoother``'s on ``M`` plus the right-hand-side scaling, ``W = 4 n^2 k + 2 n
+            k + 2 n b k``, ``Q = V (2 n^2 + 8 n k + n b)`` (unverified), ``D = 2 (n + ceil(log2 n) +
+            2) + ceil(log2 b) + 1``, ``L = 7`` and ``S = 0``.
+
+            Breakdown: executed, the sweep products also multiply the zero half of each stored
+            triangle, ``6 n^2 k`` flops in place of ``4 n^2 k``.
+
+            Complexity: ``O(n^2 k)`` time, ``O(n k)`` workspace.
+
+            Roofline: ``W/Q = 0.25`` flops per byte at ``k = 1`` (memory-bound).
+
+            Work-depth: ``W/D`` is about ``3 n k`` (sequential substitution).
 
     Attributes:
         placement (Placement): ``SEQUENTIAL_SWEEP``; each sweep is a chain of dependent
@@ -299,10 +371,26 @@ class MulticolorGaussSeidelSmoother(SmootherBase):
     5-point grid), so its cycles and iteration counts differ.
 
     Cost:
-        Setup, ``prepare`` on a dense ``(n, n)`` matrix: ``prepare_multicolor_gauss_seidel``,
-        ``W = O(n^2)``, ``D = O(nnz)``, ``L = O(c)`` and ``S = c + 1`` for ``c`` colours.
-        Apply, one symmetric iteration, ``k`` columns: ``PreparedMulticolorGaussSeidel``'s,
-        ``W = 4n^2 k + O(nk)``, ``D = 2c(ceil(log2 n) + 3)``, ``L = 12c`` and ``S = 0``.
+        Setup:
+            ``prepare`` on a dense ``(n, n)`` matrix, ``c`` colours, ``V = 8`` bytes:
+            ``prepare_multicolor_gauss_seidel``, ``W = 0``, ``I = O(n^2 + nnz)``, ``Q = O(V n^2)``,
+            ``D = O(nnz)``, ``L = O(c)`` and ``S = c + 1``.
+
+            Complexity: ``O(n^2)`` time, ``O(n^2)`` memory.
+
+            Roofline: integer-bound (``W = 0``, ``I = O(n^2 + nnz)``); not a flop roofline.
+
+            Work-depth: ``W/D = 0``; the colouring is sequential.
+        Apply, one symmetric iteration with ``k`` columns:
+            ``PreparedMulticolorGaussSeidel``'s, ``W = 8 n^2 k + O(n k)``, ``Q = V (4 n^2 + O(c n
+            k))``, ``D = 2c (ceil(log2 n) + 3)``, ``L = 12c`` and ``S = 0``.
+
+            Complexity: ``O(n^2 k)`` time, ``O(n k)`` workspace.
+
+            Roofline: ``W/Q = k / 4`` flops per byte (memory-bound for small ``k``).
+
+            Work-depth: ``W/D = 4 n^2 k / (c (ceil(log2 n) + 3))``; parallel inside a class,
+            sequential across the ``2c`` class updates.
 
     Attributes:
         placement (Placement): ``SPMV_BOUND``; each colour step is a product over the

@@ -64,21 +64,22 @@ def form_sparse_sparse(P: torch.Tensor, A: torch.Tensor) -> torch.Tensor:
     support isn't something to assume.
 
     Cost:
-        Two SpGEMMs, ``AP`` then ``P^T (AP)``, with ``V = 8`` bytes per
-        ``float64``: ``W = 2 sum_{a_ik != 0} nnz(P_k:) + 2 sum_{p_ji != 0}
-        nnz((AP)_i:)`` (the exact multiply-add count of each product; for a
-        tentative ``P`` with one entry per row the first term is ``2 nnz(A)``).
-        ``Q`` is the bytes of the operands and results: about twice the
-        one-pass minimum on the torch path, which converts from CSR and
-        coalesces (sorts) each product, and near it on the native path, which
-        reads CSR directly and copies only ``P`` once to column order.
-        ``D = 2 (ceil(log2 (m_A m_P)) + 1)`` with ``m_A``, ``m_P`` the largest
-        row counts on the torch path and ``D = W`` on the native one (one
-        sequential host pass), ``L`` a constant (two products plus the format
-        conversions, or one native call) and ``S = 0``.
+        ``W = 2 Σ_{a_ik ≠ 0} nnz(P_k:) + 2 Σ_{p_ji ≠ 0} nnz((AP)_i:)``, ``Q = V (z + z_P + z_c) + w
+        (z + z_P + z_c + 3 n)`` (native; about twice that on the torch path), ``D = W`` (native: one
+        sequential host pass), ``L = 1`` (native), ``S = 0``. Two SpGEMMs, ``AP`` then ``P^T (AP)``,
+        with ``z_P = nnz(P)``, ``z_c`` the stored size of the coarse operator and ``V = 8`` bytes
+        per ``float64``; for a tentative ``P`` with one entry per row the first term is ``2 z``.
+
+        Breakdown: The torch path converts from CSR to COO and coalesces (sorts) each product, so
+        ``Q`` doubles, ``D = 2 (ceil(log2 (m_A m_P)) + 1)`` with ``m_A``, ``m_P`` the largest row
+        counts, and ``L`` is a constant (two products plus the format conversions).
+
+        Complexity: ``O(z m_P + z_P m_AP)`` time, ``O(z + z_P + z_AP + z_c)`` memory.
+
         Roofline: ``W/Q`` is about 0.5 flop per byte (memory-bound).
-        Work-depth: ``W/D`` is large on the torch path (rows of a product are
-        independent); the native call runs its rows in sequence.
+
+        Work-depth: ``W/D`` is 1 on the native path (rows run in sequence) and large on the
+        torch path (rows of a product are independent).
 
     Args:
         P (torch.Tensor): Sparse CSR prolongation operator, shape

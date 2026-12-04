@@ -67,11 +67,26 @@ def _factorize(matrix: torch.Tensor, pattern: IC0Pattern) -> torch.Tensor:
     """Run the IC(0) recurrence over ``pattern``'s precomputed gather positions.
 
     Cost:
-        W: ``O(sum of row_degree^2)`` arithmetic, as the algorithmic minimum.
-        Executed: each elimination step writes only its own positions (no
-        whole-array copy).
-        S: one host sync per call (the breakdown test after the last level),
-        not one per level.
+        ``z_L`` lower pattern entries, ``c_ij`` the common earlier columns of rows ``i`` and ``j``,
+        ``d_i`` the strictly-lower entries of row ``i``, ``lv_f`` the levels of the factorization's
+        dependency DAG (rows of one level are independent; Anderson and Saad 1989), ``V = 8`` bytes
+        per ``float64``: ``W = sum_{(i,j)} (2 c_ij + 1) + sum_i (2 d_i + 2)``, ``Q = 2V z_L``, ``D =
+        lv_f``, ``L = 1`` and ``S = 1`` (the breakdown test after the last level, not one per level)
+        for a fused kernel.
+
+        Breakdown: Executed: one batch per (level, degree position), a row's entries being a
+        dependent chain, so ``D = D_a`` (``D_a = sum_levels max_i d_i`` steps), ``L = 12 D_c + 6
+        (D_a - D_c) + 6 lv_f`` (``D_c`` steps with common columns), and the gathers are padded and
+        masked, so executed ``W`` and ``Q`` are a small multiple of these. Each step writes only its
+        own positions (no whole-array copy).
+
+        Complexity: O(sum_i d_i^2) time (O(z_L) for bounded-degree stencils), O(z_L)
+        memory; the host loop is bounded by ``D_a``, not by ``z_L``.
+
+        Roofline: W/Q = (2 c + 3) / (2V) flop per byte with ``c`` the mean ``c_ij``,
+        about 0.2 for a stencil (memory-bound).
+
+        Work-depth: W/D = W / lv_f, level-limited: the rows of one level are parallel.
 
     Args:
         matrix (torch.Tensor): Sparse CSR matrix whose structure ``pattern`` matches.
@@ -167,8 +182,17 @@ def _torch_factors(matrix: torch.Tensor, held: IC0Pattern | None) -> IC0Factors:
     """Level-scheduled torch factorization, reusing ``held`` when it matches ``matrix``.
 
     Cost:
-        As ``_factorize``, plus ``analyze_ic0`` when ``held`` is absent or stale and one
-        ``O(nnz(L))`` gather for ``L.T``'s values.
+        ``W = sum_{(i,j)} (2 c_ij + 1) + sum_i (2 d_i + 2)``, ``Q = 2V z_L + z_L (2V + w)``
+        (the factorization, then one gather of ``L.T``'s values), ``D = lv_f``, ``L = 2`` and
+        ``S = 1``, as ``_factorize`` plus the gather. When ``held`` is absent or stale it
+        also pays ``analyze_ic0`` (see its ``Cost``); executed ``D``, ``L`` and ``S`` are
+        those of ``_factorize`` plus one launch.
+
+        Complexity: O(sum_i d_i^2) time, O(z_L) memory, plus ``analyze_ic0`` on a miss.
+
+        Roofline: W/Q = (2 c + 3) / (4V + w) flop per byte, about 0.1 (memory-bound).
+
+        Work-depth: W/D = W / lv_f, level-limited.
 
     Args:
         matrix (torch.Tensor): Sparse CSR matrix.
@@ -190,11 +214,21 @@ def _native_factors(matrix: torch.Tensor, held: IC0Pattern | None) -> IC0Factors
     a later torch-path setup checks ``held.matches`` itself before reusing it.
 
     Cost:
-        W: ``sum_{(i,j)} (2 c_ij + 1) + sum_i (2 d_i + 2)`` over the lower pattern, the
-        algorithmic minimum, in one sequential pass with no padding. ``D = n`` (rows in
-        order), ``L = 1`` extension call plus about 10 torch dispatches (two index casts
-        each for ``L`` and ``L.T``, the ``L.T`` value gather, two CSR constructors),
-        ``S = 0``.
+        ``W = sum_{(i,j)} (2 c_ij + 1) + sum_i (2 d_i + 2)`` over the lower pattern, the
+        algorithmic minimum, in one single-threaded pass with no padding (the extension
+        runs no rayon): ``Q = 2V z_L`` (the discarded upper half of ``A`` and ``L.T``'s
+        index arrays, written by a counting sort, add ``O(z (V + w) + 24 z_L)``),
+        ``D = n`` (rows in order, the whole ``W`` is the depth, the ``lv_f`` levels are not
+        used), ``L = 11`` (the extension call plus about 10 torch dispatches: two index
+        casts each for ``L`` and ``L.T``, the ``L.T`` value gather, two CSR constructors)
+        and ``S = 0``. The row recurrence also does ``I = sum_{(i,j)} d_j`` integer slot
+        lookups.
+
+        Complexity: O(sum_i d_i^2) time, O(z_L) memory (plus the ``L.T`` arrays).
+
+        Roofline: W/Q = (2 c + 3) / (2V) flop per byte, about 0.2 (memory-bound).
+
+        Work-depth: W/D = W / n, sequential: one core, no level parallelism.
 
     Args:
         matrix (torch.Tensor): Sparse CSR matrix.
@@ -251,6 +285,25 @@ def sparse_ic0(matrix: torch.Tensor, pattern: IC0Pattern | None = None) -> torch
 
     The sparsity pattern is the stored lower-triangle entries with a non-zero value.
 
+    Cost:
+        ``z_L`` lower pattern entries, ``c_ij`` the common earlier columns of rows ``i`` and ``j``,
+        ``d_i`` the strictly-lower entries of row ``i``, ``lv_f`` the levels of the factorization's
+        dependency DAG (Anderson and Saad 1989), ``V = 8`` bytes per ``float64``: ``W = sum_{(i,j)}
+        (2 c_ij + 1) + sum_i (2 d_i + 2)``, ``Q = 2V z_L``, ``D = lv_f``, ``L = 1`` and ``S = 1``
+        (the breakdown flag) for a fused kernel.
+
+        Breakdown: Executed: float64 on the CPU runs the Rust pass (``D = n``, single-threaded, ``L
+        = 11``, ``S = 0``); otherwise the level-scheduled torch loop (``D = D_a``, ``L = 12 D_c + 6
+        (D_a - D_c) + 6 lv_f + O(1)``, ``S = 1``), preceded by ``analyze_ic0`` when ``pattern`` is
+        ``None`` and the structure is new. Either path also builds ``L.T``'s values, which this
+        function discards (one ``z_L`` gather).
+
+        Complexity: O(sum_i d_i^2) time (O(z_L) for stencils), O(z_L) memory.
+
+        Roofline: W/Q = (2 c + 3) / (2V) flop per byte, about 0.2 (memory-bound).
+
+        Work-depth: W/D = W / lv_f, level-limited (the Rust path is sequential).
+
     Args:
         matrix (torch.Tensor): Symmetric positive-definite sparse CSR system
             matrix ``A``, shape ``(n, n)``.
@@ -297,52 +350,59 @@ class IC0Preconditioner(PreparedTriangularMixin, MatrixSetupPreconditioner, nn.M
         prepared by ``kernels.triangular.prepare_triangular_solve`` (the
         vendor solve on CPU and CUDA).
 
-    Complexity:
-        - Storage: ``O(nnz(L))`` - a true sparse CSR structure, not a dense
-          ``(n, n)`` buffer.
-        - Setup: ``O(sum of row_degree^2)`` arithmetic work - ``O(nnz)`` for
-          bounded-degree matrices (FEM-like stencils); the driving Python
-          loop itself is bounded by ``num_levels * max_row_degree_in_level``,
-          not ``nnz`` or row count - see the module docstring's per-level,
-          per-degree-position batching description. The first ``setup`` on a
-          pattern also pays ``analyze_ic0`` (the same order of work); later
-          ones reuse it.
-        - Application: two ``O(nnz(L))`` triangular solves; the transpose and
-          both prepared solves are built once during setup.
-
     Cost:
-        Setup, once per matrix values, ``V = 8`` bytes per ``float64``: algorithmic
-        ``W = sum_{(i,j)} (2 c_ij + 1) + sum_i (2 d_i + 2)`` over the lower pattern, with
-        ``c_ij`` the number of common earlier columns of rows ``i`` and ``j`` and ``d_i``
-        the row degree, and ``Q = 2V nnz(L)``. For float64 values on the
-        CPU the extension analyzes and factors in one sequential pass over the rows
-        (``D = n``, ``L = 1`` call plus about 60 dispatches for the index casts, the
-        transpose gather and the two prepared solves, ``S = 0`` for the factorization
-        itself; the prepared solves still read their zero pivots and size their triangle
-        extraction, ``S = 10``), with no padding, so executed ``W`` is the algorithmic
-        count. Otherwise (float32, accelerator) the torch loop runs one batch
-        per (level, degree position): depth ``D = sum over levels of the maximum row
-        degree``, ``L = 12 D_c + 6 (D - D_c) + 6 lv`` (twelve kernels per step with
-        common earlier columns, ``D_c`` of them, six per step without, six per level,
-        ``lv`` the dependency levels of the factorization schedule) plus about 60 for the
-        transpose gather and the two prepared solves, and ``S = 11``: the breakdown test
-        after the last level, and per solve direction one zero-pivot read, and three
-        boolean-mask selects and one bincount sizing the triangle extraction in
-        ``prepare_triangular_solve``. The first torch setup on a structure also pays
-        ``analyze_ic0``: about ``L = 17.5 D`` and ``S = 2.6 D`` (the masked selects and
-        size reads of its per-level plan); its padded gathers and found-mask make the
-        executed ``W`` a small multiple of the algorithmic count and it is latency-bound
-        (``L`` and ``D`` dominate), not flop-bound.
-        Apply, ``k`` right-hand-side columns, ``w`` the index width: two sparse
-        triangular solves, ``W = 4 nnz(L) k``,
-        ``Q = 2 [nnz(L)(V + w) + (n + 1)w + 2Vnk]``, ``D = lv_f + lv_b``
-        (about ``2 lv(L)``, each solve a recurrence over its dependency levels),
-        ``L = 2`` through the vendor solve (CPU and CUDA; the level-scheduled solve
-        has ``L = O(lv)`` per solve) and ``S = 0``.
-        Roofline: apply ``W/Q`` is about 0.17 flop per byte (memory-bound).
-        Work-depth: apply ``W/D = 2 nnz(L) k / lv(L)``, the lowest of the methods
-        here: depth, not flops, limits parallel speed-up, so the solve stays on the
-        CPU or a library kernel (``Placement.SEQUENTIAL_SWEEP``).
+        Setup, once per matrix values:
+            ``z_L`` lower pattern entries, ``c_ij`` the common earlier columns of rows ``i`` and
+            ``j``, ``d_i`` the strictly-lower entries of row ``i``, ``lv_f`` the levels of the
+            factorization's dependency DAG (rows of one level are independent; Anderson and Saad
+            1989), ``w`` the index width, ``V = 8`` bytes per ``float64``: ``W = sum_{(i,j)} (2 c_ij
+            + 1) + sum_i (2 d_i + 2)``, ``Q = O(z_L (V + w))`` (the factorization's ``2V z_L``, one
+            gather of ``L.T``'s values and the two prepared solves' triangle extraction), ``D = lv_f
+            + O(log z_L)``, ``L = O(1)`` and ``S = 10`` (the prepared solves read per direction one
+            zero pivot and size the triangle extraction with three boolean-mask selects and one
+            bincount).
+
+            Breakdown: Executed, float64 on the CPU: one single-threaded Rust pass over the rows
+            (``D = n``, ``L = 1`` call plus about 60 dispatches for the index casts, the transpose
+            gather and the two prepared solves) with no padding, so executed ``W`` is the
+            algorithmic count. Otherwise (float32, accelerator) the torch loop runs one batch per
+            (level, degree position): ``D = D_a = sum_levels max_i d_i``, ``L = 12 D_c + 6 (D_a -
+            D_c) + 6 lv_f + 60`` (twelve kernels per step with common earlier columns, ``D_c`` of
+            them, six per step without, six per level, about 60 for the transpose gather and the two
+            prepared solves) and ``S = 11`` (the breakdown test adds one). The first torch setup on
+            a structure also pays ``analyze_ic0``: about ``L = 17.5 D_a`` and ``S = 2.6 D_a``; its
+            padded gathers and found-mask make executed ``W`` several times the algorithmic count
+            (about 7 on a 5-point stencil, first setup), and it is latency-bound (``L`` and ``D``
+            dominate).
+
+            Complexity: O(sum_i d_i^2) time, O(z_L) memory, a true sparse CSR structure,
+            never a dense ``(n, n)`` buffer; O(z_L) time for bounded-degree stencils. The
+            torch host loop is bounded by ``D_a``, not by ``z_L`` or the row count; the
+            transpose and both prepared solves are built once, here.
+
+            Roofline: ``sum W / sum Q`` over the phase is about 0.01 flop per byte on a first setup
+            of a 5-point stencil (measured, analysis included; memory-bound): the factorization
+            alone is (2 c + 3) / (2V), about 0.2 (``c`` the mean ``c_ij``), and the transpose gather
+            and the two triangle extractions add traffic and no flops.
+
+            Work-depth: W/D = W / lv_f, level-limited; the Rust path runs ``D = n``.
+        Apply, per call with ``k`` columns:
+            two sparse triangular solves against ``L`` and ``L.T``, ``lv_b`` the levels of ``L.T``:
+            ``W = 4 z_L k``, ``Q = 2 [z_L (V + w) + (n + 1) w + 2Vnk]``, ``D = lv_f + lv_b`` (a
+            recurrence per solve; Anderson and Saad 1989, Naumov 2011), ``L = 2`` through the vendor
+            solve (CPU and CUDA; the level-scheduled solve launches ``O(lv)`` per solve) and ``S =
+            0``.
+
+            Complexity: O(z_L k) time, O(n k) workspace (the intermediate ``y``).
+
+            Roofline: W/Q is about 0.11 flop per byte at ``k = 1``, ``w = 4`` and ``z_L = 3n``
+            (5-point stencil), approaching ``2 / (V + w) = 0.17`` as ``z_L / n`` grows
+            (memory-bound).
+
+            Work-depth: W/D = 2 z_L k / lv(L), the lowest of the methods here (``lv_f``
+            and ``lv_b`` are about equal): depth, not flops, limits parallel speed-up, so
+            the solve stays on the CPU or a library kernel
+            (``Placement.SEQUENTIAL_SWEEP``).
 
     Breakdown:
         IC(0) is not guaranteed to exist for every SPD matrix (it can

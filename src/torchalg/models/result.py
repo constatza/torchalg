@@ -25,11 +25,11 @@ It includes diagnostic information, convergence status, and optional traces.
 
 Design:
     - ``SolverResult``: General solver result with SciPy-aligned metadata.
-    The reference's comparison-workflow-specific result types
-    (``CGComparisonResult``, ``PlotPaths``, ``RankedRecommendation``,
-    ``ComparisonRecommendations``, ``ComparisonResult``) are not ported here;
-    they belong to ``torchalg.comparison``, the highest orchestration layer,
-    which is not ported yet.
+      The reference's comparison-workflow-specific result types
+      (``CGComparisonResult``, ``PlotPaths``, ``RankedRecommendation``,
+      ``ComparisonRecommendations``, ``ComparisonResult``) are not ported here;
+      they belong to ``torchalg.comparison``, the highest orchestration layer,
+      which is not ported yet.
 
 Theory:
     Results contain both numerical outcomes (solution, residual) and
