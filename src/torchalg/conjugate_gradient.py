@@ -241,7 +241,7 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
         """
         rhs_norm = self.convergence_criterion.norm(b)
         run = run_pcg_plan(plan, float(rhs_norm), maxiter)
-        if run.needs_torch_rerun:
+        if run.is_non_finite:
             return NativeRefusal(RefusalReason.NATIVE_NON_FINITE)
         norms = run.residual_norms.tolist()
         energies: list[float | None] = [None, *run.energy_decrements.tolist()]

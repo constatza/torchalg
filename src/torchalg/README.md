@@ -16,13 +16,17 @@ The solver layer is split into explicit dependency boundaries:
   validated, immutable native copies built once and applied many times:
   `TriangularSolver`, `GaussSeidel` and `Multigrid`. Solve kernels run on a
   pool of `torch.get_num_threads()` threads; setup kernels run on one.
-- `utils.native` is the only module that imports `_rust`: tensor in, tensor
+- `utils.native` is the only package that imports `_rust`: tensor in, tensor
   out. CPU tensors cross as zero-copy numpy views and come back through
-  `torch.from_numpy`; it validates operands (`eligible`, `csr_operand`
-  narrows CSR indices to int32) and holds the `PcgPreconditioner` exports
-  (`PcgIdentity`, `PcgJacobi`, `PcgTriangularPair`, `PcgMultigrid`). Native
-  paths run from the `"cpu"` entry of a per-operation device registry, so
-  every other device keeps the torch path.
+  `torch.from_numpy`. `__init__` re-exports the whole public surface, so callers
+  use `native.X`; the code lives in `predicates` (operand gates: `eligible`,
+  `host_operand`, `native_contract`, `csr_operand` narrowing CSR indices to
+  int32), `kernels` (factorization, strength, aggregation, smoothing and Krylov
+  wrappers, the `unless_eligible` decorator), `multigrid` (hierarchy and cycle
+  bindings, Galerkin and prolongation kernels), `pcg` (the PCG loop bindings,
+  `PcgPreconditioner` plans, `PcgRun`, `PcgStatus`) and `_arrays` (the shared
+  tensor-to-array crossing). Native paths run from the `"cpu"` entry of a
+  per-operation device registry, so every other device keeps the torch path.
 - `utils`, `analysis`, `models`, `monitoring`, and `strategies` provide
   low-level tensor primitives, optional numerical diagnostics, immutable
   records, telemetry, and algorithm policies.

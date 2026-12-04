@@ -215,7 +215,7 @@ def _native_vector(tensor: torch.Tensor | None, b: torch.Tensor) -> bool:
     """``tensor`` absent, or shaped as ``b`` and native on its device."""
     if tensor is None:
         return True
-    return tensor.shape == b.shape and native.contract_operand(tensor)
+    return tensor.shape == b.shape and native.host_operand(tensor)
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,10 +256,10 @@ def parse_contract(
         return DesignatedReason.CALLABLE_OPERATOR
     if operator.device.type != "cpu":
         return DesignatedReason.DEVICE
-    if not (native.contract_operand(b) and all(_native_vector(v, b) for v in vectors)):
+    if not (native.host_operand(b) and all(_native_vector(v, b) for v in vectors)):
         return DesignatedReason.OPERANDS
     if deflation is not None and not all(
-        native.contract_operand(t)
+        native.host_operand(t)
         for t in (deflation.operator_basis, deflation.basis, deflation.coarse_factor)
     ):
         return DesignatedReason.DEFLATION
