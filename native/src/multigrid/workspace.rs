@@ -1,7 +1,11 @@
-/// One fine level's scratch: its smoother's carried products and residual, and the next
+use crate::gauss_seidel::AtomicScratch;
+
+/// One fine level's scratch: its smoother's carried products, its level-schedule atomic
+/// copies (empty until a parallel smooth first needs them) and residual, and the next
 /// level's right-hand side and solution.
 pub(super) struct LevelWork {
     pub(super) carried: Vec<f64>,
+    pub(super) atomic: AtomicScratch,
     pub(super) residual: Vec<f64>,
     pub(super) coarse_rhs: Vec<f64>,
     pub(super) coarse_x: Vec<f64>,

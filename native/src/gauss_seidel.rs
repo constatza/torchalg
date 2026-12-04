@@ -70,6 +70,23 @@ use std::ops::{Deref, Range};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// The atomic copies of `x` and the carried products a level-schedule smooth works on,
+/// kept by the caller so a smooth allocates nothing once it is sized: empty until the
+/// level path first grows it, and fully rewritten before every use.
+pub type AtomicScratch = Vec<AtomicU64>;
+
+/// `v` as a relaxed-access atomic cell.
+#[inline]
+fn to_atomic(v: f64) -> AtomicU64 {
+    AtomicU64::new(v.to_bits())
+}
+
+/// The `f64` held in `v`.
+#[inline]
+fn load(v: &AtomicU64) -> f64 {
+    f64::from_bits(v.load(Ordering::Relaxed))
+}
+
 /// Fewest mean rows per level for a level-scheduled sweep. Measured on 2^18 rows in
 /// levels of exactly `w` rows at 6 threads: 0.88-1.12x the row sweep at `w = 1024`,
 /// 1.38-1.60x at 2048. One level's fork-join costs more than narrower levels save.
@@ -332,6 +349,7 @@ impl<I: Index> GaussSeidel<I> {
             steps,
             active,
             &mut vec![0.0; self.n()],
+            &mut AtomicScratch::new(),
         )?;
         Ok(out)
     }
@@ -342,6 +360,7 @@ impl<I: Index> GaussSeidel<I> {
     /// # Errors
     /// [`NativeError::Length`] when `rhs`, `active`, `x` or `carried` do not have one entry
     /// per row.
+    #[allow(clippy::too_many_arguments)] // the operands plus both scratches
     pub fn smooth_into(
         &self,
         rhs: &[f64],
@@ -350,15 +369,17 @@ impl<I: Index> GaussSeidel<I> {
         steps: usize,
         active: Option<&[bool]>,
         carried: &mut [f64],
+        atomic: &mut AtomicScratch,
     ) -> Result<(), NativeError> {
         self.check_column(rhs, x, active)?;
         check("carried", self.n(), carried.len())?;
-        self.smooth_into_unchecked(rhs, x, start, steps, active, carried);
+        self.smooth_into_unchecked(rhs, x, start, steps, active, carried, atomic);
         Ok(())
     }
 
     /// [`Self::smooth_into`] without the length checks, for callers whose operands are
     /// sized by construction.
+    #[allow(clippy::too_many_arguments)] // the operands plus both scratches
     pub(crate) fn smooth_into_unchecked(
         &self,
         rhs: &[f64],
@@ -367,8 +388,18 @@ impl<I: Index> GaussSeidel<I> {
         steps: usize,
         active: Option<&[bool]>,
         carried: &mut [f64],
+        atomic: &mut AtomicScratch,
     ) {
-        self.run(Iteration::Symmetric, rhs, x, start, steps, active, carried);
+        self.run(
+            Iteration::Symmetric,
+            rhs,
+            x,
+            start,
+            steps,
+            active,
+            carried,
+            atomic,
+        );
     }
 
     /// `steps` sweeps in `direction` in place on the column `x`: [`Self::smooth_into`]
@@ -377,6 +408,7 @@ impl<I: Index> GaussSeidel<I> {
     ///
     /// # Errors
     /// [`NativeError::Length`] when `rhs`, `x` or `carried` do not have one entry per row.
+    #[allow(clippy::too_many_arguments)] // the operands plus both scratches
     pub fn sweep_into(
         &self,
         direction: Sweep,
@@ -385,14 +417,16 @@ impl<I: Index> GaussSeidel<I> {
         start: Start,
         steps: usize,
         carried: &mut [f64],
+        atomic: &mut AtomicScratch,
     ) -> Result<(), NativeError> {
         self.check_column(rhs, x, None)?;
         check("carried", self.n(), carried.len())?;
-        self.sweep_into_unchecked(direction, rhs, x, start, steps, carried);
+        self.sweep_into_unchecked(direction, rhs, x, start, steps, carried, atomic);
         Ok(())
     }
 
     /// [`Self::sweep_into`] without the length checks.
+    #[allow(clippy::too_many_arguments)] // the operands plus both scratches
     pub(crate) fn sweep_into_unchecked(
         &self,
         direction: Sweep,
@@ -401,9 +435,10 @@ impl<I: Index> GaussSeidel<I> {
         start: Start,
         steps: usize,
         carried: &mut [f64],
+        atomic: &mut AtomicScratch,
     ) {
         let iteration = Iteration::Directional(direction);
-        self.run(iteration, rhs, x, start, steps, None, carried);
+        self.run(iteration, rhs, x, start, steps, None, carried, atomic);
     }
 
     /// `steps` iterations of `iteration` on the column `x`; operand lengths are the
@@ -418,12 +453,13 @@ impl<I: Index> GaussSeidel<I> {
         steps: usize,
         active: Option<&[bool]>,
         carried: &mut [f64],
+        atomic: &mut AtomicScratch,
     ) {
         debug_assert!(rhs.len() == self.n() && x.len() == self.n() && carried.len() == self.n());
         if levels::parallel()
             && let Some(levels) = self.levels()
         {
-            self.iterate_levels(levels, iteration, rhs, x, start, steps, active);
+            self.iterate_levels(levels, iteration, rhs, x, start, steps, active, atomic);
             return;
         }
         match iteration {
@@ -490,8 +526,9 @@ impl<I: Index> GaussSeidel<I> {
             .for_each(|(row, c)| *c = self.part(direction.carried(), row, |j| x[j]));
     }
 
-    /// [`Self::iterate`] level by level on atomic copies of `x` and the carried products;
-    /// lengths are checked by the caller.
+    /// [`Self::iterate`] level by level on atomic copies of `x` and the carried products,
+    /// held in `atomic` (grown on first use, then reused); lengths are checked by the
+    /// caller.
     #[allow(clippy::too_many_arguments)] // `iterate`'s operands plus its schedules
     fn iterate_levels(
         &self,
@@ -502,20 +539,25 @@ impl<I: Index> GaussSeidel<I> {
         start: Start,
         steps: usize,
         active: Option<&[bool]>,
+        atomic: &mut AtomicScratch,
     ) {
-        let shared = |v: f64| AtomicU64::new(v.to_bits());
-        let load = |v: &AtomicU64| f64::from_bits(v.load(Ordering::Relaxed));
         let first = iteration.first();
-        let rows = (0..self.n()).into_par_iter().with_min_len(ROW_MIN);
-        let (xs, carried): (Vec<_>, Vec<_>) = match start {
-            Start::Current => rows
-                .map(|row| {
-                    let product = self.part(first.carried(), row, |j| x[j]);
-                    (shared(x[row]), shared(product))
-                })
-                .unzip(),
-            Start::Zero => rows.map(|_| (shared(0.0), shared(0.0))).unzip(),
-        };
+        let n = self.n();
+        // Every entry is rewritten below, so a reused scratch holds nothing stale.
+        atomic.resize_with(2 * n, || to_atomic(0.0));
+        let (xs, carried) = atomic.split_at(n);
+        xs.par_iter()
+            .zip(carried)
+            .enumerate()
+            .with_min_len(ROW_MIN)
+            .for_each(|(row, (xs, c))| {
+                let (value, product) = match start {
+                    Start::Current => (x[row], self.part(first.carried(), row, |j| x[j])),
+                    Start::Zero => (0.0, 0.0),
+                };
+                xs.store(value.to_bits(), Ordering::Relaxed);
+                c.store(product.to_bits(), Ordering::Relaxed);
+            });
         for step in 0..steps {
             if step > 0 && iteration.refreshes() {
                 carried
@@ -541,7 +583,7 @@ impl<I: Index> GaussSeidel<I> {
             }
         }
         x.par_iter_mut()
-            .zip(&xs)
+            .zip(xs)
             .with_min_len(ROW_MIN)
             .for_each(|(v, s)| *v = load(s));
     }
@@ -693,6 +735,7 @@ impl<I: Index> GaussSeidel<I> {
     ///
     /// # Errors
     /// [`NativeError::Length`] when `rhs`, `x` or `carried` do not have `n * k` entries.
+    #[allow(clippy::too_many_arguments)] // the operands plus both scratches
     pub fn smooth_block_into(
         &self,
         rhs: &[f64],
@@ -701,14 +744,25 @@ impl<I: Index> GaussSeidel<I> {
         start: Start,
         steps: usize,
         carried: &mut [f64],
+        atomic: &mut AtomicScratch,
     ) -> Result<(), NativeError> {
         self.check_block(rhs, x, k)?;
         check("carried", self.n().saturating_mul(k), carried.len())?;
-        self.run_block(Iteration::Symmetric, rhs, x, k, start, steps, carried);
+        self.run_block(
+            Iteration::Symmetric,
+            rhs,
+            x,
+            k,
+            start,
+            steps,
+            carried,
+            atomic,
+        );
         Ok(())
     }
 
     /// [`Self::smooth_block_into`] without the length checks.
+    #[allow(clippy::too_many_arguments)] // the operands plus both scratches
     pub(crate) fn smooth_block_into_unchecked(
         &self,
         rhs: &[f64],
@@ -717,8 +771,18 @@ impl<I: Index> GaussSeidel<I> {
         start: Start,
         steps: usize,
         carried: &mut [f64],
+        atomic: &mut AtomicScratch,
     ) {
-        self.run_block(Iteration::Symmetric, rhs, x, k, start, steps, carried);
+        self.run_block(
+            Iteration::Symmetric,
+            rhs,
+            x,
+            k,
+            start,
+            steps,
+            carried,
+            atomic,
+        );
     }
 
     /// [`Self::sweep_into`] on a row-major `(n, k)` block, as [`Self::smooth_block_into`]:
@@ -736,10 +800,11 @@ impl<I: Index> GaussSeidel<I> {
         start: Start,
         steps: usize,
         carried: &mut [f64],
+        atomic: &mut AtomicScratch,
     ) -> Result<(), NativeError> {
         self.check_block(rhs, x, k)?;
         check("carried", self.n().saturating_mul(k), carried.len())?;
-        self.sweep_block_into_unchecked(direction, rhs, x, k, start, steps, carried);
+        self.sweep_block_into_unchecked(direction, rhs, x, k, start, steps, carried, atomic);
         Ok(())
     }
 
@@ -754,9 +819,10 @@ impl<I: Index> GaussSeidel<I> {
         start: Start,
         steps: usize,
         carried: &mut [f64],
+        atomic: &mut AtomicScratch,
     ) {
         let iteration = Iteration::Directional(direction);
-        self.run_block(iteration, rhs, x, k, start, steps, carried);
+        self.run_block(iteration, rhs, x, k, start, steps, carried, atomic);
     }
 
     /// `steps` iterations of `iteration` on the row-major `(n, k)` block `x`; operand
@@ -771,6 +837,7 @@ impl<I: Index> GaussSeidel<I> {
         start: Start,
         steps: usize,
         carried: &mut [f64],
+        atomic: &mut AtomicScratch,
     ) {
         let len = self.n().saturating_mul(k);
         debug_assert!(rhs.len() == len && x.len() == len && carried.len() == len);
@@ -780,7 +847,7 @@ impl<I: Index> GaussSeidel<I> {
         if levels::parallel()
             && let Some(levels) = self.levels()
         {
-            self.iterate_block_levels(levels, iteration, rhs, x, k, start, steps);
+            self.iterate_block_levels(levels, iteration, rhs, x, k, start, steps, carried, atomic);
             return;
         }
         match iteration {
@@ -840,7 +907,8 @@ impl<I: Index> GaussSeidel<I> {
     }
 
     /// [`Self::iterate_block`] level by level on atomic copies, as
-    /// [`Self::iterate_levels`]; lengths are checked by the caller.
+    /// [`Self::iterate_levels`]; `products` is the caller's `n * k` scratch for the
+    /// initial carried products; lengths are checked by the caller.
     #[allow(clippy::too_many_arguments)] // `iterate_block`'s operands plus its schedules
     fn iterate_block_levels(
         &self,
@@ -851,23 +919,28 @@ impl<I: Index> GaussSeidel<I> {
         k: usize,
         start: Start,
         steps: usize,
+        products: &mut [f64],
+        atomic: &mut AtomicScratch,
     ) {
-        let shared = |v: f64| AtomicU64::new(v.to_bits());
-        let load = |v: &AtomicU64| f64::from_bits(v.load(Ordering::Relaxed));
         let first = iteration.first();
-        let mut products = vec![0.0; x.len()];
         if start == Start::Current {
-            self.carried_block_into(first, x, k, &mut products);
+            self.carried_block_into(first, x, k, products);
         } else {
             x.fill(0.0);
+            products.fill(0.0);
         }
-        let atomic = |v: &[f64]| -> Vec<AtomicU64> {
-            v.par_iter()
-                .with_min_len(ROW_MIN)
-                .map(|&e| shared(e))
-                .collect()
-        };
-        let (xs, carried) = (atomic(x), atomic(&products));
+        // Every entry is rewritten below, so a reused scratch holds nothing stale.
+        let len = x.len();
+        atomic.resize_with(2 * len, || to_atomic(0.0));
+        let (xs, carried) = atomic.split_at(len);
+        xs.par_iter()
+            .zip(carried)
+            .zip(x.par_iter().zip(&*products))
+            .with_min_len(ROW_MIN)
+            .for_each(|((xs, c), (&v, &p))| {
+                xs.store(v.to_bits(), Ordering::Relaxed);
+                c.store(p.to_bits(), Ordering::Relaxed);
+            });
         for step in 0..steps {
             if step > 0 && iteration.refreshes() {
                 carried
@@ -913,7 +986,7 @@ impl<I: Index> GaussSeidel<I> {
             }
         }
         x.par_iter_mut()
-            .zip(&xs)
+            .zip(xs)
             .with_min_len(ROW_MIN)
             .for_each(|(v, s)| *v = load(s));
     }
@@ -1421,8 +1494,16 @@ mod tests {
             (Sweep::Backward, [21.0 / 64.0, 5.0 / 16.0, 1.0 / 4.0]),
         ] {
             let mut x = [f64::NAN; 3];
-            gs.sweep_into(direction, &[1.0; 3], &mut x, Start::Zero, 1, &mut [0.0; 3])
-                .unwrap();
+            gs.sweep_into(
+                direction,
+                &[1.0; 3],
+                &mut x,
+                Start::Zero,
+                1,
+                &mut [0.0; 3],
+                &mut AtomicScratch::new(),
+            )
+            .unwrap();
             assert_close(&x, &want);
         }
     }
@@ -1477,8 +1558,16 @@ mod tests {
                 let iteration = Iteration::Directional(direction);
                 naive(&gs, iteration, &rhs, &mut want, 3, &vec![true; n]);
                 let mut got = start.clone();
-                gs.sweep_into(direction, &rhs, &mut got, from, 3, &mut vec![0.0; n])
-                    .unwrap();
+                gs.sweep_into(
+                    direction,
+                    &rhs,
+                    &mut got,
+                    from,
+                    3,
+                    &mut vec![0.0; n],
+                    &mut AtomicScratch::new(),
+                )
+                .unwrap();
                 assert_eq!(bits(&got), bits(&want), "n {n}, {direction:?}, {from:?}");
             }
         }
@@ -1496,6 +1585,83 @@ mod tests {
         gs
     }
 
+    /// A scratch reused across calls with other operands gives each call the result of a
+    /// fresh scratch: the level path rewrites every entry it reads.
+    #[test]
+    fn reused_level_scratch_equals_a_fresh_one_bitwise() {
+        let gs = gated_grid();
+        let levels = gs.levels().expect("gate forced on");
+        let k = 3;
+        let calls = [
+            (
+                Iteration::Symmetric,
+                Start::Current,
+                seeded(1200, 4),
+                seeded(1200, 5),
+            ),
+            (
+                Iteration::Symmetric,
+                Start::Zero,
+                seeded(1200, 6),
+                seeded(1200, 7),
+            ),
+            (
+                Iteration::Directional(Sweep::Backward),
+                Start::Current,
+                seeded(1200, 8),
+                seeded(1200, 9),
+            ),
+        ];
+        each_pool(&[3, 7], |_| {
+            let (mut scratch, mut block_scratch) = (AtomicScratch::new(), AtomicScratch::new());
+            for (call, (iteration, from, rhs, start)) in (0..).zip(&calls) {
+                let (mut got, mut want) = (start.clone(), start.clone());
+                gs.iterate_levels(
+                    levels,
+                    *iteration,
+                    rhs,
+                    &mut got,
+                    *from,
+                    2,
+                    None,
+                    &mut scratch,
+                );
+                let mut fresh = AtomicScratch::new();
+                gs.iterate_levels(
+                    levels, *iteration, rhs, &mut want, *from, 2, None, &mut fresh,
+                );
+                assert_eq!(bits(&got), bits(&want), "{iteration:?}, {from:?}");
+
+                let (rhs, start) = (seeded(1200 * k, 11 + call), seeded(1200 * k, 20 + call));
+                let (mut got, mut want) = (start.clone(), start);
+                let mut products = vec![f64::NAN; 1200 * k];
+                gs.iterate_block_levels(
+                    levels,
+                    *iteration,
+                    &rhs,
+                    &mut got,
+                    k,
+                    *from,
+                    2,
+                    &mut products,
+                    &mut block_scratch,
+                );
+                gs.iterate_block_levels(
+                    levels,
+                    *iteration,
+                    &rhs,
+                    &mut want,
+                    k,
+                    *from,
+                    2,
+                    &mut products,
+                    &mut AtomicScratch::new(),
+                );
+                assert_eq!(bits(&got), bits(&want), "block {iteration:?}, {from:?}");
+            }
+        });
+    }
+
     #[test]
     fn level_sweeps_equal_the_row_sweep_bitwise() {
         let gs = gated_grid();
@@ -1511,7 +1677,16 @@ mod tests {
             iterate(&gs, iteration, &rhs, &mut want, from, mask);
             each_pool(&[1, 3, 7], |threads| {
                 let mut got = start.clone();
-                gs.iterate_levels(levels, iteration, &rhs, &mut got, from, 3, mask);
+                gs.iterate_levels(
+                    levels,
+                    iteration,
+                    &rhs,
+                    &mut got,
+                    from,
+                    3,
+                    mask,
+                    &mut AtomicScratch::new(),
+                );
                 let case = format!("{iteration:?}, {from:?}, {threads} threads");
                 assert_eq!(bits(&got), bits(&want), "{case}");
             });
@@ -1528,10 +1703,26 @@ mod tests {
         active: Option<&[bool]>,
     ) {
         match iteration {
-            Iteration::Symmetric => gs.smooth_into(rhs, x, from, 3, active, &mut vec![0.0; gs.n()]),
+            Iteration::Symmetric => gs.smooth_into(
+                rhs,
+                x,
+                from,
+                3,
+                active,
+                &mut vec![0.0; gs.n()],
+                &mut AtomicScratch::new(),
+            ),
             Iteration::Directional(direction) => {
                 assert!(active.is_none(), "directional sweeps take no mask");
-                gs.sweep_into(direction, rhs, x, from, 3, &mut vec![0.0; gs.n()])
+                gs.sweep_into(
+                    direction,
+                    rhs,
+                    x,
+                    from,
+                    3,
+                    &mut vec![0.0; gs.n()],
+                    &mut AtomicScratch::new(),
+                )
             }
         }
         .unwrap();
@@ -1566,12 +1757,25 @@ mod tests {
                     let mut x = start.clone();
                     let mut carried = vec![f64::NAN; n * k];
                     match iteration {
-                        Iteration::Symmetric => {
-                            gs.smooth_block_into(&rhs, &mut x, k, from, 3, &mut carried)
-                        }
-                        Iteration::Directional(d) => {
-                            gs.sweep_block_into(d, &rhs, &mut x, k, from, 3, &mut carried)
-                        }
+                        Iteration::Symmetric => gs.smooth_block_into(
+                            &rhs,
+                            &mut x,
+                            k,
+                            from,
+                            3,
+                            &mut carried,
+                            &mut AtomicScratch::new(),
+                        ),
+                        Iteration::Directional(d) => gs.sweep_block_into(
+                            d,
+                            &rhs,
+                            &mut x,
+                            k,
+                            from,
+                            3,
+                            &mut carried,
+                            &mut AtomicScratch::new(),
+                        ),
                     }
                     .unwrap();
                     for (j, want) in want.iter().enumerate() {
@@ -1589,7 +1793,15 @@ mod tests {
     fn block_sweeps_reject_a_short_block() {
         let mut x = [0.0; 5];
         assert_eq!(
-            tridiagonal().smooth_block_into(&[1.0; 6], &mut x, 2, Start::Zero, 1, &mut [0.0; 6]),
+            tridiagonal().smooth_block_into(
+                &[1.0; 6],
+                &mut x,
+                2,
+                Start::Zero,
+                1,
+                &mut [0.0; 6],
+                &mut AtomicScratch::new()
+            ),
             Err(NativeError::Length {
                 what: "x",
                 expected: 6,
@@ -1669,12 +1881,28 @@ mod tests {
         let active: Vec<bool> = (0..1200).map(|row| row % 7 != 3).collect();
         for (from, mask) in [(Start::Zero, None), (Start::Current, Some(&active[..]))] {
             let mut want = start.clone();
-            gs.smooth_into(&rhs, &mut want, from, 3, mask, &mut vec![0.0; 1200])
-                .unwrap();
+            gs.smooth_into(
+                &rhs,
+                &mut want,
+                from,
+                3,
+                mask,
+                &mut vec![0.0; 1200],
+                &mut AtomicScratch::new(),
+            )
+            .unwrap();
             each_pool(&[1, 3, 7], |threads| {
                 let mut got = start.clone();
-                gs.smooth_into(&rhs, &mut got, from, 3, mask, &mut vec![0.0; 1200])
-                    .unwrap();
+                gs.smooth_into(
+                    &rhs,
+                    &mut got,
+                    from,
+                    3,
+                    mask,
+                    &mut vec![0.0; 1200],
+                    &mut AtomicScratch::new(),
+                )
+                .unwrap();
                 assert_eq!(bits(&got), bits(&want), "{from:?}, {threads} threads");
             });
         }
@@ -1690,6 +1918,7 @@ mod tests {
                     2,
                     None,
                     &mut vec![0.0; 1200],
+                    &mut AtomicScratch::new(),
                 )
                 .unwrap();
                 bits(&x)
@@ -1697,8 +1926,16 @@ mod tests {
             .collect();
         each_pool(&[1, 3], |threads| {
             let mut x = start.clone();
-            gs.smooth_block_into(&rhs, &mut x, k, Start::Current, 2, &mut vec![0.0; 1200 * k])
-                .unwrap();
+            gs.smooth_block_into(
+                &rhs,
+                &mut x,
+                k,
+                Start::Current,
+                2,
+                &mut vec![0.0; 1200 * k],
+                &mut AtomicScratch::new(),
+            )
+            .unwrap();
             for (j, want) in want.iter().enumerate() {
                 assert_eq!(
                     &bits(&column(&x, k, j)),

@@ -5,7 +5,7 @@ use super::{
 };
 use crate::coloring;
 use crate::error::NativeError;
-use crate::gauss_seidel::{GaussSeidel as Sweeps, Start, SweepOrder};
+use crate::gauss_seidel::{AtomicScratch, GaussSeidel as Sweeps, Start, SweepOrder};
 use crate::par::install;
 use ndarray::{Array2, ArrayView1};
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
@@ -149,7 +149,8 @@ fn smooth_block(
         k,
         from,
         steps,
-        &mut carried
+        &mut carried,
+        &mut AtomicScratch::new()
     ))?;
     Ok(out)
 }

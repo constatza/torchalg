@@ -52,7 +52,7 @@ use workspace::{KrylovWork, LevelWork};
 
 use crate::csr::{CsrRef, check};
 use crate::error::NativeError;
-use crate::gauss_seidel::Start;
+use crate::gauss_seidel::{AtomicScratch, Start};
 use crate::par::{DOT_CHUNK, ROW_MIN, chunks, dense_dot, dot_with};
 use rayon::prelude::*;
 
@@ -184,6 +184,7 @@ impl Hierarchy {
                 let (n, next) = (level.n() * width, level.transfer.coarse_n() * width);
                 LevelWork {
                     carried: vec![0.0; n],
+                    atomic: AtomicScratch::new(),
                     residual: vec![0.0; n],
                     coarse_rhs: vec![0.0; next],
                     coarse_x: vec![0.0; next],
@@ -384,6 +385,7 @@ impl Hierarchy {
             Start::Zero,
             self.n_pre,
             &mut here.carried,
+            &mut here.atomic,
             &mut here.residual,
         );
         for _ in 0..self.gamma.corrections() {
@@ -424,6 +426,7 @@ impl Hierarchy {
             Start::Current,
             self.n_post,
             &mut here.carried,
+            &mut here.atomic,
             &mut here.residual,
         );
     }

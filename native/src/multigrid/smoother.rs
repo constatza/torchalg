@@ -1,7 +1,7 @@
 use super::FineLevel;
 use crate::csr::{Csr, check};
 use crate::error::NativeError;
-use crate::gauss_seidel::{GaussSeidel, NaturalGaussSeidel, Start, Sweep};
+use crate::gauss_seidel::{AtomicScratch, GaussSeidel, NaturalGaussSeidel, Start, Sweep};
 use crate::par::{ROW_MIN, block_row_min};
 use rayon::prelude::*;
 
@@ -158,15 +158,16 @@ impl BlockGaussSeidel {
         steps: usize,
         scaled: &mut [f64],
         carried: &mut [f64],
+        atomic: &mut AtomicScratch,
     ) {
         let scaled = &mut scaled[..rhs.len()];
         self.scale(rhs, k, scaled);
         if k == 1 {
             self.sweeps
-                .smooth_into_unchecked(scaled, x, start, steps, None, carried);
+                .smooth_into_unchecked(scaled, x, start, steps, None, carried, atomic);
         } else {
             self.sweeps
-                .smooth_block_into_unchecked(scaled, x, k, start, steps, carried);
+                .smooth_block_into_unchecked(scaled, x, k, start, steps, carried, atomic);
         }
     }
 }
@@ -200,7 +201,7 @@ fn pre_or_post(start: Start) -> Sweep {
 
 impl FineLevel {
     /// `steps` iterations in place on the row-major `k`-column block `x` from `start`;
-    /// `carried` is the smoother's scratch of `n * k` entries; `scratch` is another one a
+    /// `carried` is the smoother's scratch of `n * k` entries and `atomic` its level-schedule copies; `scratch` is another one a
     /// smoother may overwrite (the cycle's residual vector, which is dead until the next
     /// residual product).
     #[allow(clippy::too_many_arguments)]
@@ -212,26 +213,36 @@ impl FineLevel {
         start: Start,
         steps: usize,
         carried: &mut [f64],
+        atomic: &mut AtomicScratch,
         scratch: &mut [f64],
     ) {
         // `Hierarchy::new` chains the level sizes and `apply_into` checks `rhs`, `out` and
         // the workspace against them, so every length matches here.
         match (&self.smoother, k) {
             (Smoother::GaussSeidel(gs), 1) => {
-                gs.smooth_into_unchecked(rhs, x, start, steps, None, carried);
+                gs.smooth_into_unchecked(rhs, x, start, steps, None, carried, atomic);
             }
             (Smoother::GaussSeidel(gs), _) => {
-                gs.smooth_block_into_unchecked(rhs, x, k, start, steps, carried);
+                gs.smooth_block_into_unchecked(rhs, x, k, start, steps, carried, atomic);
             }
             (Smoother::ForwardBackwardGaussSeidel(gs), 1) => {
-                gs.sweep_into_unchecked(pre_or_post(start), rhs, x, start, steps, carried);
+                gs.sweep_into_unchecked(pre_or_post(start), rhs, x, start, steps, carried, atomic);
             }
             (Smoother::ForwardBackwardGaussSeidel(gs), _) => {
-                gs.sweep_block_into_unchecked(pre_or_post(start), rhs, x, k, start, steps, carried);
+                gs.sweep_block_into_unchecked(
+                    pre_or_post(start),
+                    rhs,
+                    x,
+                    k,
+                    start,
+                    steps,
+                    carried,
+                    atomic,
+                );
             }
             (Smoother::Jacobi(jacobi), _) => jacobi.smooth(rhs, x, k, start, steps, carried),
             (Smoother::BlockGaussSeidel(block), _) => {
-                block.smooth(rhs, x, k, start, steps, scratch, carried);
+                block.smooth(rhs, x, k, start, steps, scratch, carried, atomic);
             }
         }
     }

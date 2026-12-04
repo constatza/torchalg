@@ -3,7 +3,7 @@
 use super::coarse::SUBSTITUTION_BLOCK;
 use super::*;
 use crate::csr::{Csr, Order};
-use crate::gauss_seidel::{GaussSeidel, Sweep};
+use crate::gauss_seidel::{AtomicScratch, GaussSeidel, Sweep};
 use crate::par::{dot, norm};
 use crate::testing::{bits, on_pool};
 use std::sync::Arc;
@@ -245,7 +245,15 @@ fn scale_then_sweep(level: &BlockGaussSeidel, rhs: &[f64], k: usize, steps: usiz
     let mut carried = vec![0.0; rhs.len()];
     level
         .sweeps
-        .smooth_block_into(&scaled, &mut x, k, Start::Zero, steps, &mut carried)
+        .smooth_block_into(
+            &scaled,
+            &mut x,
+            k,
+            Start::Zero,
+            steps,
+            &mut carried,
+            &mut AtomicScratch::new(),
+        )
         .unwrap();
     x
 }
@@ -266,6 +274,7 @@ fn block_smoothing_is_the_scaled_right_hand_side_swept() {
                 steps,
                 &mut scaled,
                 &mut carried,
+                &mut AtomicScratch::new(),
             );
             assert_eq!(
                 bits(&x),
@@ -482,6 +491,7 @@ fn reference_cycle(h: &Hierarchy, depth: usize, rhs: &[f64]) -> Vec<f64> {
                 start,
                 steps,
                 &mut vec![0.0; rhs.len()],
+                &mut AtomicScratch::new(),
             )
             .unwrap();
             out
