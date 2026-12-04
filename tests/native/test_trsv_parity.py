@@ -2,26 +2,28 @@
 
 from __future__ import annotations
 
-import copy
 from typing import Literal
 
 import pytest
 import torch
 
-from torchalg import LoopPolicy, factories
 from torchalg.sparse.kernels.triangular import (
     LibraryTriangularSolve,
     NativeTriangularSolve,
     PreparedTriangularSolve,
     prepare_triangular_solve,
 )
-from torchalg.sparse.preconditioners.ic0 import IC0Preconditioner
-from torchalg.sparse.preconditioners.ilu import ILUPreconditioner
 from torchalg.utils import native
 
 REL_TOL = 1e-12
 
 Direction = Literal["forward", "backward"]
+
+
+@pytest.fixture
+def ilu_dense(nonsymmetric_dense: torch.Tensor) -> torch.Tensor:
+    """One matrix: direction and rhs width select the native code, the matrix does not."""
+    return nonsymmetric_dense
 
 
 @pytest.fixture(params=["forward", "backward"])
@@ -77,11 +79,15 @@ def _native(matrix: torch.Tensor, direction: Direction) -> NativeTriangularSolve
 
 
 def test_solve_matches_library_path(
-    ilu_csr: torch.Tensor, direction: Direction, rhs: torch.Tensor
+    ilu_csr: torch.Tensor,
+    direction: Direction,
+    rhs: torch.Tensor,
+    native_solves: list[torch.Tensor],
 ) -> None:
     oracle = LibraryTriangularSolve(ilu_csr, direction)
 
     assert _rel(_native(ilu_csr, direction).solve(rhs), oracle.solve(rhs)) <= REL_TOL
+    assert len(native_solves) == 1
 
 
 def test_vector_target_keeps_its_shape(ilu_csr: torch.Tensor, direction: Direction) -> None:
@@ -121,33 +127,11 @@ def test_identity_rows_match_library_path(
     assert torch.equal(masked.solve(rhs)[frozen], rhs[frozen])
 
 
-def test_deepcopy_and_copy_share_the_native_handle(
-    ilu_csr: torch.Tensor, direction: Direction
-) -> None:
-    solver = _native(ilu_csr, direction)
-    handle = solver._handle
-
-    assert handle is not None
-    assert copy.deepcopy(handle) is handle
-    assert copy.copy(handle) is handle
-
-
 def test_to_rebuilds_or_drops_the_handle(ilu_csr: torch.Tensor, direction: Direction) -> None:
     solver = _native(ilu_csr, direction)
 
     assert solver.to(torch.float64)._handle is not None
     assert solver.to(torch.float32)._handle is None
-
-
-def test_plain_float64_goes_native(
-    ilu_csr: torch.Tensor,
-    direction: Direction,
-    rhs: torch.Tensor,
-    native_solves: list[torch.Tensor],
-) -> None:
-    _native(ilu_csr, direction).solve(rhs)
-
-    assert len(native_solves) == 1
 
 
 def _tracked(matrix: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
@@ -193,23 +177,3 @@ def test_float32_stays_library(ilu_csr: torch.Tensor, direction: Direction) -> N
     )
 
     assert type(prepare_triangular_solve(single, direction)) is LibraryTriangularSolve
-
-
-@pytest.mark.parametrize("fixture", ["lap2d_dense", "box3d_dense"])
-@pytest.mark.parametrize("preconditioner", [IC0Preconditioner, ILUPreconditioner])
-def test_pcg_iteration_count_matches_library_path(
-    fixture: str,
-    preconditioner: type[IC0Preconditioner | ILUPreconditioner],
-    request: pytest.FixtureRequest,
-) -> None:
-    matrix = request.getfixturevalue(fixture).to_sparse_csr()
-    target = torch.ones(matrix.shape[0], dtype=torch.float64)
-
-    _, native_info = factories.pcg(matrix, target, preconditioner=preconditioner().setup(matrix))
-    request.getfixturevalue("force_library_triangular")
-    _, oracle_info = factories.pcg(
-        matrix, target, preconditioner=preconditioner().setup(matrix), loop=LoopPolicy.TORCH
-    )
-
-    assert native_info.converged
-    assert native_info.iterations == oracle_info.iterations

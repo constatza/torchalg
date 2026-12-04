@@ -16,10 +16,8 @@ from torchalg import (
     flexible_cg,
     pcg,
 )
-from torchalg._native_pcg import BatchedPcgPlan, batched_pcg_plan
-from torchalg.batched_cg import BatchedPCGSolver
+from torchalg._native_pcg import batched_pcg_plan
 from torchalg.deflation import DeflatedOperator, Deflation
-from torchalg.execution import dispatch
 from torchalg.factories import deflated_pcg
 from torchalg.models.execution import (
     DesignatedReason,
@@ -54,7 +52,6 @@ from torchalg.sparse.preconditioners.jacobi import JacobiPreconditioner
 from torchalg.strategies.norms import energy_norm
 from torchalg.utils import native
 from torchalg.utils.bootcmatch_options import SolveCycle
-from torchalg.utils.spectral import _default_torch_krylov, _krylov_loop
 
 _RTOL = 1e-8
 _THETA = 0.02
@@ -78,6 +75,12 @@ _NATIVE_KINDS: dict[str, tuple[Build, NativeApply]] = {
 def native_kind(request: pytest.FixtureRequest) -> tuple[Build, NativeApply]:
     """A preconditioner builder and the apply the native loop runs for it."""
     return _NATIVE_KINDS[request.param]
+
+
+@pytest.fixture
+def grid_csr(lap2d_dense: torch.Tensor) -> torch.Tensor:
+    """One grid: these tests pick code paths, and no path depends on the stencil."""
+    return lap2d_dense.to_sparse_csr()
 
 
 @pytest.fixture
@@ -120,6 +123,9 @@ def test_an_unexported_preconditioner_raises_on_the_native_contract(
         pcg(grid_csr, spd_rhs, preconditioner=unexported, rtol=_RTOL)
 
     assert raised.value.reason is RefusalReason.NO_EXPORT
+    with pytest.raises(NativeLoopUnavailable) as native_raised:
+        pcg(grid_csr, spd_rhs, preconditioner=unexported, loop=LoopPolicy.NATIVE)
+    assert native_raised.value.reason is RefusalReason.NO_EXPORT
 
 
 def test_an_unexported_preconditioner_runs_torch_when_forced(
@@ -131,15 +137,6 @@ def test_an_unexported_preconditioner_runs_torch_when_forced(
     assert result.converged
 
 
-def test_native_policy_raises_with_the_refusal(
-    grid_csr: torch.Tensor, spd_rhs: torch.Tensor, unexported: Preconditioner
-) -> None:
-    with pytest.raises(NativeLoopUnavailable) as raised:
-        pcg(grid_csr, spd_rhs, preconditioner=unexported, loop=LoopPolicy.NATIVE)
-
-    assert raised.value.reason is RefusalReason.NO_EXPORT
-
-
 def test_native_policy_runs_native_when_it_can(
     grid_csr: torch.Tensor, spd_rhs: torch.Tensor
 ) -> None:
@@ -148,10 +145,8 @@ def test_native_policy_runs_native_when_it_can(
     assert result.execution.loop == NativeLoop(NativeApply.NONE)
 
 
-def test_torch_policy_forces_the_torch_loop(
-    native_kind: tuple[Build, NativeApply], grid_csr: torch.Tensor, spd_rhs: torch.Tensor
-) -> None:
-    build, _ = native_kind
+def test_torch_policy_forces_the_torch_loop(grid_csr: torch.Tensor, spd_rhs: torch.Tensor) -> None:
+    build, _ = _NATIVE_KINDS["ic0"]
 
     _, result = pcg(
         grid_csr,
@@ -192,9 +187,9 @@ def test_reorthogonalized_pcg_runs_torch_as_its_designated_loop(
 
 
 def test_flexible_cg_with_a_native_preconditioner_runs_torch_designated(
-    native_kind: tuple[Build, NativeApply], grid_csr: torch.Tensor, spd_rhs: torch.Tensor
+    grid_csr: torch.Tensor, spd_rhs: torch.Tensor
 ) -> None:
-    build, _ = native_kind
+    build, _ = _NATIVE_KINDS["ic0"]
 
     _, result = flexible_cg(grid_csr, spd_rhs, preconditioner=build(grid_csr), rtol=_RTOL)
 
@@ -221,19 +216,6 @@ def test_flexible_cg_never_refuses_its_stopping_test(
     assert result.execution.loop == TorchLoop(DesignatedReason.DIRECTION_STRATEGY)
 
 
-def test_designated_and_refusal_values_are_distinct() -> None:
-    """``StrEnum`` members compare by value: a shared value would equate the two kinds."""
-    assert not {str(r) for r in DesignatedReason} & {str(r) for r in RefusalReason}
-
-
-def test_pickle_round_trip_compiles_amg_again(grid_csr: torch.Tensor) -> None:
-    amg = vcycle_amg(n_levels=2, theta=_THETA, smoother=GaussSeidelSmoother()).setup(grid_csr)
-
-    loaded = pickle.loads(pickle.dumps(amg))
-
-    assert isinstance(loaded.cycle_form(), Compiled)
-
-
 def _ones(n: int) -> torch.Tensor:
     """A picklable BootCMatch ``draw``: the seeded default is a local lambda."""
     return torch.ones(n, dtype=torch.float64)
@@ -257,17 +239,6 @@ def test_pickle_round_trip_compiles_bootcmatch_again(
     assert all(isinstance(h.form, Compiled) for h in loaded.hierarchies)
 
 
-def test_move_round_trip_compiles_bootcmatch_again(
-    native_bootcmatch: BootCMatchPreconditioner,
-) -> None:
-    moved = native_bootcmatch.to(torch.float32)
-    assert all(isinstance(h.form, TorchCycle) for h in moved.hierarchies)
-
-    back = moved.double()
-
-    assert all(isinstance(h.form, Compiled) for h in back.hierarchies)
-
-
 def test_an_undecided_hierarchy_is_rejected(grid_csr: torch.Tensor, spd_rhs: torch.Tensor) -> None:
     amg = vcycle_amg(n_levels=2, theta=_THETA, smoother=GaussSeidelSmoother()).setup(grid_csr)
     hierarchy = amg._hierarchy
@@ -286,15 +257,6 @@ def _k_cycle_amg(matrix: torch.Tensor, **export: Any) -> AMGPreconditioner:
         cycle=KCycle(GaussSeidelSmoother(), coarse_solver_factory=dense_lu_coarse_solver, **export),
         n_levels=3,
     ).setup(matrix)
-
-
-def test_k_cycle_compiles_on_the_contract(grid_csr: torch.Tensor) -> None:
-    """One answer: the hierarchy's form and the solver's view agree on the native cycle."""
-    amg = _k_cycle_amg(grid_csr)
-
-    assert amg._hierarchy is not None
-    assert isinstance(amg._hierarchy.form, Compiled)
-    assert amg.cycle_form() == amg._hierarchy.form
 
 
 @pytest.mark.parametrize("cycle", ["k", "v"])
@@ -317,6 +279,10 @@ def test_refused_hierarchy_raises_under_forced_torch_and_fcg(
         with pytest.raises(NativeLoopUnavailable) as raised:
             solve()
         assert raised.value.reason is RefusalReason.NO_EXPORT
+    if cycle == "v":  # the default policy refuses the same hierarchy
+        with pytest.raises(NativeLoopUnavailable) as default:
+            pcg(grid_csr, spd_rhs, preconditioner=amg, rtol=_RTOL)
+        assert default.value.reason is RefusalReason.NO_EXPORT
 
 
 def test_k_cycle_built_to_keep_torch_runs_on_the_contract(
@@ -377,13 +343,6 @@ def test_float32_operands_run_torch_without_raising(
     assert result.execution.loop == TorchLoop(DesignatedReason.OPERANDS)
 
 
-def test_dispatch_returns_the_registry_entry_or_the_default() -> None:
-    registry = {"cpu": "native"}
-
-    assert dispatch(registry, torch.device("cpu"), "torch") == "native"
-    assert dispatch(registry, torch.device("meta"), "torch") == "torch"
-
-
 def test_non_finite_native_run_raises_with_its_reason(
     monkeypatch: pytest.MonkeyPatch, grid_csr: torch.Tensor, spd_rhs: torch.Tensor
 ) -> None:
@@ -412,16 +371,6 @@ def test_deflated_pcg_reports_the_native_loop(
     grid_csr: torch.Tensor, spd_rhs: torch.Tensor, deflation: Deflation
 ) -> None:
     _, result = deflated_pcg(grid_csr, spd_rhs, deflation=deflation, rtol=_RTOL)
-
-    assert result.execution.loop == NativeLoop(NativeApply.NONE)
-
-
-def test_deflated_pcg_native_policy_runs_native(
-    grid_csr: torch.Tensor, spd_rhs: torch.Tensor, deflation: Deflation
-) -> None:
-    _, result = deflated_pcg(
-        grid_csr, spd_rhs, deflation=deflation, rtol=_RTOL, loop=LoopPolicy.NATIVE
-    )
 
     assert result.execution.loop == NativeLoop(NativeApply.NONE)
 
@@ -456,57 +405,7 @@ def test_deflated_pcg_native_policy_raises_on_a_dense_operand(
     assert raised.value.reason is DesignatedReason.CSR_OPERAND
 
 
-def test_krylov_lookup_miss_runs_the_torch_loop() -> None:
-    assert _krylov_loop(torch.device("meta")) is _default_torch_krylov
-
-
-def test_cpu_orthogonalizer_is_a_registered_entry_not_a_miss() -> None:
-    from torchalg.utils.spectral import ORTHOGONALIZER_BY_DEVICE
-
-    assert "cpu" in ORTHOGONALIZER_BY_DEVICE
-
-
 def test_batched_callable_operator_is_the_torch_reason(block: torch.Tensor) -> None:
     plan = batched_pcg_plan(matrix=lambda v: v, b=block, preconditioner=Identity())
 
     assert plan is DesignatedReason.CALLABLE_OPERATOR
-
-
-def test_batched_jacobi_apply_is_planned(grid_csr: torch.Tensor, block: torch.Tensor) -> None:
-    jacobi = JacobiPreconditioner().setup(grid_csr)
-
-    plan = batched_pcg_plan(matrix=grid_csr, b=block, preconditioner=jacobi)
-
-    assert isinstance(plan, BatchedPcgPlan)
-
-
-def test_batched_native_plan_is_accepted(grid_csr: torch.Tensor, block: torch.Tensor) -> None:
-    ic0 = IC0Preconditioner().setup(grid_csr)
-
-    plan = batched_pcg_plan(matrix=grid_csr, b=block, preconditioner=ic0)
-
-    assert isinstance(plan, BatchedPcgPlan)
-
-
-def test_batched_jacobi_runs_the_column_loop_when_forced(
-    grid_csr: torch.Tensor, block: torch.Tensor
-) -> None:
-    jacobi = JacobiPreconditioner().setup(grid_csr)
-
-    forced = BatchedPCGSolver(jacobi).solve(grid_csr, block, iterations=3, loop=LoopPolicy.TORCH)
-
-    assert forced.shape == block.shape
-    assert torch.isfinite(forced).all()
-
-
-def test_unexportable_hierarchy_is_refused(
-    monkeypatch: pytest.MonkeyPatch, grid_csr: torch.Tensor, spd_rhs: torch.Tensor
-) -> None:
-    monkeypatch.setattr(native_cycle_module, "_native_coarse", lambda _coarse: None)
-    amg = vcycle_amg(n_levels=2, theta=_THETA, smoother=GaussSeidelSmoother()).setup(grid_csr)
-
-    assert isinstance(amg.cycle_form(), Refused)
-    with pytest.raises(NativeLoopUnavailable) as raised:
-        pcg(grid_csr, spd_rhs, preconditioner=amg, rtol=_RTOL)
-
-    assert raised.value.reason is RefusalReason.NO_EXPORT

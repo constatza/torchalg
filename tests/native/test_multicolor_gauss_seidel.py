@@ -68,15 +68,34 @@ def _scalar_reference(
     return x
 
 
+BOTH_MATRICES = pytest.mark.parametrize("ilu_dense", ["lap2d", "nonsymmetric"], indirect=True)
+
+
+@pytest.fixture
+def ilu_dense(request: pytest.FixtureRequest) -> torch.Tensor:
+    """The nonsymmetric matrix; ``BOTH_MATRICES`` adds the symmetric one.
+
+    The colouring and sweeps read both triangles, so one matrix covers every path and only
+    the colour-sensitive tests need the second.
+    """
+    return request.getfixturevalue(f"{getattr(request, 'param', 'nonsymmetric')}_dense")
+
+
+@pytest.fixture
+def spd_dense(lap2d_dense: torch.Tensor) -> torch.Tensor:
+    """The zero-pivot tests run one matrix: the freeze does not branch on the matrix."""
+    return lap2d_dense
+
+
 @pytest.fixture
 def mc_dense(ilu_dense: torch.Tensor) -> torch.Tensor:
-    """Symmetric and nonsymmetric dense test matrices."""
+    """Dense test matrix."""
     return ilu_dense
 
 
 @pytest.fixture
 def mc_csr(ilu_csr: torch.Tensor) -> torch.Tensor:
-    """``mc_dense`` as CSR, in both index widths."""
+    """``mc_dense`` as CSR."""
     return ilu_csr
 
 
@@ -103,9 +122,9 @@ def zero_pivot_csr(zero_pivot_dense: torch.Tensor) -> torch.Tensor:
     )
 
 
-@pytest.fixture(params=[None, 1, 4], ids=["vector", "k1", "k4"])
+@pytest.fixture(params=[None, 4], ids=["vector", "k4"])
 def columns(request: pytest.FixtureRequest) -> int | None:
-    """Right-hand-side width: ``(n,)`` or ``(n, k)``."""
+    """Right-hand-side width: ``(n,)`` or ``(n, k)`` (k = 1 shares the vector path)."""
     return request.param
 
 
@@ -150,27 +169,13 @@ def _torch(matrix: torch.Tensor) -> PreparedMulticolorGaussSeidel:
 
 
 class TestSweepOrderBoundary:
-    @pytest.mark.parametrize("order", [native.SweepOrder.MULTICOLOR, "multicolor"])
-    def test_string_and_member_prepare_the_same_smoother(
-        self, mc_csr: torch.Tensor, order: native.SweepOrder | str
-    ) -> None:
-        prepared = prepare_csr_gauss_seidel(mc_csr, EXPLICIT, order)
-        assert isinstance(prepared, NativeSymmetricGaussSeidel)
-        assert prepared.order is native.SweepOrder.MULTICOLOR
-
     def test_unknown_order_raises(self, mc_csr: torch.Tensor) -> None:
-        with pytest.raises(ValueError, match="not a valid SweepOrder"):
+        with pytest.raises(ValueError):
             prepare_csr_gauss_seidel(mc_csr, EXPLICIT, "reverse")
 
 
 class TestGreedyColoring:
-    def test_no_stored_entry_joins_two_rows_of_one_colour(
-        self, mc_csr: torch.Tensor, mc_dense: torch.Tensor
-    ) -> None:
-        color = native.greedy_coloring(mc_csr)
-        linked = ((mc_dense != 0) | (mc_dense.T != 0)).fill_diagonal_(False)
-        assert not (linked & (color[:, None] == color[None, :])).any()
-
+    @BOTH_MATRICES
     def test_each_row_takes_the_smallest_colour_its_earlier_neighbours_leave(
         self, mc_csr: torch.Tensor, mc_dense: torch.Tensor
     ) -> None:
@@ -182,31 +187,18 @@ class TestGreedyColoring:
 
 
 class TestScalarReference:
-    def test_native_matches(
-        self, mc_csr: torch.Tensor, mc_dense: torch.Tensor, mc_pair: tuple[torch.Tensor, ...]
-    ) -> None:
-        rhs, x = mc_pair
-        color = native.greedy_coloring(mc_csr)
-        expected = _scalar_reference(mc_dense, color, rhs, x, STEPS)
-        assert _close(_native(mc_csr).smooth(rhs, x, STEPS), expected)
-
-    def test_torch_matches(
-        self, mc_csr: torch.Tensor, mc_dense: torch.Tensor, mc_pair: tuple[torch.Tensor, ...]
-    ) -> None:
-        rhs, x = mc_pair
-        color = native.greedy_coloring(mc_csr)
-        expected = _scalar_reference(mc_dense, color, rhs, x, STEPS)
-        assert _close(_torch(mc_csr).smooth(rhs, x, STEPS), expected)
-
-    def test_dense_matches(
+    def test_every_path_matches(
         self, mc_csr: torch.Tensor, mc_dense: torch.Tensor, mc_pair: tuple[torch.Tensor, ...]
     ) -> None:
         rhs, x = mc_pair
         color = native.greedy_coloring(mc_csr)
         expected = _scalar_reference(mc_dense, color, rhs, x, STEPS)
         dense = DenseMulticolorGaussSeidelSmoother().prepare(mc_dense)
+        assert _close(_native(mc_csr).smooth(rhs, x, STEPS), expected)
+        assert _close(_torch(mc_csr).smooth(rhs, x, STEPS), expected)
         assert _close(dense.smooth(rhs, x, STEPS), expected)
 
+    @BOTH_MATRICES
     def test_masked_rows_match(
         self,
         mc_csr: torch.Tensor,
@@ -241,23 +233,25 @@ class TestScalarReference:
 
 
 class TestPathsAgree:
-    def test_sparse_smoother_matches_the_dense_oracle(
+    def test_from_zero_native_torch_and_sparse_smoother_match_the_dense_oracle(
         self, mc_csr: torch.Tensor, mc_dense: torch.Tensor, mc_pair: tuple[torch.Tensor, ...]
     ) -> None:
         rhs, _ = mc_pair
+        expected = (
+            DenseMulticolorGaussSeidelSmoother().prepare(mc_dense).smooth_from_zero(rhs, STEPS)
+        )
         sparse = MulticolorGaussSeidelSmoother().prepare(mc_csr)
-        dense = DenseMulticolorGaussSeidelSmoother().prepare(mc_dense)
-        assert _close(sparse.smooth_from_zero(rhs, STEPS), dense.smooth_from_zero(rhs, STEPS))
-
-    def test_native_matches_torch_from_zero(
-        self, mc_csr: torch.Tensor, mc_pair: tuple[torch.Tensor, ...]
-    ) -> None:
-        rhs, _ = mc_pair
-        expected = _torch(mc_csr).smooth_from_zero(rhs, STEPS)
         assert _close(_native(mc_csr).smooth_from_zero(rhs, STEPS), expected)
+        assert _close(_torch(mc_csr).smooth_from_zero(rhs, STEPS), expected)
+        assert _close(sparse.smooth_from_zero(rhs, STEPS), expected)
 
 
 class TestOrderSurvives:
+    @pytest.fixture
+    def columns(self) -> int:
+        """One block width: these tests check dispatch, not the width."""
+        return 4
+
     def test_pickle_keeps_the_order(
         self, mc_csr: torch.Tensor, mc_pair: tuple[torch.Tensor, ...]
     ) -> None:

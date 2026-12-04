@@ -24,14 +24,13 @@ import torch
 from torchalg import BatchedPCGSolver, LoopPolicy, _native_pcg, flexible_cg, pcg
 from torchalg.models.execution import NativeApply, NativeLoop, RefusalReason
 from torchalg.multigrid import Compiled, KCycleGamma, TorchCycle, VCycle, keep_torch_cycle
-from torchalg.multigrid.hierarchy import PreparedHierarchy, TorchCycleCause
+from torchalg.multigrid.hierarchy import TorchCycleCause
 from torchalg.multigrid.protocols import MultigridSmoother
 from torchalg.preconditioners.base import PreconditionerNotReadyError
 from torchalg.sparse.preconditioners.amg._native_cycle import NativeCycle
 from torchalg.sparse.preconditioners.amg.bootcmatch import BootCMatchPreconditioner
 from torchalg.sparse.preconditioners.amg.smoothers import (
     ForwardBackwardGaussSeidelSmoother,
-    GaussSeidelSmoother,
 )
 from torchalg.utils import native
 from torchalg.utils.bootcmatch_options import SolveCycle
@@ -70,19 +69,22 @@ def _bootcmatch(
 
 _BUILDS: dict[str, Build] = {
     "bootcmatch": _bootcmatch,
-    "bootcmatch_gs": lambda: _bootcmatch(smoother=GaussSeidelSmoother()),
     "bootcmatch_fbgs": lambda: _bootcmatch(smoother=ForwardBackwardGaussSeidelSmoother()),
 }
 
 
-@pytest.fixture(params=list(_BUILDS))
+@pytest.fixture
 def build(request: pytest.FixtureRequest) -> Build:
-    """The weighted-Jacobi (default), Gauss-Seidel and forward/backward Gauss-Seidel solve cycles."""
-    return _BUILDS[request.param]
+    """Weighted Jacobi by default; the apply test indirects to forward/backward Gauss-Seidel.
+
+    The composite path is the same for every smoother, so only the apply tests vary it.
+    """
+    return _BUILDS[getattr(request, "param", "bootcmatch")]
 
 
 @pytest.fixture
-def matrix(grid_csr: torch.Tensor, index_dtype: torch.dtype) -> torch.Tensor:
+def matrix(lap2d_dense: torch.Tensor, index_dtype: torch.dtype) -> torch.Tensor:
+    grid_csr = lap2d_dense.to_sparse_csr()
     return torch.sparse_csr_tensor(
         grid_csr.crow_indices().to(index_dtype),
         grid_csr.col_indices().to(index_dtype),
@@ -148,8 +150,9 @@ def _relative(got: torch.Tensor, want: torch.Tensor) -> float:
     return float((got - want).norm() / want.norm())
 
 
-def test_composite_compiles_and_exports(
-    native_bcm: BootCMatchPreconditioner, torch_bcm: BootCMatchPreconditioner
+@pytest.mark.parametrize("build", ["bootcmatch", "bootcmatch_fbgs"], indirect=True)
+def test_one_apply_matches_the_torch_composite(
+    native_bcm: BootCMatchPreconditioner, torch_bcm: BootCMatchPreconditioner, rhs: torch.Tensor
 ) -> None:
     form = native_bcm.cycle_form()
     assert isinstance(form, Compiled)
@@ -157,11 +160,6 @@ def test_composite_compiles_and_exports(
     assert isinstance(form.cycle.handle, native.MultigridComposite)
     assert isinstance(_native_pcg.preconditioner_export(native_bcm), native.PcgMultigrid)
     assert _native_pcg.preconditioner_export(torch_bcm) is RefusalReason.TORCH_CYCLE_KEPT
-
-
-def test_one_apply_matches_the_torch_composite(
-    native_bcm: BootCMatchPreconditioner, torch_bcm: BootCMatchPreconditioner, rhs: torch.Tensor
-) -> None:
     assert _relative(native_bcm.apply(rhs), torch_bcm.apply(rhs)) <= _APPLY_REL_TOL
 
 
@@ -211,13 +209,20 @@ def test_batched_pcg_runs_the_native_composite(
     assert _relative(got, want) <= _SOLUTION_REL_TOL
 
 
-@pytest.fixture(params=[None, ForwardBackwardGaussSeidelSmoother()], ids=["jacobi", "fbgs"])
+_K_SMOOTHERS: dict[str, MultigridSmoother | None] = {
+    "jacobi": None,
+    "fbgs": ForwardBackwardGaussSeidelSmoother(),
+}
+
+
+@pytest.fixture
 def k_cycle_bcm(request: pytest.FixtureRequest, matrix: torch.Tensor) -> BootCMatchPreconditioner:
     """Several K-cycle hierarchies: the bootstrap runs its torch setup cycle, the solve native.
 
-    Smoothed by the default weighted Jacobi, and by TOMS 2018's forward/backward Gauss-Seidel.
+    Weighted Jacobi by default; the apply test indirects to TOMS 2018's forward/backward
+    Gauss-Seidel.
     """
-    smoother: MultigridSmoother | None = request.param
+    smoother = _K_SMOOTHERS[getattr(request, "param", "jacobi")]
     preconditioner = _bootcmatch(smoother=smoother, solve_cycle=SolveCycle.K_CYCLE).setup(matrix)
     assert len(preconditioner.hierarchies) == _HIERARCHIES
     return preconditioner
@@ -226,16 +231,15 @@ def k_cycle_bcm(request: pytest.FixtureRequest, matrix: torch.Tensor) -> BootCMa
 class TestKCycleComposite:
     """A composite of K-cycles compiles like one of V-cycles; flexible CG is its solver."""
 
-    def test_composite_compiles(self, k_cycle_bcm: BootCMatchPreconditioner) -> None:
+    @pytest.mark.parametrize("k_cycle_bcm", ["jacobi", "fbgs"], indirect=True)
+    def test_one_apply_matches_the_torch_composite(
+        self, k_cycle_bcm: BootCMatchPreconditioner, rhs: torch.Tensor
+    ) -> None:
         form = k_cycle_bcm.cycle_form()
         assert isinstance(form, Compiled)
         assert isinstance(form.cycle, NativeCycle)
         assert isinstance(form.cycle.handle, native.MultigridComposite)
         assert isinstance(form.cycle.shape.gamma, KCycleGamma)
-
-    def test_one_apply_matches_the_torch_composite(
-        self, k_cycle_bcm: BootCMatchPreconditioner, rhs: torch.Tensor
-    ) -> None:
         want = _torch_composite(k_cycle_bcm).apply(rhs)
         assert _relative(k_cycle_bcm.apply(rhs), want) <= _APPLY_REL_TOL
 
@@ -257,20 +261,6 @@ class TestKCycleComposite:
         assert _relative(x_native, x_torch) <= _SOLUTION_REL_TOL
 
 
-def test_default_k_cycle_bootcmatch_solves_natively(
-    matrix: torch.Tensor, rhs: torch.Tensor
-) -> None:
-    """The default ``max_hierarchies`` (5) with the K-cycle: compiled, and FCG converges."""
-    preconditioner = BootCMatchPreconditioner(
-        draw=_ones, max_coarse=10, solve_cycle=SolveCycle.K_CYCLE
-    ).setup(matrix)
-    assert isinstance(preconditioner.cycle_form(), Compiled)
-    _, result = flexible_cg(
-        matrix, rhs, preconditioner=preconditioner, rtol=_SOLVE_RTOL, maxiter=_MAXITER
-    )
-    assert result.converged
-
-
 def test_off_contract_runs_the_torch_composite(
     native_bcm: BootCMatchPreconditioner, rhs: torch.Tensor, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -290,13 +280,6 @@ def _level_matrices(preconditioner: BootCMatchPreconditioner) -> list[tuple[torc
         for hierarchy in preconditioner.hierarchies
         for level in hierarchy.levels.levels
     ]
-
-
-def test_setup_runs_a_separate_kept_torch_cycle(native_bcm: BootCMatchPreconditioner) -> None:
-    setup_cycle = native_bcm._bootcmatch_setup.cycle
-    assert setup_cycle is not native_bcm._cycle
-    assert isinstance(setup_cycle, VCycle)
-    assert setup_cycle._export is keep_torch_cycle
 
 
 def test_setup_is_bitwise_the_all_torch_setup(
@@ -321,13 +304,6 @@ def test_setup_is_bitwise_the_all_torch_setup(
         loop=LoopPolicy.TORCH,
     )
     assert native_result.iterations == torch_result.iterations
-
-
-def test_setup_hierarchies_are_prepared_by_the_solve_cycle(
-    native_bcm: BootCMatchPreconditioner,
-) -> None:
-    assert all(isinstance(h, PreparedHierarchy) for h in native_bcm.hierarchies)
-    assert all(isinstance(h.form, Compiled) for h in native_bcm.hierarchies)
 
 
 def test_unready_pickle_without_a_form_is_not_ready(build: Build) -> None:

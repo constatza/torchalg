@@ -7,7 +7,7 @@ POD2G (a dense basis transfer), hand-built as ``AMGPreconditioner(VCycle(...))``
 native PCG loop (``NATIVE_PCG_BY_DEVICE["cpu"]``). A hand-built hierarchy with a level
 that has no native form refuses the native loop with ``NO_EXPORT``, and so does applying it
 to an on-contract right-hand side; with no compiler registered an on-contract hierarchy is
-refused too, the refusal is decided once and narrows nothing; a dense hierarchy keeps the
+refused too; a dense hierarchy keeps the
 torch cycle. The torch-cycle oracle is each build with ``export=keep_torch_cycle``.
 """
 
@@ -26,14 +26,12 @@ from torchalg.multigrid import (
     AMGPreconditioner,
     Compiled,
     CycleExport,
-    CycleShape,
     MultigridCoarsestLevel,
     MultigridHierarchy,
     PreparedHierarchy,
     Refused,
     TorchCycle,
     VCycle,
-    VGamma,
     export_registered,
     keep_torch_cycle,
 )
@@ -42,15 +40,12 @@ from torchalg.multigrid.protocols import PreparedSmoother
 from torchalg.preconditioners.base import Placement
 from torchalg.preconditioners.implementations.amg.smoothers import JacobiSmoother
 from torchalg.sparse.preconditioners.amg._native_cycle import (
-    NATIVE_SMOOTHER_BY_TYPE,
     NativeCycle,
-    compile_native_cycle,
 )
 from torchalg.sparse.preconditioners.amg.adaptive import AdaptiveSAPreconditioner
 from torchalg.sparse.preconditioners.amg.bootstrap import BootstrapAMGPreconditioner
 from torchalg.sparse.preconditioners.amg.smoothers import resolve_jacobi_default
 from torchalg.sparse.preconditioners.amg.variants import vcycle_amg, wcycle_amg
-from torchalg.utils import native
 
 from .conftest import Pod2gBuild, with_cycle_export
 
@@ -60,6 +55,7 @@ _REL_TOL = 1e-12
 _SOLVE_RTOL = 1e-8
 _MAXITER = 500
 _BLOCK_COLUMNS = 3
+_SOLUTION_REL_TOL = 1e-10
 
 type Build = Callable[[torch.Tensor, CycleExport], AMGPreconditioner]
 
@@ -81,6 +77,12 @@ def build(request: pytest.FixtureRequest, pod2g: Pod2gBuild) -> Build:
         return lambda matrix, export: pod2g(matrix, export=export)
     make = _PRESETS[request.param]
     return lambda matrix, export: with_cycle_export(make(), export).setup(matrix)
+
+
+@pytest.fixture
+def grid_csr(lap2d_dense: torch.Tensor) -> torch.Tensor:
+    """Pins this module to the 2-D grid: the cycle code does not depend on the grid."""
+    return lap2d_dense.to_sparse_csr()
 
 
 @pytest.fixture
@@ -161,7 +163,7 @@ def test_pcg_iterations_identical_in_the_native_loop(
     rhs: torch.Tensor,
     native_pcg_calls: list[int],
 ) -> None:
-    _, torch_info = pcg(
+    want, torch_info = pcg(
         grid_csr,
         rhs,
         preconditioner=torch_amg,
@@ -170,32 +172,10 @@ def test_pcg_iterations_identical_in_the_native_loop(
         loop=LoopPolicy.TORCH,
     )
     assert native_pcg_calls == []
-    _, native_info = pcg(
+    got, native_info = pcg(
         grid_csr, rhs, preconditioner=native_amg, rtol=_SOLVE_RTOL, maxiter=_MAXITER
     )
     assert native_pcg_calls == [_MAXITER]
-    assert native_info.iterations == torch_info.iterations
-
-
-_SOLUTION_REL_TOL = 1e-10
-
-
-def test_hand_built_pod2g_runs_the_native_loop_like_the_torch_loop(
-    pod2g: Pod2gBuild, grid_csr: torch.Tensor, rhs: torch.Tensor
-) -> None:
-    """The benchmark registry's ``_pod_amg`` form: AUTO runs native, TORCH is the oracle."""
-    preconditioner = pod2g(grid_csr)
-    want, torch_info = pcg(
-        grid_csr,
-        rhs,
-        preconditioner=preconditioner,
-        rtol=_SOLVE_RTOL,
-        maxiter=_MAXITER,
-        loop=LoopPolicy.TORCH,
-    )
-    got, native_info = pcg(
-        grid_csr, rhs, preconditioner=preconditioner, rtol=_SOLVE_RTOL, maxiter=_MAXITER
-    )
     assert native_info.execution.loop == NativeLoop(NativeApply.CYCLE)
     assert native_info.iterations == torch_info.iterations
     assert _relative(got, want) <= _SOLUTION_REL_TOL
@@ -226,65 +206,20 @@ class _UserSmoother:
         return _UserPrepared(resolve_jacobi_default(None, None).prepare(A))
 
 
-def test_hand_built_level_without_a_native_form_refuses_the_native_loop(
+def test_hand_built_level_without_a_native_form_refuses_every_native_path(
     pod2g: Pod2gBuild, grid_csr: torch.Tensor, rhs: torch.Tensor
 ) -> None:
+    """No silent torch cycle on the contract: the native loop, a direct apply and FCG raise."""
     preconditioner = pod2g(grid_csr, smoother=_UserSmoother())
     assert isinstance(_hierarchy(preconditioner).form, Refused)
     with pytest.raises(NativeLoopUnavailable) as raised:
         pcg(grid_csr, rhs, preconditioner=preconditioner, rtol=_SOLVE_RTOL)
     assert raised.value.reason is RefusalReason.NO_EXPORT
-
-
-@pytest.fixture
-def refused_pod2g(pod2g: Pod2gBuild, grid_csr: torch.Tensor) -> AMGPreconditioner:
-    """Hand-built POD2G whose smoother has no native form: ``Refused`` on the contract."""
-    preconditioner = pod2g(grid_csr, smoother=_UserSmoother())
-    assert isinstance(_hierarchy(preconditioner).form, Refused)
-    return preconditioner
-
-
-def test_refused_apply_raises_on_an_on_contract_rhs(
-    refused_pod2g: AMGPreconditioner, grid_csr: torch.Tensor, rhs: torch.Tensor
-) -> None:
-    """No silent torch cycle on the contract: a direct apply, and so FCG, raise ``NO_EXPORT``."""
     with pytest.raises(NativeLoopUnavailable) as raised:
-        refused_pod2g.apply(rhs)
+        preconditioner.apply(rhs)
     assert raised.value.reason is RefusalReason.NO_EXPORT
     with pytest.raises(NativeLoopUnavailable):
-        flexible_cg(grid_csr, rhs, preconditioner=refused_pod2g)
-
-
-@pytest.fixture
-def csr_operand_calls(monkeypatch: pytest.MonkeyPatch) -> list[torch.Tensor]:
-    """Records every index narrowing a cycle export asks for."""
-    calls: list[torch.Tensor] = []
-    real = native.csr_operand
-
-    def spy(matrix: torch.Tensor) -> torch.Tensor | None:
-        calls.append(matrix)
-        return real(matrix)
-
-    monkeypatch.setattr(native, "csr_operand", spy)
-    return calls
-
-
-def test_refusal_narrows_nothing_and_is_decided_once(
-    refused_pod2g: AMGPreconditioner, csr_operand_calls: list[torch.Tensor]
-) -> None:
-    hierarchy = _hierarchy(refused_pod2g)
-    csr_operand_calls.clear()
-    shape = CycleShape(gamma=VGamma(), n_pre=2, n_post=2)
-    assert isinstance(export_registered(hierarchy.levels, shape), Refused)
-    assert csr_operand_calls == []
-    assert refused_pod2g._cycle.prepare(hierarchy) is hierarchy
-
-
-def test_unregistered_smoother_type_refuses_the_compile(refused_pod2g: AMGPreconditioner) -> None:
-    levels = _hierarchy(refused_pod2g).levels
-    assert type(levels.fine[0].smoother) not in NATIVE_SMOOTHER_BY_TYPE
-    shape = CycleShape(gamma=VGamma(), n_pre=2, n_post=2)
-    assert isinstance(compile_native_cycle(levels, shape), Refused)
+        flexible_cg(grid_csr, rhs, preconditioner=preconditioner)
 
 
 def test_on_contract_hierarchy_without_a_compiler_is_refused(

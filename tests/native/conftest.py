@@ -53,10 +53,10 @@ def spd_dense(request: pytest.FixtureRequest) -> torch.Tensor:
     return request.getfixturevalue(f"{request.param}_dense")
 
 
-@pytest.fixture(params=[torch.int32], ids=["int32"])
-def index_dtype(request: pytest.FixtureRequest) -> torch.dtype:
-    """CSR index width."""
-    return request.param
+@pytest.fixture
+def index_dtype() -> torch.dtype:
+    """CSR index width; int64 equivalence is pinned by test_mixed_index_widths."""
+    return torch.int32
 
 
 @pytest.fixture

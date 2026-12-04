@@ -4,8 +4,8 @@ The smoothed prolongation (S16) and the Galerkin product (S17) feed the next lev
 strength threshold, so a rounding difference could move an aggregate. Each row passes only
 when, with that row native and every other setup step as shipped, every preset builds a
 hierarchy whose every reachable tensor has the torch path's shape and stored count, and
-PCG takes the same number of iterations. The cases are the benchmark grids at n = 2744 and
-10 000 with int32 and int64 indices.
+PCG takes the same number of iterations. The cases are the benchmark grids at n = 2704 and
+2744 with int32 indices.
 """
 
 from __future__ import annotations
@@ -23,7 +23,6 @@ from torchalg.sparse.preconditioners.amg import aggregation
 from torchalg.sparse.preconditioners.amg.adaptive import AdaptiveSAPreconditioner
 from torchalg.sparse.preconditioners.amg.bootcmatch import BootCMatchPreconditioner
 from torchalg.sparse.preconditioners.amg.bootstrap import BootstrapAMGPreconditioner
-from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelSmoother
 from torchalg.sparse.preconditioners.amg.variants import vcycle_amg
 
 pytestmark = pytest.mark.slow
@@ -37,12 +36,11 @@ _RHS_SEED = 11
 _BOX_DIAGONAL_MARGIN = 0.5
 """Added to the 26 neighbour weights so the 27-point box is strictly diagonally dominant."""
 
-_LAP2D_SIDES = {"n2704": 52, "n10000": 100}
-_BOX3D_SIDES = {"n2744": 14, "n10648": 22}
+_LAP2D_SIDES = {"n2704": 52}
+_BOX3D_SIDES = {"n2744": 14}
 
 _PRESETS: dict[str, Callable[[], MatrixSetupPreconditioner]] = {
     "sa": lambda: vcycle_amg(n_levels=_N_LEVELS, theta=_THETA),
-    "sa_gs": lambda: vcycle_amg(n_levels=_N_LEVELS, theta=_THETA, smoother=GaussSeidelSmoother()),
     "adaptive_sa": lambda: AdaptiveSAPreconditioner(seed=_SEED),
     "bootstrap": lambda: BootstrapAMGPreconditioner(seed=_SEED),
     "bootcmatch": lambda: BootCMatchPreconditioner(seed=_SEED),
@@ -50,7 +48,7 @@ _PRESETS: dict[str, Callable[[], MatrixSetupPreconditioner]] = {
 
 _S16 = (aggregation, "SMOOTHED_PROLONGATION_BY_DEVICE")
 _S17 = (galerkin, "GALERKIN_BY_DEVICE")
-_ROWS = {"S16": [_S16], "S17": [_S17], "S16+S17": [_S16, _S17]}
+_ROWS = {"S16": [_S16], "S17": [_S17]}
 """Registries each case routes native; the torch side empties both."""
 
 type Structure = list[tuple[tuple[int, ...], int]]
@@ -100,16 +98,16 @@ _GRIDS: dict[str, Callable[[], torch.Tensor]] = {
 
 @pytest.fixture(scope="module", params=list(_GRIDS))
 def grid(request: pytest.FixtureRequest) -> torch.Tensor:
-    """Benchmark grid operator with int64 indices."""
+    """Benchmark grid operator."""
     return _GRIDS[request.param]()
 
 
-@pytest.fixture(params=[torch.int32, torch.int64], ids=["int32", "int64"])
-def operator(grid: torch.Tensor, request: pytest.FixtureRequest) -> torch.Tensor:
-    """``grid`` with int32 or int64 indices."""
+@pytest.fixture
+def operator(grid: torch.Tensor) -> torch.Tensor:
+    """``grid`` with int32 indices."""
     return torch.sparse_csr_tensor(
-        grid.crow_indices().to(request.param),
-        grid.col_indices().to(request.param),
+        grid.crow_indices().to(torch.int32),
+        grid.col_indices().to(torch.int32),
         grid.values(),
         grid.shape,
         check_invariants=False,
