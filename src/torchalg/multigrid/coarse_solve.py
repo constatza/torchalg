@@ -18,6 +18,7 @@ from dataclasses import dataclass
 import torch
 
 from torchalg.preconditioners.base import PreconditionerNotReadyError
+from torchalg.utils.validation import is_symmetric_within_rounding
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,14 +134,6 @@ Below it the SVD costs at most a couple of milliseconds once per hierarchy, so `
 kept and the prepared solve stays bit-identical to the historical ``pinv``; at and above it
 the SVD is ``>= 5x`` the Cholesky and grows to ``26x`` at ``c = 1024``."""
 
-_SYMMETRY_TOLERANCE_EPS = 16.0
-"""Largest relative asymmetry, in units of machine epsilon, still treated as symmetric.
-
-A Galerkin product ``P.T @ A @ P`` is symmetric only up to summation-order rounding
-(below one epsilon in practice), so the bound separates that from a genuinely nonsymmetric
-coarse operator, whose Cholesky factor (built from one triangle) would solve a different
-system."""
-
 _PINV_TRUNCATION_MARGIN = 0.1
 """Fraction of ``pinv``'s truncation threshold the proven condition bound must stay below.
 
@@ -166,9 +159,9 @@ def _spd_inverse(matrix: torch.Tensor) -> torch.Tensor | None:
     Cost:
         Cholesky ``c^3 / 3`` plus the triangular inverse and product ``2 c^3 / 3``, so
         ``W ~ c^3`` against ``~ 24 c^3`` for the SVD in ``pinv``; the symmetry test and
-        the two Frobenius norms add ``O(c^2)``. One host synchronization decides the
-        branch (``S = 1``). A rejected matrix pays the Cholesky and its inverse on top of
-        the ``pinv``. ``Q = O(Vc^2)`` (a constant number of passes over the ``c x c``
+        the two Frobenius norms add ``O(c^2)``. Two host synchronizations
+        decide the branch (``S = 2``: the symmetry test, then the rest). A symmetric rejected
+        matrix pays the Cholesky and its inverse on top of the ``pinv``. ``Q = O(Vc^2)`` (a constant number of passes over the ``c x c``
         matrix), ``D = O(c)`` (the factorization is a recurrence over the columns).
 
     Args:
@@ -183,8 +176,8 @@ def _spd_inverse(matrix: torch.Tensor) -> torch.Tensor | None:
     if size < CHOLESKY_MIN_DIMENSION:
         return None
     eps = torch.finfo(matrix.dtype).eps
-    asymmetry = (matrix - matrix.mT).abs().amax()
-    symmetric = asymmetry <= _SYMMETRY_TOLERANCE_EPS * eps * matrix.abs().amax()
+    if not is_symmetric_within_rounding(matrix):
+        return None
     factor, info = torch.linalg.cholesky_ex(matrix)
     # A failed factor can hold a zero pivot, on which ``cholesky_inverse`` raises; the
     # identity stands in (rejected by ``info`` below) so the branch still costs one sync.
@@ -196,7 +189,7 @@ def _spd_inverse(matrix: torch.Tensor) -> torch.Tensor | None:
     condition_bound = torch.linalg.matrix_norm(matrix) * torch.linalg.matrix_norm(inverse)
     # False for ``inf`` and ``nan`` too, so an overflowing or failed inverse is rejected.
     below_truncation = condition_bound < _PINV_TRUNCATION_MARGIN / (size * eps)
-    if not bool(succeeded & symmetric & below_truncation):
+    if not bool(succeeded & below_truncation):
         return None
     return inverse
 
@@ -218,8 +211,8 @@ def pseudo_inverse_coarse_solver(matrix: torch.Tensor) -> CoarseSolve:
         Setup, once per hierarchy, ``c`` the coarsest dimension, ``V = 8`` bytes per
         ``float64``: ``W ~ c^3`` on the SPD path (Cholesky and its inverse), ``W ~ 24 c^3``
         through ``pinv`` (a standard SVD coefficient, not a counted value), ``Q = O(Vc^2)``
-        (about ``2Vc^2`` for the SVD), ``D = O(c)``, ``L`` a small constant and ``S = 1``
-        (the SPD and condition test; none below ``CHOLESKY_MIN_DIMENSION``). A matrix
+        (about ``2Vc^2`` for the SVD), ``D = O(c)``, ``L`` a small constant and ``S = 2``
+        (the symmetry test, then the SPD and condition test; none below ``CHOLESKY_MIN_DIMENSION``). A matrix
         that fails the test pays the ``~ c^3`` Cholesky attempt on top of the ``pinv``.
         Apply is one ``c x c``
         product on both (``PseudoInverseCoarseSolve``).

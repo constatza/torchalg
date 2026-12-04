@@ -5,7 +5,8 @@ References:
       (``jacobi_prolongation_smoother``, ``weighting='diagonal'``,
       ``degree=1``) and ``pyamg/aggregation/adaptive.py`` (``make_bridge``).
     - Brezina, Falgout, MacLachlan, Manteuffel, McCormick & Ruge (2005).
-      Adaptive smoothed aggregation (alpha-SA) multigrid. SIAM Review, 47(2).
+      Adaptive smoothed aggregation (alpha-SA) multigrid. SIAM Review, 47(2),
+      317-346.
 """
 
 from __future__ import annotations

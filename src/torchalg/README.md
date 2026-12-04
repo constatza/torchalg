@@ -35,8 +35,43 @@ The solver layer is split into explicit dependency boundaries:
   and ranking policy. Its runner uses the factory default for the baseline,
   so it does not import concrete preconditioners directly.
 
-Public solver entry points are `pcg()`, `flexible_cg()`,
+Public solver entry points are `pcg()`, `flexible_cg()`, `deflated_pcg()`,
 `BatchedPCGSolver`, and `run_cg_comparison()`.
+
+`deflated_pcg()` is DEF1 of Tang, Nabben, Vuik & Erlangga (2009): PCG on
+`P A x_hat = P b` with `P = I - A Z E^-1 Z^T`, `E = Z^T A Z`, then
+`x = Q b + P^T x_hat` with `Q = Z E^-1 Z^T`. `deflation.Deflation.build(A, Z)` forms
+`A Z` and the Cholesky factor of `E` once per matrix and basis; the matrix enters only
+through `A @ Z`, so it is strided or CSR alike. `build` rejects a nonsymmetric `E` with
+`ValueError` (the test is relative to `E`'s own scale, so it does not depend on units) and a
+rank-deficient or non-SPD `E` with `LinAlgError`, because Cholesky reads only the lower
+triangle. The `LinAlgError` also covers a column whose pivot ratio `L_ii^2 / E_ii` is at most
+`sqrt(eps)`: that is an angle test (strongly correlated columns are refused), not a conditioning
+test, so an orthonormal `Z` with a widely spread diagonal `E` is always accepted. Since `b - A x = P (b - A x_hat)`, the
+residual the loop tracks is the true residual, and the stopping test is
+`||b - A x|| <= max(rtol ||b||, atol)` as in `pcg()` (passed to the inner `pcg` as an
+absolute bound, since its own right-hand side is `P b`); the returned `SolverResult`
+reports the caller's `rtol`/`atol` and residuals relative to `||b||`. The one-level operator
+`M` is any preconditioner; `multigrid.relaxation.RelaxationPreconditioner(smoother,
+sweeps)` is `s` smoother sweeps from zero. With weighted Jacobi, `s = 1` is DPCG-1 and
+`s = 2 nu` is DPCG-2nu: `M_{2 nu}` is the symmetrised smoother of a pod2g `V(nu, nu)`
+cycle with the same sweep, so pod2g has the spectrum of BNN with `M_{2 nu}` and
+`kappa_DEF(M_{2 nu}) <= kappa(pod2g)` (Tang, MacLachlan, Nabben & Vuik 2010, Thm 6.1,
+Cor 6.2). `tests/pod/test_deflation.py` reproduces their check on `n = 60` (1-D
+Laplacian plus a random diagonal, random `Z`, `k = 5`, damping `1 / rho` exactly):
+
+| `nu` | `kappa(pod2g V(nu,nu))` | `kappa_DEF(M_{2 nu})` |
+|------|-------------------------|-----------------------|
+| 1    | 9.562                   | 9.560                 |
+| 2    | 5.069                   | 5.069                 |
+
+torchalg holds no snapshot generator: every POD entry point (`compute_pod_basis`,
+`compute_ritz_basis`, `pod2g_preconditioner`) takes a snapshot block `S` (Ritz also the
+matrix `A`), and
+`Deflation` and `PODCoarseningStrategy` take a basis `Z`. Which matrix, right-hand
+sides or probes the data come from is the caller's choice; the benchmark recipes (CG
+errors, Jacobi probes, converged solutions, sparse CSR only) live in
+`benchmarks/algorithms/snapshots.py`.
 
 `BatchedPCGSolver` (`batched_cg.py`) runs PCG on the `k` columns of a
 right-hand-side block `B` of shape `(n, k)` against one matrix: one
@@ -144,6 +179,19 @@ placement narrowed it; it matters for a grad-requiring matrix solved outside
 autograd, which placement leaves alone) and keeps the torch loop when the indices do
 not fit. FULL tracing stays torch: it would return three vectors per iteration, and
 its consumers pass a matvec callable, which never runs natively.
+`deflated_pcg()` passes a `deflation.DeflatedOperator(A, deflation)` (a callable `P A v`
+for the torch loop) instead of a bare closure, so `pcg_plan` can read the CSR matrix and
+the `Deflation` off it: a float64 CSR `A` and float64 `A Z`, `Z` and factor outside
+autograd on the matrix's device plan natively, and the plan carries the deflation. The
+loop then forms `q = P (A d)` in the order of `Deflation.project` (SpMV, `c = Z^T q` as
+one partial vector per chunk added in chunk order, the forward and backward solves with
+the Cholesky factor, `q -= (A Z) c`, and only then `(d, q)`) and `r = b - P (A x0)` for a
+given `x0`; without a deflation the fused product is bitwise unchanged, and with one the
+result is bitwise the same on any pool size. Any other callable matrix, a dense `A` or a
+float32 deflation keeps the torch loop. `tests/native/test_deflated_pcg_parity.py` takes
+the torch loop as oracle (equal iteration counts, solution rel 1e-10, histories 1e-12
+normwise) for the Identity, Jacobi, IC(0) and Gauss-Seidel AMG preconditioners, an exact
+eigenvector basis and a POD basis, with and without `x0`.
 Iteration counts equal the torch loop's on every benchmark case (box3d n = 2 744 and
 27 000, lap2d n = 10 000 and 40 000); solutions agree to about `1e-15`, and every
 history to `1e-15` of its largest entry (the late `x_exact` errors, many orders
@@ -155,6 +203,11 @@ in order, so results are bitwise the same on any thread count. It takes every si
 against torch at the same thread count it wins 1.3-3.7x up to lap2d n = 10 000,
 1.4-1.6x at lap2d n = 40 000 on four to six threads, and is at parity at box3d
 n = 27 000 (0.92-1.24x across one to six threads).
+
+Narrowing is memoized per matrix object (`tensor_memo`, cleared by
+`fresh_memos()`), so `native.csr_operand` and every other `compact_csr_indices` caller
+share one int32 view of an int64 matrix; callers holding a matrix long should still narrow
+once at their load boundary.
 
 System-matrix index width: `_place_on_device` narrows a CSR system matrix to
 int32 indices (`utils.csr_index.compact_csr_indices`, a shared leaf so

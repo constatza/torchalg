@@ -12,7 +12,9 @@ algorithm based on the matrix representation they already own.
   takes a CSR matrix directly, since its basis and coarse matrix are dense.
   Every sparse AMG preset (`vcycle_amg`, `wcycle_amg`, `AdaptiveSAPreconditioner`,
   `BootstrapAMGPreconditioner`, `BootCMatchPreconditioner`) is constructed from
-  configuration alone and bound to a CSR matrix by `.setup(A)`.
+  configuration alone and bound to a CSR matrix by `.setup(A)`. BootCMatch's
+  literature options and measured defaults are described once, for both trees, in
+  `torchalg/preconditioners/README.md`.
 - Device-specific implementations are chosen by per-operation registries keyed
   by device type (`kernels.triangular.TRIANGULAR_SOLVER_BY_DEVICE`,
   `LEVEL_SCHEDULER_BY_DEVICE`), never by device checks at call sites.
@@ -190,8 +192,9 @@ passed to `PreparedTriangularSolve` on CPU/CUDA.
 
 ## Prepared smoothers
 
-Each smoother declares a `placement` (`Placement`): `JacobiSmoother` is `SPMV_BOUND`,
-`GaussSeidelSmoother` and `GaussSeidelMemo` are `SEQUENTIAL_SWEEP`. Cycles expose the
+Each smoother declares a `placement` (`Placement`): `JacobiSmoother` and
+`MulticolorGaussSeidelSmoother` are `SPMV_BOUND`, `GaussSeidelSmoother`,
+`BlockGaussSeidelSmoother` and `GaussSeidelMemo` are `SEQUENTIAL_SWEEP`. Cycles expose the
 smoother's, and the AMG/BootCMatch preconditioners take their device placement from it, so a
 Jacobi-smoothed sparse AMG is placed like an SpMV and a Gauss-Seidel-smoothed one stays on the
 CPU.
@@ -201,8 +204,9 @@ matrix-dependent one-off computation and returns the object that sweeps, so
 `apply()` never estimates, schedules or factors anything.
 
 - `JacobiSmoother.prepare(A)` extracts the diagonal once and resolves the
-  damping eagerly (`1 / rho(D^-1 A)` from a fixed-seed Arnoldi estimate, or the
-  explicit override); the prepared object holds `omega / diag` with a zero
+  damping eagerly (`nominal / rho(D^-1 A)` from a fixed-seed Arnoldi estimate,
+  `nominal` 1 by default and 4/3 (`SMOOTHING_NOMINAL`) in `vcycle_amg`/`wcycle_amg`,
+  or the explicit override); the prepared object holds `omega / diag` with a zero
   step for near-zero diagonals. `smooth` is `x + diag_inv * (rhs - A @ x)`
   with no clone; `smooth_from_zero` skips the first `A @ 0`. Both accept a
   vector `(n,)` or a block `(n, k)`.
@@ -271,6 +275,49 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   (`utils.csr_index.compact_csr_indices`): PyTorch's CPU sparse BLAS narrows
   int64 indices on every product, so narrowing once at setup makes SpMV
   1.5-2.5x faster and the AMG V-cycles 1.2-1.8x faster, bit-identical.
+- `MulticolorGaussSeidelSmoother.prepare(A)` colours the pattern of `A + A^T` greedily
+  (`native.greedy_coloring`: rows in ascending order, each the smallest colour its
+  neighbours leave free; Saad 2003 §3.3.3 Alg. 3.6, §12.4) and returns symmetric
+  Gauss-Seidel in colour order (Adams 2001): a forward sweep visits the colour classes in
+  ascending colour, the backward sweep in descending colour, and the rows of one class,
+  which never read each other, update at once. A different linear operator from
+  `GaussSeidelSmoother` (red-black on a 5-point grid), so cycles and iteration counts
+  differ. On the CPU a float64 matrix gets `NativeSymmetricGaussSeidel` with
+  `order="multicolor"`: the extension stores each row's entries by colour (a counting
+  sort per row) and runs each class as one parallel level over `torch.get_num_threads()`
+  threads when some class exceeds 512 rows (`levels::splits`), else row by row in the
+  same order (classes that narrow were measured 8x slower with the atomic copies, on
+  30-70 colour coarse levels); either way bitwise equal across pool sizes. Other
+  operands get the torch sweeps `PreparedMulticolorGaussSeidel` (two row slices per
+  class), equal to rounding. A native cycle exports multicolour levels (each
+  `MultigridLevel` carries its order). Measured at 4 threads it is no preset's default:
+  its sweeps beat serial Gauss-Seidel's (box3d n = 27 000 SA solve 10.2 against 15.7 ms),
+  but colouring and the sorted copy cost about 12 ms per prepare at that size against
+  1.3 ms, paid twice per level (the smoother and the native cycle each prepare), so
+  setup plus solve lost to serial Gauss-Seidel and to weighted Jacobi on lap2d
+  n = 20k/40k and box3d n = 5k/27k, and bootstrap AMG took more PCG iterations with it.
+- `BlockGaussSeidelSmoother.prepare_blocks(A, b)` relaxes one node block of `b` dofs at
+  a time, PyAMG's SA default (`block_gauss_seidel`): `x_I = D_I^+ (rhs_I - sum_{J != I}
+  A_IJ x_J)`, `D_I^+` the block's pseudo-inverse at PyAMG's cutoff (`BLOCK_PINV_RTOL`,
+  `1e6 eps` in float64), so a singular block (an aggregate leaving a candidate column
+  zero) relaxes in its range. That is pointwise Gauss-Seidel on `M = D^+ A` with identity
+  diagonal blocks and right-hand side `D^+ rhs` (`multigrid.block_relaxation`), so
+  `prepare_blocks` forms `M` as one CSR product of the block diagonal of `D^+` with the
+  off-block part of `A`, plus `I`, sorts each row's columns, and prepares
+  `GaussSeidelSmoother`'s sweeps on it (native on the CPU); `residual` multiplies by
+  `A`. `prepare_hierarchy` passes each level's `block_size` (1 on a scalar fine level,
+  the candidate count on SA and aSA coarse levels); `b = 1` and `prepare(A)` are
+  `GaussSeidelSmoother`'s sweeps. A block level does not export into the native cycle.
+  It is no preset's default. Measured at 4 threads on lap2d n = 10k-100k, box3d
+  n = 27k-97k, a rotated anisotropy and a coefficient jump (n = 40k/100k), SA with
+  candidates `[1, x, y(, z)]` took as many PCG steps as pointwise Gauss-Seidel except
+  one fewer on the jump (7 against 8, 8 against 9), its solve matched the pointwise
+  torch cycle but never the native one, and `prepare_blocks` added 5-35 % to setup, so
+  setup plus solve lost on every case (jump n = 100k: 0.531 against 0.425 s). The
+  saved step could at most bring a natively exported block solve 12 ms under the
+  pointwise one there, against 100 ms more setup, so block levels are not exported.
+  As aSA's solve smoother (three candidates) it took the same steps everywhere and
+  solved 10-45 % slower.
 - `vcycle_amg`, `wcycle_amg` and the prebuilt presets' `_presets.prebuilt_cycle`
   (adaptive SA, bootstrap AMG, BootCMatch) give their cycle
   `export=_native_cycle.export_cycle`, which looks the finest matrix's device type up in `CYCLE_EXPORT_BY_DEVICE`. On the CPU,
@@ -295,8 +342,8 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   levels, theta 0.02): V 1.13x and W 1.19x at lap2d n = 10 000, V 1.28x and W 1.61x at
   box3d n = 2 744; Gauss-Seidel smoothed adaptive SA and bootstrap AMG 1.22-1.28x,
   BootCMatch 1.25x at box3d and 1.07x at lap2d (its 970-row coarse inverse is one
-  single-threaded product). Weighted-Jacobi hierarchies, the default of every preset,
-  do not export: a Jacobi level is products only, and MKL's single-threaded CSR product
+  single-threaded product). Weighted-Jacobi hierarchies, the default of every preset
+  except adaptive SA and bootstrap AMG (Gauss-Seidel by default), do not export: a Jacobi level is products only, and MKL's single-threaded CSR product
   is about 1.5x faster than the extension's row kernel (lap2d n = 40 000: 100 against
   150 us). Compiled on row-parallel products at torch's thread count, every preset lost
   from n = 10 000 on (0.57-0.90x over 1-4 threads). A single-hierarchy preset whose
@@ -318,7 +365,7 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   setups runs each inside `utils.weak_cache.fresh_memos()`, which clears every
   live `weak_memo`/`tensor_memo` (this one, the cached aggregation build) on entry
   and exit while keeping sharing within the block. Nothing estimates in `apply`.
-  Bootstrap and BootCMatch estimate
+  BootCMatch (and bootstrap AMG given a Jacobi smoother) estimates
   each distinct level matrix once (a later BootCMatch hierarchy on the same fine
   matrix object reuses the finest estimate). Adaptive setup calls
   `approximate_spectral_radius` itself, outside the memo, with the start vector
@@ -373,12 +420,36 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   `STRENGTH_BY_DEVICE` (`sparse_strength_of_connection`), `NODE_STRENGTH_BY_DEVICE`
   (`sparse_node_strength`, one dof per node; blocks stay torch) and
   `STRONG_AGGREGATION_BY_DEVICE` (`sparse_strong_aggregation`, strength fused with the
-  native aggregation so the graph is never built; `AggregationCoarsening` and
-  `TargetDimensionCoarsening` call it). torch's vectorized `sqrt` is not correctly
+  native aggregation so the graph is never built; `AggregationCoarsening` with one
+  scalar candidate and `TargetDimensionCoarsening` call it; several candidates or dofs per
+  node take `sparse_node_strength`, `sparse_standard_aggregation` and
+  `fit_candidates_csr`). torch's vectorized `sqrt` is not correctly
   rounded (about 1% of f64 inputs are 1 ulp off), so a strength within an ulp of
   `theta` can flip against the torch path; `tests/native/test_strength_parity.py`
   requires identical hierarchy sizes and PCG iteration counts instead. The tentative
   `P0` is built straight as CSR.
+- Standard aggregation walks each node's neighbours in ascending column order, a
+  deliberate deviation from PyAMG. Pass 2 attaches a node to its *first*
+  already-aggregated neighbour, so the aggregates depend on the order of each row's
+  columns. PyAMG aggregates its strength graph as SciPy stores it, and on aSA's coarse
+  levels that graph comes out of SciPy sparse products whose columns stay in
+  accumulation order: unpatched, PyAMG's level-1 aggregates on Poisson 40^2 differ from
+  the sorted ones at 46 nodes, and every coarser operator differs by 16-78 % relative.
+  torchalg's products (MKL through torch, faer natively) order columns differently
+  again, so only a canonical order makes the result independent of the product
+  backend. `sparse_standard_aggregation(order="sorted")` (the default) requires
+  ascending columns and rejects any other order; `order="stored"` walks them as stored
+  and reproduces PyAMG exactly on SciPy's unsorted graph. With PyAMG patched to sort
+  its graph first, multilevel SA, aSA and the CR splitting match PyAMG's discrete
+  decisions exactly and its operators within the rounding bound on Poisson 2D 40^2 and
+  3D 12^3, a rotated anisotropy and a coefficient jump (`tests/sparse/test_reference_parity.py`).
+- PyAMG's SA smooths with `block_gauss_seidel`, one block per node of a multi-candidate
+  level's BSR storage, solving with each diagonal block's pseudo-inverse:
+  `BlockGaussSeidelSmoother`. On the SA problems with candidates `[1, x, y(, z)]` its
+  cycle agrees with PyAMG's default cycle to rounding, with equal PCG iteration counts
+  (on the coefficient jump 7, against 9 for the pointwise cycle). PyAMG's `gauss_seidel`,
+  aSA's default, relaxes point by point on BSR levels as on CSR ones, so it agrees with
+  `GaussSeidelSmoother` to rounding.
 - The Galerkin product and prolongation smoothing run native on the CPU for float64 CSR
   operands outside autograd whose sizes fit 32-bit indices: `GALERKIN_BY_DEVICE`
   (`form_sparse_sparse`) and `SMOOTHED_PROLONGATION_BY_DEVICE`
@@ -408,6 +479,48 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   path, missing diagonals read `0.0`); the torch path scatters masked values instead of
   boolean-indexing them, and its `repeat_interleave` row-index expansion passes
   `output_size`, so neither reads a count back from the device.
-- The compatible-relaxation greedy independent set (`_compatible_relaxation._independent_set_of`)
-  is integer-only graph work, so it runs in the Rust extension on every device after a host
-  copy of the adjacency, priority order and candidate mask; the priority sort stays in torch.
+- The compatible-relaxation independent set (`_compatible_relaxation._independent_set_of`)
+  weighs each candidate by its fine neighbours plus its CR measure and picks the heaviest
+  first, updating weights like a classical AMG first pass ([AD11] Sec. 4.2, Brannick and
+  Falgout's Algorithm 3.1 step 3.1f, equal to PyAMG's `cr_helper` at every stage of its `CR`
+  loop, given the same relaxed error). It is
+  sequential graph work, so it runs in the Rust extension (a weight heap) on every device
+  after a host copy of the adjacency, measure and masks. Every CR stage restarts from the
+  same initial vector ([AD11] Algorithm 1, "with constant u0").
+- The CR rate is the ratio of the last two CR iterates, `||e^nu|| / ||e^(nu-1)||`
+  (Brannick and Falgout's eq. 3.3), not the [AD11] eq. 3.4 root `(||e^nu|| / ||e^0||)^(1/nu)`.
+  Both tend to the spectral radius of the F-relaxation, but the root keeps the first
+  sweeps' transient from the random start: on a symmetrically scaled `D A D` (`D` over
+  1e-2..1e2) that transient grows the Euclidean error, the root exceeds one, every point
+  turns coarse and setup ends with one level. The last-step ratio coarsens `D A D` and
+  keeps or lowers the PCG iterations of Poisson, rotated anisotropy and high-contrast
+  diffusion. Neither rate is scale-invariant: the measure stays Euclidean in the given
+  unknowns, because the diagonally normalized variants under-coarsen high-contrast
+  diffusion (`docs/future-algorithmic-changes.md` §9).
+- `BootstrapAMGPreconditioner` implements the [STATUS14]/[AD11] variant of bootstrap
+  AMG (compatible relaxation, algebraic distances, LS/LSR interpolation) without the
+  multigrid eigensolver (MGE) of [STATUS14] Sec. 4: the dense tree's MGE gave no
+  iteration gain at 1.6-1.8x the setup cost, so the sparse tree has no `k_e`. Its
+  defaults are a Gauss-Seidel V(1,1) solve cycle ([STATUS14] Table 6) and one
+  bootstrap setup cycle (`n_bootstrap_cycles=1`, the `m = 1` case of [STATUS14]
+  Sec. 4's `V^m` setup), and each coarser level's test vectors start from the canonical
+  restriction `V_C` of the finer ones (Sec. 3-4). The tables run `m = 2`; `m = 1` with the Gauss-Seidel cycle
+  measured fewer PCG iterations at lower setup cost on lap2d n = 5 000-40 000 and
+  box3d n = 5 000-27 000. The test vectors are drawn uniform on `[0, 1)`, whereas
+  [STATUS14] draws them from `N(0, 1)`; this deviation is kept as it is.
+
+## References
+
+- [AD11] Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2011). An algebraic
+  distances measure of AMG strength of connection. arXiv:1106.5990. Compatible-relaxation
+  coarsening (Algorithm 1), algebraic distance (eq. 4.3-4.4), LS interpolation (Sec. 4.3).
+- [BF10] Brannick, J. J., & Falgout, R. D. (2010). Compatible relaxation and coarsening
+  in algebraic multigrid. SIAM J. Sci. Comput. 32(3), 1393-1416. Eq. 3.3, the CR rate;
+  Algorithm 3.1, the compatible-relaxation independent set.
+- [STATUS14] Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2015). Bootstrap
+  algebraic multigrid: status report, open problems, and outlook. Numer. Math. Theor.
+  Meth. Appl. 8(1), 112-135. arXiv:1406.1819. The bootstrap setup (Sec. 4), LSR
+  (Sec. 3) and Tables 1-6.
+- [BAMG11] Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2011). Bootstrap AMG.
+  SIAM J. Sci. Comput. 33(2), 612-632. The bootstrap framework, cited through
+  [STATUS14].

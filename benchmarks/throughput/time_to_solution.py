@@ -18,7 +18,7 @@ from benchmarks.algorithms.registry import (
     AMG_LEVELS,
     POD_RANK,
     SPARSE_BOOTSTRAP_CAP,
-    make_snapshots,
+    pod_snapshots,
 )
 from benchmarks.cases import MatrixCase, lap2d_case, large_csr_cases
 from benchmarks.compare import break_even_k
@@ -26,7 +26,11 @@ from benchmarks.harness import time_callable
 from torchalg import pcg
 from torchalg.multigrid import AMGPreconditioner, VCycle
 from torchalg.preconditioners.base import MatrixSetupPreconditioner
-from torchalg.preconditioners.implementations.pod import PODCoarseningStrategy, compute_pod_basis
+from torchalg.preconditioners.implementations.pod import (
+    BasisRoute,
+    PODCoarseningStrategy,
+    compute_pod_basis,
+)
 from torchalg.sparse.preconditioners.amg.adaptive import AdaptiveSAPreconditioner
 from torchalg.sparse.preconditioners.amg.bootstrap import BootstrapAMGPreconditioner
 from torchalg.sparse.preconditioners.amg.coarse_solve import dense_lu_coarse_solver
@@ -45,7 +49,9 @@ AMG_THETA = 0.02
 
 
 def _pod(case: MatrixCase) -> MatrixSetupPreconditioner:
-    basis = compute_pod_basis(make_snapshots(case, torch.float64, CPU), POD_RANK)
+    basis = compute_pod_basis(
+        pod_snapshots(case, torch.float64, CPU), POD_RANK, route=BasisRoute.SVD
+    )
     return AMGPreconditioner(
         coarsening=PODCoarseningStrategy(basis),
         cycle=VCycle(

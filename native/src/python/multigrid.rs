@@ -9,13 +9,14 @@ use ndarray::Array2;
 use numpy::{IntoPyArray, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::{exceptions::PyValueError, prelude::*};
 
-/// `(A, zero_pivot_tol, P, R)` of one non-coarsest level; `A`'s rows ascend.
+/// `(A, zero_pivot_tol, P, R, order)` of one non-coarsest level; `A`'s rows ascend and
+/// `order` names its sweep order (`"natural"` or `"multicolor"`).
 #[derive(FromPyObject)]
-struct LevelArg<'py>(CsrArg<'py>, f64, CsrArg<'py>, CsrArg<'py>);
+struct LevelArg<'py>(CsrArg<'py>, f64, CsrArg<'py>, CsrArg<'py>, String);
 
 impl LevelArg<'_> {
     fn owned(&self) -> PyResult<FineLevel> {
-        let LevelArg(matrix, zero_pivot_tol, prolongation, restriction) = self;
+        let LevelArg(matrix, zero_pivot_tol, prolongation, restriction, order) = self;
         let NarrowParts {
             crow,
             col,
@@ -23,7 +24,9 @@ impl LevelArg<'_> {
             shape: (n_rows, n_cols),
         } = matrix.narrow_parts()?;
         check("matrix columns", n_rows, n_cols)?;
-        let smoother = SymmetricGaussSeidel::new(n_rows, crow, col, values, *zero_pivot_tol)?;
+        let order = super::gauss_seidel::sweep_order(order)?;
+        let smoother =
+            SymmetricGaussSeidel::with_order(n_rows, crow, col, values, *zero_pivot_tol, order)?;
         Ok(FineLevel::new(
             smoother,
             prolongation.owned()?,
@@ -113,8 +116,8 @@ impl CoarseArg<'_> {
     }
 }
 
-/// Builds a symmetric Gauss-Seidel smoothed hierarchy from `(A, zero_pivot_tol, P, R)`
-/// levels, finest first, and the coarsest solve.
+/// Builds a symmetric Gauss-Seidel smoothed hierarchy from `(A, zero_pivot_tol, P, R,
+/// order)` levels, finest first, and the coarsest solve.
 ///
 /// `gamma` is 1 (V-cycle) or 2 (W-cycle). Raises `ValueError` on a CSR violation or
 /// levels whose dimensions do not chain.

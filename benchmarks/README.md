@@ -23,8 +23,8 @@ Two permanent tiers, so a regression or win can be attributed to either level:
   convergence, so it doubles as an end-to-end correctness check. `solve_k` is one fresh
   setup plus PCG on `k` distinct right-hand sides, the amortized cost of a shared
   matrix. `amg_gs` is aggregation AMG with a symmetric Gauss-Seidel smoother; the CSR-only
-  `adaptive_sa_gs`, `bootstrap_gs` and `bootcmatch_gs` swap the same smoother into their
-  Jacobi siblings. These are the cells tracking solve-time Gauss-Seidel and the native
+  `bootcmatch_gs` swaps the same smoother into its Jacobi sibling (`adaptive_sa` and
+  `bootstrap` already smooth with Gauss-Seidel by default). These are the cells tracking solve-time Gauss-Seidel and the native
   Gauss-Seidel cycle export. Besides the default ladder, the CSR tree runs
   the large cases of `cases.large_csr_cases` (box3d n = 27 000, lap2d n = 40 000); they
   are marked `slow`, so `-m "benchmark and not slow"` skips them.
@@ -43,11 +43,49 @@ lands in `src/`, its benchmark moves into `primitives/` or `algorithms/` and the
 script is deleted.
 
 ```sh
+export TORCHALG_BENCH_THREADS=4 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4
 uv run pytest benchmarks -m benchmark                 # whole suite
 uv run pytest benchmarks/primitives -m benchmark      # one tier
 TORCHALG_BENCH_OUT=before.json uv run pytest benchmarks -m benchmark
 python -m benchmarks.compare before.json after.json   # speed-up table
 ```
+
+### Execution control
+
+Every benchmark session runs under an execution profile (`execution.py`): a thread count
+`p` (`TORCHALG_BENCH_THREADS`, required, never detected) and an optional cpu list
+(`TORCHALG_BENCH_CPUS`, Linux list syntax `0-3,8`). `ab.py` sets both, plus
+`OMP_NUM_THREADS`, `MKL_NUM_THREADS` and `OPENBLAS_NUM_THREADS`, for every child it
+launches; a hand-run session should export the three library variables too, since each
+runtime reads them once at load. The session fixture then applies `torch` inter-op 1 and
+intra-op `p` (the native rayon pools follow `torch.get_num_threads()`), imports numpy,
+scipy and pyamg, and caps every loaded BLAS/OpenMP copy with `threadpoolctl`.
+
+The cap holds or the run fails with `ExecutionMismatch`; a wrong number is never recorded:
+
+- every `threadpool_info()` pool at most `p`, torch intra-op `p` and inter-op 1, checked at
+  start and again at the end of the session;
+- each timed call's process CPU time over wall time at most `p + 0.5` (windows under
+  0.25 s are recorded, not gated). OS thread counts cannot gate this: a capped child keeps
+  one idle pool per runtime (about `5p` threads) yet never runs more than `p` at once, so
+  the count is only recorded as `os_threads_peak`;
+- placement: a cpu list is applied to every thread (`sched_setaffinity` on Linux,
+  `psutil` `cpu_affinity` on Windows) and must read back exactly. macOS has no affinity
+  API, so the run records `Unpinned("no affinity API")` and continues. On a hybrid CPU
+  (Linux `/sys/devices/cpu_core/cpus`, Windows `GetSystemCpuSetInformation`
+  `EfficiencyClass`) a pinned efficiency core is refused; elsewhere `core_kinds` is
+  `unknown` (macOS reports only a performance-core count).
+
+The session's result file adds a manifest to `environment` (`machine.py` reads the
+platform facts, `None` where unreadable): `requested_p`, the requested and applied
+`placement`, `affinity` read back, `core_kinds`, `threadpool_info`, `torch_threads`,
+`os_threads_peak`, `parallelism_peak`, `platform`, `cpu_model`, `governor`, `turbo`,
+1-minute `load_before`/`load_after` with `contended` (load above `p + 1`), the timed
+`torchalg_commit` and `torchalg_dirty` (tracked changes only), `native_build` and
+library `versions`.
+
+`bench_batched_k.py` sweeps `threads` in {4, 6}; a session runs only the cells matching its
+own `p` and skips the rest.
 
 `compare` also prints, per file, each cell's break-even count against Jacobi: the
 smallest `k` for which `setup + k * solve` is no more than Jacobi's on the same matrix,
@@ -91,11 +129,14 @@ uv run python -m benchmarks.cost.report --case lap2d-n10000
 `ab.py` decides whether a change improves the code:
 
 ```sh
-uv run python -m benchmarks.ab BASE HEAD [-k EXPR] [-m MARKERS] [--rounds 3] \
-    [--confirm-rounds 6] [--chunk 1] [--threshold 0.05] [--min-time 1e-3] [--no-fail] \
-    [--count]
-uv run python -m benchmarks.ab main HEAD -k "csr and not slow" --count
+uv run python -m benchmarks.ab BASE HEAD --threads P [--cpus LIST] [-k EXPR] [-m MARKERS] \
+    [--rounds 3] [--confirm-rounds 6] [--chunk 1] [--threshold 0.05] [--min-time 1e-3] \
+    [--no-fail] [--count]
+uv run python -m benchmarks.ab main HEAD --threads 4 --cpus 0-3 -k "csr and not slow" --count
 ```
+
+`--threads` is required and `--cpus` optional; together they are the execution profile
+every child runs under (see Execution control).
 
 The model is *the current suite times each ref's source*. Each ref is checked out with
 `git worktree add --detach` into a temporary directory (removed afterwards), and the
@@ -112,7 +153,8 @@ refs of a cell are measured seconds to minutes apart. Whole-suite runs of identi
 drifted 7-15 % apart on a shared, loaded machine; interleaving per run cannot cancel that,
 per cell it does. Each pytest process (about 2 s of start-up) writes a result file and log
 under `artifacts/benchmarks/ab/<base>-<head>/<stage>/chunks/`; they are merged into
-`<stage>/<side>-r<round>.json`, readable by `compare`. A cell's time is the median over its
+`<stage>/<side>-r<round>.json`, readable by `compare`, whose `environments` list keeps every
+chunk's manifest (each chunk is its own process, with its own load and thread peaks). A cell's time is the median over its
 rounds.
 
 The gate runs in two stages. The `screen` stage times every chunk `--rounds` times per ref.
@@ -146,9 +188,67 @@ head run (either stage), unless `--no-fail`.
 
 The default `uv run pytest` excludes these (`-m "not benchmark"`). Suites record
 timings to `artifacts/benchmarks/<timestamp>.json` (device, torch version and
-threads included) and assert only correctness, never time. Matrix cases come from
+the execution manifest included) and assert only correctness, never time. Matrix cases come from
 `cases.py` (seeded, file-free); timing goes through `harness.time_callable`
 (warm-up, CUDA synchronization, median).
+
+## POD snapshot recipes
+
+`algorithms/snapshots.py` holds the data side of the POD methods; `torchalg` only takes a
+snapshot block or a basis. Every recipe takes a sparse CSR matrix:
+
+- `cg_error_snapshots(A, CGErrorSource(samples, stop, seed))`: `z ~ N(0, I)`, exactly
+  `stop` CG steps from `x_0 = 0` on `A x = A z` (`BatchedPCGSolver`), rows
+  `(r_k, z - x_k)`; a probe that breaks down earlier raises `SnapshotBreakdownError`.
+- `jacobi_probe_snapshots(A, JacobiProbeSource(samples, stop, seed, omega=None,
+  distribution="gaussian"))`: Gaussian or Rademacher probes damped by `stop` sweeps of
+  torchalg's sparse `JacobiSmoother` (`omega = None` is its `1 / rho` rule), rows
+  `(A e_k, e_k)`.
+- `make_snapshots(case, dtype, device)`: the POD-SOL fit data of the algorithm
+  benchmarks, `POD_SNAPSHOTS = 32` SciPy `splu` solves for seeded random `b`. Each
+  solve's relative residual is recorded; rows above `1e-6` are dropped and counted.
+  Benchmarks never call it: `algorithms.registry.pod_snapshots(case, dtype, device)` is the
+  single source of POD fit data (memoized per case, dtype and device; do not mutate the
+  result) and raises `RuntimeError` when any row was dropped. Only the registry imports
+  `algorithms.snapshots`, enforced by `tests/benchmarks/snapshots/test_registry_provisioning.py`.
+
+Probes are drawn by `numpy.random.default_rng(seed)` as `neuralls` `draw_probes` draws
+them, and rows are scaled per pair by `||e_k||^-power` (default unit l2, as in
+`neuralls`; `NoScaling` or energy norm on request). On lap2d `n = 400`, 32 probes, seed
+7, CG `stop = 20`, Jacobi `stop = 10`, the rows match `neuralls` to `1.7e-16` (Jacobi
+bitwise).
+
+## Exact-eigenvector ceiling
+
+`eigen_ceiling.py` computes the `c` smallest eigenvectors of a benchmark matrix, the
+oracle coarse or deflation space every data-driven basis is measured against (a reference
+line, not a competitor): dense `eigh` up to `n = 4096`, `torch.lobpcg` on the CSR matrix
+beyond (tolerance `1e-8`). Each row's residual is the relative residual
+`||r_i|| / (||v_i|| (||A||_est + |theta_i|))`, the quantity `torch.lobpcg` stops on (not
+the absolute `||r_i||`, which is `||A||` times larger); a LOBPCG run that hits its
+iteration cap before converging raises `RuntimeError`. `python -m benchmarks.eigen_ceiling --count C --budget S
+--sizes N1 N2 ...` climbs the ladder until one size takes longer than `S` seconds and
+prints the rows and the largest `n` reached as JSON, with the `benchmarks.execution`
+machine record; `TORCHALG_BENCH_THREADS` must be set.
+
+Reach on box3d, `c = 16`, 300 s per size, 4 threads pinned to cpus `0-3` (Ryzen 5 5600X,
+`TORCHALG_BENCH_THREADS=4 TORCHALG_BENCH_CPUS=0-3 uv run python -m benchmarks.eigen_ceiling
+--family box3d --count 16 --budget 300 --sizes ...`): the largest `n` within budget is
+`512 000` (LOBPCG, 203 s); `729 000` took 309 s. Times grow about as `n^1.5`:
+
+| `n` | method | seconds |
+|---|---|---|
+| 1 000 | eigh | 0.06 |
+| 8 000 | lobpcg | 0.22 |
+| 27 000 | lobpcg | 1.5 |
+| 64 000 | lobpcg | 6.8 |
+| 125 000 | lobpcg | 23-26 |
+| 216 000 | lobpcg | 53 |
+| 343 000 | lobpcg | 115 |
+| 512 000 | lobpcg | 203 |
+| 729 000 | lobpcg | 309 (over budget) |
+
+The `box3d` `n = 27 000` case takes 1.5 s; the ceiling was not measured at `lap2d` `n = 40 000`.
 
 ## Throughput studies
 
@@ -161,6 +261,8 @@ threads included) and assert only correctness, never time. Matrix cases come fro
 - `device_crossover`: CPU against GPU per operation as n grows (needs a GPU).
 - `time_to_solution`: setup, per-solve time, iterations and break-even count against
   Jacobi for every CSR preconditioner.
+- `vs_pyamg [--n 5000]`: PyAMG (Ruge-Stuben with RS or CR splitting, SA, adaptive SA) against the torchalg CSR AMG
+  variants on `lap2d` and `box3d`: setup, one PCG solve, iterations and level count.
 
 ## Running sparse-vs-dense experiments
 

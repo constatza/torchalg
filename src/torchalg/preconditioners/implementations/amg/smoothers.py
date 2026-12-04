@@ -19,10 +19,16 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from torchalg.multigrid.block_relaxation import PreparedBlockGaussSeidel, block_pseudo_inverses
 from torchalg.preconditioners.base import Placement
 
 from ._jacobi_omega import RELAXATION_NOMINAL, jacobi_omega
-from ._relaxation import PreparedSymmetricGaussSeidel, prepare_symmetric_gauss_seidel
+from ._multicolor import PreparedMulticolorGaussSeidel, prepare_multicolor_gauss_seidel
+from ._relaxation import (
+    PreparedForwardBackwardGaussSeidel,
+    PreparedSymmetricGaussSeidel,
+    prepare_symmetric_gauss_seidel,
+)
 
 if TYPE_CHECKING:
     from .protocols import MultigridSmoother, PreparedSmoother
@@ -177,6 +183,10 @@ class JacobiSmoother(SmootherBase):
             ``rho ~= 2``) - a tensor is accepted so callers holding an
             already-computed spectral-radius-derived value never have to
             round-trip it through Python before passing it back in.
+        nominal (float): Numerator of the spectral rule: ``RELAXATION_NOMINAL``
+            (default, ``1 / rho``, PyAMG's relaxation default) or ``SMOOTHING_NOMINAL``
+            (``(4/3) / rho``, the minimax damping over ``[rho/2, rho]``), the SA
+            presets' default.
 
     Attributes:
         placement (Placement): ``SPMV_BOUND``; a sweep is one matvec plus vector updates.
@@ -187,17 +197,27 @@ class JacobiSmoother(SmootherBase):
         - Vanek, P., Mandel, J., & Brezina, M. (1996). Algebraic multigrid by
           smoothed aggregation for second and fourth order elliptic problems.
           Computing, 56(3), 179-196. Section 3: omega = 4 / (3 * rho(D^{-1}A)).
+        - Briggs, W. L., Henson, V. E., & McCormick, S. F. (2000). *A Multigrid
+          Tutorial* (2nd ed.). SIAM. doi:10.1137/1.9780898719505. §2: weighted Jacobi
+          with omega = 2/3 damps the oscillatory modes of the 1-D model problem
+          (rho = 2) by 1/3, the ``SMOOTHING_NOMINAL`` rule.
     """
 
     placement = Placement.SPMV_BOUND
 
-    def __init__(self, omega: float | torch.Tensor | None = None) -> None:
-        """Store the Jacobi damping override.
+    def __init__(
+        self, omega: float | torch.Tensor | None = None, *, nominal: float = RELAXATION_NOMINAL
+    ) -> None:
+        """Store the Jacobi damping override and the spectral rule's numerator.
 
         Args:
-            omega (float | torch.Tensor | None): Damping factor, or ``None`` for ``1 / rho``.
+            omega (float | torch.Tensor | None): Damping factor, or ``None`` for
+                ``nominal / rho``.
+            nominal (float): Numerator of the spectral rule: ``RELAXATION_NOMINAL``
+                (``1 / rho``) or ``SMOOTHING_NOMINAL`` (``(4/3) / rho``).
         """
         self._omega = omega
+        self._nominal = nominal
 
     def prepare(self, A: torch.Tensor) -> PreparedJacobi:
         """Resolve the damping and the damped diagonal inverse of ``A``, eagerly.
@@ -209,7 +229,7 @@ class JacobiSmoother(SmootherBase):
             PreparedJacobi: Jacobi sweeps bound to ``A``.
         """
         diag = torch.diagonal(A)
-        omega = jacobi_omega(A, RELAXATION_NOMINAL, self._omega)
+        omega = jacobi_omega(A, self._nominal, self._omega)
         diag_inv = torch.where(
             diag.abs() > _NEAR_ZERO_DIAGONAL_TOL,
             omega / diag,
@@ -253,9 +273,143 @@ class GaussSeidelSmoother(SmootherBase):
         return prepare_symmetric_gauss_seidel(A)
 
 
+class ForwardBackwardGaussSeidelSmoother(SmootherBase):
+    """Forward Gauss-Seidel pre-smoothing, backward post-smoothing (TOMS 2018 Section 7).
+
+    The BootCMatch paper's smoother: "one sweep of forward/backward Gauss-Seidel
+    relaxation was applied as pre/post-smoother"; with ``n_pre = n_post`` the cycle is
+    symmetric. See ``PreparedForwardBackwardGaussSeidel`` for how the direction follows
+    the cycle's pre/post role.
+
+    Cost:
+        Setup, ``prepare`` on a dense ``(n, n)`` matrix: ``prepare_symmetric_gauss_seidel``,
+        ``W = 0``, ``Q = 4Vn^2``, ``D = 3``, ``L = 8`` and ``S = 2``.
+        Apply, one sweep, ``k`` columns: ``PreparedForwardBackwardGaussSeidel``'s,
+        ``W = 3n^2 k + nk``, ``D = n + ceil(log2 n) + 2``, ``L = 3`` and ``S = 0``.
+
+    Attributes:
+        placement (Placement): ``SEQUENTIAL_SWEEP``; each sweep is a chain of dependent
+            triangular solves.
+    """
+
+    placement = Placement.SEQUENTIAL_SWEEP
+
+    def prepare(self, A: torch.Tensor) -> PreparedForwardBackwardGaussSeidel:
+        """Build the forward and backward triangular systems of ``A`` once.
+
+        Args:
+            A (torch.Tensor): System matrix (n x n), dense.
+
+        Returns:
+            PreparedForwardBackwardGaussSeidel: Directional sweeps bound to ``A``.
+        """
+        return PreparedForwardBackwardGaussSeidel(prepare_symmetric_gauss_seidel(A))
+
+
+class BlockGaussSeidelSmoother(SmootherBase):
+    """Symmetric block Gauss-Seidel: each node's dofs solved together, PyAMG's SA default.
+
+    PyAMG's ``smoothed_aggregation_solver`` smooths with ``('block_gauss_seidel',
+    {'sweep': 'symmetric'})``, one block per node of the level's BSR storage: the fine
+    level's dofs per node, a coarse level's candidate count. ``prepare_hierarchy`` hands
+    each level's ``block_size`` to ``prepare_blocks``; one dof per node (and ``prepare``)
+    is ``GaussSeidelSmoother``'s pointwise sweep. Larger blocks relax as pointwise
+    Gauss-Seidel on ``M = D^+ A`` with identity diagonal blocks and right-hand side
+    ``D^+ b`` (``multigrid.block_relaxation``), ``D^+`` the block pseudo-inverses.
+
+    Cost:
+        Setup, ``prepare_blocks`` on a dense ``(n, n)`` matrix, ``b`` dofs per node: the
+        block pseudo-inverses (``n / b`` SVDs, ``W = O(nb^2)``, ``D = O(b^2)``), the
+        block-row product ``D^+ A`` (``W = 2n^2 b``, ``D = ceil(log2 b) + 1``), the
+        identity blocks and ``prepare_symmetric_gauss_seidel`` on ``M``; ``L = 14``,
+        ``S = 2``.
+        Apply, one symmetric iteration, ``k`` columns: ``GaussSeidelSmoother``'s on ``M``
+        plus the right-hand-side scaling, ``W = 6n^2 k + 2nk + 2nbk``,
+        ``D = 2(n + ceil(log2 n) + 2) + ceil(log2 b) + 1``, ``L = 7`` and ``S = 0``.
+
+    Attributes:
+        placement (Placement): ``SEQUENTIAL_SWEEP``; each sweep is a chain of dependent
+            triangular solves.
+    """
+
+    placement = Placement.SEQUENTIAL_SWEEP
+
+    def prepare(self, A: torch.Tensor) -> PreparedSymmetricGaussSeidel:
+        """Pointwise symmetric Gauss-Seidel on ``A``: one dof per node.
+
+        Args:
+            A (torch.Tensor): System matrix (n x n), dense.
+
+        Returns:
+            PreparedSymmetricGaussSeidel: Gauss-Seidel sweeps bound to ``A``.
+        """
+        return prepare_symmetric_gauss_seidel(A)
+
+    def prepare_blocks(
+        self, A: torch.Tensor, block_size: int
+    ) -> PreparedSymmetricGaussSeidel | PreparedBlockGaussSeidel:
+        """Invert ``A``'s diagonal blocks and prepare the sweeps on ``M`` once.
+
+        Args:
+            A (torch.Tensor): System matrix (n x n), dense, rows node-major.
+            block_size (int): Dofs per node, dividing ``n``.
+
+        Returns:
+            PreparedSymmetricGaussSeidel | PreparedBlockGaussSeidel: Pointwise sweeps for
+                one dof per node, block sweeps otherwise.
+        """
+        if block_size == 1:
+            return self.prepare(A)
+        n = A.shape[0]
+        nodes = n // block_size
+        blocks = A.reshape(nodes, block_size, nodes, block_size).diagonal(dim1=0, dim2=2)
+        inverse = block_pseudo_inverses(blocks.permute(2, 0, 1))
+        scaled = (inverse @ A.reshape(nodes, block_size, n)).reshape(n, n)
+        identity = torch.eye(block_size, dtype=A.dtype, device=A.device)
+        scaled.reshape(nodes, block_size, nodes, block_size).diagonal(dim1=0, dim2=2).copy_(
+            identity.unsqueeze(-1).expand(block_size, block_size, nodes)
+        )
+        return PreparedBlockGaussSeidel(A, inverse, prepare_symmetric_gauss_seidel(scaled))
+
+
+class MulticolorGaussSeidelSmoother(SmootherBase):
+    """Multicolour symmetric Gauss-Seidel smoother: colour classes forward, then backward.
+
+    Dense sibling of the sparse
+    ``torchalg.sparse.preconditioners.amg.smoothers.MulticolorGaussSeidelSmoother``, with
+    the same greedy colouring and update order (``_multicolor``); every row of one class
+    updates at once. A different smoother from ``GaussSeidelSmoother`` (red-black on a
+    5-point grid), so its cycles and iteration counts differ.
+
+    Cost:
+        Setup, ``prepare`` on a dense ``(n, n)`` matrix: ``prepare_multicolor_gauss_seidel``,
+        ``W = O(n^2)``, ``D = O(nnz)``, ``L = O(c)`` and ``S = c + 1`` for ``c`` colours.
+        Apply, one symmetric iteration, ``k`` columns: ``PreparedMulticolorGaussSeidel``'s,
+        ``W = 4n^2 k + O(nk)``, ``D = 2c(ceil(log2 n) + 3)``, ``L = 12c`` and ``S = 0``.
+
+    Attributes:
+        placement (Placement): ``SPMV_BOUND``; each colour step is a product over the
+            class's rows, ``2c`` steps per iteration.
+    """
+
+    placement = Placement.SPMV_BOUND
+
+    def prepare(self, A: torch.Tensor) -> PreparedMulticolorGaussSeidel:
+        """Colour ``A`` and split each class's rows once.
+
+        Args:
+            A (torch.Tensor): System matrix (n x n), dense.
+
+        Returns:
+            PreparedMulticolorGaussSeidel: Multicolour sweeps bound to ``A``.
+        """
+        return prepare_multicolor_gauss_seidel(A)
+
+
 def resolve_jacobi_default(
     smoother: MultigridSmoother | None,
     smoother_omega: float | None,
+    nominal: float = RELAXATION_NOMINAL,
 ) -> MultigridSmoother:
     """Select an injected smoother or construct the preset's Jacobi default.
 
@@ -266,6 +420,8 @@ def resolve_jacobi_default(
     Args:
         smoother (MultigridSmoother | None): Explicit smoother strategy.
         smoother_omega (float | None): Damping for the Jacobi default.
+        nominal (float): The Jacobi default's spectral-rule numerator when
+            ``smoother_omega`` is ``None`` (``RELAXATION_NOMINAL`` or ``SMOOTHING_NOMINAL``).
 
     Returns:
         MultigridSmoother: The explicit strategy or a weighted-Jacobi smoother.
@@ -275,4 +431,6 @@ def resolve_jacobi_default(
     """
     if smoother is not None and smoother_omega is not None:
         raise ValueError("smoother_omega only applies when smoother is not provided")
-    return smoother if smoother is not None else JacobiSmoother(omega=smoother_omega)
+    if smoother is not None:
+        return smoother
+    return JacobiSmoother(omega=smoother_omega, nominal=nominal)

@@ -3,7 +3,7 @@
 Reuses the generic multigrid engine from ``implementations.amg``
 (``AMGPreconditioner``, ``VCycle``, ``JacobiSmoother``) with a POD-basis
 coarsening strategy in place of algebraic aggregation, following
-Nikolopoulos et al. (2022), §3.3-3.4.
+Nikolopoulos et al. (2024), §3.3-3.4.
 
 Unlike the reference (``neuralls.domain.solver``), this package does **not**
 define its own ``DenseTransferOperator``. The reference's POD
@@ -53,12 +53,14 @@ Public API:
           ``torchalg.preconditioners.implementations.amg``.
 
 References:
-    - Nikolopoulos, S., Kalogeris, I., Stavroulakis, G., & Papadopoulos, V.
-      (2022). AI-enhanced iterative solvers for accelerating the solution of
-      large-scale parametrized systems. arXiv:2207.02543.
+    - Nikolopoulos, S., Kalogeris, I., Papadopoulos, V., & Stavroulakis, G.
+      (2024). AI-enhanced iterative solvers for accelerating the solution of
+      large-scale parametrized systems. International Journal for Numerical
+      Methods in Engineering, 125(2), e7372. doi:10.1002/nme.7372 (preprint
+      arXiv:2207.02543, 2022).
 """
 
-from torchalg.utils.pod_basis import compute_pod_basis
+from torchalg.utils.pod_basis import BasisRoute, compute_pod_basis
 
 from .coarsening import PODCoarseningStrategy
 from .variants import pod2g_preconditioner
@@ -76,6 +78,7 @@ __all__ = [
     "pod2g_preconditioner",
     # Core
     "PODCoarseningStrategy",
+    "BasisRoute",
     "compute_pod_basis",
     # Weighting
     "apply_jacobi_damping",

@@ -70,8 +70,9 @@ def standard_aggregation(
     crow: IndexArray,
     col: IndexArray,
     n: int,
+    order: Literal["sorted", "stored"] = "sorted",
 ) -> NDArray[np.int64]:
-    """Return the int64 aggregate index per node of a strength graph (``-1`` for isolated)."""
+    """Return the int64 aggregate index per node of a strength graph (``-1`` for isolated), neighbours walked in ``order``."""
 
 def dense_ic0_factor(matrix: NDArray[np.float64]) -> NDArray[np.float64]:
     """Return the dense lower IC(0) factor; raises ``IC0Breakdown`` on a non-positive pivot."""
@@ -113,12 +114,13 @@ def csr_diagonal(
     """Return the float64 diagonal of a CSR matrix (``0.0`` where none is stored)."""
 
 def independent_set(
-    order: NDArray[np.int64],
+    measure: NDArray[np.float64],
     eligible: NDArray[np.bool_],
+    fine: NDArray[np.bool_],
     crow: IndexArray,
     col: IndexArray,
 ) -> NDArray[np.bool_]:
-    """Return the boolean mask of the greedy independent set visited in ``order``."""
+    """Return the boolean mask of the compatible-relaxation independent set."""
 
 def strength_of_connection(
     crow: IndexArray,
@@ -173,10 +175,12 @@ class GaussSeidel:
         x: NDArray[np.float64] | None,
         steps: int,
         active: NDArray[np.bool_] | None = None,
+        threads: int = 1,
     ) -> NDArray[np.float64]:
         """Return the iterate after ``steps`` symmetric iterations from ``x`` (``None``: zero).
 
-        Rows outside ``active`` keep their starting value.
+        Rows outside ``active`` keep their starting value. ``threads`` above one runs on the
+        shared pool of that size; the result does not depend on it.
         """
     def __deepcopy__(self, memo: object) -> Self: ...
     def __copy__(self) -> Self: ...
@@ -187,16 +191,20 @@ def gauss_seidel(
     values: NDArray[np.float64],
     n: int,
     zero_pivot_tol: float,
+    order: Literal["natural", "multicolor"] = "natural",
 ) -> GaussSeidel:
-    """Return symmetric Gauss-Seidel on a square CSR matrix; small pivots freeze their row."""
+    """Return symmetric Gauss-Seidel on a square CSR matrix swept in ``order``; small pivots freeze their row."""
+
+def greedy_coloring(crow: IndexArray, col: IndexArray, n: int) -> NDArray[np.int64]:
+    """Return the greedy colour of each row of a square CSR pattern, symmetrized."""
 
 type CsrArg = tuple[IndexArray, IndexArray, NDArray[np.float64], int, int]
 """``(crow, col, values, n_rows, n_cols)`` of a CSR matrix; ``crow`` and ``col`` share one
 dtype. int64 indices are narrowed to 32 bits and raise ``ValueError`` when a dimension or
 the stored count does not fit."""
 
-type MultigridLevel = tuple[CsrArg, float, CsrArg, CsrArg]
-"""``(A, zero_pivot_tol, P, R)`` of one symmetric Gauss-Seidel smoothed level."""
+type MultigridLevel = tuple[CsrArg, float, CsrArg, CsrArg, Literal["natural", "multicolor"]]
+"""``(A, zero_pivot_tol, P, R, order)`` of one symmetric Gauss-Seidel smoothed level."""
 
 type CoarseArrays = tuple[NDArray[np.float64], NDArray[np.int32]] | NDArray[np.float64]
 """The coarsest solve: ``getrf``'s ``(lu, 1-based pivots)`` or a dense (pseudo-)inverse."""
@@ -252,6 +260,10 @@ type Stop = tuple[float, float, float, int]
 """``(rhs_norm, rtol, atol, maxiter)``: stop once ``||r|| <= max(rtol * rhs_norm, atol)``
 or after ``maxiter`` iterations."""
 
+type DeflationArg = tuple[F64, F64, F64]
+"""``(A Z, Z, factor)``: C-contiguous ``(n, k)`` blocks and the ``(k, k)`` lower Cholesky
+factor of ``E = Z^T A Z``."""
+
 class PcgRun:
     """The native PCG loop's final vectors, histories and outcome; immutable."""
 
@@ -278,9 +290,10 @@ def pcg(
     preconditioner: PcgPreconditionerArg,
     stop: Stop,
     x_exact: F64 | None,
+    deflation: DeflationArg | None,
     threads: int,
 ) -> PcgRun:
-    """Run PCG from ``x0`` (zero for ``None``) on ``threads`` threads."""
+    """Run PCG from ``x0`` (zero for ``None``) on ``threads`` threads, on ``P A`` given a ``deflation``."""
 
 def pcg_block(
     matrix: CsrArg,

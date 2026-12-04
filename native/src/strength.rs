@@ -1,5 +1,12 @@
 //! Strength-of-connection graphs of a CSR matrix, with the exact floating-point
 //! expression order of the torch kernels they replace.
+//!
+//! # References
+//!
+//! - Vaněk, P., Mandel, J., and Brezina, M. (1996). Algebraic multigrid by smoothed
+//!   aggregation for second and fourth order elliptic problems. *Computing*, 56(3),
+//!   179-196. The strong-coupling test
+//!   `|a_ij| >= θ sqrt(|a_ii a_jj|)`, which [`node_strength`] evaluates squared.
 #![forbid(unsafe_code)]
 
 use crate::aggregation;

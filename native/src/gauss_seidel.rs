@@ -21,9 +21,30 @@
 //! expression in the same operand order either way, so the result is bitwise the same;
 //! `x` and the carried products then live in relaxed `AtomicU64` bits, since `unsafe` is
 //! denied and one level's rows are not contiguous.
+//!
+//! [`SweepOrder::Multicolor`] sweeps the rows by colour class instead
+//! ([`crate::coloring::greedy`]): forward through the classes in ascending colour, rows
+//! ascending within a class, and backward in exactly the reverse row order. "Lower" and
+//! "upper" then mean the neighbours of an earlier and of a later colour; each row stores
+//! its entries in that order (earlier colours, diagonal, later colours, each part in sweep
+//! order), so the same carried-product sweep applies. No row of a class reads
+//! another row of it, so on a pool of more than one thread each class is one level whose
+//! rows update in parallel, however narrow: the colour count, not the dependency chain,
+//! bounds the depth. The update order differs from the natural one, so the smoother is a
+//! different linear operator from the natural sweep, with its own iteration counts.
+//!
+//! # References
+//!
+//! - Adams, M. F. (2001). A distributed memory unstructured Gauss-Seidel algorithm for
+//!   multigrid smoothers. In *Proceedings of the 2001 ACM/IEEE Conference on
+//!   Supercomputing (SC '01)*. doi:10.1145/582034.582038. Parallel Gauss-Seidel
+//!   smoothing over independent sets of rows.
+//! - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.). SIAM.
+//!   §12.4: multicolour orderings, each colour relaxed as one parallel step.
 #![forbid(unsafe_code)]
 
-use crate::csr::{Csr, CsrRef, Order, check};
+use crate::coloring;
+use crate::csr::{Csr, CsrRef, Order, accumulate, check};
 use crate::error::NativeError;
 use crate::levels::{self, Schedule};
 use crate::par::{LANES, ROW_MIN, block_row_min, dot_group, entries, groups, with_width};
@@ -59,9 +80,8 @@ pub struct SymmetricGaussSeidel<I: Index> {
     lower_end: Vec<I>,
     upper_start: Vec<I>,
     pivots: Vec<Pivot>,
-    /// Both sweeps' dependency levels, built by the first call that could split them and
-    /// kept only when both reach a mean width of `level_width_min` rows.
-    levels: OnceLock<Option<Levels>>,
+    /// The row order of both sweeps and their parallel schedules.
+    sequence: Sequence,
     /// A test override of [`LEVEL_WIDTH_MIN`].
     #[cfg(test)]
     level_width_min: usize,
@@ -71,6 +91,24 @@ pub struct SymmetricGaussSeidel<I: Index> {
 struct Levels {
     forward: Schedule,
     backward: Schedule,
+}
+
+/// The order in which a symmetric iteration visits the rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SweepOrder {
+    /// Ascending forward, descending backward.
+    Natural,
+    /// By greedy colour class, ascending forward and in reverse backward.
+    Multicolor,
+}
+
+/// A [`SweepOrder`] with the schedules it sweeps by.
+enum Sequence {
+    /// Both sweeps' dependency levels, built by the first call that could split them and
+    /// kept only when both reach a mean width of `level_width_min` rows.
+    Natural(OnceLock<Option<Levels>>),
+    /// The colour classes, ascending (`forward`) and descending (`backward`); always kept.
+    Colors(Levels),
 }
 
 /// `sum_j values_j x(col_j)` over [`LANES`] interleaved partial sums: the lane split and
@@ -95,11 +133,10 @@ fn inactive(active: Option<&[bool]>, row: usize) -> bool {
 }
 
 impl<I: Index> SymmetricGaussSeidel<I> {
-    /// Validates and copies the square matrix; its rows must ascend.
+    /// Validates and copies the square matrix in the natural order; its rows must ascend.
     ///
     /// # Errors
-    /// As [`CsrRef::new`] with [`Order::Sorted`]: the first violated CSR invariant, an
-    /// unsorted row, or a values array of the wrong length.
+    /// As [`Self::with_order`].
     pub fn new<'a>(
         n: usize,
         crow: impl Into<Cow<'a, [I]>>,
@@ -107,29 +144,57 @@ impl<I: Index> SymmetricGaussSeidel<I> {
         values: &[f64],
         zero_pivot_tol: f64,
     ) -> Result<Self, NativeError> {
+        Self::with_order(n, crow, col, values, zero_pivot_tol, SweepOrder::Natural)
+    }
+
+    /// Validates and copies the square matrix to sweep in `order`; its rows must ascend.
+    ///
+    /// # Errors
+    /// As [`CsrRef::new`] with [`Order::Sorted`]: the first violated CSR invariant, an
+    /// unsorted row, or a values array of the wrong length.
+    pub fn with_order<'a>(
+        n: usize,
+        crow: impl Into<Cow<'a, [I]>>,
+        col: impl Into<Cow<'a, [I]>>,
+        values: &[f64],
+        zero_pivot_tol: f64,
+        order: SweepOrder,
+    ) -> Result<Self, NativeError> {
         let owned = Csr::from_cow((n, n), crow.into(), col.into(), values, Order::Sorted)?;
-        let a = owned.as_ref();
-        let structure = a.structure();
+        let (a, sequence, rank) = match order {
+            SweepOrder::Natural => (owned, Sequence::Natural(OnceLock::new()), (0..n).collect()),
+            SweepOrder::Multicolor => colored(&owned),
+        };
         let mut lower_end = Vec::with_capacity(n);
         let mut upper_start = Vec::with_capacity(n);
         let mut pivots = Vec::with_capacity(n);
+        let view = a.as_ref();
         for row in 0..n {
-            let split = structure.diagonal_split(row);
-            let diagonal = split.diagonal.map_or(0.0, |p| a.values()[p]);
-            lower_end.push(I::truncate(split.below.end));
-            upper_start.push(I::truncate(split.above.start));
-            pivots.push(if diagonal.abs() <= zero_pivot_tol {
+            // Both orders store a row as [before, diagonal, after]; the diagonal is the
+            // one entry of the row's own position in the order.
+            let range = view.structure().range(row);
+            let cols = view.structure().row(row);
+            let before = cols.partition_point(|c| rank[c.zx()] < rank[row]);
+            let diagonal = cols
+                .get(before)
+                .filter(|c| c.zx() == row)
+                .map(|_| range.start + before);
+            let after = range.start + before + usize::from(diagonal.is_some());
+            let value = diagonal.map_or(0.0, |p| view.values()[p]);
+            lower_end.push(I::truncate(range.start + before));
+            upper_start.push(I::truncate(after));
+            pivots.push(if value.abs() <= zero_pivot_tol {
                 Pivot::Frozen
             } else {
-                Pivot::Divide(diagonal)
+                Pivot::Divide(value)
             });
         }
         Ok(Self {
-            a: owned,
+            a,
             lower_end,
             upper_start,
             pivots,
-            levels: OnceLock::new(),
+            sequence,
             #[cfg(test)]
             level_width_min: LEVEL_WIDTH_MIN,
         })
@@ -139,20 +204,25 @@ impl<I: Index> SymmetricGaussSeidel<I> {
     /// and single-thread calls never pay their `O(nnz)` recurrence (measured +50 % on
     /// construction at lap2d n = 40 000). An allocation failure keeps the row sweep.
     fn levels(&self) -> Option<&Levels> {
-        self.levels
-            .get_or_init(|| {
-                let structure = self.a.as_ref().structure();
-                let schedule = |triangle| {
-                    Schedule::of_csr(structure, triangle, self.level_width_min())
-                        .ok()
-                        .flatten()
-                };
-                Some(Levels {
-                    forward: schedule(Triangle::Lower)?,
-                    backward: schedule(Triangle::Upper)?,
-                })
+        let lock = match &self.sequence {
+            Sequence::Natural(lock) => lock,
+            // Classes too narrow to split keep the row sweep in the same order, without
+            // the atomic copies (measured 8x slower on 30-70 colour coarse levels).
+            Sequence::Colors(levels) => return levels.forward.splits().then_some(levels),
+        };
+        lock.get_or_init(|| {
+            let structure = self.a.as_ref().structure();
+            let schedule = |triangle| {
+                Schedule::of_csr(structure, triangle, self.level_width_min())
+                    .ok()
+                    .flatten()
+            };
+            Some(Levels {
+                forward: schedule(Triangle::Lower)?,
+                backward: schedule(Triangle::Upper)?,
             })
-            .as_ref()
+        })
+        .as_ref()
     }
 
     /// The fewest mean rows per level a kept schedule needs.
@@ -174,7 +244,8 @@ impl<I: Index> SymmetricGaussSeidel<I> {
         self.pivots.len()
     }
 
-    /// The owned matrix.
+    /// The owned matrix; under [`SweepOrder::Multicolor`] each row stores its entries in
+    /// sweep order, which a product reads in storage order.
     #[must_use]
     pub fn matrix(&self) -> CsrRef<'_, I> {
         self.a.as_ref()
@@ -351,7 +422,7 @@ impl<I: Index> SymmetricGaussSeidel<I> {
         carried: &mut [f64],
         active: Option<&[bool]>,
     ) {
-        let mut visit = |row: usize| {
+        let visit = |row: usize| {
             if inactive(active, row) {
                 return;
             }
@@ -359,9 +430,20 @@ impl<I: Index> SymmetricGaussSeidel<I> {
             carried[row] = fresh;
             x[row] = value;
         };
-        match direction {
-            Sweep::Forward => (0..self.n()).for_each(&mut visit),
-            Sweep::Backward => (0..self.n()).rev().for_each(&mut visit),
+        self.for_each_row(direction, visit);
+    }
+
+    /// Calls `visit` on every row in `direction`'s order, one at a time.
+    fn for_each_row(&self, direction: Sweep, visit: impl FnMut(usize)) {
+        match (&self.sequence, direction) {
+            (Sequence::Natural(_), Sweep::Forward) => (0..self.n()).for_each(visit),
+            (Sequence::Natural(_), Sweep::Backward) => (0..self.n()).rev().for_each(visit),
+            (Sequence::Colors(levels), Sweep::Forward) => {
+                levels.forward.rows().iter().copied().for_each(visit);
+            }
+            (Sequence::Colors(levels), Sweep::Backward) => {
+                levels.backward.rows().iter().copied().for_each(visit);
+            }
         }
     }
 
@@ -419,10 +501,7 @@ impl<I: Index> SymmetricGaussSeidel<I> {
                         });
                     }
                 };
-                match direction {
-                    Sweep::Forward => (0..self.n()).for_each(&mut visit),
-                    Sweep::Backward => (0..self.n()).rev().for_each(&mut visit),
-                }
+                self.for_each_row(direction, &mut visit);
             }
         }
         Ok(())
@@ -539,6 +618,58 @@ impl<I: Index> SymmetricGaussSeidel<I> {
         let col = &a.structure().col()[range.clone()];
         dot_group(&a.values()[range], |m| x(col[m].zx()))
     }
+}
+
+/// `a` sorted for the multicolour sweep: each row's entries by the sweep position of their
+/// column, the colour classes as forward and backward schedules, and each row's position.
+fn colored<I: Index>(a: &Csr<I>) -> (Csr<I>, Sequence, Vec<usize>) {
+    let view = a.as_ref();
+    let structure = view.structure();
+    let n = structure.n_rows();
+    let color = coloring::greedy(structure);
+    let mut sizes = vec![0; color.iter().max().map_or(0, |&c| c + 1)];
+    for &c in &color {
+        sizes[c] += 1;
+    }
+    // Counting sort by colour, stable, so rows ascend within a class.
+    let mut next = vec![0; sizes.len() + 1];
+    next[1..].copy_from_slice(&sizes);
+    accumulate(&mut next);
+    let (mut order, mut rank) = (vec![0; n], vec![0; n]);
+    for (row, &c) in color.iter().enumerate() {
+        order[next[c]] = row;
+        rank[row] = next[c];
+        next[c] += 1;
+    }
+    // Each row's entries by colour, then column: its columns ascend, so a stable counting
+    // sort by colour gives the rank order in O(row length + colours) per row.
+    let nnz = structure.col().len();
+    let (mut col, mut values) = (structure.col().to_vec(), vec![0.0; nnz]);
+    let mut slot = vec![0; sizes.len()];
+    for row in 0..n {
+        let range = structure.range(row);
+        let cols = structure.row(row);
+        slot.fill(0);
+        for c in cols {
+            slot[color[c.zx()]] += 1;
+        }
+        let mut start = range.start;
+        for s in &mut slot {
+            (*s, start) = (start, start + *s);
+        }
+        for (&c, &v) in cols.iter().zip(&view.values()[range]) {
+            let s = &mut slot[color[c.zx()]];
+            (col[*s], values[*s]) = (c, v);
+            *s += 1;
+        }
+    }
+    let sorted = Csr::trusted(n, structure.crow().to_vec(), col, values);
+    let backward = Schedule::from_parts(
+        order.iter().rev().copied().collect(),
+        sizes.iter().rev().copied().collect(),
+    );
+    let forward = Schedule::from_parts(order, sizes);
+    (sorted, Sequence::Colors(Levels { forward, backward }), rank)
 }
 
 /// Where [`SymmetricGaussSeidel::smooth_into`] starts.
@@ -771,6 +902,117 @@ mod tests {
         let (crow, col, values) = grid(40, 30, 3);
         let gs = SymmetricGaussSeidel::new(1200, &crow, &col, &values, TOL).unwrap();
         assert!(gs.levels().is_none());
+    }
+
+    /// The seeded nonsymmetric 40 x 30 grid, swept by colour.
+    fn multicolor_grid() -> (SymmetricGaussSeidel<u32>, Csr) {
+        let (crow, col, values) = grid(40, 30, 3);
+        let gs = SymmetricGaussSeidel::with_order(
+            1200,
+            &crow,
+            &col,
+            &values,
+            TOL,
+            SweepOrder::Multicolor,
+        )
+        .unwrap();
+        let a = Csr::new((1200, 1200), &crow, &col, &values, Order::Sorted).unwrap();
+        (gs, a)
+    }
+
+    /// The textbook sweep in colour order on the sorted matrix: whole row products, rows
+    /// ascending within a colour forward and in exact reverse backward.
+    fn scalar_multicolor(a: &Csr, rhs: &[f64], x: &mut [f64], steps: usize) {
+        let a = a.as_ref();
+        let color = coloring::greedy(a.structure());
+        let mut order: Vec<usize> = (0..a.n_rows()).collect();
+        order.sort_by_key(|&row| (color[row], row));
+        for _ in 0..steps {
+            for rows in [order.clone(), order.iter().rev().copied().collect()] {
+                for row in rows {
+                    let (mut off, mut diagonal) = (0.0, 0.0);
+                    for p in a.structure().range(row) {
+                        let j = a.structure().col()[p] as usize;
+                        if j == row {
+                            diagonal = a.values()[p];
+                        } else {
+                            off += a.values()[p] * x[j];
+                        }
+                    }
+                    x[row] = (rhs[row] - off) / diagonal;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multicolor_matches_the_scalar_colour_order_sweep() {
+        let (gs, a) = multicolor_grid();
+        let (rhs, start) = (seeded(1200, 4), seeded(1200, 5));
+        let mut want = start.clone();
+        scalar_multicolor(&a, &rhs, &mut want, 3);
+        let got = gs.smooth(&rhs, Some(&start), 3, None).unwrap();
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert!((g - w).abs() <= 1e-13 * w.abs().max(1.0), "{i}: {g} != {w}");
+        }
+        // Red-black on the grid: a different operator from the natural sweep.
+        let natural = gated_grid_values()
+            .smooth(&rhs, Some(&start), 3, None)
+            .unwrap();
+        assert!(natural.iter().zip(&got).any(|(n, m)| (n - m).abs() > 1e-6));
+    }
+
+    /// The seeded grid in the natural order, every pivot nonzero.
+    fn gated_grid_values() -> SymmetricGaussSeidel<u32> {
+        let (crow, col, values) = grid(40, 30, 3);
+        SymmetricGaussSeidel::new(1200, &crow, &col, &values, TOL).unwrap()
+    }
+
+    #[test]
+    fn multicolor_parallel_sweeps_equal_the_serial_colour_sweep_bitwise() {
+        let (gs, _) = multicolor_grid();
+        let (rhs, start) = (seeded(1200, 4), seeded(1200, 5));
+        let active: Vec<bool> = (0..1200).map(|row| row % 7 != 3).collect();
+        for (from, mask) in [(Start::Zero, None), (Start::Current, Some(&active[..]))] {
+            let mut want = start.clone();
+            gs.smooth_into(&rhs, &mut want, from, 3, mask, &mut vec![0.0; 1200])
+                .unwrap();
+            each_pool(&[1, 3, 7], |threads| {
+                let mut got = start.clone();
+                gs.smooth_into(&rhs, &mut got, from, 3, mask, &mut vec![0.0; 1200])
+                    .unwrap();
+                assert_eq!(bits(&got), bits(&want), "{from:?}, {threads} threads");
+            });
+        }
+        let k = 3;
+        let (rhs, start) = (seeded(1200 * k, 6), seeded(1200 * k, 7));
+        let want: Vec<Vec<u64>> = (0..k)
+            .map(|j| {
+                let mut x = column(&start, k, j);
+                gs.smooth_into(
+                    &column(&rhs, k, j),
+                    &mut x,
+                    Start::Current,
+                    2,
+                    None,
+                    &mut vec![0.0; 1200],
+                )
+                .unwrap();
+                bits(&x)
+            })
+            .collect();
+        each_pool(&[1, 3], |threads| {
+            let mut x = start.clone();
+            gs.smooth_block_into(&rhs, &mut x, k, Start::Current, 2, &mut vec![0.0; 1200 * k])
+                .unwrap();
+            for (j, want) in want.iter().enumerate() {
+                assert_eq!(
+                    &bits(&column(&x, k, j)),
+                    want,
+                    "column {j}, {threads} threads"
+                );
+            }
+        });
     }
 
     #[test]

@@ -27,6 +27,15 @@ positions, transpose permutation) is planned once by
 (outer loop over levels, inner loop over degree-position ``d``), not by
 ``nnz`` - every row in a level that has a ``d``-th off-diagonal entry is
 updated in one vectorized batch per ``d``.
+
+References:
+    - Meijerink, J. A., & van der Vorst, H. A. (1977). An iterative solution
+      method for linear systems of which the coefficient matrix is a
+      symmetric M-matrix. Math. Comp. 31(137), 148-162.
+    - Anderson, E., & Saad, Y. (1989). Solving sparse triangular linear
+      systems on parallel computers. Int. J. High Speed Comput. 1(1), 73-95
+      (level scheduling of the factorization rows and of the triangular
+      solves).
 """
 
 from __future__ import annotations

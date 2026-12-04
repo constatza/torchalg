@@ -24,10 +24,7 @@ from torchalg.preconditioners.implementations.amg.bootstrap import (
     BootstrapAMGPreconditioner,
 )
 from torchalg.preconditioners.implementations.amg.protocols import MultigridSmoother
-from torchalg.preconditioners.implementations.amg.smoothers import (
-    GaussSeidelSmoother,
-    JacobiSmoother,
-)
+from torchalg.preconditioners.implementations.amg.smoothers import GaussSeidelSmoother
 from torchalg.preconditioners.implementations.amg.transfer import DenseTransferOperator
 
 
@@ -233,13 +230,20 @@ def test_bamg_coarsening_stores_restricted_test_vectors_for_next_level(
     poisson_16: torch.Tensor,
     bamg_coarsening: BAMGCoarsening,
     seeded_test_vectors_16_3: torch.Tensor,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """After ``build_transfer``, the coarse-dimension test vectors are ``P^T @ V`` (dimension-keyed dict)."""
-    coarse_matrix, transfer = bamg_coarsening.build_transfer(poisson_16)
+    """The coarse test vectors are the canonical restriction ``V_C`` ([STATUS14] Sec. 3-4)."""
+    masks: list[torch.Tensor] = []
+    coarse_mask_of = bamg_coarsening._coarse_mask
+    monkeypatch.setattr(
+        bamg_coarsening,
+        "_coarse_mask",
+        lambda *args: masks.append(coarse_mask_of(*args)) or masks[-1],
+    )
+    coarse_matrix, _ = bamg_coarsening.build_transfer(poisson_16)
 
     stored = bamg_coarsening.test_vectors_for(coarse_matrix)
-    expected = transfer.restrict(seeded_test_vectors_16_3)
-    assert torch.allclose(stored, expected)
+    assert torch.equal(stored, seeded_test_vectors_16_3[masks[0]])
 
 
 def test_bamg_coarsening_composite_interpolation_is_the_first_prolongation_after_one_level(
@@ -617,6 +621,25 @@ def test_bootstrap_amg_preconditioner_reduces_pcg_iterations(
     assert result.iterations < baseline.iterations
 
 
+def test_bootstrap_amg_preconditioner_coarsens_a_symmetrically_scaled_matrix(
+    symmetrically_scaled_poisson_2d: torch.Tensor,
+    pcg_rhs_64: torch.Tensor,
+) -> None:
+    """``D A D`` builds a multilevel hierarchy and PCG converges with it."""
+    precond = BootstrapAMGPreconditioner(seed=5).setup(symmetrically_scaled_poisson_2d)
+
+    _, result = pcg(
+        symmetrically_scaled_poisson_2d,
+        pcg_rhs_64,
+        preconditioner=precond,
+        rtol=1e-8,
+        maxiter=200,
+    )
+
+    assert len(precond.result.matrices) > 1
+    assert result.converged
+
+
 def test_bootstrap_amg_preconditioner_is_linear_and_does_not_require_flexible_cg(
     bootstrap_amg_preconditioner_64: BootstrapAMGPreconditioner,
 ) -> None:
@@ -624,14 +647,20 @@ def test_bootstrap_amg_preconditioner_is_linear_and_does_not_require_flexible_cg
     assert bootstrap_amg_preconditioner_64.requires_flexible_cg is False
 
 
-def test_bootstrap_amg_preconditioner_defaults_to_jacobi_at_solve_time(
+def test_bootstrap_amg_preconditioner_defaults_to_gauss_seidel_at_solve_time(
     bootstrap_amg_preconditioner_64: BootstrapAMGPreconditioner,
 ) -> None:
-    """The quick solve path defaults to Jacobi without changing GS-based CR/setup."""
+    """[STATUS14] Table 6 solves with a Gauss-Seidel V(1,1) cycle; the default follows it."""
     assert isinstance(
         bootstrap_amg_preconditioner_64._cycle._smoother,  # ty: ignore[unresolved-attribute]
-        JacobiSmoother,
+        GaussSeidelSmoother,
     )
+
+
+def test_bootstrap_amg_preconditioner_defaults_to_one_bootstrap_cycle() -> None:
+    """[STATUS14] Sec. 4's V^m setup with m = 1 is the default."""
+    preconditioner = BootstrapAMGPreconditioner()
+    assert preconditioner._new_bootstrap_setup().n_bootstrap_cycles == 1
 
 
 def test_bootstrap_amg_preconditioner_defaults_to_v11_solve_cycle(

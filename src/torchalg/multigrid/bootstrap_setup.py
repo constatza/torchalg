@@ -49,6 +49,17 @@ already captures its own copies to build each ``BAMGCoarsening``) would be
 exactly the single-source-of-truth duplication this codebase's own
 conventions rule out. They stay only inside whatever closure a caller
 passes as ``coarsening_factory``.
+
+References:
+    - Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2011). Bootstrap
+      AMG. SIAM J. Sci. Comput. 33(2), 612-632.
+    - Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2015). Bootstrap
+      algebraic multigrid: status report, open problems, and outlook. Numer.
+      Math. Theor. Meth. Appl. 8(1), 112-135. arXiv:1406.1819. Cited as
+      [STATUS14]: Sec. 4 (the bootstrap cycle that computes the test
+      vectors), eq. 4.1 (relaxation on the homogeneous system
+      ``A_l x_l = 0``), Table 3 (test vectors augmented with a known
+      near-null vector).
 """
 
 from __future__ import annotations

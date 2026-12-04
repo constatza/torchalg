@@ -5,6 +5,13 @@
 //! torch sums it), row `i` scaled by `ω / d_i` with `d_i` replaced by `1` when
 //! `|d_i| <= near_zero`, then the scaled product subtracted from `P0` over the union of
 //! the two patterns, columns ascending and cancelled entries kept.
+//!
+//! # References
+//!
+//! - Vaněk, P., Mandel, J., and Brezina, M. (1996). Algebraic multigrid by smoothed
+//!   aggregation for second and fourth order elliptic problems. *Computing*, 56(3),
+//!   179-196. Prolongation smoothing
+//!   `P = (I - ω D⁻¹ A) P0`.
 #![forbid(unsafe_code)]
 
 use crate::csr::{Csr, CsrRef, check};

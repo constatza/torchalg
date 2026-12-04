@@ -20,6 +20,7 @@ import pytest
 import torch
 
 from torchalg import pcg
+from torchalg.multigrid import AMGPreconditioner
 from torchalg.preconditioners.implementations.amg import variants as dense_variants
 from torchalg.sparse.preconditioners.amg import variants as sparse_variants
 
@@ -115,3 +116,46 @@ class TestSparseVCycleAMGMultiLevel:
 
         assert dense_info.converged and sparse_info.converged
         torch.testing.assert_close(sparse_solution, dense_solution, rtol=1e-5, atol=1e-6)
+
+
+_SOLVE_RTOL = 1e-8
+_SOLVE_MAXITER = 300
+
+
+class TestNearNullSpace:
+    """The fine-level candidates decide whether aggregation sees the smooth error."""
+
+    @staticmethod
+    def _iterations(matrix: torch.Tensor, preconditioner: AMGPreconditioner) -> int:
+        rhs = torch.ones(matrix.shape[0], dtype=matrix.dtype)
+        _, result = pcg(
+            matrix, rhs, preconditioner=preconditioner, rtol=_SOLVE_RTOL, maxiter=_SOLVE_MAXITER
+        )
+        return int(result.iterations)
+
+    def test_improved_candidate_recovers_scaled_near_null_space(
+        self, scaled_poisson_2d_csr: torch.Tensor
+    ) -> None:
+        """Relaxing the constant on ``A x = 0`` finds ``D^-1 1``: far fewer iterations."""
+        improved = sparse_variants.vcycle_amg(n_levels=_N_LEVELS, theta=0.02)
+        constant = sparse_variants.vcycle_amg(n_levels=_N_LEVELS, theta=0.02, improve_candidates=0)
+        improved_iterations = self._iterations(
+            scaled_poisson_2d_csr, improved.setup(scaled_poisson_2d_csr)
+        )
+        constant_iterations = self._iterations(
+            scaled_poisson_2d_csr, constant.setup(scaled_poisson_2d_csr)
+        )
+        assert 2 * improved_iterations < constant_iterations
+
+    def test_rigid_body_modes_beat_constant_block_candidates(
+        self, elasticity_2d: tuple[torch.Tensor, torch.Tensor]
+    ) -> None:
+        """Elasticity: the three rigid-body modes beat PyAMG's default per-dof constants."""
+        matrix, modes = elasticity_2d
+        rigid = sparse_variants.vcycle_amg(
+            n_levels=_N_LEVELS, theta=0.0, candidates=modes, dofs_per_node=2
+        )
+        blocks = sparse_variants.vcycle_amg(n_levels=_N_LEVELS, theta=0.0, dofs_per_node=2)
+        assert self._iterations(matrix, rigid.setup(matrix)) < self._iterations(
+            matrix, blocks.setup(matrix)
+        )

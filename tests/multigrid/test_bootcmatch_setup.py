@@ -16,7 +16,7 @@ import pytest
 import torch
 
 from torchalg.multigrid import VCycle
-from torchalg.multigrid.bootcmatch_setup import BootCMatchSetup
+from torchalg.multigrid.bootcmatch_setup import BootCMatchSetup, toms_max_coarse
 from torchalg.multigrid.hierarchy import PreparedCoarsestLevel, PreparedFineLevel
 from torchalg.preconditioners.implementations.amg.bootcmatch_coarsening import (
     BootCMatchCoarsening,
@@ -105,3 +105,49 @@ class TestBootCMatchSetupRun:
         hierarchies = setup.run(poisson_matrix, seed_vector=seed_vector.clone())
 
         torch.testing.assert_close(hierarchies[0].levels[1].matrix, expected_coarse)
+
+    def test_default_seed_vector_is_the_constant_vector(
+        self, poisson_matrix: torch.Tensor, seeded_draw: Callable[[int], torch.Tensor]
+    ) -> None:
+        setup = BootCMatchSetup(
+            coarsening_factory=BootCMatchCoarsening,
+            cycle=VCycle(JacobiSmoother(omega=0.5)),
+            draw=seeded_draw,
+            max_levels=3,
+            max_coarse=4,
+            k_max=2,
+            rho_desired=0.99,
+            max_hierarchies=1,
+        )
+        ones = torch.ones(poisson_matrix.shape[0], dtype=poisson_matrix.dtype)
+        expected_coarse, _ = BootCMatchCoarsening(ones).build_transfer(poisson_matrix)
+
+        hierarchies = setup.run(poisson_matrix)
+
+        torch.testing.assert_close(hierarchies[0].levels[1].matrix, expected_coarse)
+
+
+class TestTomsMaxCoarse:
+    @pytest.mark.parametrize(("n", "expected"), [(1000, 399), (5041, 685), (27000, 1199)])
+    def test_truncates_forty_times_the_cube_root_like_the_reference(
+        self, n: int, expected: int
+    ) -> None:
+        assert toms_max_coarse(n) == expected
+
+    def test_default_max_coarse_follows_the_toms_rule(
+        self,
+        poisson_1d_factory: Callable[[int], torch.Tensor],
+        seeded_draw: Callable[[int], torch.Tensor],
+    ) -> None:
+        matrix = poisson_1d_factory(1000)
+        setup = BootCMatchSetup(
+            coarsening_factory=BootCMatchCoarsening,
+            cycle=VCycle(JacobiSmoother(omega=0.5)),
+            draw=seeded_draw,
+            k_max=1,
+            max_hierarchies=1,
+        )
+
+        sizes = [level.matrix.shape[0] for level in setup.run(matrix)[0].levels]
+
+        assert sizes[-1] <= toms_max_coarse(1000) < sizes[-2]

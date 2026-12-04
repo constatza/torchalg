@@ -17,11 +17,18 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from torchalg.multigrid.block_relaxation import PreparedBlockGaussSeidel, block_pseudo_inverses
 from torchalg.preconditioners.base import Placement
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.utils.csr_index import compact_csr_indices
 
-from ._gauss_seidel import SweepProducts, SymmetricGaussSeidel, prepare_csr_gauss_seidel
+from ._gauss_seidel import (
+    PreparedForwardBackwardGaussSeidel,
+    SweepProducts,
+    SymmetricGaussSeidel,
+    prepare_csr_gauss_seidel,
+    prepare_forward_backward_gauss_seidel,
+)
 from ._jacobi_omega import RELAXATION_NOMINAL, jacobi_omega
 
 if TYPE_CHECKING:
@@ -124,8 +131,12 @@ class JacobiSmoother:
 
     Args:
         omega (float | torch.Tensor | None): Damping factor. ``None``
-            (default) is the relaxation rule ``1 / rho(D^{-1}A)``, estimated
+            (default) is the spectral rule ``nominal / rho(D^{-1}A)``, estimated
             in ``prepare`` (never during sweeps); a float or 0-d tensor fixes it.
+        nominal (float): Numerator of the spectral rule: ``RELAXATION_NOMINAL``
+            (default, ``1 / rho``, PyAMG's relaxation default) or ``SMOOTHING_NOMINAL``
+            (``(4/3) / rho``, the minimax damping over ``[rho/2, rho]``; Briggs,
+            Henson & McCormick 2000, §2), the SA presets' default.
 
     Cost:
         Setup (``prepare``, once per matrix), ``z = nnz``, ``m`` the largest row
@@ -146,13 +157,18 @@ class JacobiSmoother:
 
     placement = Placement.SPMV_BOUND
 
-    def __init__(self, omega: float | torch.Tensor | None = None) -> None:
-        """Store the Jacobi damping factor.
+    def __init__(
+        self, omega: float | torch.Tensor | None = None, *, nominal: float = RELAXATION_NOMINAL
+    ) -> None:
+        """Store the Jacobi damping factor and the spectral rule's numerator.
 
         Args:
-            omega (float | None): Damping factor, or ``None`` for ``1 / rho``.
+            omega (float | None): Damping factor, or ``None`` for ``nominal / rho``.
+            nominal (float): Numerator of the spectral rule: ``RELAXATION_NOMINAL``
+                (``1 / rho``) or ``SMOOTHING_NOMINAL`` (``(4/3) / rho``).
         """
         self._omega = omega
+        self._nominal = nominal
 
     def prepare(self, A: torch.Tensor) -> PreparedJacobi:
         """Extract the diagonal and resolve the damping, once, for ``A``.
@@ -164,7 +180,7 @@ class JacobiSmoother:
             PreparedJacobi: Jacobi sweeps bound to ``A``.
         """
         diag = sparse_diagonal(A)
-        omega = jacobi_omega(A, RELAXATION_NOMINAL, self._omega)
+        omega = jacobi_omega(A, self._nominal, self._omega)
         diag_inv = torch.where(
             diag.abs() > _NEAR_ZERO_DIAGONAL_TOL,
             omega / diag,
@@ -216,6 +232,220 @@ class GaussSeidelSmoother:
             SymmetricGaussSeidel: Symmetric Gauss-Seidel bound to ``A``.
         """
         return prepare_csr_gauss_seidel(A, SweepProducts.FROM_SOLVES)
+
+
+class ForwardBackwardGaussSeidelSmoother:
+    """Forward Gauss-Seidel pre-smoothing, backward post-smoothing (TOMS 2018 Section 7).
+
+    Sparse-CSR sibling of the dense ``smoothers.ForwardBackwardGaussSeidelSmoother``.
+    The BootCMatch paper's smoother: "one sweep of forward/backward Gauss-Seidel
+    relaxation was applied as pre/post-smoother"; with ``n_pre = n_post`` the cycle is
+    symmetric. See ``PreparedForwardBackwardGaussSeidel`` for how the direction follows
+    the cycle's pre/post role.
+
+    Cost:
+        Setup (``prepare``, once per matrix): two strict-triangle extractions and two
+        ``prepare_triangular_solve`` calls, ``W = O(z)``, ``Q = O(z(V + w))``,
+        ``D = O(log z)``, ``L = O(1)`` and ``S = O(1)`` (the masked selects' sizes and
+        the pivot tests, as ``prepare_csr_gauss_seidel``'s torch path).
+        Apply, one sweep: ``PreparedForwardBackwardGaussSeidel``'s, ``W = (2z + 2n)k``,
+        ``D = lv + ceil(log2 m) + 2``, ``L = 3`` and ``S = 0``.
+
+    Attributes:
+        placement (Placement): ``SEQUENTIAL_SWEEP``; each sweep is a chain of dependent
+            triangular solves.
+    """
+
+    placement = Placement.SEQUENTIAL_SWEEP
+
+    def prepare(self, A: torch.Tensor) -> PreparedForwardBackwardGaussSeidel:
+        """Prepare the forward and backward sweeps on ``A``.
+
+        Args:
+            A (torch.Tensor): System matrix (n x n), sparse CSR.
+
+        Returns:
+            PreparedForwardBackwardGaussSeidel: Directional sweeps bound to ``A``.
+        """
+        return prepare_forward_backward_gauss_seidel(A)
+
+
+def _ascending_columns(matrix: torch.Tensor) -> torch.Tensor:
+    """``matrix`` with each row's columns ascending, as the Gauss-Seidel sweeps require.
+
+    MKL's CSR product may leave a row's columns unsorted; a product's rows hold no
+    duplicates, so sorting by ``(row, column)`` alone orders them.
+    """
+    n = matrix.shape[0]
+    crow, col = matrix.crow_indices(), matrix.col_indices()
+    rows = torch.repeat_interleave(
+        torch.arange(n, dtype=col.dtype, device=col.device), crow.diff(), output_size=col.numel()
+    )
+    order = (rows.to(torch.int64) * n + col).argsort()
+    return torch.sparse_csr_tensor(
+        crow, col[order], matrix.values()[order], matrix.shape, check_invariants=False
+    )
+
+
+class BlockGaussSeidelSmoother:
+    """Symmetric block Gauss-Seidel for sparse CSR matrices, PyAMG's SA default.
+
+    Sparse-CSR sibling of the dense
+    ``preconditioners.implementations.amg.smoothers.BlockGaussSeidelSmoother``: each
+    node's dofs solved together with its diagonal block's pseudo-inverse.
+    ``prepare_hierarchy`` hands each level's ``block_size`` to ``prepare_blocks``; one
+    dof per node (and ``prepare``) is ``GaussSeidelSmoother``'s pointwise sweep. Larger
+    blocks relax as pointwise Gauss-Seidel on ``M = D^+ A`` with identity diagonal
+    blocks and right-hand side ``D^+ b`` (``multigrid.block_relaxation``), so the sweeps
+    on ``M`` are ``GaussSeidelSmoother``'s, native on the CPU. A block level is not
+    exported into the native whole cycle (``_native_cycle``), so a hierarchy with one
+    runs the torch cycle.
+
+    Cost:
+        Setup (``prepare_blocks``, once per matrix), ``z = nnz``, ``b`` dofs per node,
+        ``z_o`` the entries outside the diagonal blocks: the diagonal blocks' scatter and
+        pseudo-inverses (``n / b`` SVDs, ``W = O(z + nb^2)``), the entries of ``M``
+        (``W = bz_o + n``, one sort to coalesce them, ``D = O(log(bz_o))``), then
+        ``GaussSeidelSmoother``'s setup on ``M``; ``L = 30`` plus that setup's, ``S = 1``
+        plus its.
+        Apply, one symmetric iteration, ``k`` columns: ``GaussSeidelSmoother``'s on ``M``
+        (``nnz(M) <= bz_o + n``) plus the right-hand-side scaling, ``W = 2nbk``,
+        ``D = ceil(log2 b) + 1``, ``L = 1`` and ``S = 0`` more.
+
+    Attributes:
+        placement (Placement): ``SEQUENTIAL_SWEEP``; each sweep is a chain of dependent
+            triangular solves.
+    """
+
+    placement = Placement.SEQUENTIAL_SWEEP
+
+    def prepare(self, A: torch.Tensor) -> SymmetricGaussSeidel:
+        """Pointwise symmetric Gauss-Seidel on ``A``: one dof per node.
+
+        Args:
+            A (torch.Tensor): System matrix (n x n), sparse CSR.
+
+        Returns:
+            SymmetricGaussSeidel: Symmetric Gauss-Seidel bound to ``A``.
+        """
+        return prepare_csr_gauss_seidel(A, SweepProducts.FROM_SOLVES)
+
+    def prepare_blocks(
+        self, A: torch.Tensor, block_size: int
+    ) -> SymmetricGaussSeidel | PreparedBlockGaussSeidel:
+        """Invert ``A``'s diagonal blocks and prepare the sweeps on ``M`` once.
+
+        Args:
+            A (torch.Tensor): System matrix (n x n), sparse CSR, rows node-major.
+            block_size (int): Dofs per node, dividing ``n``.
+
+        Returns:
+            SymmetricGaussSeidel | PreparedBlockGaussSeidel: Pointwise sweeps for one dof
+                per node, block sweeps otherwise.
+        """
+        if block_size == 1:
+            return self.prepare(A)
+        n = A.shape[0]
+        values = A.values()
+        rows = torch.repeat_interleave(
+            torch.arange(n, device=A.device), A.crow_indices().diff(), output_size=values.numel()
+        )
+        cols = A.col_indices().to(rows.dtype)
+        node = rows // block_size
+        inside = node == cols // block_size
+        blocks = torch.zeros(
+            n // block_size, block_size, block_size, dtype=A.dtype, device=A.device
+        )
+        blocks.index_put_(
+            (node[inside], rows[inside] % block_size, cols[inside] % block_size),
+            values[inside],
+            accumulate=True,
+        )
+        inverse = block_pseudo_inverses(blocks)
+        index = A.crow_indices().dtype
+        off_blocks = torch.sparse_csr_tensor(
+            A.crow_indices(),
+            A.col_indices(),
+            torch.where(inside, 0.0, values),
+            (n, n),
+            check_invariants=False,
+        )
+        # Row I*b + i of D^+ holds row i of D_I^+ at node I's columns.
+        block_columns = (torch.arange(n, dtype=index, device=A.device) // block_size) * block_size
+        block_diagonal = torch.sparse_csr_tensor(
+            torch.arange(0, n * block_size + 1, block_size, dtype=index, device=A.device),
+            (
+                block_columns.unsqueeze(1) + torch.arange(block_size, dtype=index, device=A.device)
+            ).flatten(),
+            inverse.flatten(),
+            (n, n),
+            check_invariants=False,
+        )
+        identity = torch.sparse_csr_tensor(
+            torch.arange(n + 1, dtype=index, device=A.device),
+            torch.arange(n, dtype=index, device=A.device),
+            torch.ones(n, dtype=A.dtype, device=A.device),
+            (n, n),
+            check_invariants=False,
+        )
+        scaled = _ascending_columns(block_diagonal @ off_blocks + identity)
+        return PreparedBlockGaussSeidel(
+            compact_csr_indices(A),
+            inverse,
+            prepare_csr_gauss_seidel(scaled, SweepProducts.FROM_SOLVES),
+        )
+
+
+class MulticolorGaussSeidelSmoother:
+    """Multicolour symmetric Gauss-Seidel smoother for sparse CSR matrices.
+
+    Sparse-CSR sibling of the dense
+    ``preconditioners.implementations.amg.smoothers.MulticolorGaussSeidelSmoother``, same
+    colouring and order. ``prepare`` colours the matrix greedily
+    (``native.greedy_coloring``: rows in ascending order, each the smallest colour its
+    neighbours in ``A + A^T`` leave free); one symmetric iteration then sweeps the
+    colour classes in ascending then descending colour, every row of a class at once.
+    On the CPU a float64 matrix gets the extension's sweeps, each class's rows split
+    over ``torch.get_num_threads()`` threads (``NativeSymmetricGaussSeidel`` with
+    ``order="multicolor"``); other operands get ``PreparedMulticolorGaussSeidel``. The
+    update order differs from ``GaussSeidelSmoother``'s, so the cycle and the iteration
+    counts differ too (red-black on a 5-point grid).
+
+    References:
+        - Adams, M. F. (2001). A distributed memory unstructured Gauss-Seidel algorithm
+          for multigrid smoothers. In *Proceedings of the 2001 ACM/IEEE Conference on
+          Supercomputing (SC '01)*. doi:10.1145/582034.582038.
+        - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.). SIAM.
+          §3.3.3 Algorithm 3.6 (greedy multicolouring), §12.4 (multicolour orderings).
+
+    Cost:
+        Setup (``prepare``, once per matrix), ``z = nnz``, ``c`` colours: the greedy
+        colouring, ``W = O(z)`` host work over the indices (``D = O(z)``), plus the
+        native copy that sorts each row's entries by colour, ``W = O(z log(z/n))``,
+        ``L = 4``, ``S = 0``; the torch path builds two row slices per class instead,
+        ``W = O(cz)``, ``L = O(c)``, ``S = O(c)``.
+        Apply, one symmetric iteration, ``k`` columns: ``W = (2(z - n) + 4n)k`` native
+        (each off-diagonal entry once, ``z - n`` more once per ``smooth`` call),
+        ``D = 2c`` parallel steps of one row each, ``L = 1`` per call and ``S = 0``;
+        the torch path ``W = (2z + 6n)k``, ``D = 2c(log2(z/n) + 3)``, ``L = 12c``.
+
+    Attributes:
+        placement (Placement): ``SPMV_BOUND``; each colour step is a product over the
+            class's rows, ``2c`` steps per iteration.
+    """
+
+    placement = Placement.SPMV_BOUND
+
+    def prepare(self, A: torch.Tensor) -> SymmetricGaussSeidel:
+        """Colour ``A`` and prepare its multicolour sweeps.
+
+        Args:
+            A (torch.Tensor): System matrix (n x n), sparse CSR.
+
+        Returns:
+            SymmetricGaussSeidel: Multicolour symmetric Gauss-Seidel bound to ``A``.
+        """
+        return prepare_csr_gauss_seidel(A, SweepProducts.EXPLICIT, "multicolor")
 
 
 class GaussSeidelMemo:
@@ -270,6 +500,7 @@ class GaussSeidelMemo:
 def resolve_jacobi_default(
     smoother: MultigridSmoother | None,
     smoother_omega: float | None,
+    nominal: float = RELAXATION_NOMINAL,
 ) -> MultigridSmoother:
     """Select an injected smoother or construct the preset's sparse Jacobi default.
 
@@ -281,6 +512,8 @@ def resolve_jacobi_default(
     Args:
         smoother (MultigridSmoother | None): Explicit smoother strategy.
         smoother_omega (float | None): Damping for the sparse Jacobi default.
+        nominal (float): The Jacobi default's spectral-rule numerator when
+            ``smoother_omega`` is ``None`` (``RELAXATION_NOMINAL`` or ``SMOOTHING_NOMINAL``).
 
     Returns:
         MultigridSmoother: The explicit strategy or a sparse weighted-Jacobi
@@ -291,4 +524,6 @@ def resolve_jacobi_default(
     """
     if smoother is not None and smoother_omega is not None:
         raise ValueError("smoother_omega only applies when smoother is not provided")
-    return smoother if smoother is not None else JacobiSmoother(omega=smoother_omega)
+    if smoother is not None:
+        return smoother
+    return JacobiSmoother(omega=smoother_omega, nominal=nominal)

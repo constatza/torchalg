@@ -39,6 +39,16 @@ TriangularSolver = _rust.TriangularSolver
 GaussSeidel = _rust.GaussSeidel
 """A validated, immutable native copy of a CSR matrix for symmetric Gauss-Seidel."""
 
+type SweepOrder = Literal["natural", "multicolor"]
+"""The row order of a symmetric Gauss-Seidel iteration: ascending then descending
+(``"natural"``), or by greedy colour class, each class's rows updated in parallel
+(``"multicolor"``, ``greedy_coloring``)."""
+
+type NeighborOrder = Literal["sorted", "stored"]
+"""The order standard aggregation's pass 2 walks a node's neighbours in, taking the first
+already-aggregated one: ascending column order, required and validated (``"sorted"``), or
+each row's columns as stored (``"stored"``)."""
+
 Multigrid = _rust.Multigrid
 """A validated, immutable native multigrid hierarchy; ``deepcopy`` shares it."""
 
@@ -50,13 +60,15 @@ class MultigridLevel:
     Each CSR has int32 or int64 indices (a mixed pair is widened to int64); int64 is
     narrowed to 32 bits and raises ``ValueError`` when a dimension or the stored count
     does not fit. ``matrix`` stores its columns ascending per row; the transfers may store theirs in any
-    order. ``zero_pivot_tol`` freezes the rows whose diagonal is at most it in magnitude.
+    order. ``zero_pivot_tol`` freezes the rows whose diagonal is at most it in magnitude;
+    ``order`` is the sweep order of the level's smoother.
     """
 
     matrix: torch.Tensor
     zero_pivot_tol: float
     prolongation: torch.Tensor
     restriction: torch.Tensor
+    order: SweepOrder
 
 
 @dataclass(frozen=True, slots=True)
@@ -332,18 +344,25 @@ def ic0_factor(crow: torch.Tensor, col: torch.Tensor, values: torch.Tensor, n: i
     return Ic0Arrays(CsrArrays(lc, lk, lv), uc, uk, perm)
 
 
-def standard_aggregation(crow: torch.Tensor, col: torch.Tensor, n: int) -> torch.Tensor:
+def standard_aggregation(
+    crow: torch.Tensor, col: torch.Tensor, n: int, order: NeighborOrder = "sorted"
+) -> torch.Tensor:
     """Greedy three-pass aggregate index per node of a strength graph.
 
     Args:
         crow: CSR row pointer of the strength graph, on the CPU.
-        col: CSR column indices (strictly ascending per row), same dtype as ``crow``.
+        col: CSR column indices, same dtype as ``crow``; strictly ascending per row under
+            ``order="sorted"``.
         n: Number of nodes.
+        order: The order pass 2 walks each row's neighbours in.
 
     Returns:
         torch.Tensor: int64 aggregate index per node, ``-1`` for an isolated node.
+
+    Raises:
+        ValueError: A row's columns do not ascend under ``order="sorted"``.
     """
-    return torch.from_numpy(_rust.standard_aggregation(*_indices(crow, col), n))
+    return torch.from_numpy(_rust.standard_aggregation(*_indices(crow, col), n, order))
 
 
 def dense_ic0_factor(matrix: torch.Tensor) -> torch.Tensor:
@@ -433,13 +452,19 @@ def csr_diagonal(
 
 
 def independent_set(
-    order: torch.Tensor, eligible: torch.Tensor, crow: torch.Tensor, col: torch.Tensor
+    measure: torch.Tensor,
+    eligible: torch.Tensor,
+    fine: torch.Tensor,
+    crow: torch.Tensor,
+    col: torch.Tensor,
 ) -> torch.Tensor:
-    """Greedy independent set visiting nodes in ``order``, blocking each pick's neighbours.
+    """Compatible-relaxation independent set: fine-neighbour count plus measure, heaviest first.
 
     Args:
-        order: int64 node ids in visiting order, on the CPU.
+        measure: float64 ``(n,)`` candidate measure, on the CPU.
         eligible: Boolean ``(n,)`` candidate mask, on the CPU.
+        fine: Boolean ``(n,)`` mask of the current fine points, on the CPU; edges to other
+            points are ignored.
         crow: CSR row pointer of the guiding adjacency, on the CPU.
         col: CSR column indices of the adjacency, same dtype as ``crow``.
 
@@ -447,7 +472,7 @@ def independent_set(
         torch.Tensor: Boolean ``(n,)`` mask of the selected nodes.
     """
     return torch.from_numpy(
-        _rust.independent_set(_view(order), _view(eligible), *_indices(crow, col))
+        _rust.independent_set(_view(measure), _view(eligible), _view(fine), *_indices(crow, col))
     )
 
 
@@ -548,13 +573,16 @@ def triangular_solve(solver: TriangularSolver, rhs: torch.Tensor) -> torch.Tenso
     return torch.from_numpy(solver.solve(_view(rhs)))
 
 
-def gauss_seidel(matrix: torch.Tensor, zero_pivot_tol: float) -> GaussSeidel:
+def gauss_seidel(
+    matrix: torch.Tensor, zero_pivot_tol: float, order: SweepOrder = "natural"
+) -> GaussSeidel:
     """Native copy of a square CSR matrix for symmetric Gauss-Seidel sweeps.
 
     Args:
         matrix: float64 sparse CSR matrix on the CPU, columns strictly ascending per row.
         zero_pivot_tol: A row whose diagonal is missing or at most this in magnitude
             freezes to its target.
+        order: The row order of each symmetric iteration.
 
     Returns:
         GaussSeidel: A handle owning its own copy of the structure and values.
@@ -567,7 +595,28 @@ def gauss_seidel(matrix: torch.Tensor, zero_pivot_tol: float) -> GaussSeidel:
         _view(matrix.values()),
         matrix.shape[0],
         zero_pivot_tol,
+        order,
     )
+
+
+def greedy_coloring(matrix: torch.Tensor) -> torch.Tensor:
+    """The greedy colour of each row of a square sparse CSR pattern, on any device.
+
+    Rows ``i`` and ``j`` share no colour when ``a_ij`` or ``a_ji`` is stored; each row in
+    ascending order takes the smallest colour its coloured neighbours leave free. Only the
+    indices cross, copied to the host when ``matrix`` lives elsewhere.
+
+    Args:
+        matrix: Square sparse CSR matrix.
+
+    Returns:
+        torch.Tensor: int64 colours, shape ``(n,)``, on the host.
+
+    Raises:
+        ValueError: If the CSR is invalid.
+    """
+    crow, col = _indices(matrix.crow_indices().cpu(), matrix.col_indices().cpu())
+    return torch.from_numpy(_rust.greedy_coloring(crow, col, matrix.shape[0]))
 
 
 def gauss_seidel_smooth(
@@ -577,7 +626,11 @@ def gauss_seidel_smooth(
     steps: int,
     active: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """``steps`` symmetric Gauss-Seidel iterations from ``x``, or from zero for ``None``.
+    """``steps`` symmetric Gauss-Seidel iterations from ``x`` on ``torch.get_num_threads()`` threads.
+
+    ``x`` of ``None`` starts from zero. The rows of one colour class (``"multicolor"``),
+    or of one wide dependency level, update in parallel; the result does not depend on
+    the thread count.
 
     Args:
         handle: Handle from ``gauss_seidel``.
@@ -592,7 +645,7 @@ def gauss_seidel_smooth(
     """
     start = None if x is None else _view(x)
     mask = None if active is None else _view(active)
-    return torch.from_numpy(handle.smooth(_view(rhs), start, steps, mask))
+    return torch.from_numpy(handle.smooth(_view(rhs), start, steps, mask, torch.get_num_threads()))
 
 
 def _csr(matrix: torch.Tensor) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], int, int]:
@@ -719,6 +772,7 @@ def multigrid(
                 level.zero_pivot_tol,
                 _csr(level.prolongation),
                 _csr(level.restriction),
+                level.order,
             )
             for level in levels
         ],
@@ -830,6 +884,15 @@ def _pcg_preconditioner_arg(
             return handle
 
 
+type DeflationOperands = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+"""``(A Z, Z, factor)`` of a DEF1 deflation, as ``pcg`` takes them."""
+
+
+def _deflation_arg(deflation: DeflationOperands) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]:
+    az, z, factor = deflation
+    return _view(az), _view(z), _view(factor)
+
+
 def pcg(
     matrix: torch.Tensor,
     b: torch.Tensor,
@@ -840,6 +903,7 @@ def pcg(
     atol: float,
     maxiter: int,
     x_exact: torch.Tensor | None = None,
+    deflation: DeflationOperands | None = None,
 ) -> PcgRun:
     """Fletcher-Reeves PCG with the combined-tolerance Euclidean stopping test, whole.
 
@@ -858,13 +922,17 @@ def pcg(
         atol: Absolute tolerance of that test.
         maxiter: Iteration limit.
         x_exact: float64 exact solution, shape ``(n,)``, or ``None`` for no error history.
+        deflation: ``(A Z, Z, factor)``, float64 with shapes ``(n, k)``, ``(n, k)`` and
+            ``(k, k)`` (the lower Cholesky factor of ``E = Z^T A Z``), or ``None``. The loop
+            then runs on ``P A``, ``P = I - A Z E^-1 Z^T``, and ``b`` and ``x0`` are the
+            caller's ``P b`` and ``x_hat``.
 
     Returns:
         PcgRun: The final state and telemetry.
 
     Raises:
-        ValueError: If the CSR is invalid, an operand has the wrong length, or ``rtol`` or
-            ``atol`` is negative or not finite.
+        ValueError: If the CSR is invalid, an operand has the wrong length or shape, or
+            ``rtol`` or ``atol`` is negative or not finite.
     """
     run = _rust.pcg(
         _csr(matrix),
@@ -873,6 +941,7 @@ def pcg(
         _pcg_preconditioner_arg(preconditioner),
         (rhs_norm, rtol, atol, maxiter),
         None if x_exact is None else _view(x_exact),
+        None if deflation is None else _deflation_arg(deflation),
         torch.get_num_threads(),
     )
     return PcgRun(

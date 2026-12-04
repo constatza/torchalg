@@ -178,3 +178,62 @@ def describe_breakdown_reason(solution: torch.Tensor) -> str:
         reason_parts.append("inf_in_solution")
 
     return ", ".join(reason_parts)
+
+
+SYMMETRY_TOLERANCE_EPS = 16.0
+"""Largest asymmetry, in units of ``eps * scale``, still treated as symmetric.
+
+A product such as ``Z^T A Z`` is symmetric only up to summation-order rounding, so the bound is
+relative to a scale of the matrix (by default its own largest entry): multiplying ``A`` by any
+factor leaves the verdict unchanged.
+"""
+
+
+def projection_rounding_scale(matrix: torch.Tensor, basis: torch.Tensor) -> torch.Tensor:
+    """Scale of the rounding in ``Z^T (A Z)``: ``||A||_inf * max_j ||z_j||_2^2``.
+
+    Each entry ``z_i^T (A z_j)`` carries rounding proportional to ``|z_i|^T |A| |z_j|``, which
+    is at most ``|| |A| ||_2 ||z_i|| ||z_j||`` and, for a symmetric ``A``, at most this scale.
+    The projection's own largest entry is no such bound: when ``Z`` holds the lowest modes,
+    ``Z^T A Z`` holds only the smallest eigenvalues while ``A z_j`` still rounds at ``||A||``.
+
+    Cost:
+        ``z = nnz(A)`` (``n^2`` dense), ``k`` basis columns: ``W = z + 2nk`` (absolute row sums
+        and the column norms), ``Q = O(V (z + nk))``, ``D = O(log n)``, ``L = O(1)``,
+        ``S = 0`` (the scale stays on the device). Memory: the dense row sums are a reduction
+        with no ``|A|`` copy; a CSR matrix copies its ``nnz`` values once for ``|A|``.
+
+    Args:
+        matrix (torch.Tensor): ``A``, strided or sparse CSR, shape ``(n, n)``.
+        basis (torch.Tensor): ``Z``, shape ``(n, k)``.
+
+    Returns:
+        torch.Tensor: The scale, a 0-dim tensor on ``basis``'s device.
+    """
+    if matrix.layout == torch.sparse_csr:
+        ones = torch.ones(matrix.shape[1], dtype=matrix.dtype, device=matrix.device)
+        row_sums = matrix.abs() @ ones
+    else:
+        row_sums = torch.linalg.vector_norm(matrix, ord=1, dim=1)
+    return row_sums.amax() * torch.linalg.vector_norm(basis, dim=0).amax().square()
+
+
+def is_symmetric_within_rounding(matrix: torch.Tensor, scale: torch.Tensor | None = None) -> bool:
+    """Whether ``matrix`` equals its transpose to rounding, relative to ``scale``.
+
+    Cost:
+        ``W = O(n^2)`` for the transpose difference and its maximum; ``S = 1`` host read.
+
+    Args:
+        matrix (torch.Tensor): Square matrix.
+        scale (torch.Tensor | None): Magnitude its rounding is relative to; ``None`` uses
+            ``max|matrix|``. A projection ``Z^T A Z`` passes ``projection_rounding_scale``.
+
+    Returns:
+        bool: True when ``max|A - A^T| <= SYMMETRY_TOLERANCE_EPS * eps * scale``. A non-finite
+        entry makes the comparison False.
+    """
+    eps = torch.finfo(matrix.dtype).eps
+    asymmetry = (matrix - matrix.mT).abs().amax()
+    reference = matrix.abs().amax() if scale is None else scale
+    return bool(asymmetry <= SYMMETRY_TOLERANCE_EPS * eps * reference)

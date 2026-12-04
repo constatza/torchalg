@@ -7,6 +7,10 @@ computed incomplete factor. Forward and backward level schedules must each be
 computed independently, never one derived from the other by reversal: a reversed
 forward schedule is not a valid backward schedule (see
 ``test_backward_schedule_is_not_reversed_forward_schedule`` for a counterexample).
+
+References:
+    - Anderson, E., & Saad, Y. (1989). Solving sparse triangular linear
+      systems on parallel computers. Int. J. High Speed Comput. 1(1), 73-95.
 """
 
 from __future__ import annotations

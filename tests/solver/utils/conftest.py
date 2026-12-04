@@ -7,11 +7,13 @@ Builds on the session-wide ``torch_dtype``/``to_torch`` fixtures from
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING
 
 import pytest
 import torch
 
+from torchalg.utils import pod_basis as pod_basis_module
 from torchalg.utils.pod_basis import compute_pod_basis
 
 if TYPE_CHECKING:
@@ -65,6 +67,51 @@ def poisson_snapshots(pod_poisson_1d: torch.Tensor, test_seed: int) -> torch.Ten
     n = pod_poisson_1d.shape[0]
     rhs_batch = torch.randn(15, n, dtype=pod_poisson_1d.dtype, generator=generator)
     return torch.linalg.solve(pod_poisson_1d, rhs_batch.T).T
+
+
+@pytest.fixture
+def spanning_snapshots(pod_poisson_1d: torch.Tensor, test_seed: int) -> torch.Tensor:
+    """Seeded random snapshots, more rows than dofs, so they span the whole space.
+
+    Returns:
+        torch.Tensor: Shape (25, 20).
+    """
+    generator = torch.Generator().manual_seed(test_seed)
+    return torch.randn(25, pod_poisson_1d.shape[0], dtype=pod_poisson_1d.dtype, generator=generator)
+
+
+@pytest.fixture
+def rank_deficient_snapshots(poisson_snapshots: torch.Tensor) -> torch.Tensor:
+    """Five independent snapshots, each repeated, plus two zero rows: span dimension 5.
+
+    Returns:
+        torch.Tensor: Shape (12, 20), rank 5.
+    """
+    independent = poisson_snapshots[:5]
+    return torch.cat([independent, independent, torch.zeros_like(independent[:2])])
+
+
+@pytest.fixture
+def duplicated_snapshots(poisson_snapshots: torch.Tensor) -> torch.Tensor:
+    """Five independent snapshots, each repeated three times: span dimension 5.
+
+    Returns:
+        torch.Tensor: Shape (15, 20), rank 5.
+    """
+    return poisson_snapshots[:5].repeat(3, 1)
+
+
+@pytest.fixture(params=["graded", "rank_deficient", "duplicated"])
+def layout_snapshots(
+    request: pytest.FixtureRequest,
+    snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+    rank_deficient_snapshots: torch.Tensor,
+    duplicated_snapshots: torch.Tensor,
+) -> torch.Tensor:
+    """Snapshot sets with a graded, a rank-deficient and a duplicated-row spectrum."""
+    if request.param == "graded":
+        return snapshots_with_spectrum([1.0, 0.3, 1e-2, 1e-4, 1e-6, 1e-8], 6)
+    return rank_deficient_snapshots if request.param == "rank_deficient" else duplicated_snapshots
 
 
 @pytest.fixture
@@ -159,6 +206,26 @@ def snapshots_with_spectrum(test_seed: int) -> Callable[[list[float], int], torc
 
 
 @pytest.fixture
+def poisson_200(poisson_1d_factory: Callable[[int], torch.Tensor]) -> torch.Tensor:
+    """200x200 1D Poisson matrix: the dof count of ``snapshots_with_spectrum``.
+
+    Returns:
+        torch.Tensor: Dense 200x200 SPD tridiagonal matrix.
+    """
+    return poisson_1d_factory(200)
+
+
+@pytest.fixture
+def zero_snapshots(poisson_200: torch.Tensor) -> torch.Tensor:
+    """Five all-zero snapshots of the 200-dof space: no direction at all.
+
+    Returns:
+        torch.Tensor: Shape (5, 200), zeros.
+    """
+    return torch.zeros(5, poisson_200.shape[0], dtype=poisson_200.dtype)
+
+
+@pytest.fixture
 def forbid_svd(monkeypatch: pytest.MonkeyPatch) -> Callable[..., tuple[torch.Tensor, ...]]:
     """Make ``torch.linalg.svd`` raise, proving a code path never reaches it.
 
@@ -201,6 +268,139 @@ def asymmetric_weight(pod_poisson_1d: torch.Tensor) -> torch.Tensor:
     weight = pod_poisson_1d.clone()
     weight[0, 5] = 100.0
     return weight
+
+
+TINY_MATRIX_SCALE = 1e-12
+"""Scale that puts every entry of a Ritz projection far below the absolute ``1e-8`` of ``allclose``."""
+
+
+@pytest.fixture
+def tiny_pod_poisson_1d(pod_poisson_1d: torch.Tensor) -> torch.Tensor:
+    """The 20x20 Poisson matrix scaled by ``TINY_MATRIX_SCALE``: symmetric, tiny entries."""
+    return TINY_MATRIX_SCALE * pod_poisson_1d
+
+
+@pytest.fixture
+def tiny_asymmetric_weight(asymmetric_weight: torch.Tensor) -> torch.Tensor:
+    """``asymmetric_weight`` scaled by ``TINY_MATRIX_SCALE``: nonsymmetric, tiny entries."""
+    return TINY_MATRIX_SCALE * asymmetric_weight
+
+
+@pytest.fixture
+def graded_snapshots(
+    snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+) -> torch.Tensor:
+    """Six snapshots, spectrum ``[1, 0.1, 1e-2, 5e-3, 1e-4, 1e-8]``: the last two are below the cutoff."""
+    return snapshots_with_spectrum([1.0, 0.1, 1e-2, 5e-3, 1e-4, 1e-8], 6)
+
+
+@pytest.fixture
+def graded_float32_snapshots(graded_snapshots: torch.Tensor) -> torch.Tensor:
+    """``graded_snapshots`` in float32."""
+    return graded_snapshots.float()
+
+
+@pytest.fixture
+def trial_limited_snapshots(
+    snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+) -> torch.Tensor:
+    """Five snapshots, spectrum ``[1, 0.1, 5e-3, 1e-4, 1e-8]``: three modes pass the cutoff."""
+    return snapshots_with_spectrum([1.0, 0.1, 5e-3, 1e-4, 1e-8], 5)
+
+
+@pytest.fixture
+def resolved_spectrum_snapshots(
+    snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+) -> torch.Tensor:
+    """Five snapshots, spectrum ``[1, 0.5, 0.2, 0.1, 0.05]``: every mode passes the cutoff."""
+    return snapshots_with_spectrum([1.0, 0.5, 0.2, 0.1, 0.05], 5)
+
+
+GRID_SIDE = 30
+"""Interior points per side of the 2-D Laplacian grid: ``GRID_SIDE ** 2 = 900`` dofs."""
+
+GAUSSIAN_WIDTH = 0.3
+"""Standard deviation of the Gaussian sources that generate the graded snapshots."""
+
+
+@pytest.fixture
+def laplacian_2d() -> torch.Tensor:
+    """Dense 5-point Laplacian on a ``GRID_SIDE x GRID_SIDE`` interior grid, SPD.
+
+    Returns:
+        torch.Tensor: Shape ``(900, 900)``, float64; dof ``i * GRID_SIDE + j`` is grid point
+            ``(i + 1, j + 1) / (GRID_SIDE + 1)``.
+    """
+    side = GRID_SIDE
+    identity = torch.eye(side, dtype=torch.float64)
+    off_diagonal = torch.ones(side - 1, dtype=torch.float64)
+    tridiagonal = 2.0 * identity - torch.diag(off_diagonal, 1) - torch.diag(off_diagonal, -1)
+    return torch.kron(tridiagonal, identity) + torch.kron(identity, tridiagonal)
+
+
+@pytest.fixture
+def graded_gaussian_snapshots(laplacian_2d: torch.Tensor, test_seed: int) -> torch.Tensor:
+    """64 solutions of ``A u = f`` for Gaussian sources at seeded random centres.
+
+    Smooth sources give a rapidly decaying spectrum: the smallest singular values sit far
+    below ``1e-3 * sigma_1``, so the trial-space cutoff is exercised.
+
+    Returns:
+        torch.Tensor: Snapshots of shape ``(64, 900)``, float64, one solution per row.
+    """
+    generator = torch.Generator().manual_seed(test_seed)
+    coords = torch.arange(1, GRID_SIDE + 1, dtype=torch.float64) / (GRID_SIDE + 1)
+    grid_x, grid_y = torch.meshgrid(coords, coords, indexing="ij")
+    points = torch.stack([grid_x.reshape(-1), grid_y.reshape(-1)], dim=1)  # (900, 2)
+    centres = torch.rand(64, 2, generator=generator, dtype=torch.float64)
+    squared = torch.cdist(centres, points).square()  # (64, 900)
+    sources = torch.exp(-squared / (2.0 * GAUSSIAN_WIDTH**2))
+    return torch.linalg.solve(laplacian_2d, sources.mT).mT
+
+
+@pytest.fixture
+def random_rhs_snapshots(laplacian_2d: torch.Tensor, test_seed: int) -> torch.Tensor:
+    """20 solutions of ``A u = b`` for seeded standard-normal right-hand sides.
+
+    Returns:
+        torch.Tensor: Snapshots of shape ``(20, 900)``, float64; a well-conditioned spectrum.
+    """
+    generator = torch.Generator().manual_seed(test_seed)
+    rhs = torch.randn(laplacian_2d.shape[0], 20, generator=generator, dtype=torch.float64)
+    return torch.linalg.solve(laplacian_2d, rhs).mT
+
+
+@pytest.fixture
+def pod_route_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record, in order, which basis helper each call runs.
+
+    Every helper is wrapped, so a route that falls through to another helper shows up here.
+
+    Returns:
+        list[str]: The helper names appended as they are called.
+    """
+    calls: list[str] = []
+
+    def recording(name: str, real: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
+        @functools.wraps(real)
+        def call(*args: object, **kwargs: object) -> torch.Tensor:
+            calls.append(name)
+            return real(*args, **kwargs)
+
+        return call
+
+    for name in ("_svd_basis", "_gram_basis", "_gram_unorthogonalized_ritz_basis", "_cholesky_qr"):
+        real = getattr(pod_basis_module, name)
+        monkeypatch.setattr(pod_basis_module, name, recording(name, real))
+    return calls
+
+
+@pytest.fixture
+def nonfinite_snapshots(poisson_snapshots: torch.Tensor) -> torch.Tensor:
+    """``poisson_snapshots`` with one entry replaced by NaN."""
+    snapshots = poisson_snapshots.clone()
+    snapshots[0, 0] = float("nan")
+    return snapshots
 
 
 # =============================================================================

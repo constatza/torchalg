@@ -22,6 +22,7 @@ from torchalg.preconditioners.implementations.amg import _jacobi_omega as jacobi
 from torchalg.preconditioners.implementations.amg._jacobi_omega import (
     PROLONGATION_NOMINAL,
     RELAXATION_NOMINAL,
+    SMOOTHING_NOMINAL,
     jacobi_omega,
     jacobi_spectral_radius,
 )
@@ -160,6 +161,19 @@ class TestJacobiSmoother:
             JacobiSmoother().prepare(poisson_matrix).smooth(zero, start_vector, 3), expected
         )
 
+    def test_smoothing_nominal_is_four_thirds_over_rho(
+        self, poisson_matrix: torch.Tensor, start_vector: torch.Tensor
+    ) -> None:
+        rho = jacobi_spectral_radius(poisson_matrix)
+        zero = torch.zeros_like(start_vector)
+        expected = (
+            JacobiSmoother(omega=(4.0 / 3.0) / rho)
+            .prepare(poisson_matrix)
+            .smooth(zero, start_vector, 3)
+        )
+        ours = JacobiSmoother(nominal=SMOOTHING_NOMINAL).prepare(poisson_matrix)
+        assert torch.allclose(ours.smooth(zero, start_vector, 3), expected)
+
     def test_default_converges_where_a_fixed_omega_diverges(
         self, high_radius_matrix: torch.Tensor, torch_dtype: torch.dtype
     ) -> None:
@@ -196,6 +210,17 @@ class TestPresets:
         default.setup(poisson_matrix)
         residual = torch.ones(64, dtype=poisson_matrix.dtype)
         assert not torch.allclose(explicit.apply(residual), default.apply(residual))
+
+    @pytest.mark.parametrize("preset", [vcycle_amg, wcycle_amg])
+    def test_default_smoother_is_jacobi_at_the_smoothing_rule(
+        self, preset: Callable[..., AMGPreconditioner], poisson_matrix: torch.Tensor
+    ) -> None:
+        residual = torch.ones(64, dtype=poisson_matrix.dtype)
+        explicit = preset(smoother=JacobiSmoother(nominal=SMOOTHING_NOMINAL))
+        explicit.setup(poisson_matrix)
+        default = preset()
+        default.setup(poisson_matrix)
+        assert torch.equal(default.apply(residual), explicit.apply(residual))
 
     def test_estimation_happens_in_setup_once_per_stage_and_never_in_apply(
         self, poisson_matrix: torch.Tensor, estimator_calls: list[int]

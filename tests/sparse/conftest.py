@@ -10,9 +10,16 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Protocol
 
+import numpy as np
+import pyamg
+import pyamg.aggregation.adaptive
+import pyamg.aggregation.aggregation
 import pytest
+import scipy.sparse as sp
 import torch
 
+from tests.conftest import PARITY_ADAPTIVE_SEED
+from tests.support.pyamg_reference import parity_problem as build_parity_problem
 from torchalg.preconditioners.base import Placement
 from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelMemo
 from torchalg.utils.spectral import approximate_spectral_radius
@@ -322,3 +329,136 @@ def gauss_seidel_block(poisson_2d_dense: torch.Tensor, test_seed: int) -> tuple[
     x = torch.randn(n, 2, generator=generator, dtype=poisson_2d_dense.dtype)
     rows = torch.tensor([0, 2, 3, 7])
     return rhs, x, rows
+
+
+@pytest.fixture
+def reference_csr(reference_matrix: torch.Tensor) -> torch.Tensor:
+    """``reference_matrix`` (``tests/conftest.py``) as sparse CSR, for SciPy/PyAMG parity."""
+    return reference_matrix.to_sparse_csr()
+
+
+@pytest.fixture
+def blocked_aggregate(reference_matrix: torch.Tensor) -> torch.Tensor:
+    """Aggregates of four consecutive nodes over ``reference_matrix``."""
+    return torch.arange(reference_matrix.shape[0]) // 4
+
+
+@pytest.fixture
+def smoothed_prolongation_csr(
+    reference_matrix: torch.Tensor, blocked_aggregate: torch.Tensor
+) -> torch.Tensor:
+    """``P = (I - D^-1 A / 2) P0`` over ``blocked_aggregate``, sparse CSR: a Galerkin operand."""
+    tentative = torch.nn.functional.one_hot(blocked_aggregate).to(reference_matrix.dtype)
+    scaled = reference_matrix / torch.diagonal(reference_matrix).unsqueeze(1)
+    return (tentative - 0.5 * scaled @ tentative).to_sparse_csr()
+
+
+@pytest.fixture
+def aniso_2d_residual(aniso_2d_reference_matrix: torch.Tensor, test_seed: int) -> torch.Tensor:
+    """Seeded residual for one cycle on ``aniso_2d_reference_matrix``."""
+    generator = torch.Generator().manual_seed(test_seed + 2)
+    n = aniso_2d_reference_matrix.shape[0]
+    return torch.randn(n, generator=generator, dtype=aniso_2d_reference_matrix.dtype)
+
+
+@pytest.fixture
+def poisson_1d_large_candidates(poisson_1d_large_dense: torch.Tensor) -> torch.Tensor:
+    """Two near-null-space candidates ``(64, 2)``: the constant and a linear ramp."""
+    n = poisson_1d_large_dense.shape[0]
+    ramp = torch.linspace(0.0, 1.0, n, dtype=poisson_1d_large_dense.dtype)
+    return torch.stack([torch.ones_like(ramp), ramp], dim=1)
+
+
+@pytest.fixture
+def scaled_poisson_2d_csr(
+    anisotropic_2d_factory: Callable[[int, float], torch.Tensor], test_seed: int
+) -> torch.Tensor:
+    """``D A D`` for the 20x20 2D Poisson matrix, ``D = diag(10**U(-2, 2))``, sparse CSR.
+
+    The scaling leaves the symmetric strength graph unchanged but moves the near-null
+    space from the constant to ``D^-1 1``, which the constant candidate misses.
+    """
+    matrix = anisotropic_2d_factory(20, 1.0)
+    generator = torch.Generator().manual_seed(test_seed)
+    exponent = 4.0 * torch.rand(matrix.shape[0], generator=generator, dtype=matrix.dtype) - 2.0
+    scale = 10.0**exponent
+    return (scale[:, None] * matrix * scale[None, :]).to_sparse_csr()
+
+
+@pytest.fixture
+def elasticity_2d() -> tuple[torch.Tensor, torch.Tensor]:
+    """PyAMG's 2D elasticity on a 12x12 grid: CSR ``A`` and its rigid-body modes ``(n, 3)``."""
+    matrix, modes = pyamg.gallery.linear_elasticity((12, 12))
+    csr = matrix.tocsr()
+    return (
+        torch.sparse_csr_tensor(
+            torch.from_numpy(csr.indptr).long(),
+            torch.from_numpy(csr.indices).long(),
+            torch.from_numpy(csr.data).double(),
+            size=csr.shape,
+            check_invariants=False,
+        ),
+        torch.from_numpy(modes).double(),
+    )
+
+
+@pytest.fixture(scope="session")
+def unsorted_coarse_strength() -> sp.csr_array:
+    """The first unsorted strength graph PyAMG's aSA aggregates on Poisson 40^2 (defaults).
+
+    aSA's coarse operators come out of SciPy sparse products that leave each row's
+    columns in accumulation order, and the strength kernel keeps that order: PyAMG then
+    aggregates the graph as stored. Recorded from a seeded ``adaptive_sa_solver`` run.
+    """
+    seen: list[sp.csr_array] = []
+    original = pyamg.aggregation.adaptive.standard_aggregation
+
+    def recording(strength: sp.csr_array, **kwargs: object) -> tuple:
+        seen.append(sp.csr_array(strength).copy())
+        return original(strength, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        for module in (pyamg.aggregation.adaptive, pyamg.aggregation.aggregation):
+            patch.setattr(module, "standard_aggregation", recording)
+        np.random.seed(PARITY_ADAPTIVE_SEED)
+        pyamg.aggregation.adaptive_sa_solver(build_parity_problem("poisson2d_40").matrix)
+    return next(graph for graph in seen if not graph.has_sorted_indices)
+
+
+def _off_diagonal_csr(graph: sp.csr_array) -> torch.Tensor:
+    """``graph`` without its diagonal as boolean torch CSR, each row's column order kept.
+
+    PyAMG's aggregation skips the diagonal entry of ``C``; torchalg's strength graphs
+    store none.
+    """
+    n = graph.shape[0]
+    rows = np.repeat(np.arange(n), np.diff(graph.indptr))
+    off_diagonal = graph.indices != rows
+    crow = np.concatenate([[0], np.cumsum(np.bincount(rows[off_diagonal], minlength=n))])
+    return torch.sparse_csr_tensor(
+        torch.from_numpy(crow.astype(np.int64)),
+        torch.from_numpy(graph.indices[off_diagonal].astype(np.int64)),
+        torch.ones(int(off_diagonal.sum()), dtype=torch.bool),
+        size=(n, n),
+        check_invariants=False,
+    )
+
+
+@pytest.fixture(scope="session")
+def unsorted_coarse_strength_csr(unsorted_coarse_strength: sp.csr_array) -> torch.Tensor:
+    """``unsorted_coarse_strength`` off its diagonal, in PyAMG's stored order."""
+    return _off_diagonal_csr(unsorted_coarse_strength)
+
+
+@pytest.fixture(scope="session")
+def sorted_coarse_strength(unsorted_coarse_strength: sp.csr_array) -> sp.csr_array:
+    """``unsorted_coarse_strength`` with each row's columns ascending."""
+    ordered = unsorted_coarse_strength.copy()
+    ordered.sort_indices()
+    return ordered
+
+
+@pytest.fixture(scope="session")
+def sorted_coarse_strength_csr(sorted_coarse_strength: sp.csr_array) -> torch.Tensor:
+    """``sorted_coarse_strength`` off its diagonal, boolean torch CSR."""
+    return _off_diagonal_csr(sorted_coarse_strength)

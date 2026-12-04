@@ -11,9 +11,11 @@ the resulting basis favors. Every function here returns only that length
 ``(n_samples,)`` scale vector; applying it is `compute_pod_basis`'s job.
 
 References:
-    - Nikolopoulos, S., Kalogeris, I., Stavroulakis, G., & Papadopoulos, V.
-      (2022). AI-enhanced iterative solvers for accelerating the solution of
-      large-scale parametrized systems. arXiv:2207.02543.
+    - Nikolopoulos, S., Kalogeris, I., Papadopoulos, V., & Stavroulakis, G.
+      (2024). AI-enhanced iterative solvers for accelerating the solution of
+      large-scale parametrized systems. International Journal for Numerical
+      Methods in Engineering, 125(2), e7372. doi:10.1002/nme.7372 (preprint
+      arXiv:2207.02543, 2022).
 """
 
 from __future__ import annotations

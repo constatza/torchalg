@@ -77,7 +77,7 @@ from ._node_strength import sparse_node_strength
 from ._presets import PrebuiltCoarsening, gs_setup_cycle, prebuilt_cycle, seeded_draw
 from ._prolongation import sparse_make_bridge
 from .aggregation import sparse_smoothed_prolongation, sparse_standard_aggregation
-from .smoothers import GaussSeidelMemo, resolve_jacobi_default
+from .smoothers import GaussSeidelMemo, GaussSeidelSmoother
 from .transfer import SparseTransferOperator, TransferOperatorMemo
 
 if TYPE_CHECKING:
@@ -188,6 +188,11 @@ class AdaptiveSAResult:
         return assemble_hierarchy(
             self.matrices,
             [SparseTransferOperator(prolongation) for prolongation in self.prolongations],
+            # Scalar fine level; each coarse level has one dof per candidate per aggregate.
+            [
+                1 if level == 0 else self.candidates.shape[1]
+                for level in range(len(self.prolongations))
+            ],
         )
 
 
@@ -589,26 +594,22 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
     Cost:
         Setup: ``adaptive_sa_hierarchy`` (its ``W``, ``D``, ``L`` and ``S``), once per
         matrix, plus the solve-time cycle's preparation (``VCycle``'s Setup: one
-        diagonal and one Arnoldi estimate per level for the default Jacobi smoother,
-        one coarsest pseudo-inverse); it dominates the method's total cost, so
+        Gauss-Seidel ``prepare`` per non-coarsest level, ``L_gs = 89``,
+        ``S_gs = 18`` each, see ``prepare_csr_gauss_seidel``; one coarsest
+        pseudo-inverse); it dominates the method's total cost, so
         ``W = W_aSA + W_prep``, ``D = D_aSA + D_prep``, ``L = L_aSA + L_prep``.
-        Apply, one V(``a``, ``b``) cycle with weighted-Jacobi smoothing, ``N`` levels,
-        ``V = 8`` bytes per ``float64``, per non-coarsest level ``l``:
-        ``2(a + b) z_l + 4 nnz(P_l) + 3(a + b) n_l`` flops (the smoother SpMVs and
-        vector passes, plus one prolongation and one restriction) and
-        ``4(a + b) + 2`` launches; the coarsest level adds a dense matrix-vector
-        product with the cached inverse, ``2c^2`` flops, ``Q = V(c^2 + 2c)``, one
-        launch. ``W = sum_l [2(a + b) z_l + 4 nnz(P_l) + 3(a + b) n_l] k + 2c^2 k``,
-        ``L = sum_l [4(a + b) + 2] + 1``, ``S = 0``; ``Q`` is the sum of the SpMV and
-        vector-pass bytes of those blocks, and
-        ``D = sum_l [(a + b)(ceil(log2 m_l) + 4) + 2 (ceil(log2 m_P) + 1)]
-        + ceil(log2 c) + 1`` with ``m_l`` the largest row count of level ``l``,
-        shallow because Jacobi and transfers have no recurrence. The cycle costs
-        about ``(2(a + b) + 4 nnz(P)/z_0) C_op`` fine SpMVs plus the coarse
-        product, with operator complexity ``C_op = sum_l z_l / z_0``.
-        Roofline: ``W/Q`` is about 0.15 flop per byte (memory-bound).
-        Work-depth: ``W/D`` is large (about ``10^4``), the most parallel of the
-        methods here: the iteration count and launches, not depth, set its time.
+        Apply, one V(``a``, ``b``) cycle with symmetric Gauss-Seidel smoothing
+        (``GaussSeidelSmoother``'s Apply per step), ``N`` levels, per non-coarsest
+        level ``l``: ``(a + b)(2z_l + 7n_l) + 2(z_l - n_l) + 4 nnz(P_l) + O(n_l)``
+        flops (the ``U x`` product once per pre- and post-smoothing call) and
+        ``5(a + b) + 4`` launches, plus the coarsest cached-inverse product
+        ``2c^2``: ``W = sum_l [(a + b)(2z_l + 7n_l) + 2(z_l - n_l) + 4 nnz(P_l)
+        + O(n_l)] k + 2c^2 k``, ``L = sum_l [5(a + b) + 4] + 1``, ``S = 0``, and
+        ``D = sum_l [(a + b)(lv_f,l + lv_b,l + 3) + 2 (ceil(log2 m_P) + 1)]
+        + ceil(log2 c) + 1``, with ``lv_f,l``, ``lv_b,l`` the dependency levels
+        of the level's two triangles. The sweeps' recurrence sets the depth; on
+        the CPU a float64 matrix runs the native sweeps.
+        Roofline: memory-bound, like every sparse sweep.
 
     Args:
         num_candidates (int): Total number of near-null-space candidates.
@@ -621,11 +622,11 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
         seed (int): Seed of the random start vectors.
         draw (Callable[[int], torch.Tensor] | None): Explicit uniform ``[0, 1)``
             source overriding ``seed``.
-        smoother_omega (float | None): Damping for the default weighted-Jacobi
-            solve smoother; ``None`` selects ``1 / rho(D^-1 A)`` per level.
         smoother (MultigridSmoother | None): Explicit solve-time smoother.
-            ``None`` selects sparse weighted Jacobi. When supplied,
-            ``smoother_omega`` must remain ``None``.
+            ``None`` selects the sparse ``GaussSeidelSmoother`` (PyAMG
+            ``adaptive_sa_solver``'s ``prepostsmoother``; measured fastest overall,
+            setup plus solve, against weighted Jacobi at ``1 / rho`` and
+            ``(4/3) / rho`` and multicolour Gauss-Seidel).
         n_pre (int): Solve-time pre-smoothing sweeps.
         n_post (int): Solve-time post-smoothing sweeps.
 
@@ -644,7 +645,6 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
         initial_candidates: torch.Tensor | None = None,
         seed: int = 0,
         draw: Callable[[int], torch.Tensor] | None = None,
-        smoother_omega: float | None = None,
         smoother: MultigridSmoother | None = None,
         n_pre: int = 1,
         n_post: int = 1,
@@ -662,11 +662,8 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
             seed (int): Seed of the random start vectors.
             draw (Callable[[int], torch.Tensor] | None): Explicit uniform
                 ``[0, 1)`` source overriding ``seed``.
-            smoother_omega (float | None): Damping for the default
-                weighted-Jacobi solve smoother; ``None`` selects the
-                per-level spectral rule.
             smoother (MultigridSmoother | None): Explicit solve-time
-                smoother, or ``None`` for sparse weighted Jacobi.
+                smoother, or ``None`` for symmetric Gauss-Seidel.
             n_pre (int): Solve-time pre-smoothing sweeps.
             n_post (int): Solve-time post-smoothing sweeps.
         """
@@ -683,7 +680,9 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
         super().__init__(
             coarsening=PrebuiltCoarsening("adaptive SA"),
             cycle=prebuilt_cycle(
-                resolve_jacobi_default(smoother, smoother_omega), n_pre=n_pre, n_post=n_post
+                smoother if smoother is not None else GaussSeidelSmoother(),
+                n_pre=n_pre,
+                n_post=n_post,
             ),
             n_levels=2,
             linear=True,

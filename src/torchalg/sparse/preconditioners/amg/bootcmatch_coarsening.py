@@ -27,6 +27,11 @@ directly from storage format, not a different algorithm:
   transpose step, mirroring every other sparse-CSR transpose-needing
   product in this package (``BAMGCoarsening``'s own composite-prolongation
   chaining and restricted-vectors code).
+
+References:
+    - D'Ambra, P., Filippone, S., & Vassilevski, P. S. (2018). BootCMatch: A
+      Software Package for Bootstrap AMG Based on Graph Weighted Matching.
+      ACM Transactions on Mathematical Software, 44(4), 1-25.
 """
 
 from __future__ import annotations
@@ -38,6 +43,7 @@ from torchalg.sparse.kernels.bootcmatch_weights import bootcmatch_edge_weights
 from torchalg.sparse.kernels.galerkin import form_sparse_sparse
 from torchalg.sparse.kernels.prolongation import sparse_interpolation_prolongation
 from torchalg.utils.bootcmatch_aggregation import bootcmatch_aggregates_from_matching
+from torchalg.utils.bootcmatch_options import CoarseBound, MatchingWeights, matching_weight_values
 
 from .transfer import SparseTransferOperator
 
@@ -49,15 +55,33 @@ class BootCMatchCoarsening:
 
     Args:
         w (torch.Tensor): Smooth vector for this level, shape ``(n,)``.
+        matching_sweeps (int): Pairwise matchings composed into one level
+            (TOMS Section 3): ``s`` sweeps multiply ``s`` consecutive pairwise
+            prolongators, so aggregates hold up to ``2^s`` nodes.
+        weights (MatchingWeights): Transform of the edge weights before matching.
+        bound (CoarseBound | None): The hierarchy's coarse-size bound, told of every
+            sweep and able to end a level's sweeps early; ``None`` runs every sweep.
     """
 
-    def __init__(self, w: torch.Tensor) -> None:
-        """Store the finest-level smooth vector.
+    def __init__(
+        self,
+        w: torch.Tensor,
+        matching_sweeps: int = 1,
+        weights: MatchingWeights = MatchingWeights.RAW,
+        bound: CoarseBound | None = None,
+    ) -> None:
+        """Store the finest-level smooth vector, the sweeps per level and the options.
 
         Args:
             w (torch.Tensor): Smooth vector, shape ``(n,)``.
+            matching_sweeps (int): Pairwise matchings composed into one level.
+            weights (MatchingWeights): Transform of the edge weights before matching.
+            bound (CoarseBound | None): The hierarchy's coarse-size bound, or ``None``.
         """
         self._vectors: dict[int, torch.Tensor] = {w.shape[0]: w}
+        self._matching_sweeps = matching_sweeps
+        self._weights = weights
+        self._bound = bound
         self._last_prolongation: torch.Tensor | None = None
 
     def smooth_vector_for(self, matrix: torch.Tensor) -> torch.Tensor:
@@ -82,7 +106,7 @@ class BootCMatchCoarsening:
 
     @property
     def last_prolongation(self) -> torch.Tensor:
-        """Sparse CSR prolongation tensor ``P`` from the most recent ``build_transfer`` call.
+        """Sparse CSR prolongation ``P`` (all sweeps composed) from the last ``build_transfer``.
 
         Returns:
             torch.Tensor: Sparse CSR prolongation matrix, shape ``(n, n_c)``.
@@ -122,6 +146,10 @@ class BootCMatchCoarsening:
             add their own sizing reads).
             Work-depth: each round is fully parallel over the stored entries; only
             the round count and the host reads bound the depth.
+            Sweeps: with ``s = matching_sweeps`` the steps above repeat on each
+            successive coarse matrix (each about half the previous size) and ``s - 1``
+            products chain the prolongators (one entry per row, ``W = O(n)``), so every
+            total grows by less than a factor of 2.
 
         Args:
             A (torch.Tensor): Sparse CSR fine-grid matrix, shape ``(n, n)``.
@@ -129,8 +157,48 @@ class BootCMatchCoarsening:
         Returns:
             tuple[torch.Tensor, SparseTransferOperator]: ``(A_coarse, transfer)``.
         """
+        coarse_matrix, prolongation = self._pairwise(A)
+        n_fine = A.shape[0]
+        for _ in range(self._matching_sweeps - 1):
+            if not 0 < coarse_matrix.shape[0] < n_fine or self._sweep_done(
+                n_fine, coarse_matrix.shape[0]
+            ):
+                break
+            next_matrix, next_prolongation = self._pairwise(coarse_matrix)
+            if not 0 < next_matrix.shape[0] < coarse_matrix.shape[0]:
+                break
+            n_fine = coarse_matrix.shape[0]
+            coarse_matrix, prolongation = next_matrix, prolongation @ next_prolongation
+        else:
+            # The last kept sweep has not been reported to the bound yet.
+            if 0 < coarse_matrix.shape[0] < n_fine:
+                self._sweep_done(n_fine, coarse_matrix.shape[0])
+        self._last_prolongation = prolongation
+        return coarse_matrix, SparseTransferOperator(prolongation)
+
+    def _sweep_done(self, n_fine: int, n_coarse: int) -> bool:
+        """Report one kept sweep to the bound; ``True`` ends the level's sweeps."""
+        return self._bound is not None and self._bound.sweep_done(n_fine, n_coarse)
+
+    def _pairwise(self, A: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """One pairwise matching of ``A``: ``(P^T A P, P)``, storing ``P^T w`` for the coarse grid.
+
+        Args:
+            A (torch.Tensor): Sparse CSR fine-grid matrix, shape ``(n, n)``.
+
+        Returns:
+            tuple[torch.Tensor, torch.Tensor]: Sparse CSR coarse matrix and prolongator.
+        """
         w = self._vectors[A.shape[0]]
         weights, fine_only_mask = bootcmatch_edge_weights(w, A)
+        if self._weights is not MatchingWeights.RAW:
+            weights = torch.sparse_csr_tensor(
+                weights.crow_indices(),
+                weights.col_indices(),
+                matching_weight_values(weights.values(), self._weights),
+                size=weights.shape,
+                check_invariants=False,
+            )
         match_of = bootcmatch_parallel_matching(weights, fine_only_mask)
         row, col, value, n_coarse = bootcmatch_aggregates_from_matching(w, match_of)
 
@@ -138,9 +206,8 @@ class BootCMatchCoarsening:
         prolongation = sparse_interpolation_prolongation(row, col, value.to(A.dtype), (n, n_coarse))
 
         coarse_matrix = form_sparse_sparse(prolongation, A)
-        self._last_prolongation = prolongation
 
         p_coo = prolongation.to_sparse_coo()
         restricted_w = torch.sparse.mm(p_coo.t(), w.unsqueeze(1)).squeeze(1)
         self._vectors[coarse_matrix.shape[0]] = restricted_w
-        return coarse_matrix, SparseTransferOperator(prolongation)
+        return coarse_matrix, prolongation

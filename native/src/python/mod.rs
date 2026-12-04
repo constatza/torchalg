@@ -64,7 +64,6 @@ impl From<NativeError> for PyErr {
             | NativeError::RowPointer { .. }
             | NativeError::Column { .. }
             | NativeError::Pivot { .. }
-            | NativeError::Order { .. }
             | NativeError::Edge { .. }
             | NativeError::WrongTriangle { .. }
             | NativeError::Tolerance { .. }

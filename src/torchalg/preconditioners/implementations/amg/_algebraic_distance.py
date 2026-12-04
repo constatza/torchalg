@@ -40,6 +40,8 @@ References:
       docstring. A prior read of this module attributed this formula to
       "[BAMG11] eq. 4.1"; [BAMG11] could not be fetched this session to
       confirm that attribution either.
+    - Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2011). Bootstrap
+      AMG. SIAM J. Sci. Comput. 33(2), 612-632. Cited as [BAMG11].
 
 ``r_ij`` is a **one-sided, directional** measure, not a distance in the
 metric sense: [AD11] describes eq. 4.3 explicitly as "the simplified variant

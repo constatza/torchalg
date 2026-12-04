@@ -16,6 +16,15 @@ cycle's ``coarse_solver_factory`` is ``dense_lu_coarse_solver`` (``coarse_solve.
 instead of the bare ``torch.linalg.solve`` default, since the coarsest-level
 matrix in a sparse hierarchy is still sparse CSR and ``torch.linalg.solve``
 has no sparse-CSR direct-solve path.
+
+References:
+    - Vanek, P., Mandel, J., & Brezina, M. (1996). Algebraic multigrid by
+      smoothed aggregation for second and fourth order elliptic problems.
+      Computing, 56(3), 179-196.
+    - Briggs, W. L., Henson, V. E., & McCormick, S. F. (2000).
+      A Multigrid Tutorial (2nd ed.). SIAM.
+    - Stuben, K. (2001). A review of algebraic multigrid.
+      J. Comput. Appl. Math., 128(1-2), 281-309.
 """
 
 from __future__ import annotations
@@ -24,12 +33,15 @@ from typing import TYPE_CHECKING
 
 from torchalg.multigrid import AMGPreconditioner, VCycle, WCycle
 
+from ._jacobi_omega import SMOOTHING_NOMINAL
 from ._native_cycle import export_cycle
 from .coarse_solve import dense_lu_coarse_solver
-from .coarsening import AggregationCoarsening
+from .coarsening import IMPROVE_CANDIDATE_SWEEPS, AggregationCoarsening
 from .smoothers import resolve_jacobi_default
 
 if TYPE_CHECKING:
+    import torch
+
     from torchalg.multigrid.protocols import MultigridSmoother
 
 
@@ -41,6 +53,10 @@ def vcycle_amg(
     n_pre: int = 2,
     n_post: int = 2,
     smoother: MultigridSmoother | None = None,
+    *,
+    candidates: torch.Tensor | None = None,
+    dofs_per_node: int = 1,
+    improve_candidates: int = IMPROVE_CANDIDATE_SWEEPS,
 ) -> AMGPreconditioner:
     """Build a sparse AMG preconditioner with V-cycle and smoothed aggregation (SA-AMG).
 
@@ -79,21 +95,35 @@ def vcycle_amg(
             rho(D^{-1}A)``, estimated once per level.
         n_levels (int): Number of hierarchy levels; must be at least 2.
         smoother_omega (float | None): Weighted-Jacobi relaxation damping.
-            ``None`` (default) is ``1 / rho(D^{-1}A)`` per level.
+            ``None`` (default) is ``(4/3) / rho(D^{-1}A)`` per level
+            (``SMOOTHING_NOMINAL``: the minimax over ``[rho/2, rho]``, measured faster
+            overall than PyAMG's ``1 / rho`` relaxation rule); a float fixes it.
         n_pre (int): Pre-smoothing steps (symmetric pre/post preserves SPD).
         n_post (int): Post-smoothing steps.
         smoother (MultigridSmoother | None): Explicit solve-time smoother.
             ``None`` selects sparse weighted Jacobi. When supplied,
             ``smoother_omega`` must remain ``None``.
+        candidates (torch.Tensor | None): Fine-level near-null-space candidates
+            ``(n, k)``, node-major (rigid-body modes for elasticity); ``None`` is the
+            constant per dof (``AggregationCoarsening``).
+        dofs_per_node (int): Dofs per node of the fine matrix.
+        improve_candidates (int): Symmetric Gauss-Seidel sweeps relaxing the fine-level
+            candidates on ``A x = 0`` (PyAMG's default 4); 0 keeps them as given.
 
     Returns:
         AMGPreconditioner: Wired with sparse smoothed-aggregation coarsening
         and a V-cycle; call ``.setup(A)`` with the sparse CSR system matrix to build it.
     """
     return AMGPreconditioner(
-        coarsening=AggregationCoarsening(theta=theta, omega=omega),
+        coarsening=AggregationCoarsening(
+            theta=theta,
+            omega=omega,
+            candidates=candidates,
+            dofs_per_node=dofs_per_node,
+            improve_candidates=improve_candidates,
+        ),
         cycle=VCycle(
-            resolve_jacobi_default(smoother, smoother_omega),
+            resolve_jacobi_default(smoother, smoother_omega, SMOOTHING_NOMINAL),
             n_pre=n_pre,
             n_post=n_post,
             coarse_solver_factory=dense_lu_coarse_solver,
@@ -112,6 +142,10 @@ def wcycle_amg(
     n_pre: int = 2,
     n_post: int = 2,
     smoother: MultigridSmoother | None = None,
+    *,
+    candidates: torch.Tensor | None = None,
+    dofs_per_node: int = 1,
+    improve_candidates: int = IMPROVE_CANDIDATE_SWEEPS,
 ) -> AMGPreconditioner:
     """Build a sparse AMG preconditioner with W-cycle and smoothed aggregation (SA-AMG).
 
@@ -143,15 +177,27 @@ def wcycle_amg(
         smoother (MultigridSmoother | None): Explicit solve-time smoother.
             ``None`` selects sparse weighted Jacobi. When supplied,
             ``smoother_omega`` must remain ``None``.
+        candidates (torch.Tensor | None): Fine-level near-null-space candidates
+            ``(n, k)``, node-major (rigid-body modes for elasticity); ``None`` is the
+            constant per dof (``AggregationCoarsening``).
+        dofs_per_node (int): Dofs per node of the fine matrix.
+        improve_candidates (int): Symmetric Gauss-Seidel sweeps relaxing the fine-level
+            candidates on ``A x = 0`` (PyAMG's default 4); 0 keeps them as given.
 
     Returns:
         AMGPreconditioner: Wired with sparse smoothed-aggregation coarsening
         and a W-cycle; call ``.setup(A)`` with the sparse CSR system matrix to build it.
     """
     return AMGPreconditioner(
-        coarsening=AggregationCoarsening(theta=theta, omega=omega),
+        coarsening=AggregationCoarsening(
+            theta=theta,
+            omega=omega,
+            candidates=candidates,
+            dofs_per_node=dofs_per_node,
+            improve_candidates=improve_candidates,
+        ),
         cycle=WCycle(
-            resolve_jacobi_default(smoother, smoother_omega),
+            resolve_jacobi_default(smoother, smoother_omega, SMOOTHING_NOMINAL),
             n_pre=n_pre,
             n_post=n_post,
             coarse_solver_factory=dense_lu_coarse_solver,

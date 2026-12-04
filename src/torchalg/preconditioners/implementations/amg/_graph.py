@@ -1,4 +1,11 @@
-"""Device-resident graph kernels shared by AMG setup algorithms."""
+"""Device-resident graph kernels shared by AMG setup algorithms.
+
+References:
+    - Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2011). An algebraic
+      distances measure of AMG strength of connection. arXiv:1106.5990.
+      Cited as [AD11]: eq. 4.2 (the depth-``d`` neighborhood
+      ``V_i := {j : (A^d)_ij != 0}`` that ``depth_neighborhood`` computes).
+"""
 
 from __future__ import annotations
 

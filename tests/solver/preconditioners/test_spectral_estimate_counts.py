@@ -29,6 +29,9 @@ from torchalg.preconditioners.implementations.amg.bootcmatch import (
 from torchalg.preconditioners.implementations.amg.bootstrap import (
     BootstrapAMGPreconditioner as DenseBootstrap,
 )
+from torchalg.preconditioners.implementations.amg.smoothers import (
+    JacobiSmoother as DenseJacobiSmoother,
+)
 from torchalg.preconditioners.implementations.amg.variants import vcycle_amg as dense_vcycle_amg
 from torchalg.sparse.preconditioners.amg import _jacobi_omega as sparse_jacobi
 from torchalg.sparse.preconditioners.amg import adaptive as sparse_adaptive
@@ -41,6 +44,7 @@ from torchalg.sparse.preconditioners.amg.bootcmatch import (
 from torchalg.sparse.preconditioners.amg.bootstrap import (
     BootstrapAMGPreconditioner as SparseBootstrap,
 )
+from torchalg.sparse.preconditioners.amg.smoothers import JacobiSmoother as SparseJacobiSmoother
 from torchalg.sparse.preconditioners.amg.variants import vcycle_amg as sparse_vcycle_amg
 from torchalg.utils.weak_cache import fresh_memos
 
@@ -64,6 +68,7 @@ class Tree:
     bootstrap: type
     bootcmatch: type
     vcycle_amg: Callable[..., Any]
+    jacobi_smoother: type
     to_operand: Callable[[torch.Tensor], torch.Tensor]
 
 
@@ -75,6 +80,7 @@ TREES = {
         DenseBootstrap,
         DenseBootCMatch,
         dense_vcycle_amg,
+        DenseJacobiSmoother,
         lambda a: a,
     ),
     "sparse": Tree(
@@ -84,6 +90,7 @@ TREES = {
         SparseBootstrap,
         SparseBootCMatch,
         sparse_vcycle_amg,
+        SparseJacobiSmoother,
         lambda a: a.to_sparse_csr(),
     ),
 }
@@ -138,7 +145,7 @@ def _level_sizes(preconditioner: Any) -> list[int]:
 def test_bootstrap_estimates_each_non_coarsest_level_once(
     tree: Tree, operand: torch.Tensor, estimates: Estimates
 ) -> None:
-    preconditioner = tree.bootstrap(seed=SEED).setup(operand)
+    preconditioner = tree.bootstrap(seed=SEED, smoother=tree.jacobi_smoother()).setup(operand)
 
     assert estimates.smoother == _level_sizes(preconditioner)[:-1]
     assert estimates.prolongator == []
@@ -164,7 +171,7 @@ def test_bootcmatch_estimates_the_finest_matrix_once_across_hierarchies(
 def test_adaptive_sa_fine_estimates_differ_by_start_vector(
     tree: Tree, operand: torch.Tensor, estimates: Estimates
 ) -> None:
-    tree.adaptive_sa(seed=SEED, num_candidates=2).setup(operand)
+    tree.adaptive_sa(seed=SEED, num_candidates=2, smoother=tree.jacobi_smoother()).setup(operand)
 
     assert len(estimates.prolongator) == ADAPTIVE_PROLONGATOR_ESTIMATES
     fine = [

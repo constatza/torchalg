@@ -1,4 +1,10 @@
-"""Incomplete Cholesky preconditioner using an externally supplied factor."""
+"""Incomplete Cholesky preconditioner using an externally supplied factor.
+
+References:
+    - Meijerink, J. A., & van der Vorst, H. A. (1977). An iterative solution
+      method for linear systems of which the coefficient matrix is a
+      symmetric M-matrix. Math. Comp. 31(137), 148-162.
+"""
 
 from __future__ import annotations
 

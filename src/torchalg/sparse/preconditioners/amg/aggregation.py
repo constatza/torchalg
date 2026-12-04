@@ -44,7 +44,9 @@ normalizing (protects against division by near-zero) - matches the dense
 # https://arxiv.org/abs/1302.2547.
 
 
-def sparse_standard_aggregation(strength: torch.Tensor) -> torch.Tensor:
+def sparse_standard_aggregation(
+    strength: torch.Tensor, order: native.NeighborOrder = "sorted"
+) -> torch.Tensor:
     """Assign each node to an aggregate via VMB96's three-pass algorithm, sparse input.
 
     Identical three-pass algorithm to the dense
@@ -52,6 +54,15 @@ def sparse_standard_aggregation(strength: torch.Tensor) -> torch.Tensor:
     the full description of each pass), run in the native extension over
     CSR's already row-grouped indices instead of scanning a dense boolean
     matrix.
+
+    Pass 2 attaches a node to its *first* already-aggregated neighbour, so the
+    result depends on the order of each row's columns. Every strength graph
+    torchalg builds stores them ascending, and ``order="sorted"`` (the default)
+    requires that canonical order. ``order="stored"`` walks the columns as
+    stored, which is what PyAMG's ``standard_aggregation`` does: on a coarse
+    level its graph comes from a SciPy sparse product that leaves the columns
+    in accumulation order, so PyAMG's coarse aggregates depend on SciPy's
+    storage order (``src/torchalg/sparse/README.md``).
 
     Cost:
         With ``s = nnz`` of ``strength``: ``W = 0`` and ``I = O(n + s)`` (the
@@ -69,7 +80,10 @@ def sparse_standard_aggregation(strength: torch.Tensor) -> torch.Tensor:
     Args:
         strength (torch.Tensor): Sparse CSR boolean strength-of-connection
             matrix, shape ``(n, n)``. Must be symmetric (as produced by
-            ``sparse_strength_of_connection`` on a symmetric matrix).
+            ``sparse_strength_of_connection`` on a symmetric matrix), without its
+            diagonal.
+        order (native.NeighborOrder): The order pass 2 walks each row's neighbours
+            in: ``"sorted"`` (ascending, validated) or ``"stored"``.
 
     Returns:
         torch.Tensor: Long tensor of length n where entry i is the
@@ -78,7 +92,7 @@ def sparse_standard_aggregation(strength: torch.Tensor) -> torch.Tensor:
     # integer-only graph work: runs on the host on every device (docs/rust-native.md section 2)
     crow = strength.crow_indices().cpu()
     col = strength.col_indices().cpu()
-    aggregate = native.standard_aggregation(crow, col, strength.shape[0])
+    aggregate = native.standard_aggregation(crow, col, strength.shape[0], order)
     return aggregate.to(strength.device)
 
 

@@ -90,7 +90,9 @@ def _native(matrix: torch.Tensor, products: SweepProducts) -> NativeSymmetricGau
 
 
 def _torch(matrix: torch.Tensor, products: SweepProducts) -> PreparedSymmetricGaussSeidel:
-    return gauss_seidel_module._prepare_torch(matrix, products)
+    prepared = gauss_seidel_module._prepare_torch(matrix, products)
+    assert isinstance(prepared, PreparedSymmetricGaussSeidel)
+    return prepared
 
 
 def test_smooth_matches_torch(

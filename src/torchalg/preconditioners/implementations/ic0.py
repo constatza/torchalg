@@ -6,6 +6,11 @@ triangle of ``A`` (the IC(0) property), using plain dense ``torch.Tensor``
 operations instead of a sparse/JIT kernel - see ``_masked_factorization.py``;
 the dense tree stays dense-only; sparse CSR lives in the separate
 ``torchalg.sparse`` tree.
+
+References:
+    - Meijerink, J. A., & van der Vorst, H. A. (1977). An iterative solution
+      method for linear systems of which the coefficient matrix is a
+      symmetric M-matrix. Math. Comp. 31(137), 148-162.
 """
 
 from __future__ import annotations

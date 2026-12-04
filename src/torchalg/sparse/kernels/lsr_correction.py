@@ -12,6 +12,13 @@ also already the pattern
 ``preconditioners.implementations.amg.bootstrap._fit_vectors`` uses at its
 own call site today (``(A @ test_vectors)[fine_points]``), not a novel
 rewrite.
+
+References:
+    - Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2015). Bootstrap
+      algebraic multigrid: status report, open problems, and outlook. Numer.
+      Math. Theor. Meth. Appl. 8(1), 112-135. arXiv:1406.1819. Cited as
+      [STATUS14]: eq. 3.2 (the residual-correction/"adaptive relaxation"
+      step, LSR).
 """
 
 from __future__ import annotations

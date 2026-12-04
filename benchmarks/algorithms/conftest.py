@@ -15,7 +15,7 @@ from benchmarks.algorithms.registry import (
     Problem,
     Tree,
     make_rhs_block,
-    make_snapshots,
+    pod_snapshots,
 )
 from benchmarks.cases import MatrixCase, default_cases, large_csr_cases
 
@@ -56,6 +56,6 @@ def problem(
         case=case,
         matrix=request.getfixturevalue(fixture_name),
         rhs=request.getfixturevalue("rhs"),
-        snapshots=make_snapshots(case, dtype, device),
+        snapshots=pod_snapshots(case, dtype, device),
         rhs_block=make_rhs_block(case, dtype, device),
     )

@@ -18,11 +18,13 @@ References:
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 
 import torch
 
 from torchalg.base import DEFAULT_ATOL, DEFAULT_RTOL, LinearSystemOperator
 from torchalg.conjugate_gradient import FCGSolver, PCGSolver
+from torchalg.deflation import DeflatedOperator, Deflation
 from torchalg.models.result import SolverResult
 from torchalg.monitoring import IterationHistory, TraceMode, coerce_trace_mode
 from torchalg.preconditioners.base import BindableInputs, Preconditioner
@@ -36,6 +38,7 @@ from torchalg.strategies.orthogonalization import (
     DEFAULT_M_MAX,
     create_fcg_orthogonalization,
 )
+from torchalg.utils.csr_index import compact_csr_indices
 
 
 def flexible_cg(
@@ -265,6 +268,94 @@ def pcg(
         differentiable=differentiable,
         device=device,
     )
+
+
+def deflated_pcg(
+    A: torch.Tensor,
+    b: torch.Tensor,
+    x0: torch.Tensor | None = None,
+    *,
+    deflation: Deflation,
+    preconditioner: Preconditioner | Callable[[torch.Tensor], torch.Tensor] | None = None,
+    rtol: float = DEFAULT_RTOL,
+    atol: float = DEFAULT_ATOL,
+    maxiter: int | None = None,
+    trace_mode: TraceMode | str = TraceMode.MINIMAL,
+) -> tuple[torch.Tensor, SolverResult]:
+    """Solve ``A x = b`` with deflated PCG (DEF1 of Tang, Nabben, Vuik & Erlangga 2009).
+
+    PCG with preconditioner ``M`` runs on the deflated system ``P A x_hat = P b``
+    (``P = I - A Z E^-1 Z^T`` from ``deflation``), then the final correction
+    ``x = Q b + P^T x_hat`` (``Q = Z E^-1 Z^T``) restores the deflated components. Since
+    ``b - A x = P (b - A x_hat)``, the recursive residual PCG tracks equals the true
+    residual of ``x`` in exact arithmetic, with no component along ``Z`` (``Z^T P = 0``).
+    The stopping test is that residual against ``max(rtol * ||b||, atol)``, the same test
+    ``pcg`` applies, so the two are comparable at one tolerance. ``M = RelaxationPreconditioner(JacobiSmoother(),
+    1)`` is DPCG-1; ``2 nu`` sweeps give DPCG-2nu, the cost-matched comparator of a pod2g
+    ``V(nu, nu)`` cycle (Tang, MacLachlan, Nabben & Vuik 2010, Thm 6.1 and Cor 6.2).
+
+    Cost:
+        Setup: ``Deflation.build`` (its Cost), paid by the caller once per matrix and
+        basis, plus the preconditioner's own setup.
+        Apply, per iteration: ``pcg``'s iteration with ``A`` replaced by ``P A``, so one
+        ``Deflation.project`` more (``W = 4nk + 2k^2 + n``,
+        ``D = 2 ceil(log2 n) + 2k + O(1)``, ``L = 5``), and once per solve ``P b``,
+        ``Q b`` and ``P^T x_hat`` (three applies). ``S`` is ``pcg``'s. A float64 CSR ``A``
+        on the CPU runs the whole loop, projection included, in the native PCG loop (one
+        extension call per solve; ``L = O(1)`` per solve, not per iteration); a dense or
+        float32 ``A`` keeps the torch loop.
+
+    Args:
+        A (torch.Tensor): SPD system matrix, strided or sparse CSR, the one
+            ``deflation`` was built for.
+        b (torch.Tensor): Right-hand side, shape ``(n,)``.
+        x0 (torch.Tensor | None): Initial ``x_hat``; defaults to zero.
+        deflation (Deflation): ``A Z`` and the factor of ``E`` for ``A`` and ``Z``.
+        preconditioner (Preconditioner | Callable | None): ``M``, set up by the caller;
+            ``None`` is the identity.
+        rtol (float): Relative tolerance on ``||b - A x|| / ||b||``.
+        atol (float): Absolute tolerance on ``||b - A x||``.
+        maxiter (int | None): Maximum iterations; defaults to ``10 * n``.
+        trace_mode (TraceMode | str): Iteration-history verbosity.
+
+    Returns:
+        tuple[torch.Tensor, SolverResult]: ``x`` and the diagnostics of the deflated
+            PCG run (its recursive residuals equal the true residuals of the corrected
+            iterates in exact arithmetic), reported against the caller's system:
+            ``tol``/``atol`` are ``rtol``/``atol`` and relative residuals are over ``||b||``.
+
+    References:
+        - Tang, J. M., Nabben, R., Vuik, C., & Erlangga, Y. A. (2009). Comparison of
+          two-level preconditioners derived from deflation, domain decomposition and
+          multigrid methods. J. Sci. Comput. 39(3), 340-370.
+    """
+    deflated_operator = DeflatedOperator(compact_csr_indices(A), deflation)
+    # PCG's test is relative to its own right-hand side P b, whose norm differs from
+    # ||b||: the absolute bound carries the caller's ||b||-relative tolerance instead.
+    rhs_norm = float(torch.linalg.vector_norm(b))
+    x_hat, result = pcg(
+        deflated_operator,
+        deflation.project(b),
+        x0,
+        preconditioner=preconditioner,
+        rtol=0.0,
+        atol=max(rtol * rhs_norm, atol),
+        maxiter=maxiter,
+        trace_mode=trace_mode,
+    )
+    # Report against the caller's system: its tolerances, residuals relative to its ||b||
+    # (absolute for b = 0, as pcg reports them).
+    scale = rhs_norm if rhs_norm > 0.0 else 1.0
+    history = result.residual_history_abs
+    reported = replace(
+        result,
+        tol=rtol,
+        atol=atol,
+        rhs_norm=rhs_norm,
+        residual=result.residual_abs / scale,
+        residual_history_rel=None if history is None else tuple(v / scale for v in history),
+    )
+    return deflation.coarse_correction(b) + deflation.project_transpose(x_hat), reported
 
 
 def _coerce_preconditioner(

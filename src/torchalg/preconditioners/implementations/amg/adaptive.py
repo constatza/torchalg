@@ -59,7 +59,7 @@ from ._prolongation import jacobi_prolongation, make_bridge
 from ._relaxation import prepare_symmetric_gauss_seidel
 from .amg import AMGPreconditioner
 from .hierarchy import MultigridHierarchy, assemble_hierarchy
-from .smoothers import resolve_jacobi_default
+from .smoothers import GaussSeidelSmoother
 from .transfer import DenseTransferOperator
 
 if TYPE_CHECKING:
@@ -159,6 +159,11 @@ class AdaptiveSAResult:
         return assemble_hierarchy(
             self.matrices,
             [DenseTransferOperator(prolongation) for prolongation in self.prolongations],
+            # Scalar fine level; each coarse level has one dof per candidate per aggregate.
+            [
+                1 if level == 0 else self.candidates.shape[1]
+                for level in range(len(self.prolongations))
+            ],
         )
 
 
@@ -519,32 +524,33 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
     """Adaptive smoothed-aggregation AMG preconditioner (alpha-SA), PyAMG-faithful.
 
     Runs ``adaptive_sa_hierarchy`` in ``setup()``, then applies one
-    V(1,1)-cycle with weighted-Jacobi smoothing by default and a pseudo-inverse
-    coarse solve - a fixed symmetric linear operator, so plain PCG is valid.
-    Adaptive candidate construction remains symmetric Gauss-Seidel to preserve
-    the alpha-SA setup algorithm; ``smoother`` affects only solve-time cycles.
+    V(1,1)-cycle with symmetric Gauss-Seidel smoothing by default (PyAMG
+    ``adaptive_sa_solver``'s ``prepostsmoother``) and a pseudo-inverse coarse solve -
+    a fixed symmetric linear operator, so plain PCG is valid. Adaptive candidate
+    construction is symmetric Gauss-Seidel too, as the alpha-SA setup algorithm
+    prescribes; ``smoother`` affects only solve-time cycles.
     Setup costs about ``num_candidates`` hierarchy builds, so it pays off when
     one matrix is reused across many solves (call ``setup()`` once, then
     ``apply()`` many times).
 
     Cost:
         Setup: ``adaptive_sa_hierarchy`` (see its cost: ``W``, ``D``, ``L`` and ``S``
-        there) plus the preparation of the solve-time cycle, one Jacobi ``prepare``
-        per non-coarsest level (an Arnoldi estimate ``W_rho,l`` each under the default
-        spectral damping) and the coarse inverse (``~ c^3`` SPD, ``~ 24c^3`` ``pinv``):
-        ``W = W_adaptive + sum_l W_rho,l + 24c^3`` at most,
-        ``D = D_adaptive + sum_l D_rho,l + O(c)``,
-        ``L = L_adaptive + sum_l L_rho,l + O(N)`` and
-        ``S = S_adaptive + sum_l P_l + 1``. It dominates the method's total cost.
-        Apply, one dense V(``n_pre``, ``n_post``) cycle with weighted Jacobi,
-        ``nu = n_pre + n_post``, the pseudo-inverse coarse product:
-        ``W = sum_l [2 nu n_l^2 + 4n_l n_{l+1} + 3 nu n_l] + 2c^2``,
-        ``Q = V(sum_l [nu n_l^2 + 2n_l n_{l+1} + O(nu n_l)] + c^2 + 2c)``,
-        ``D = sum_l (nu + 3)(ceil(log2 n_l) + 4) + ceil(log2 c) + 1`` approximately,
-        ``L = sum_l (4 nu + 2) + 1`` and ``S = 0``.
-        Roofline: apply is memory-bound (dense matvecs, about 0.25 flop per byte).
-        Work-depth: apply has no recurrence (Jacobi, transfers, one coarse product),
-        so ``W/D`` is large.
+        there) plus the preparation of the solve-time cycle, one Gauss-Seidel
+        ``prepare`` per non-coarsest level (``W = 0``, ``D = 3``, ``L = 8``, ``S = 2``)
+        and the coarse inverse (``~ c^3`` SPD, ``~ 24c^3`` ``pinv``):
+        ``W = W_adaptive + 24c^3`` at most, ``D = D_adaptive + 3N + O(c)``,
+        ``L = L_adaptive + 8N + O(N)`` and ``S = S_adaptive + 2N + 1``. It
+        dominates the method's total cost.
+        Apply, one dense V(``n_pre``, ``n_post``) cycle with symmetric Gauss-Seidel,
+        ``nu = n_pre + n_post``, the pseudo-inverse coarse product; each step is
+        ``GaussSeidelSmoother``'s Apply (``6n_l^2 + 2n_l`` flops, depth
+        ``2(n_l + ceil(log2 n_l) + 2)``, 6 launches):
+        ``W = sum_l [6 nu n_l^2 + 4n_l n_{l+1} + 2 nu n_l] + 2c^2``,
+        ``Q = V(sum_l [3 nu n_l^2 + 2n_l n_{l+1} + O(nu n_l)] + c^2 + 2c)``,
+        ``D = sum_l [2 nu (n_l + ceil(log2 n_l) + 2) + 3(ceil(log2 n_l) + 4)]
+        + ceil(log2 c) + 1`` approximately, ``L = sum_l (6 nu + 2) + 1`` and ``S = 0``.
+        Roofline: apply is memory-bound (dense triangular sweeps and matvecs).
+        Work-depth: the sweeps' row recurrence makes the depth linear in ``n_l``.
 
     Args:
         matrix (torch.Tensor): SPD system matrix A (n x n).
@@ -558,11 +564,10 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
         seed (int): Seed of the random start vectors.
         draw (Callable[[int], torch.Tensor] | None): Explicit uniform ``[0, 1)``
             source overriding ``seed``.
-        smoother_omega (float | None): Damping for the default weighted-Jacobi
-            solve smoother; ``None`` selects ``1 / rho(D^-1 A)`` per level.
         smoother (MultigridSmoother | None): Explicit solve-time smoother.
-            ``None`` selects weighted Jacobi. When supplied,
-            ``smoother_omega`` must remain ``None``.
+            ``None`` selects ``GaussSeidelSmoother`` (measured fastest overall,
+            setup plus solve, against weighted Jacobi at ``1 / rho`` and
+            ``(4/3) / rho`` and multicolour Gauss-Seidel).
         n_pre (int): Solve-time pre-smoothing sweeps.
         n_post (int): Solve-time post-smoothing sweeps.
 
@@ -589,7 +594,6 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
         initial_candidates: torch.Tensor | None = None,
         seed: int = 0,
         draw: Callable[[int], torch.Tensor] | None = None,
-        smoother_omega: float | None = None,
         smoother: MultigridSmoother | None = None,
         n_pre: int = 1,
         n_post: int = 1,
@@ -607,11 +611,8 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
             seed (int): Seed of the random start vectors.
             draw (Callable[[int], torch.Tensor] | None): Explicit uniform
                 ``[0, 1)`` source overriding ``seed``.
-            smoother_omega (float | None): Damping for the default
-                weighted-Jacobi solve smoother; ``None`` selects the
-                per-level spectral rule.
             smoother (MultigridSmoother | None): Explicit solve-time
-                smoother, or ``None`` for weighted Jacobi.
+                smoother, or ``None`` for symmetric Gauss-Seidel.
             n_pre (int): Solve-time pre-smoothing sweeps.
             n_post (int): Solve-time post-smoothing sweeps.
         """
@@ -628,7 +629,9 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
         super().__init__(
             coarsening=PrebuiltCoarsening("adaptive SA"),
             cycle=prebuilt_cycle(
-                resolve_jacobi_default(smoother, smoother_omega), n_pre=n_pre, n_post=n_post
+                smoother if smoother is not None else GaussSeidelSmoother(),
+                n_pre=n_pre,
+                n_post=n_post,
             ),
             n_levels=2,
             linear=True,

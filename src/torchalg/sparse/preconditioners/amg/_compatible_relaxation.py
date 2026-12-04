@@ -45,11 +45,16 @@ References:
     - Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2011). An algebraic
       distances measure of AMG strength of connection. arXiv:1106.5990.
       Cited as [AD11]: eq. 3.3 (F-relaxation operator), eq. 3.4 (asymptotic
-      rate estimate), Remark 4.2 (candidate-set measure sigma_i), Algorithm 1
+      rate, "for any norm"), Remark 4.2 (candidate-set measure sigma_i), Algorithm 1
       (the CR coarsening outer loop).
     - Brandt, Brannick, Kahl, Livshits (2014). Bootstrap Algebraic
       Multigrid: status report, open problems, and outlook. arXiv:1406.1819.
       Cited as [STATUS14]: Algorithm 2.1, verbatim with [AD11] Algorithm 1.
+    - Brannick, J. J., & Falgout, R. D. (2010). Compatible relaxation and
+      coarsening in algebraic multigrid. SIAM J. Sci. Comput. 32(3),
+      1393-1416. Cited as [BF10]: eq. 3.3 (the CR rate as the ratio of the last
+      two iterates), Algorithm 3.1, steps 3.1d-3.1f (the candidate weighting of
+      the independent set).
 """
 
 from __future__ import annotations
@@ -115,7 +120,19 @@ def cr_rate(
     sweeps: int,
     draw: Callable[[int], torch.Tensor],
 ) -> tuple[float, torch.Tensor]:
-    """Estimate the HCR asymptotic convergence rate rho_f ([AD11] eq. 3.4).
+    """Estimate the HCR asymptotic convergence rate rho_f ([BF10] eq. 3.3).
+
+    Runs ``hcr_operator`` for ``sweeps`` sweeps from a random start drawn via
+    ``draw`` and returns ``rho_f = ||e^sweeps|| / ||e^(sweeps-1)||``, the ratio
+    of the last two iterates ([BF10] eq. 3.3). Both this ratio and the [AD11]
+    eq. 3.4 root form ``(||e^sweeps|| / ||e^0||)^(1/sweeps)`` tend to the
+    spectral radius ``rho(E_f)``, but the root form averages in the transient
+    of the first sweeps from the random start. On a symmetrically scaled
+    ``D A D`` with ``D`` spread over 1e-2..1e2 that first Euclidean step grows
+    the error (the start is uniform in the scaled unknowns, the smoothed error
+    is not), the root form exceeds one, and every point becomes coarse; the
+    last-step ratio stays below one there.
+    An all-coarse mask (zero ``e^(sweeps-1)``) returns ``rho_f = 0.0``.
 
     Args:
         matrix (torch.Tensor): Sparse CSR system matrix ``A``, shape
@@ -137,63 +154,62 @@ def cr_rate(
         .to(dtype=matrix.dtype, device=matrix.device)
         .masked_fill(coarse_mask, 0.0)
     )
-    initial_norm = torch.linalg.norm(start)
-    e = hcr_operator(matrix, coarse_mask, relaxation, sweeps, start=start)
-    if initial_norm == 0.0:
+    previous = hcr_operator(matrix, coarse_mask, relaxation, sweeps - 1, start=start)
+    previous_norm = torch.linalg.norm(previous)
+    e = hcr_operator(matrix, coarse_mask, relaxation, 1, start=previous)
+    if previous_norm == 0.0:
         return 0.0, e
-    final_norm = torch.linalg.norm(e)
-    rho_f = (final_norm / initial_norm).item() ** (1.0 / sweeps)
+    rho_f = (torch.linalg.norm(e) / previous_norm).item()
     return rho_f, e
 
 
 def _independent_set_of(
     candidates: torch.Tensor,
     matrix: torch.Tensor,
-    priority: torch.Tensor,
+    measure: torch.Tensor,
+    fine: torch.Tensor,
     guidance_graph: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Greedy independent set over ``candidates``, ordered by descending ``priority``.
+    """Independent set of the candidates ``Z``, chosen as in a classical AMG first pass.
 
-    Visits nodes in descending ``priority`` order; a still-eligible node is
-    added to the set and its graph neighbors are removed from further
-    consideration. The adjacency guiding that removal is ``guidance_graph``
-    when given (e.g. the algebraic-distance-guided strength graph ``M_d``,
-    [AD11] eq. 4.4, which ``BAMGCoarsening`` wires in), else
-    ``sparse_depth_neighborhood(matrix, 1)`` - the sparse sibling of the
-    dense version's plain-matrix-graph default.
+    [AD11] Sec. 4.2 passes the strength graph ``M_d`` "to a coloring algorithm, as in the
+    classical AMG approach ... where coarse points are selected based on their number of
+    strongly connected neighbors", and defers the details to [BF10] Algorithm 3.1, steps
+    3.1d-3.1f: each candidate weighs ``|N_i & F| + sigma_i``; the heaviest open candidate
+    joins ``C`` (lowest index on ties), its neighbours leave ``Z``, and every open candidate
+    next to one of those neighbours gains one. The graph is restricted to the current fine
+    points ``F`` ([AD11] eq. 4.4: ``V_M = F``), so an edge to a point already in ``C`` adds
+    no weight. Given the same relaxed error, the selection equals PyAMG's ``amg_core.cr_helper``,
+    the reference implementation of [BF10] step 3.1f, at every stage of PyAMG's ``CR`` loop.
 
-    Only row ``i`` of the adjacency is consulted when removing neighbors, so
-    the graph is treated as undirected. Callers passing a directional graph
-    (such as the algebraic-distance strength graph, where ``r_ij != r_ji``)
-    must symmetrize it themselves.
+    The adjacency is ``guidance_graph`` when given (e.g. the algebraic-distance-guided
+    strength graph ``M_d``, [AD11] eq. 4.4, which ``BAMGCoarsening`` wires in), else
+    ``sparse_depth_neighborhood(matrix, 1)``. Only row ``i`` is read, so the graph is treated
+    as undirected; callers passing a directional graph must symmetrize it themselves.
 
     Cost:
-        Per call, ``a = nnz(adjacency)``: ``W = 0``, ``I = O(n log n + a)``
-        (the priority sort, then one visit per node and per removed
-        neighbor), ``D = n`` (each pick invalidates neighbors of every later
-        pick, so the order is strictly sequential), ``Q = O(a w + n V)`` for
-        the host copies, ``S = O(1)`` (one bulk copy per array, no per-node
-        read). The sequential walk runs in the Rust extension over those
-        host arrays on every device, which matches the algorithmic minimum
-        ``O(n + a)`` for the visits.
-        Work-depth: ``I/D = O(1 + a/n)``, essentially no parallelism; the
-        step is host-bound at any size.
+        Per call, ``a = nnz(adjacency)``: ``W = 0``, ``I = O((n + a d) log n)`` with ``d``
+        the largest degree (the initial weights, then one heap push per weight gain),
+        ``D = n`` (each pick depends on every earlier one), ``Q = O(a w + n V)`` for the
+        host copies, ``S = O(1)`` (one bulk copy per array, no per-node read). The walk runs
+        in the Rust extension over those host arrays on every device.
+        Work-depth: ``I/D = O((1 + a d / n) log n)``, essentially no parallelism; the step is
+        host-bound at any size.
 
     Args:
-        candidates (torch.Tensor): Boolean mask, shape ``(n,)``, the
-            eligible node set ``Z``.
+        candidates (torch.Tensor): Boolean mask, shape ``(n,)``, the eligible node set
+            ``Z``, a subset of ``fine``.
         matrix (torch.Tensor): Sparse CSR graph source; ignored in favor of
             ``guidance_graph`` when the latter is given.
-        priority (torch.Tensor): Per-node priority (``sigma_i``), shape
-            ``(n,)``; higher is visited first.
-        guidance_graph (torch.Tensor | None): Sparse CSR boolean adjacency,
-            shape ``(n, n)``, overriding ``matrix``'s own graph as the
-            independent-set guide; ``None`` keeps the default matrix-graph
-            behavior.
+        measure (torch.Tensor): Candidate measure ``sigma_i``, shape ``(n,)``.
+        fine (torch.Tensor): Boolean mask, shape ``(n,)``, the current fine points ``F``.
+        guidance_graph (torch.Tensor | None): Sparse CSR boolean adjacency, shape
+            ``(n, n)``, overriding ``matrix``'s own graph; ``None`` keeps the default
+            matrix-graph behavior.
 
     Returns:
-        torch.Tensor: Boolean mask, shape ``(n,)``, the selected independent
-        subset of ``candidates``.
+        torch.Tensor: Boolean mask, shape ``(n,)``, the selected independent subset of
+        ``candidates``.
     """
     device = matrix.device
     adjacency = (
@@ -201,10 +217,13 @@ def _independent_set_of(
     )
     # integer-only sequential walk: runs on the host on every device (docs/rust-native.md section 2)
     adjacency_cpu = adjacency.cpu()
-    crow = adjacency_cpu.crow_indices()
-    col = adjacency_cpu.col_indices()
-    order = torch.argsort(priority, descending=True).cpu()
-    selected = native.independent_set(order, candidates.cpu(), crow, col)
+    selected = native.independent_set(
+        measure.to(dtype=torch.float64, device="cpu"),
+        candidates.cpu(),
+        fine.cpu(),
+        adjacency_cpu.crow_indices(),
+        adjacency_cpu.col_indices(),
+    )
     return selected.to(device)
 
 
@@ -277,7 +296,10 @@ def compatible_relaxation_coarsening(
         else torch.zeros(n, dtype=torch.bool, device=matrix.device)
     )
     prepared = relaxation.prepare(matrix)
-    rho_f, e = cr_rate(matrix, coarse_mask, prepared, nu, draw)
+    # [AD11] Algorithm 1 runs every CR pass "with constant u0": one draw, reused per stage.
+    start = draw(n)
+    fixed_start: Callable[[int], torch.Tensor] = lambda _: start
+    rho_f, e = cr_rate(matrix, coarse_mask, prepared, nu, fixed_start)
     iterations = 0
     while rho_f > delta:
         if iterations >= max_iterations:
@@ -290,8 +312,8 @@ def compatible_relaxation_coarsening(
         tol = 1.0 - rho_f
         candidates = ~coarse_mask & (sigma > tol)
         coarse_mask = coarse_mask | _independent_set_of(
-            candidates, matrix, sigma, guidance_graph=guidance_graph
+            candidates, matrix, sigma, ~coarse_mask, guidance_graph=guidance_graph
         )
-        rho_f, e = cr_rate(matrix, coarse_mask, prepared, nu, draw)
+        rho_f, e = cr_rate(matrix, coarse_mask, prepared, nu, fixed_start)
         iterations += 1
     return coarse_mask

@@ -143,6 +143,27 @@ class MultigridSmoother(Protocol):
         ...
 
 
+@runtime_checkable
+class MultigridBlockSmoother(MultigridSmoother, Protocol):
+    """A smoother that relaxes a level one node block at a time.
+
+    ``prepare_hierarchy`` prepares it with each level's ``block_size`` (dofs per node,
+    rows node-major) instead of calling ``prepare``; ``prepare`` alone is one dof per node.
+    """
+
+    def prepare_blocks(self, A: torch.Tensor, block_size: int) -> PreparedSmoother:
+        """Do every matrix-dependent one-off computation for ``A`` in ``block_size`` blocks.
+
+        Args:
+            A (torch.Tensor): System matrix on this level (dense or sparse CSR).
+            block_size (int): Dofs per node, dividing ``A``'s dimension.
+
+        Returns:
+            PreparedSmoother: Smoother bound to ``A``.
+        """
+        ...
+
+
 class CoarseningStrategy(Protocol):
     """Builds one coarse level from a fine-grid matrix.
 
@@ -166,6 +187,21 @@ class CoarseningStrategy(Protocol):
                 where ``A_coarse`` is the Galerkin coarse matrix
                 (n_c x n_c) and ``transfer`` maps between the two grids.
         """
+        ...
+
+
+@runtime_checkable
+class BuildsHierarchy(Protocol):
+    """A coarsening that builds the whole hierarchy itself, carrying state between levels.
+
+    ``build_hierarchy`` hands such a strategy the finest matrix instead of calling
+    ``build_transfer`` level by level: a level's coarsening may need data its finer
+    level produced (smoothed aggregation's coarse near-null-space candidates), and
+    the fine level may need treatment no coarse level gets (candidate improvement).
+    """
+
+    def build_hierarchy(self, matrix: torch.Tensor, n_levels: int) -> MultigridHierarchy:
+        """Build ``n_levels`` levels from the finest ``matrix``."""
         ...
 
 

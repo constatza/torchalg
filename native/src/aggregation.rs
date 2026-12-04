@@ -1,4 +1,10 @@
 //! Greedy three-pass aggregation of Vanek, Mandel and Brezina (1996).
+//!
+//! # References
+//!
+//! - Vaněk, P., Mandel, J., and Brezina, M. (1996). Algebraic multigrid by smoothed
+//!   aggregation for second and fourth order elliptic problems. *Computing*, 56(3),
+//!   179-196. The three-pass aggregation.
 #![forbid(unsafe_code)]
 
 use crate::csr::{self, Order};
@@ -30,14 +36,21 @@ enum Mark {
 /// renumbered to aggregate 0 as unmarked and overwrites it, and a later node it claims
 /// is renumbered one below the seed's aggregate. Both quirks are kept.
 ///
+/// Pass 2 takes the first marked neighbour in storage order, so the result depends on
+/// each row's column order. [`Order::Sorted`] requires ascending columns (the canonical
+/// order); [`Order::Any`] walks the columns as stored, as the reference does on a `SciPy`
+/// product whose columns are left in accumulation order.
+///
 /// # Errors
-/// An invalid CSR structure of `(crow, col)` for an `n x n` matrix.
+/// An invalid CSR structure of `(crow, col)` for an `n x n` matrix, or under
+/// [`Order::Sorted`] a row whose columns do not strictly ascend.
 pub fn standard_aggregation<I: Index>(
     n: usize,
     crow: &[I],
     col: &[I],
+    order: Order,
 ) -> Result<Vec<i64>, NativeError> {
-    let graph = csr::validate((n, n), crow, col, Order::Sorted)?;
+    let graph = csr::validate((n, n), crow, col, order)?;
     Ok(aggregate(n, |i| graph.row(i)))
 }
 
@@ -144,13 +157,13 @@ mod tests {
     fn path_splits_into_seeded_groups() {
         let (crow, col) = path();
         // pass 1: node 0 seeds {0, 1}; node 2 sees marked 1; node 3 seeds {2, 3, 4}.
-        let state = standard_aggregation(5, &crow, &col).unwrap();
+        let state = standard_aggregation(5, &crow, &col, Order::Sorted).unwrap();
         assert_eq!(state, vec![0, 0, 1, 1, 1]);
     }
 
     #[test]
     fn isolated_node_is_minus_one() {
-        let state = standard_aggregation::<u32>(3, &[0, 1, 2, 2], &[1, 0]).unwrap();
+        let state = standard_aggregation::<u32>(3, &[0, 1, 2, 2], &[1, 0], Order::Sorted).unwrap();
         assert_eq!(state, vec![0, 0, -1]);
     }
 
@@ -228,7 +241,7 @@ mod tests {
             for (n, k) in [(6, 3), (9, 5), (12, 8), (20, 12)] {
                 let (crow, col) = random_graph(n, k, seed);
                 assert_eq!(
-                    standard_aggregation(n, &crow, &col).unwrap(),
+                    standard_aggregation(n, &crow, &col, Order::Sorted).unwrap(),
                     reference(n, &crow, &col),
                     "seed {seed}, n {n}"
                 );
@@ -236,10 +249,45 @@ mod tests {
         }
     }
 
+    /// Edges 0-1, 1-2, 2-4, 3-4: pass 1 seeds {0, 1} at node 0 and {3, 4} at node 3, and
+    /// node 2 is left for pass 2 between members 1 and 4.
+    fn bridge() -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+        let crow = vec![0, 1, 3, 5, 6, 8];
+        let ascending = vec![1, 0, 2, 1, 4, 4, 2, 3];
+        let row_two_reversed = vec![1, 0, 2, 4, 1, 4, 2, 3];
+        (crow, ascending, row_two_reversed)
+    }
+
+    #[test]
+    fn stored_order_attaches_to_the_first_stored_member() {
+        let (crow, ascending, reversed) = bridge();
+        assert_eq!(
+            standard_aggregation(5, &crow, &ascending, Order::Sorted).unwrap(),
+            vec![0, 0, 0, 1, 1]
+        );
+        assert_eq!(
+            standard_aggregation(5, &crow, &reversed, Order::Any).unwrap(),
+            vec![0, 0, 1, 1, 1]
+        );
+        assert_eq!(
+            standard_aggregation(5, &crow, &reversed, Order::Any).unwrap(),
+            reference(5, &crow, &reversed)
+        );
+    }
+
+    #[test]
+    fn sorted_order_rejects_an_unsorted_row() {
+        let (crow, _, reversed) = bridge();
+        assert_eq!(
+            standard_aggregation(5, &crow, &reversed, Order::Sorted),
+            Err(NativeError::UnsortedRow { row: 2 })
+        );
+    }
+
     #[test]
     fn rejects_a_bad_row_pointer() {
         assert_eq!(
-            standard_aggregation::<u32>(2, &[0, 3, 1], &[0]),
+            standard_aggregation::<u32>(2, &[0, 3, 1], &[0], Order::Sorted),
             Err(NativeError::RowPointer { row: 0 })
         );
     }

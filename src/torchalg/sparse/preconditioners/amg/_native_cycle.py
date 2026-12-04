@@ -46,7 +46,8 @@ if TYPE_CHECKING:
 class NativeCycle:
     """A V- or W-cycle whose every level runs in the extension, one call per apply.
 
-    Equal to the torch cycle to rounding: the same sweeps (the very core
+    Equal to the torch cycle to rounding: the same sweeps in each level's order
+    (``NativeSymmetricGaussSeidel.order``, natural or multicolour; the very core
     ``NativeSymmetricGaussSeidel`` calls, bitwise), then residuals, transfers and the
     coarse LU substitutions or inverse product in the same order, with the products
     summed in another order. An ``(n, k)`` block runs one k-wide cycle: every level
@@ -145,7 +146,7 @@ def _native_level(level: PreparedFineLevel) -> native.MultigridLevel | None:
     if matrix is None or prolongation is None or restriction is None:
         return None
     # The tolerance ``_prepare_native`` gave the standalone sweeps.
-    return native.MultigridLevel(matrix, ZERO_PIVOT_TOL, prolongation, restriction)
+    return native.MultigridLevel(matrix, ZERO_PIVOT_TOL, prolongation, restriction, smoother.order)
 
 
 def _native_coarse(coarse: object) -> native.CoarseLu | native.CoarseInverse | None:

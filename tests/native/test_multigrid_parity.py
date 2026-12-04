@@ -28,7 +28,11 @@ from torchalg.sparse.preconditioners.amg._native_cycle import NativeCycle
 from torchalg.sparse.preconditioners.amg.adaptive import AdaptiveSAPreconditioner
 from torchalg.sparse.preconditioners.amg.bootcmatch import BootCMatchPreconditioner
 from torchalg.sparse.preconditioners.amg.bootstrap import BootstrapAMGPreconditioner
-from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelSmoother
+from torchalg.sparse.preconditioners.amg.smoothers import (
+    GaussSeidelSmoother,
+    JacobiSmoother,
+    MulticolorGaussSeidelSmoother,
+)
 from torchalg.sparse.preconditioners.amg.variants import vcycle_amg, wcycle_amg
 from torchalg.utils import native
 from torchalg.utils.device import moved_to
@@ -40,10 +44,19 @@ _SOLVE_RTOL = 1e-8
 _MAXITER = 500
 
 type Preset = Callable[..., AMGPreconditioner]
+type GaussSeidelKind = type[GaussSeidelSmoother | MulticolorGaussSeidelSmoother]
 
 
 @pytest.fixture(params=[vcycle_amg, wcycle_amg], ids=["V", "W"])
 def preset(request: pytest.FixtureRequest) -> Preset:
+    return request.param
+
+
+@pytest.fixture(
+    params=[GaussSeidelSmoother, MulticolorGaussSeidelSmoother], ids=["natural", "multicolor"]
+)
+def gauss_seidel(request: pytest.FixtureRequest) -> GaussSeidelKind:
+    """Both sweep orders the native cycle exports."""
     return request.param
 
 
@@ -64,8 +77,10 @@ def rhs(matrix: torch.Tensor) -> torch.Tensor:
     return torch.rand(matrix.shape[0], generator=generator, dtype=torch.float64)
 
 
-def _gauss_seidel_amg(preset: Preset, matrix: torch.Tensor) -> AMGPreconditioner:
-    return preset(n_levels=_N_LEVELS, theta=_THETA, smoother=GaussSeidelSmoother()).setup(matrix)
+def _gauss_seidel_amg(
+    preset: Preset, matrix: torch.Tensor, gauss_seidel: GaussSeidelKind
+) -> AMGPreconditioner:
+    return preset(n_levels=_N_LEVELS, theta=_THETA, smoother=gauss_seidel()).setup(matrix)
 
 
 def _hierarchy(preconditioner: AMGPreconditioner) -> PreparedHierarchy:
@@ -74,19 +89,24 @@ def _hierarchy(preconditioner: AMGPreconditioner) -> PreparedHierarchy:
 
 
 @pytest.fixture
-def native_amg(preset: Preset, matrix: torch.Tensor) -> AMGPreconditioner:
-    preconditioner = _gauss_seidel_amg(preset, matrix)
+def native_amg(
+    preset: Preset, matrix: torch.Tensor, gauss_seidel: GaussSeidelKind
+) -> AMGPreconditioner:
+    preconditioner = _gauss_seidel_amg(preset, matrix, gauss_seidel)
     assert isinstance(_hierarchy(preconditioner).compiled, NativeCycle)
     return preconditioner
 
 
 @pytest.fixture
 def torch_amg(
-    preset: Preset, matrix: torch.Tensor, monkeypatch: pytest.MonkeyPatch
+    preset: Preset,
+    matrix: torch.Tensor,
+    gauss_seidel: GaussSeidelKind,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> AMGPreconditioner:
     with monkeypatch.context() as patch:
         patch.setattr(native_cycle_module, "CYCLE_EXPORT_BY_DEVICE", {})
-        preconditioner = _gauss_seidel_amg(preset, matrix)
+        preconditioner = _gauss_seidel_amg(preset, matrix, gauss_seidel)
     assert _hierarchy(preconditioner).compiled is None
     return preconditioner
 
@@ -188,9 +208,13 @@ class TestTorchCycleOperands:
         assert tracked.grad is not None
 
     def test_float32_hierarchy_does_not_export(
-        self, preset: Preset, matrix: torch.Tensor, rhs: torch.Tensor
+        self,
+        preset: Preset,
+        matrix: torch.Tensor,
+        rhs: torch.Tensor,
+        gauss_seidel: GaussSeidelKind,
     ) -> None:
-        preconditioner = _gauss_seidel_amg(preset, matrix.to(torch.float32))
+        preconditioner = _gauss_seidel_amg(preset, matrix.to(torch.float32), gauss_seidel)
         assert _hierarchy(preconditioner).compiled is None
         preconditioner.apply(rhs.to(torch.float32))
 
@@ -225,7 +249,8 @@ _PREBUILT: dict[str, Prebuilt] = {
     "adaptive_sa": AdaptiveSAPreconditioner,
     # The default delta (0.7) leaves the 6^3 box a single level; 0.5 coarsens it.
     "bootstrap": partial(BootstrapAMGPreconditioner, delta=0.5),
-    "bootcmatch": BootCMatchPreconditioner,
+    # The default 40 n^(1/3) coarse bound leaves these n <= 216 grids a single level.
+    "bootcmatch": partial(BootCMatchPreconditioner, max_coarse=10),
 }
 
 
@@ -306,8 +331,8 @@ def test_prebuilt_solver_iterations_identical(
 def test_jacobi_prebuilt_does_not_export(
     prebuilt: Prebuilt, matrix: torch.Tensor, rhs: torch.Tensor
 ) -> None:
-    """The default weighted-Jacobi levels measured slower in the extension; they stay torch."""
-    preconditioner = prebuilt().setup(matrix)
+    """Weighted-Jacobi levels measured slower in the extension; they stay torch."""
+    preconditioner = prebuilt(smoother=JacobiSmoother()).setup(matrix)
     assert all(h.compiled is None for h in _prebuilt_hierarchies(preconditioner))
     preconditioner.apply(rhs)
 

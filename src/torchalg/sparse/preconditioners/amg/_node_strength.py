@@ -22,6 +22,15 @@ computed with zero Python loop via sparse COO's own duplicate-index
 summation (``torch.sparse_coo_tensor(...).coalesce()``), not a block-CSR
 storage format (which ``torch.sparse`` has no native support for and which
 this computation does not actually need).
+
+References:
+    - Vanek, P., Mandel, J., & Brezina, M. (1996). Algebraic multigrid by
+      smoothed aggregation for second and fourth order elliptic problems.
+      Computing, 56(3), 179-196 (the strong-coupling neighborhood
+      ``|a_ij| >= theta sqrt(a_ii a_jj)`` this test squares).
+    - PyAMG 5.3.0, ``pyamg/strength.py`` and
+      ``pyamg/amg_core/smoothed_aggregation.h``
+      (``symmetric_strength_of_connection``).
 """
 
 from __future__ import annotations

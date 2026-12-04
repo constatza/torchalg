@@ -39,15 +39,36 @@ the basis, the coarse matrix `Phi^T (A Phi)` and the transfer are dense
 whatever the layout of `A`, so there is no sparse POD sibling.
 `pod2g_preconditioner` takes `snapshots` and fits the basis internally.
 
-The unweighted fit eigendecomposes the `n_samples x n_samples` Gram matrix
-`S S^T` and projects the eigenvectors back through `S` (about 2 times fewer
-flops and 3 times shallower than the thin SVD, which computes all
-`min(n_samples, n_dofs)` triplets). Squared conditioning limits it: the Gram
-route is used only when the smallest selected `sigma_r^2 / sigma_1^2` exceeds
-`eps / 1e-10` (orthonormality error below `1e-10`; never in float32), and
-the SVD runs otherwise and whenever `n_samples > n_dofs`. Both span the same
-subspace and select the same mode count. The weighted (`inner_product`) fit
-already works in the snapshot subspace and is unchanged.
+The snapshots are the caller's: the benchmark recipes (CG errors, Jacobi probes,
+converged solutions) live in `benchmarks/algorithms/snapshots.py`. Row scaling of a
+given block stays with `compute_pod_basis(row_scales=...)` and `pod.weighting`.
+
+`utils.pod_basis.compute_ritz_basis(snapshots, A, rank, route=..., min_sigma_ratio=...)` is
+the Ritz alternative to the POD fit. Its trial space is the leading orthonormal directions of
+span(S) with `sigma_i / sigma_1 > min_sigma_ratio`, computed by one `BasisRoute`, never a mix.
+`BasisRoute.SVD` (the default) takes them from the thin SVD with floor `max(N, n) eps`.
+`BasisRoute.GRAM` takes them from the Gram eigenvectors, back-projected and re-orthonormalised
+by one Cholesky-QR pass, with floor `1e-7`; below the floor the Gram eigenvalues are rounding
+noise. `BasisRoute.GRAM_UNORTHOGONALIZED` takes the same directions with no Cholesky-QR pass,
+so they have full column rank but are not orthonormal (Gram deviation `eps / q`, measured
+`1.8e-3` at the floor on the graded set); same floor. A cutoff below a route's floor, or at or
+above 1, is refused. `None` takes the floor.
+It takes `eigh(Q^T A Q)` and maps the `rank` eigenvectors of smallest Ritz value back,
+`Z = Q Y_c` (orthonormal, `Z^T A Z` diagonal); `rank` above the trial dimension is refused. POD keeps the directions of largest snapshot
+energy; Ritz keeps the snapshot-space approximations of the lowest modes of `A`. When the
+snapshots resolve the whole space it returns the exact smallest eigenvectors. Either basis
+feeds `PODCoarseningStrategy` or `deflation.Deflation`.
+
+The unweighted POD fit takes one `route`, never a mix: `BasisRoute.SVD` (default),
+`BasisRoute.GRAM`, or `BasisRoute.GRAM_UNORTHOGONALIZED`. The Gram routes eigendecompose the
+smaller Gram matrix (`S S^T` when `n_samples <= n_dofs`, else `S^T S`) and project back
+through `S`: about 2 times fewer flops and 3 times shallower than the thin SVD, which computes
+all `min(n_samples, n_dofs)` triplets. `GRAM` then applies one Cholesky-QR pass (orthonormal
+to about `eps`); `GRAM_UNORTHOGONALIZED` skips it and is the cheapest. Squared conditioning
+limits both: they raise `ValueError` (naming `BasisRoute.SVD`) unless the smallest selected
+`sigma_r^2 / sigma_1^2` exceeds `eps / 1e-10`, and they are always refused in float32. None
+falls back to the SVD. All routes span the same subspace and select the same mode count. The
+weighted (`inner_product`) fit already works in the snapshot subspace and ignores `route`.
 `PODCoarseningStrategy.build_transfer` forms `Phi^T (A Phi)` as a full
 GEMM (`2 nnz r + 2 n r^2` flops); the symmetric half saves 23% of the flops
 but measured slower (15 launches against 2), so it needs a triangular-output
@@ -72,6 +93,40 @@ code that wants "algebraically smooth" probe vectors, reusing
 `amg.hierarchy.build_hierarchy(matrix, coarsening, n_levels)` is the pure
 function `AMGPreconditioner` uses to build its levels, so setup code can build
 trial hierarchies without instantiating a preconditioner.
+A strategy implementing `multigrid.BuildsHierarchy` builds the whole hierarchy itself:
+`AggregationCoarsening` (both trees) does, because each level aggregates against
+near-null-space candidates `B` (`utils.tentative.NearNullSpace`) that the finer level
+produced. The fine level starts from `candidates` (default PyAMG's `kron(1, I_d)`, the
+constant for a scalar matrix) with `dofs_per_node` node-major rows, and relaxes them with
+`improve_candidates` (default 4) symmetric Gauss-Seidel sweeps on `A x = 0`, PyAMG's
+`improve_candidates` default; on a diagonally scaled Laplacian `D A D` this cuts PCG from
+90 to 14 iterations at n = 5 041 and leaves Poisson-type counts unchanged. One scalar
+candidate keeps the fused native strength-and-aggregation path on every level; its
+tentative columns follow `tentative` (`utils.tentative.ScalarTentative`). The default
+`NORMALIZED` is PyAMG's `fit_candidates`, unit-norm columns `b_agg / |b_agg|` with the
+column norms as the coarse candidate, so every level's `A_l` and `P_l` agree with
+`pyamg.smoothed_aggregation_solver` within the rounding bound when both start the
+spectral-radius Arnoldi alike. `INDICATOR` keeps `b` restricted to each aggregate (0/1
+for the constant) with the constant as the coarse candidate: a diagonal rescaling of the
+same hierarchy, equal in exact arithmetic except through the Arnoldi estimate of
+`rho(D^-1 A)`. Measured on the sparse tree (theta 0, Gauss-Seidel V(1,1) PCG to 1e-8,
+4 threads, coarsest level at most 500 rows) the two take the same iterations and the
+same time within noise:
+
+| case | levels | its | setup normalized / indicator (s) | solve (s) |
+|---|---|---|---|---|
+| lap2d n = 10 000 | 3 | 7 | 0.0095 / 0.0103 | 0.0044 / 0.0043 |
+| lap2d n = 40 000 | 4 | 7 | 0.0297 / 0.0275 | 0.0152 / 0.0150 |
+| lap2d n = 99 856 | 4 | 8 | 0.0640 / 0.0614 | 0.0418 / 0.0423 |
+| box3d n = 27 000 | 3 | 5 | 0.0349 / 0.0329 | 0.0116 / 0.0116 |
+| box3d n = 64 000 | 3 | 5 | 0.0849 / 0.0870 | 0.0303 / 0.0303 |
+| box3d n = 97 336 | 3 | 5 | 0.1379 / 0.1383 | 0.0535 / 0.0523 |
+
+Several candidates (rigid-body modes for elasticity) or dofs per node go through node strength
+and `fit_candidates`, and the coarse level inherits `R` with `k` dofs per node.
+`vcycle_amg`/`wcycle_amg` pass `candidates`, `dofs_per_node` and `improve_candidates`
+through. `build_transfer` builds one level as a fine level; `TargetDimensionCoarsening`
+keeps the constant without improvement.
 The generic AMG engine has no POD dependency or concrete coarsening type
 checks. POD imports the exact AMG engine/cycle modules it composes, and owns
 its preset-specific display string. Shared device-resident graph traversal
@@ -93,13 +148,18 @@ strength uses block Frobenius norms), `_prolongation.py` (Jacobi prolongator
 smoothing with `omega / rho(D^-1 A)` and the bridging prolongator),
 `_spectral.py` (restarted-Arnoldi estimate of `rho`, random start, ~1 %
 tolerance), and `_relaxation.py` (symmetric Gauss-Seidel as triangular solves;
-PyAMG's block GS is point-wise, hence identical). Candidate construction
+PyAMG's aSA `gauss_seidel` relaxes point by point on its BSR levels too, hence
+identical). Candidate construction
 applies the hierarchy with PyAMG's symmetric-GS V(1,1)-cycle and a
 pseudo-inverse coarse solve (`cycle.pseudo_inverse_solve`), so setup remains
-faithful to PyAMG. The public preconditioner's solve-time V(1,1)-cycle instead
-defaults to `JacobiSmoother` for parallel performance; its `smoother` argument
-can restore GS or inject another strategy without changing setup, and
-`smoother_omega` controls only the Jacobi default. Other setup defaults follow
+faithful to PyAMG. The public preconditioner's solve-time V(1,1)-cycle also
+defaults to symmetric Gauss-Seidel (`GaussSeidelSmoother`, PyAMG's
+`prepostsmoother`): against weighted Jacobi at `1 / rho` and `(4/3) / rho` and
+multicolour Gauss-Seidel it had the lowest setup plus solve time on lap2d n = 5k/20k/40k
+and box3d n = 5k/27k (4 threads) and the fewest PCG iterations on the hard problems
+(n = 5 041: Poisson 7, D·A·D 9, rotated anisotropy 38, jump 330 against Jacobi's
+14/19/85/500). Its `smoother` argument injects another strategy without changing
+setup; there is no `smoother_omega`. Other setup defaults follow
 PyAMG (`theta=0`, `omega=4/3`, `candidate_iters=5`,
 `max_levels=max_coarse=10`).
 All random vectors (including the spectral-radius starts) come from one
@@ -190,16 +250,20 @@ structurally: a tuple `fine` of fine levels plus exactly one `coarsest` level, s
 without a coarsest level, or with one in the middle, cannot be represented (the
 constructors also reject a mis-typed level at runtime with `TypeError`). `levels` is the
 read-only `(*fine, coarsest)` view; a single-level hierarchy has an empty `fine`.
-`build_hierarchy` returns a `MultigridHierarchy` of `MultigridFineLevel`s (matrix and
-transfer) plus a `MultigridCoarsestLevel` (matrix only; no smoother, no coarse solve);
+`build_hierarchy` returns a `MultigridHierarchy` of `MultigridFineLevel`s (matrix,
+transfer and `block_size`, the dofs per node: the fine candidates' `dofs_per_node`, then
+the candidate count on each aggregation-coarsened level, as in PyAMG's BSR levels) plus a `MultigridCoarsestLevel` (matrix only; no smoother, no coarse solve);
 `MultigridLevel` is their union. `cycle.prepare` / `prepare_hierarchy` return a
 `PreparedHierarchy` of `PreparedFineLevel`s (matrix, transfer, bound smoother) plus a
 `PreparedCoarsestLevel` (matrix, factorized solve); `PreparedLevel` is their union. A
 cycle's `apply` takes a `PreparedHierarchy` and recurses over `fine` down to `coarsest`
 without matching on level kinds; the one runtime `HierarchyNotPreparedError` check sits
 at `apply`'s entry, where a caller can still hand in an unprepared hierarchy. `prepare`
-of a `PreparedHierarchy` returns it unchanged. `assemble_hierarchy(matrices, transfers)`
-builds a `MultigridHierarchy` from level matrices and the transfers between them.
+of a `PreparedHierarchy` returns it unchanged. `assemble_hierarchy(matrices, transfers,
+block_sizes=None)` builds a `MultigridHierarchy` from level matrices, the transfers
+between them and each fine level's block size (one by default). `prepare_hierarchy`
+prepares a `MultigridBlockSmoother` (`BlockGaussSeidelSmoother`) with
+`prepare_blocks(matrix, block_size)` and every other smoother with `prepare(matrix)`.
 
 `AMGPreconditioner(coarsening, cycle, n_levels, linear)` is configuration only: the
 constructor takes no matrix and builds nothing, and the presets (`vcycle_amg`,
@@ -235,13 +299,21 @@ pivot, over the numpy view of the dense matrix; float32, autograd and accelerato
 matrices keep the torch elimination, which is also the oracle the native results match.
 
 Weighted-Jacobi damping has two roles with separate parameters, both
-defaulting to a spectral rule with `rho = rho(D^-1 A)` (`amg/_jacobi_omega.py`,
-PyAMG's rules): **relaxation** (`JacobiSmoother`, presets' `smoother_omega`,
-applied to the error every cycle) uses `omega = 1 / rho`; **prolongation
+defaulting to a spectral rule `omega = nominal / rho` with `rho = rho(D^-1 A)`
+(`amg/_jacobi_omega.py`): **relaxation** (`JacobiSmoother`, presets'
+`smoother_omega`, applied to the error every cycle) and **prolongation
 smoothing** (`AggregationCoarsening`, presets' `prolongation_omega`, one Jacobi
-step on the tentative prolongator at setup) uses `omega = (4/3) / rho`
-(Vanek, Mandel & Brezina 1996). `None` selects the rule, a float fixes the
-value. `rho` is a seeded, hence deterministic, Arnoldi estimate
+step on the tentative prolongator at setup, `omega = (4/3) / rho`, Vanek, Mandel &
+Brezina 1996). `JacobiSmoother(nominal=...)` picks the relaxation numerator:
+`RELAXATION_NOMINAL` (`1 / rho`, PyAMG's relaxation default and the class default)
+or `SMOOTHING_NOMINAL` (`(4/3) / rho`, the minimax damping over the upper half
+`[rho/2, rho]` of the spectrum: Briggs, Henson & McCormick 2000, §2, `omega = 2/3`
+at `rho = 2`). `vcycle_amg` and `wcycle_amg` default to `SMOOTHING_NOMINAL`: on
+lap2d n = 5k/20k/40k and box3d n = 5k/27k (4 threads) it had a lower setup plus
+solve time than `1 / rho` on every case and 20 % fewer PCG iterations, and on the
+hard problems (n = 5 041) 8/13/52/11 iterations against 10/14/60/13. Symmetric
+Gauss-Seidel (PyAMG's SA default) cut iterations further but lost 20-35 % in time
+from n = 20k on. `None` selects the rule, a float fixes the value. `rho` is a seeded, hence deterministic, Arnoldi estimate
 (`utils.spectral.approximate_spectral_radius`), a pure function of `A`. It is
 memoized per matrix object (`utils.weak_cache.tensor_memo`: entries die with the
 matrix, an in-place edit invalidates, inference tensors are never cached), so
@@ -265,23 +337,29 @@ dispatches. It keeps PyAMG's modified Gram-Schmidt order (one dot, then one
 update, per basis vector) and differs from the torch loop only in summation
 order. Hierarchy sizes and iteration counts are identical on every benchmark
 case up to lap2d n = 40 000. Other CPU matrices run the torch modified
-Gram-Schmidt loop, bit-identical to PyAMG's. `"cuda"` runs the torch loop with
+Gram-Schmidt loop, bit-identical to PyAMG's. A restart whose Ritz pair is exactly real (imaginary parts all zero, as for SPD
+matrices) continues from a start vector in the matrix's real dtype, so every pass takes this
+kernel; `eig`'s complex dtype otherwise promoted the operator to complex and sent later passes
+to the torch loop. The estimates differ from the complex restart at rounding level (up to
+2e-9 relative on adaptive SA, lap2d n = 10 000), with identical hierarchy sizes and
+iteration counts. `"cuda"` runs the torch loop with
 classical Gram-Schmidt and one reorthogonalization (`ORTHOGONALIZER_BY_DEVICE`:
 four block products per step, O(m) launches per pass).
-For `rho ~= 2` the rules give about 0.5 and 0.67; unlike a fixed 0.67 they keep
+For `rho ~= 2` the rules give about 0.5 (`1 / rho`) and 0.67 (`(4/3) / rho`); unlike a fixed 0.67 they keep
 the smoother convergent when `rho > 3` (`omega` must stay below `2 / rho`).
 The POD helpers `apply_jacobi_damping[_trajectory]` and
 `smoother_persistence_scales` default to the relaxation rule as well.
 Gauss-Seidel has no damping parameter.
 
 Device placement follows the smoother. `MultigridSmoother.placement` and
-`MultigridCycle.placement` are `Placement` members: `JacobiSmoother` is `SPMV_BOUND`,
-`GaussSeidelSmoother` (and the sparse `GaussSeidelMemo`) is `SEQUENTIAL_SWEEP`, a cycle
+`MultigridCycle.placement` are `Placement` members: `JacobiSmoother` and
+`MulticolorGaussSeidelSmoother` are `SPMV_BOUND`, `GaussSeidelSmoother` and
+`BlockGaussSeidelSmoother` (and the sparse `GaussSeidelMemo`) are `SEQUENTIAL_SWEEP`, a cycle
 exposes its smoother's, and `AMGPreconditioner` and `BootCMatchPreconditioner` (dense and
 sparse) set `placement` on the instance from their solve cycle. So `vcycle_amg`,
-`wcycle_amg`, `pod2g_preconditioner`, `AdaptiveSAPreconditioner`, `BootstrapAMGPreconditioner`
-and BootCMatch are `SPMV_BOUND` by default and `SEQUENTIAL_SWEEP` when given a
-Gauss-Seidel solve smoother; the Gauss-Seidel used inside adaptive/bootstrap setup does not
+`wcycle_amg`, `pod2g_preconditioner` and BootCMatch are `SPMV_BOUND` by default and
+`SEQUENTIAL_SWEEP` when given a Gauss-Seidel solve smoother, and
+`AdaptiveSAPreconditioner` and `BootstrapAMGPreconditioner` the reverse; the Gauss-Seidel used inside adaptive/bootstrap setup does not
 count, since setup runs once on the matrix's own device and only `apply` is placed.
 
 Smoothers follow a prepare/apply split. A `MultigridSmoother` holds only
@@ -309,15 +387,17 @@ level just refitted and shares the other levels and the coarsest inverse), and
 `MultigridSmoother`, not a callable.
 
 All preset solve cycles accept a `smoother` strategy. `vcycle_amg`,
-`wcycle_amg`, `AdaptiveSAPreconditioner`, `BootstrapAMGPreconditioner`, and
-`pod2g_preconditioner` all default to weighted Jacobi for solve-time
-performance; supplying both a custom smoother and `smoother_omega` is
-rejected because the damping belongs only to the Jacobi default. In both
+`wcycle_amg` and `pod2g_preconditioner` default to weighted Jacobi
+(`(4/3) / rho` for the SA presets, `1 / rho` for POD); supplying both a custom
+smoother and `smoother_omega` is rejected because the damping belongs only to
+the Jacobi default. `AdaptiveSAPreconditioner` (PyAMG's `prepostsmoother`) and
+`BootstrapAMGPreconditioner` (the solve cycle of [STATUS14] Table 6) default to
+symmetric Gauss-Seidel and have no `smoother_omega`. In both
 adaptive SA and BAMG, this solve-time choice is deliberately isolated from
 the setup relaxation used to construct or improve test vectors: BAMG's
 compatible-relaxation coarsening keeps symmetric Gauss-Seidel
 unconditionally, since CR's relaxation *is* the coarsening criterion
-([BAMG11] Sec. 2.1) rather than a smoothing style - passing `smoother`
+([AD11] Sec. 3.2, eq. 3.3-3.4) rather than a smoothing style - passing `smoother`
 changes only the applied V-cycle, never which nodes CR marks coarse.
 Preset instances still declare themselves linear; a custom smoother therefore
 must be a fixed linear map. Plain PCG additionally requires a symmetric
@@ -366,27 +446,34 @@ Brandt/Brannick/Kahl/Livshits, SIAM J. Sci. Comput. 33(2), 2011): unlike
 strength-of-connection measure and the interpolation weights are all
 derived from test vectors instead of `A`'s raw entries or an M-matrix sign
 assumption. `_compatible_relaxation.py` (compatible relaxation, choosing
-`C`), `_algebraic_distance.py` (the algebraic-distance strength graph
+`C`: each stage restarts from one fixed random vector and adds an independent set of the
+slow-to-converge candidates, weighted by fine neighbours plus measure as in Brannick and
+Falgout's Algorithm 3.1, [AD11] Sec. 4.2), `_algebraic_distance.py` (the algebraic-distance strength graph
 `M_d`) and `_least_squares.py` (LS/LSR interpolation, greedy
 caliber-bounded interpolatory-set selection) are pure per-kernel modules;
 `bootstrap.py`'s `BAMGCoarsening` wires them into one `build_transfer(A)` =
 one level of the paper's setup algorithm, `BootstrapSetup.run` is the outer
 Sec. 4.1/5 loop: build the initial hierarchy from relaxed random test
 vectors (optionally concatenated with known near-null `seed_vectors`, e.g.
-the constant vector `1` — [STATUS14] Table 3), then for `n_bootstrap_cycles`
+the constant vector `1` — [STATUS14] Table 3; each coarser level starts from the
+canonical restriction `V_C` of the finer level's vectors to its coarse points, [STATUS14]
+Sec. 3-4, not `P^T V`), then for `n_bootstrap_cycles`
 improve *every* level's test vectors via that level's own sub-hierarchy
 cycle on `A_l x_l = 0` (`BootstrapSetup._improve_levels`) — no longer
 finest-only, since neither paper sanctions a finest-only variant — and
-optionally enrich them with `k_e` multigrid-eigensolver (MGE, [BAMG11]
-Algorithm 1, `_mge.py`) eigenvector approximations before rebuilding the
+optionally enrich them with `k_e` multigrid-eigensolver (MGE, [STATUS14]
+Sec. 4, `_mge.py`) eigenvector approximations before rebuilding the
 whole hierarchy from the combined set. `BootstrapAMGPreconditioner` is the
 `AdaptiveSAPreconditioner`-shaped preset around it — both presets share
 `amg/_presets.py`'s GS-only `GS_SETUP_CYCLE`, solve-cycle factory
 (`prebuilt_cycle`, sweep counts `n_pre`/`n_post` configurable on both
 presets, V(1,1) by default), `seeded_draw`, and `PrebuiltCoarsening` (a
 placeholder `CoarseningStrategy` that always raises, since the hierarchy comes
-from the setup algorithm, never from the strategy). BAMG's solve-time cycle defaults to weighted Jacobi like the
-rest of the preset family; CR's own relaxation (`BootstrapSetup.run`'s
+from the setup algorithm, never from the strategy). BAMG's solve-time cycle defaults to symmetric
+Gauss-Seidel V(1,1) ([STATUS14] Table 6) after a `V^1` setup (`n_bootstrap_cycles=1`, the
+`m = 1` case of [STATUS14] Sec. 4's `V^m`; the tables run `m = 2`, but `m = 1` with the
+Gauss-Seidel cycle measured fewer PCG iterations at lower setup cost on lap2d and box3d,
+see `docs/implementations/amg-bamg.md`). CR's own relaxation (`BootstrapSetup.run`'s
 `relaxation`) stays symmetric GS unconditionally, since it defines the
 coarsening rather than merely smoothing it. Every deviation from
 [BAMG11]/[STATUS14] was classified mandatory-vs-optional against what the
@@ -462,7 +549,8 @@ weighted-LS fit; `hcr_operator` leaves the coarse entries exactly zero
 the general habituated-CR projector `π`, using the simpler
 F-relaxation/masking form instead, which is a deliberate approximation of
 `E_ff`, documented in its own docstring and in `test_compatible_relaxation.py`), `cr_rate`
-stays in `[0, 1)`; `ls_interpolation_row` reproduces the test vectors
+(the last-two-iterate ratio of [BF10] eq. 3.3, which keeps a symmetrically scaled
+`D A D` from turning every point coarse) stays in `[0, 1)`; `ls_interpolation_row` reproduces the test vectors
 exactly when the interpolatory set has full local rank, `lsr_correction`
 never increases fit error; `BAMGCoarsening` always returns a PSD Galerkin
 operator (with and without LSR) and, after a real bug was caught and fixed,
@@ -486,23 +574,24 @@ either of them into. PyAMG therefore has no complete, assembled
 Bootstrap-AMG pipeline to validate the whole algorithm against. Correctness
 instead rests on the property tests above plus a `benchmark`-marked paper-table reproduction
 (`tests/benchmarks/preconditioners/test_bootstrap_amg.py`) checked against
-[BAMG11]'s Tables 4.2/4.3 convergence-factor trends on this codebase's own
+the two-grid convergence-factor trends of [STATUS14] Tables 1-2 (results it
+reproduces from [BAMG11]) on this codebase's own
 Poisson fixtures. That benchmark deliberately exercises the *defaults*
 (no `seed_vectors`, `k_e=0`), so it still records the same real, known
 accuracy gap versus the paper's own seeded/MGE-enriched numbers, stated
 plainly rather than swept under the rug: with no near-null vector seeded and
 no MGE enrichment, the measured `ρ ≈ 0.40–0.73` on 1D Poisson at N=31…511
 (averaged over 8 setup seeds; see that file's own docstring for the current
-per-size table) sits well short of [BAMG11] Sec. 6's near-optimal seeded
-range `ρ ≈ 0.04–0.15`. Both `seed_vectors` and `k_e` are now implemented and
+per-size table) sits well short of the near-optimal seeded
+range `ρ ≈ 0.04–0.15` of [STATUS14] Table 3. Both `seed_vectors` and `k_e` are now implemented and
 available to close this gap for callers who opt in (`_mge.py`'s module
 docstring measures MGE's effect directly: e.g. `k_e=8` roughly halves `ρ` at
 N=127…511 on the same benchmark's fixtures) - the benchmark's own numbers
-just don't exercise them, since [BAMG11] Tables 4.2/4.3 (what it targets)
+just don't exercise them, since [STATUS14] Tables 1-2 (what it targets)
 are themselves the unseeded, MGE-free baseline.
 
 It does **not** explain the LS-vs-LSR comparison. Averaged over 8 setup
-seeds, LSR's advantage over LS is size-dependent, exactly as Sec. 6 reports:
+seeds, LSR's advantage over LS is size-dependent, as [STATUS14] Table 2 reports:
 indistinguishable at the small sizes (1D N=31: 0.470 LS vs 0.480 LSR, LSR
 winning 3/8 seeds; 16×16 2D: 0.460 vs 0.472, 3/8), emerging at N=63 (0.692
 vs 0.640) and N=127 (0.656 vs 0.577), and unambiguous at N=511 (0.716 vs
@@ -515,3 +604,64 @@ values, so the bootstrap cycles' own shrinking of the test vectors stalled
 interpolatory-set growth and left most F-rows of `P` entirely zero — 14 of
 15 at N=31, `ρ ≈ 0.88`). The full per-size table lives in the benchmark
 module's docstring.
+
+The test vectors are drawn uniform on `[0, 1)` (the `draw` source), whereas
+[STATUS14] draws them from `N(0, 1)` (Sec. 3, before Table 1). This is a
+known deviation, kept as it is.
+
+`BootCMatchPreconditioner` (`amg/bootcmatch.py`, CSR sibling in `torchalg.sparse`) runs
+`multigrid.bootcmatch_setup.BootCMatchSetup`: hierarchies built by compatible weighted
+matching, composed multiplicatively until the measured rate meets `rho_desired`, and
+applied in symmetrized order (`B_0 .. B_{r-1} .. B_0`). Its
+defaults follow D'Ambra, Filippone and Vassilevski (ACM TOMS 44(4), 2018, Section 7) and
+their reference drivers: the first hierarchy is seeded with the constant vector (a random
+seed left lap2d at 76-211 PCG iterations), each level composes `matching_sweeps = 2`
+pairwise matchings (double pairwise aggregates) and coarsening stops at
+`toms_max_coarse(n) = floor(40 n^(1/3))` rows.
+
+Where this implementation and the paper differ, both variants are selectable through
+`utils.bootcmatch_options` and the measured winner is the default; on a tie (same
+iterations, time within noise) the paper's variant is. `toms2018_preconditioner()` sets
+every paper choice at once (one hierarchy, K-cycle, forward/backward Gauss-Seidel, solved
+with FCG(1) under `TOMS2018_KRYLOV`). Measured setup + solve ms, PCG to `rtol = 1e-8`, 4
+threads, CPU, min of 3, on lap2d n = 10 000 / 40 000 / 99 856, box3d n = 10 648 / 27 000
+/ 97 336 and the n = 10 000 scaled `D A D`, rotated-anisotropic and coefficient-jump
+problems:
+
+| choice | variants (paper last) | default | evidence |
+|---|---|---|---|
+| matching weights | raw `a_hat` / log-product | log-product | the same matching on SPD matrices (proof in `MatchingWeights`); 9/9 cases equal iterations and time |
+| `max_levels` | 10 / 40 | 40 | no case reaches 10 levels; tie |
+| coarsest solve | pseudo-inverse / LU | LU | setup faster on 9/9 (lap2d 99 856: 153 against 196 ms), solve 1-20 % slower; total 4 % lower in geometric mean (lap2d 10 000 and 99 856: -16 % and -11 %; `D A D` and jump: +4 %). The pseudo-inverse stays the choice for a singular coarsest level, where LU raises, and for many solves per setup (break-even about 90 iterations at lap2d 99 856) |
+| coarse bound | fixed / slow coarsening | fixed | slow coarsening roughly doubles the coarsest level where it triggers and costs more there: lap2d 40 000 112.6 against 69.2 ms, `D A D` 91.0 against 84.3, jump 32.1 against 29.3 (36 against 39 iterations); elsewhere within noise |
+| composite order | one pass / symmetrized | symmetrized | identical with one hierarchy, which every default run above builds. Forced to 2 or 3 hierarchies (`rho_desired = 0.05`) the symmetrized order takes 22-37 % fewer iterations, solve time within noise at 2 hierarchies and 0-21 % slower at 3; only it is symmetric, which PCG requires |
+| solve cycle | V(1,1) / K-cycle | V(1,1) | the K-cycle (Jacobi, Gauss-Seidel or forward/backward Gauss-Seidel) and the Gauss-Seidel V-cycles mostly take fewer iterations (K-cycle Jacobi takes more on `D A D` and jump) but are slower in total on 8/9 (lap2d 99 856: 264 against 317-493 ms) and within noise on box3d 27 000 |
+| solve smoother | weighted Jacobi / forward-backward Gauss-Seidel | Jacobi | as the solve-cycle row |
+
+The slow-coarsening factor is the paper's 10 (Section 7: 40 to 400 `n^(1/3)`); the
+reference code multiplies by 100 (`ftcoarse`). Both build the same hierarchies on the `D A
+D`, jump, anisotropic, lap2d 40 000 and box3d 27 000 problems. The preset's setup is 5-45 %
+below the default's on all nine, yet its total wins only on lap2d 10 000 and 99 856 and
+box3d; it loses on lap2d 40 000 and on the three hard problems (`D A D` 124 against 84 ms).
+Open items are in `docs/future-algorithmic-changes.md` section 18.
+
+## References
+
+- [AD11] Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2011). An
+  algebraic distances measure of AMG strength of connection. arXiv:1106.5990.
+  Compatible-relaxation coarsening (Algorithm 1, Sec. 3.2), algebraic
+  distance (eq. 4.3-4.4) and LS interpolation (Sec. 4.3).
+- [BF10] Brannick, J. J., & Falgout, R. D. (2010). Compatible relaxation and
+  coarsening in algebraic multigrid. SIAM J. Sci. Comput. 32(3), 1393-1416.
+  Eq. 3.3, the CR rate `||e^nu|| / ||e^(nu-1)||`; Algorithm 3.1, the
+  compatible-relaxation independent set.
+- [STATUS14] Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2015).
+  Bootstrap algebraic multigrid: status report, open problems, and outlook.
+  Numer. Math. Theor. Meth. Appl. 8(1), 112-135. arXiv:1406.1819. The
+  bootstrap setup (Sec. 4), LSR (Sec. 3) and Tables 1-6.
+  `BootstrapAMGPreconditioner` implements its [AD11]-based variant.
+- [BAMG11] Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2011).
+  Bootstrap AMG. SIAM J. Sci. Comput. 33(2), 612-632. The bootstrap
+  framework. Its text was not available here, so this module cites its
+  results only through [STATUS14], whose Tables 1-2 reproduce them: full
+  geometric coarsening and Gauss-Seidel V(2,2) two-grid cycles.

@@ -1,4 +1,9 @@
 //! Zero-fill incomplete LU of a dense row-major matrix.
+//!
+//! # References
+//!
+//! - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.). SIAM.
+//!   §10.3.2, Algorithm 10.4 (ILU(0)).
 #![forbid(unsafe_code)]
 
 use crate::csr::check;

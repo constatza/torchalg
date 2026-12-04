@@ -15,6 +15,10 @@ References:
     - Vanek, P., Mandel, J., & Brezina, M. (1996). Algebraic multigrid by
       smoothed aggregation for second and fourth order elliptic problems.
       Computing, 56(3), 179-196.
+    - Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2011). An algebraic
+      distances measure of AMG strength of connection. arXiv:1106.5990.
+      Cited as [AD11]: eq. 4.4 (the pruned strength graph ``M_d`` built by
+      ``sparse_strength_graph``).
 """
 
 from __future__ import annotations

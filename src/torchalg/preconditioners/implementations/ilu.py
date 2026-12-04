@@ -14,6 +14,10 @@ general incomplete LU, not strictly ILU(0)). This port is strict ILU(0)
 only - no fill-in beyond the original pattern, and no `drop_tol`/
 `fill_factor` parameters at all. `ILUPreconditioner.__init__` takes only
 `matrix`.
+
+References:
+    - Saad, Y. (2003). Iterative Methods for Sparse Linear Systems, 2nd ed.
+      SIAM. Sec. 10.3.2, Algorithm 10.4 (ILU(0)).
 """
 
 from __future__ import annotations

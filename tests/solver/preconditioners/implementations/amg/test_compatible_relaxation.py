@@ -264,7 +264,9 @@ def test_independent_set_of_respects_matrix_graph_and_priority(
     """Greedy independent set never selects two matrix-graph neighbors, highest priority first."""
     matrix = poisson_1d_factory(5)
 
-    selected = _independent_set_of(five_true_candidates, matrix, descending_priority_5)
+    selected = _independent_set_of(
+        five_true_candidates, matrix, descending_priority_5, five_true_candidates
+    )
 
     assert selected.tolist() == [True, False, True, False, True]
 
@@ -278,11 +280,14 @@ def test_independent_set_of_uses_guidance_graph_when_given(
     """A ``guidance_graph`` overrides the matrix's own graph and can change which set is chosen."""
     matrix = poisson_1d_factory(5)
 
-    selected_default = _independent_set_of(five_true_candidates, matrix, descending_priority_5)
+    selected_default = _independent_set_of(
+        five_true_candidates, matrix, descending_priority_5, five_true_candidates
+    )
     selected_guided = _independent_set_of(
         five_true_candidates,
         matrix,
         descending_priority_5,
+        five_true_candidates,
         guidance_graph=skip_one_guidance_graph_5,
     )
 
@@ -328,6 +333,41 @@ def test_compatible_relaxation_coarsening_terminates_and_grows_c(
 
     assert coarse_mask.dtype == torch.bool
     assert 0 < coarse_mask.sum() < 16
+
+
+def test_cr_rate_is_the_ratio_of_the_last_two_iterates(
+    poisson_1d_factory: Callable[[int], torch.Tensor],
+    alternating_coarse_mask_factory: Callable[[int], torch.Tensor],
+    seeded_draw_factory: Callable[[int], Callable[[int], torch.Tensor]],
+) -> None:
+    """``rho_f = ||e^(nu)|| / ||e^(nu-1)||``, [BF10] eq. 3.3."""
+    matrix = poisson_1d_factory(16)
+    coarse_mask = alternating_coarse_mask_factory(16)
+    prepared = GaussSeidelSmoother().prepare(matrix)
+    start = seeded_draw_factory(0)(16)
+
+    rho, e = cr_rate(matrix, coarse_mask, prepared, sweeps=5, draw=lambda _: start)
+
+    previous = hcr_operator(matrix, coarse_mask, prepared, 4, start=start)
+    assert rho == pytest.approx((torch.linalg.norm(e) / torch.linalg.norm(previous)).item())
+
+
+def test_compatible_relaxation_coarsening_keeps_fine_points_of_scaled_matrix(
+    symmetrically_scaled_poisson_2d: torch.Tensor,
+    seeded_draw_factory: Callable[[int], Callable[[int], torch.Tensor]],
+) -> None:
+    """A symmetric diagonal scaling ``D A D`` must not turn every point coarse."""
+    n = symmetrically_scaled_poisson_2d.shape[0]
+
+    coarse_mask = compatible_relaxation_coarsening(
+        symmetrically_scaled_poisson_2d,
+        GaussSeidelSmoother(),
+        nu=5,
+        delta=0.7,
+        draw=seeded_draw_factory(1),
+    )
+
+    assert 0 < coarse_mask.sum() < n
 
 
 def test_compatible_relaxation_coarsening_preserves_initial_coarse(

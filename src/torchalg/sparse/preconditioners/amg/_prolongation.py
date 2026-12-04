@@ -11,6 +11,12 @@ row is structurally empty (zero stored entries), so this reduces to a pure
 CSR index remap - ``crow_indices`` rebuilt with one extra empty gap
 inserted per node-block - with no dense intermediate and no change to
 ``col_indices()``/``values()`` at all.
+
+References:
+    - PyAMG 5.3.0, ``pyamg/aggregation/adaptive.py`` (``make_bridge``).
+    - Brezina, Falgout, MacLachlan, Manteuffel, McCormick & Ruge (2005).
+      Adaptive smoothed aggregation (alpha-SA) multigrid. SIAM Review, 47(2),
+      317-346.
 """
 
 from __future__ import annotations

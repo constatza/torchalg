@@ -262,13 +262,18 @@ def approximate_spectral_radius(
     start = (draw(matrix.shape[0]) if initial_guess is None else initial_guess).to(
         dtype=matrix.dtype, device=matrix.device
     )
-    for _ in range(restart + 1):
+    for pass_index in range(restart + 1):
         vectors, values, hessenberg, basis, breakdown = _arnoldi(matrix, start, maxiter)
         count = values.shape[0]
         top = int(torch.argmax(values.abs()))
         error = hessenberg[count, count - 1] * vectors[-1, top]
         ritz_vector = vectors[:, top].to(matrix.device)
-        start = basis[:-1].mT.to(vectors.dtype) @ ritz_vector
-        if float(error.abs() / values[top].abs()) < tol or breakdown:
+        if pass_index == restart or breakdown or float(error.abs() / values[top].abs()) < tol:
             break
+        # An exactly real Ritz pair restarts in the matrix's real dtype, so the next pass keeps the
+        # native Krylov kernel; ``eig`` returns complex dtype even for real pairs.
+        if bool((ritz_vector.imag == 0).all() & (values[top].imag == 0)):
+            start = basis[:-1].mT @ ritz_vector.real.to(basis.dtype)
+        else:
+            start = basis[:-1].mT.to(vectors.dtype) @ ritz_vector
     return values[top].abs().to(matrix.device)

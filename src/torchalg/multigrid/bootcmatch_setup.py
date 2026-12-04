@@ -12,7 +12,7 @@ outer loop, which refines one hierarchy's test vectors in place and
 rebuilds it repeatedly), BootCMatch's bootstrap process builds a sequence of
 **independent** hierarchies, each seeded from a different smooth vector,
 and the actual preconditioner is their multiplicative composition
-``B = B_0 o B_1 o B_2 o ...`` - see ``D'Ambra, Filippone, Vassilevski,
+``B = B_0 o B_1 o B_2 o ...`` (by default symmetrized, ``... o B_1 o B_0``) - see ``D'Ambra, Filippone, Vassilevski,
 "BootCMatch: a Software Package for Bootstrap AMG Based on Graph Weighted
 Matching"`` (ACM TOMS 44(4), 2018), Section 5. ``run`` below implements that
 outer loop; ``_build_hierarchy`` implements TOMS Algorithm 2's inner
@@ -29,6 +29,7 @@ from typing import Protocol
 
 import torch
 
+from torchalg.utils.bootcmatch_options import TOMS_MAX_LEVELS, CoarseBound, CoarseSizeRule
 from torchalg.utils.energy import energy_dot
 
 from .hierarchy import (
@@ -54,18 +55,45 @@ class _BootCMatchCoarseningStrategy(Protocol):
         ...
 
 
-_CoarseningFactory = Callable[[torch.Tensor], _BootCMatchCoarseningStrategy]
-"""``(w) -> _BootCMatchCoarseningStrategy`` - builds a fresh, finest-level-seeded
-``BootCMatchCoarsening`` (dense or sparse) from a smooth vector."""
+TOMS_MAX_COARSE_FACTOR = 40
+"""``maxcoarseset`` of TOMS Section 7: the coarsest size is this multiple of ``n^(1/3)``."""
+
+
+def toms_max_coarse(n: int) -> int:
+    """Coarsest-level size bound ``40 n^(1/3)`` of TOMS Section 7.
+
+    The paper sizes the coarsest grid so that its direct solve costs no more than one
+    fine-level product; the reference driver truncates the product to an integer,
+    and so does this.
+
+    Args:
+        n (int): Finest-level dimension.
+
+    Returns:
+        int: ``floor(40 n^(1/3))``, as the reference software computes it.
+    """
+    return int(TOMS_MAX_COARSE_FACTOR * n ** (1 / 3))
+
+
+class _CoarseningFactory(Protocol):
+    """Builds a fresh, finest-level-seeded ``BootCMatchCoarsening`` (dense or sparse).
+
+    ``bound`` is keyword-only so the coarsening class itself, or a ``partial`` of it,
+    is a factory.
+    """
+
+    def __call__(self, w: torch.Tensor, *, bound: CoarseBound) -> _BootCMatchCoarseningStrategy:
+        """Seed a coarsening with ``w``, reporting its sweeps to the hierarchy's ``bound``."""
+        ...
 
 
 def _build_hierarchy(
     matrix: torch.Tensor,
     coarsening: _BootCMatchCoarseningStrategy,
     max_levels: int,
-    max_coarse: int,
+    bound: CoarseBound,
 ) -> MultigridHierarchy:
-    """Coarsen ``matrix`` down to ``max_levels``/``max_coarse`` (TOMS Algorithm 2's outer while).
+    """Coarsen ``matrix`` down to ``max_levels``/``bound`` (TOMS Algorithm 2's outer while).
 
     Mirrors ``bootstrap_setup.BootstrapSetup._build_levels``'s degenerate-
     coarsening guard: a coarsening pass is discarded, and the loop stops
@@ -75,16 +103,17 @@ def _build_hierarchy(
     Args:
         matrix (torch.Tensor): Finest-level matrix.
         coarsening (_BootCMatchCoarseningStrategy): Coarsening strategy,
-            already seeded with the finest-level smooth vector.
+            already seeded with the finest-level smooth vector and reporting to ``bound``.
         max_levels (int): Maximum number of levels, including the finest.
-        max_coarse (int): Stop coarsening at this many coarse nodes.
+        bound (CoarseBound): Stop coarsening at ``bound.limit`` coarse nodes; the
+            coarsening may raise the limit while it builds a level.
 
     Returns:
         MultigridHierarchy: Levels from finest to coarsest.
     """
     fine: list[MultigridFineLevel] = []
     current = matrix
-    while len(fine) < max_levels - 1 and current.shape[0] > max_coarse:
+    while len(fine) < max_levels - 1 and current.shape[0] > bound.limit:
         coarse_matrix, transfer = coarsening.build_transfer(current)
         if coarse_matrix.shape[0] == 0 or coarse_matrix.shape[0] >= current.shape[0]:
             break
@@ -125,10 +154,10 @@ class BootCMatchSetup:
             hierarchy in the composite (one instance, many hierarchies -
             ``MultigridCycle.apply`` takes the hierarchy as a parameter).
         draw (Callable[[int], torch.Tensor]): Uniform ``[0, 1)``
-            random-vector source for the seed smooth vector and each
-            power-iteration restart.
+            random-vector source for each power-iteration restart.
         max_levels (int): Maximum number of levels per hierarchy.
-        max_coarse (int): Stop coarsening at this many coarse nodes.
+        max_coarse (int | None): Stop coarsening at this many coarse nodes;
+            ``None`` applies ``toms_max_coarse`` to the finest dimension.
         k_max (int): Power-iteration sweeps per outer-loop round.
         rho_desired (float): Target asymptotic convergence rate; the loop
             stops adding hierarchies once the composite meets it. Default
@@ -140,6 +169,8 @@ class BootCMatchSetup:
             problems instead of stopping early.
         max_hierarchies (int): Hard cap on the number of hierarchies in the
             composite, regardless of ``rho_desired``.
+        coarse_size_rule (CoarseSizeRule): How each hierarchy's coarse-size bound
+            evolves while it is built.
 
     References:
         - D'Ambra, Filippone, Vassilevski (2018). BootCMatch: a Software
@@ -150,11 +181,12 @@ class BootCMatchSetup:
     coarsening_factory: _CoarseningFactory
     cycle: MultigridCycle
     draw: Callable[[int], torch.Tensor]
-    max_levels: int = 10
-    max_coarse: int = 10
+    max_levels: int = TOMS_MAX_LEVELS
+    max_coarse: int | None = None
     k_max: int = 10
     rho_desired: float = 0.8
     max_hierarchies: int = 5
+    coarse_size_rule: CoarseSizeRule = CoarseSizeRule.FIXED
 
     def run(
         self, matrix: torch.Tensor, seed_vector: torch.Tensor | None = None
@@ -171,7 +203,9 @@ class BootCMatchSetup:
             hierarchies built so far, each one product ``A x`` and one
             ``cycle.apply`` (``W_cyc``, ``D_cyc``, ``L_cyc``, the cycle's Apply
             Cost), so ``C = k_max r(r + 1) / 2`` cycles in all, plus two A-norms per
-            round (``2z + 2n`` each).
+            round (``2z + 2n`` each). A composite that reaches ``max_hierarchies``
+            skips its last round (``C = k_max r(r - 1) / 2``; none for
+            ``max_hierarchies = 1``).
             ``W = sum_j (W_bt,j + W_prep,j) + C (2z + n + W_cyc) + r (4z + 4n)``,
             ``Q`` the SpMV and cycle bytes of those steps,
             ``D = sum_j (D_bt,j + D_prep,j) + C (D_cyc + ceil(log2 m) + 2)
@@ -188,7 +222,11 @@ class BootCMatchSetup:
             matrix (torch.Tensor): SPD system matrix, shape ``(n, n)``
                 (dense or sparse CSR).
             seed_vector (torch.Tensor | None): Initial smooth vector
-                ``w_0``; ``None`` draws one via ``self.draw``.
+                ``w_0``; ``None`` takes the constant vector, the reference
+                software's choice (its drivers call
+                ``bcm_VectorSetConstantValues(w, 1.0)``). A random ``w_0`` leaves
+                the first hierarchy blind to the near-null space of a Laplacian,
+                and the composite then meets ``rho_desired`` without a second one.
 
         Returns:
             tuple[PreparedHierarchy, ...]: The composite's hierarchies,
@@ -198,18 +236,14 @@ class BootCMatchSetup:
         w = (
             seed_vector
             if seed_vector is not None
-            else self.draw(n).to(dtype=matrix.dtype, device=matrix.device)
+            else torch.ones(n, dtype=matrix.dtype, device=matrix.device)
         )
-        hierarchies = [
-            self.cycle.prepare(
-                _build_hierarchy(
-                    matrix, self.coarsening_factory(w), self.max_levels, self.max_coarse
-                )
-            )
-        ]
+        max_coarse = self.max_coarse if self.max_coarse is not None else toms_max_coarse(n)
+        hierarchies = [self.cycle.prepare(self._hierarchy(matrix, w, max_coarse))]
 
         eps = torch.finfo(matrix.dtype).eps
-        while True:
+        # A full composite skips the rate measurement: its only use is to stop adding.
+        while len(hierarchies) < self.max_hierarchies:
             x = self.draw(n).to(dtype=matrix.dtype, device=matrix.device)
             norm_before = _a_norm(matrix, x)
             for _ in range(self.k_max):
@@ -219,16 +253,27 @@ class BootCMatchSetup:
             norm_now = _a_norm(matrix, x)
             rho = (norm_now / norm_before.clamp_min(eps)) ** (1.0 / self.k_max)
 
-            if rho <= self.rho_desired or len(hierarchies) >= self.max_hierarchies:
+            if rho <= self.rho_desired:
                 break
 
-            w = x
-            hierarchies.append(
-                self.cycle.prepare(
-                    _build_hierarchy(
-                        matrix, self.coarsening_factory(w), self.max_levels, self.max_coarse
-                    )
-                )
-            )
+            hierarchies.append(self.cycle.prepare(self._hierarchy(matrix, x, max_coarse)))
 
         return tuple(hierarchies)
+
+    def _hierarchy(
+        self, matrix: torch.Tensor, w: torch.Tensor, max_coarse: int
+    ) -> MultigridHierarchy:
+        """Build one hierarchy seeded with ``w`` under a fresh coarse-size bound.
+
+        Args:
+            matrix (torch.Tensor): Finest-level matrix.
+            w (torch.Tensor): Smooth vector seeding the coarsening.
+            max_coarse (int): Base coarse-size bound.
+
+        Returns:
+            MultigridHierarchy: Levels from finest to coarsest.
+        """
+        bound = CoarseBound(max_coarse=max_coarse, rule=self.coarse_size_rule)
+        return _build_hierarchy(
+            matrix, self.coarsening_factory(w, bound=bound), self.max_levels, bound
+        )

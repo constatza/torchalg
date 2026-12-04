@@ -11,6 +11,13 @@ the schedule construction, the sorts and every host synchronization.
 
 The reuse key is ``crow``/``col`` (``ILU0Pattern.matches``): an explicitly
 stored zero stays in the pattern, unlike IC(0)'s non-zero mask.
+
+References:
+    - Saad, Y. (2003). Iterative Methods for Sparse Linear Systems, 2nd ed.
+      SIAM. Sec. 10.3.2, Algorithm 10.4 (ILU(0)).
+    - Anderson, E., & Saad, Y. (1989). Solving sparse triangular linear
+      systems on parallel computers. Int. J. High Speed Comput. 1(1), 73-95
+      (the level schedule planned here).
 """
 
 from __future__ import annotations

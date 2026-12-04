@@ -44,12 +44,6 @@ pub enum NativeError {
         /// Position in the pivot array.
         position: usize,
     },
-    /// A visit order entry is not a node.
-    #[error("order entry out of range at position {position}")]
-    Order {
-        /// Position in the order array.
-        position: usize,
-    },
     /// A dependency edge is out of range, out of row order or not strict.
     #[error(
         "dependency edge at position {position} is out of range, out of row order or not strict"

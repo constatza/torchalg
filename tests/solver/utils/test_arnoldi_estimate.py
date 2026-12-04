@@ -17,6 +17,7 @@ from torchalg.utils.spectral import (
     _classical_gram_schmidt,
     approximate_spectral_radius,
 )
+from torchalg.utils.weak_cache import fresh_memos
 
 SCALAR_CONVERSIONS = ("__bool__", "__float__", "__int__", "item")
 """Tensor methods that force a device-to-host sync when the tensor lives on a device."""
@@ -48,13 +49,13 @@ class _LaunchCounter(TorchDispatchMode):
 class TestArnoldiEquivalence:
     """The CPU estimate is the frozen reference; the block variant agrees to rounding."""
 
-    def test_cpu_default_is_bit_identical_to_reference(
+    def test_cpu_default_matches_reference_to_rounding(
         self, arnoldi_matrix: torch.Tensor, test_seed: int
     ) -> None:
-        """The CPU keeps modified Gram-Schmidt, so the estimate does not change at all."""
+        """The CPU keeps modified Gram-Schmidt; only the real-dtype restart changes rounding."""
         new = approximate_spectral_radius(arnoldi_matrix, _seeded_draw(test_seed))
         old = reference_spectral_radius(arnoldi_matrix, _seeded_draw(test_seed))
-        assert torch.equal(new, old)
+        torch.testing.assert_close(new, old, rtol=1e-12, atol=0.0)
 
     def test_classical_variant_matches_reference(
         self, arnoldi_matrix: torch.Tensor, test_seed: int, monkeypatch: pytest.MonkeyPatch
@@ -128,7 +129,8 @@ class TestArnoldiIndexNarrowing:
         for maxiter in (5, 15):
             # The MKL SpMV narrows inside the kernel, below the dispatcher, so only the
             # profiler sees its ``_to_copy`` calls.
-            with profile() as prof:
+            # A cold memo per run: a warm one would skip the one narrowing both runs share.
+            with fresh_memos(), profile() as prof:
                 approximate_spectral_radius(
                     int64_csr_laplacian, _seeded_draw(test_seed), restart=0, maxiter=maxiter
                 )

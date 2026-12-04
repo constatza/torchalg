@@ -29,9 +29,9 @@ against ``batched_k.native_cycles`` (``k`` native cycle calls), asserted equal t
 ``AGREEMENT``.
 
 Run the quick subset (lap2d n = 10 000 and box3d n = 27 000, every method, k in {4, 16},
-4 and 6 threads, the fixed window and the AMG apply, 3 rounds; under two minutes)::
+4 or 6 threads (the session's ``TORCHALG_BENCH_THREADS``), the fixed window and the AMG apply, 3 rounds; under two minutes)::
 
-    TORCHALG_BATCHED_K_ROUNDS=3 TORCHALG_BENCH_OUT=batched_k.json \
+    TORCHALG_BENCH_THREADS=4 TORCHALG_BATCHED_K_ROUNDS=3 TORCHALG_BENCH_OUT=batched_k.json \
         uv run pytest benchmarks/algorithms/bench_batched_k.py -m benchmark \
         -k "(test_fixed_window or test_amg_block_apply) and (lap2d-n10000 or box3d-n27000) and (k4 or k16)"
     uv run python -m benchmarks.algorithms.batched_k --report batched_k.json
@@ -44,7 +44,7 @@ by the to-convergence cells at k = 64). ``TORCHALG_BATCHED_K_ROUNDS`` sets the t
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from functools import partial
 
 import pytest
@@ -87,10 +87,10 @@ from benchmarks.algorithms.batched_k import (
     system_matrix,
     system_shape,
     torch_loop,
-    torch_threads,
 )
 from benchmarks.cases import MatrixCase
 from benchmarks.conftest import Record
+from benchmarks.execution import ExecutionSession
 from benchmarks.harness import DEFAULT_REPEATS, Level, Measurement, Params, ResultSink
 from torchalg.batched_cg import BatchedPCGSolver
 from torchalg.preconditioners.base import Preconditioner
@@ -136,9 +136,11 @@ def amg_gs(batched_case: MatrixCase, matrix: torch.Tensor) -> Preconditioner:
 
 
 @pytest.fixture(params=THREADS, ids=lambda threads: f"threads{threads}")
-def threads(request: pytest.FixtureRequest) -> Iterator[int]:
-    with torch_threads(request.param):
-        yield request.param
+def threads(request: pytest.FixtureRequest, execution: ExecutionSession) -> int:
+    """The session's profile fixes the thread count, so only its own ``threads`` cell runs."""
+    if request.param != execution.profile.threads:
+        pytest.skip(f"session runs {execution.profile.threads} threads (TORCHALG_BENCH_THREADS)")
+    return request.param
 
 
 @pytest.fixture(params=KS, ids=lambda k: f"k{k}")

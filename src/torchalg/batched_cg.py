@@ -11,6 +11,13 @@ It is a separate solver, not a mode of ``IterativeSolverBase``: that engine is b
 around one host-synchronised scalar stopping test, overflow-safe recomputation and scalar
 telemetry, none of which a fixed-length batched run needs. The two share the
 shape-neutral kernels of ``torchalg.utils.cg_kernels``.
+
+References:
+    - Saad, Y. (2003). Iterative Methods for Sparse Linear Systems, 2nd ed.
+      SIAM. Sec. 9.2.1, Algorithm 9.1 (preconditioned conjugate gradient).
+    - O'Leary, D. P. (1980). The block conjugate gradient algorithm and
+      related methods. Linear Algebra Appl. 29, 293-322 (the block method
+      this solver is not).
 """
 
 from __future__ import annotations

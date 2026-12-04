@@ -13,7 +13,10 @@ The selection is collected once (against the head source) and split into chunks 
 ``ABBA``, so drift (thermal, background load) hits both sides of a cell alike. Every
 pytest process writes one file under ``artifacts/benchmarks/ab/<base>-<head>/<stage>/chunks/``;
 they are merged into one ``<stage>/<side>-r<round>.json`` per (ref, round), which
-``benchmarks.compare`` also reads. A cell's time is the median over its rounds.
+``benchmarks.compare`` also reads, keeping every chunk's environment. A cell's time is the
+median over its rounds. Every pytest process runs under the execution profile of
+``--threads`` and ``--cpus`` (:mod:`benchmarks.execution`), and fails rather than record a
+cell that broke it.
 
 The gate has two stages. The ``screen`` times every chunk ``--rounds`` times per ref; every
 chunk holding a cell the screen calls improved or regressed is rerun ``--confirm-rounds``
@@ -70,7 +73,15 @@ from benchmarks.compare import (
     median_seconds,
 )
 from benchmarks.cost.recorder import OpCounts
+from benchmarks.execution import (
+    NO_CPUS_REQUESTED,
+    ExecutionProfile,
+    Pinned,
+    Unpinned,
+    profile_env,
+)
 from benchmarks.harness import COUNT_ENV, OUTPUT_ENV, RESULTS_DIR
+from benchmarks.machine import parse_cpu_list
 
 EXACT_RESULT_FIELDS = ("iterations", "max_iterations", "converged")
 """Measurement outputs compared exactly; residuals are floats and may move with rounding."""
@@ -446,8 +457,9 @@ def _run_chunk(
     nodes: Sequence[str],
     pytest_args: Sequence[str],
     count: bool,
+    profile: ExecutionProfile,
 ) -> int:
-    env = _suite_env(tree)
+    env = _suite_env(tree) | profile_env(profile)
     env[OUTPUT_ENV] = str(result)
     if count:
         env[COUNT_ENV] = "1"
@@ -459,9 +471,10 @@ def _merge(chunks: Sequence[Path], merged: Path) -> list[RawMeasurement]:
     """Join one (side, round)'s chunk files into one result file ``compare`` can read."""
     payloads = [json.loads(path.read_text()) for path in chunks if path.exists()]
     measurements = [m for payload in payloads for m in payload["measurements"]]
-    environment = payloads[0]["environment"] if payloads else {}
+    # Each chunk is its own process: its load, placement and thread peaks differ.
+    environments = [payload["environment"] for payload in payloads]
     merged.write_text(
-        json.dumps({"environment": environment, "measurements": measurements}, indent=2)
+        json.dumps({"environments": environments, "measurements": measurements}, indent=2)
     )
     return measurements
 
@@ -486,6 +499,7 @@ class Suite:
     refs: Mapping[Side, str]
     trees: Mapping[Side, Path]
     pytest_args: Sequence[str]
+    profile: ExecutionProfile
 
 
 def _measure(
@@ -501,7 +515,13 @@ def _measure(
             print(f"[{chunk_index + 1}/{len(chunks)}] {chunks[chunk_index][0]}", flush=True)
         result = chunk_dir / f"{side}-r{round_index}-c{chunk_index:04d}.json"
         exit_code = _run_chunk(
-            suite.repo, suite.trees[side], result, chunks[chunk_index], suite.pytest_args, count
+            suite.repo,
+            suite.trees[side],
+            result,
+            chunks[chunk_index],
+            suite.pytest_args,
+            count,
+            suite.profile,
         )
         if exit_code != 0:
             log = result.with_suffix(".log")
@@ -631,6 +651,17 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--no-fail", action="store_true", help="always exit 0")
     parser.add_argument("--count", action="store_true", help=f"record counts ({COUNT_ENV}=1)")
+    parser.add_argument(
+        "--threads",
+        type=int,
+        required=True,
+        help="threads per pytest process: torch, rayon, OpenMP and every BLAS pool",
+    )
+    parser.add_argument(
+        "--cpus",
+        type=parse_cpu_list,
+        help="cpu list to pin each process to (0-3,8); refused if it does not read back",
+    )
     return parser
 
 
@@ -655,11 +686,16 @@ def main() -> None:
     pytest_args = ["-m", markers, *(["-k", args.keyword] if args.keyword else [])]
 
     tolerance = Tolerance(args.threshold, args.min_time)
+    try:
+        placement = Unpinned(NO_CPUS_REQUESTED) if args.cpus is None else Pinned(args.cpus)
+        profile = ExecutionProfile(threads=args.threads, placement=placement)
+    except ValueError as error:
+        raise SystemExit(f"--threads/--cpus: {error}") from error
     with _checkouts(repo, refs) as trees:
         for tree in trees.values():
             _install_native(repo, tree)
             _verify_import(repo, tree)
-        suite = Suite(repo=repo, refs=refs, trees=trees, pytest_args=pytest_args)
+        suite = Suite(repo=repo, refs=refs, trees=trees, pytest_args=pytest_args, profile=profile)
         nodes = _collect(repo, trees[Side.HEAD], pytest_args)
         chunks = [nodes[i : i + args.chunk] for i in range(0, len(nodes), args.chunk)]
         print(f"{len(nodes)} benchmarks in {len(chunks)} chunks x {args.rounds} rounds x 2 refs")

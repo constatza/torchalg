@@ -1,9 +1,11 @@
 """Spectral damping rules for weighted Jacobi, built on a pure ``rho(D^-1 A)`` estimate.
 
-Two roles use the same operator ``D^-1 A`` with different nominal damping,
-divided by its spectral radius ``rho`` (PyAMG's rules):
+Three roles use the same operator ``D^-1 A`` with different nominal damping,
+divided by its spectral radius ``rho``:
 
-- **relaxation** (smoothing the error every cycle): ``omega = 1 / rho``;
+- **relaxation** (smoothing the error every cycle, PyAMG's default): ``omega = 1 / rho``;
+- **smoothing rule** (the SA presets' relaxation, minimax over ``[rho/2, rho]``,
+  Briggs, Henson & McCormick 2000): ``omega = (4/3) / rho``;
 - **prolongation smoothing** (smoothing the interpolation once, at setup,
   Vanek, Mandel & Brezina 1996): ``omega = (4/3) / rho``.
 
@@ -20,6 +22,8 @@ References:
     - PyAMG 5.3.0, ``relaxation/smoothing.py`` (``rho_D_inv_A``) and
       ``aggregation/smooth.py`` (``jacobi_prolongation_smoother``).
     - Vanek, P., Mandel, J., & Brezina, M. (1996). Computing, 56(3), 179-196.
+    - Briggs, W. L., Henson, V. E., & McCormick, S. F. (2000). *A Multigrid Tutorial*
+      (2nd ed.). SIAM. doi:10.1137/1.9780898719505. §2 (weighted Jacobi smoothing factor).
 """
 
 from __future__ import annotations
@@ -34,6 +38,14 @@ RELAXATION_NOMINAL = 1.0
 
 PROLONGATION_NOMINAL = 4.0 / 3.0
 """Nominal Jacobi damping for prolongator smoothing: ``omega = (4/3) / rho``."""
+
+SMOOTHING_NOMINAL = 4.0 / 3.0
+"""Nominal Jacobi damping for a smoother that targets the upper half of the spectrum:
+``omega = (4/3) / rho`` equalizes ``|1 - omega lambda| = 1/3`` at ``lambda = rho/2`` and
+``lambda = rho``, the minimax over ``[rho/2, rho]`` (Briggs, Henson & McCormick 2000,
+§2: ``omega = 2/3`` damps the oscillatory modes of the 1-D model problem, ``rho = 2``,
+by ``1/3``). The same value as ``PROLONGATION_NOMINAL``, a different role: the SA
+presets' solve-time relaxation, measured faster overall than ``1 / rho``."""
 
 _SEED = 0
 
@@ -110,7 +122,8 @@ def jacobi_omega(
 
     Args:
         matrix (torch.Tensor): Matrix the damping is applied to.
-        nominal (float): ``RELAXATION_NOMINAL`` or ``PROLONGATION_NOMINAL``.
+        nominal (float): ``RELAXATION_NOMINAL``, ``SMOOTHING_NOMINAL`` or
+            ``PROLONGATION_NOMINAL``.
         override (float | torch.Tensor | None): Explicit omega; ``None``
             selects the spectral rule.
 

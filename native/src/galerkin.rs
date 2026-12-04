@@ -9,6 +9,12 @@
 //! each output row's columns and keeps entries that cancel to zero, as torch does.
 //! `Par::Seq`: rows are independent, but faer's parallel split needs its rayon feature,
 //! which stays off (one pool, `crate::par`).
+//!
+//! # References
+//!
+//! - Gustavson, F. G. (1978). Two fast algorithms for sparse matrices: multiplication
+//!   and permuted transposition. *ACM Transactions on Mathematical Software*, 4(3),
+//!   250-269. The row-by-row sparse product into a dense accumulator.
 #![forbid(unsafe_code)]
 
 use crate::csr::{Csr, CsrRef, check, faer_shape};

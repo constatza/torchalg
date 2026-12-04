@@ -22,6 +22,11 @@ coarse-identity-row scatter step) - this class never writes a new
 materialization kernel. The Galerkin coarse operator reuses a plain
 ``P.T @ A @ P`` matmul chain, exactly as the dense ``BAMGCoarsening``
 already does for its own Galerkin product.
+
+References:
+    - D'Ambra, P., Filippone, S., & Vassilevski, P. S. (2018). BootCMatch: A
+      Software Package for Bootstrap AMG Based on Graph Weighted Matching.
+      ACM Transactions on Mathematical Software, 44(4), 1-25.
 """
 
 from __future__ import annotations
@@ -29,6 +34,7 @@ from __future__ import annotations
 import torch
 
 from torchalg.utils.bootcmatch_aggregation import bootcmatch_aggregates_from_matching
+from torchalg.utils.bootcmatch_options import CoarseBound, MatchingWeights, matching_weight_values
 from torchalg.utils.dense_transfer import DenseTransferOperator
 
 from ._bootcmatch_matching import bootcmatch_parallel_matching
@@ -47,15 +53,33 @@ class BootCMatchCoarsening:
 
     Args:
         w (torch.Tensor): Smooth vector for this level, shape ``(n,)``.
+        matching_sweeps (int): Pairwise matchings composed into one level
+            (TOMS Section 3): ``s`` sweeps multiply ``s`` consecutive pairwise
+            prolongators, so aggregates hold up to ``2^s`` nodes.
+        weights (MatchingWeights): Transform of the edge weights before matching.
+        bound (CoarseBound | None): The hierarchy's coarse-size bound, told of every
+            sweep and able to end a level's sweeps early; ``None`` runs every sweep.
     """
 
-    def __init__(self, w: torch.Tensor) -> None:
-        """Store the finest-level smooth vector.
+    def __init__(
+        self,
+        w: torch.Tensor,
+        matching_sweeps: int = 1,
+        weights: MatchingWeights = MatchingWeights.RAW,
+        bound: CoarseBound | None = None,
+    ) -> None:
+        """Store the finest-level smooth vector, the sweeps per level and the options.
 
         Args:
             w (torch.Tensor): Smooth vector, shape ``(n,)``.
+            matching_sweeps (int): Pairwise matchings composed into one level.
+            weights (MatchingWeights): Transform of the edge weights before matching.
+            bound (CoarseBound | None): The hierarchy's coarse-size bound, or ``None``.
         """
         self._vectors: dict[int, torch.Tensor] = {w.shape[0]: w}
+        self._matching_sweeps = matching_sweeps
+        self._weights = weights
+        self._bound = bound
         self._last_prolongation: torch.Tensor | None = None
 
     def smooth_vector_for(self, matrix: torch.Tensor) -> torch.Tensor:
@@ -80,7 +104,7 @@ class BootCMatchCoarsening:
 
     @property
     def last_prolongation(self) -> torch.Tensor:
-        """Dense prolongation tensor ``P`` from the most recent ``build_transfer`` call.
+        """Dense prolongation tensor ``P`` (all sweeps composed) from the last ``build_transfer``.
 
         Returns:
             torch.Tensor: Prolongation matrix, shape ``(n, n_c)``.
@@ -118,6 +142,10 @@ class BootCMatchCoarsening:
             Work-depth: every round is fully parallel over the ``n^2`` positions, so
             the depth is set by ``R``, not by ``n`` (unlike the host-sequential
             aggregation of ``AggregationCoarsening``).
+            Sweeps: with ``s = matching_sweeps`` the steps above repeat on each
+            successive coarse matrix (each about half the previous size) and ``s - 1``
+            products chain the prolongators (one entry per row, ``W = O(n)``), so every
+            total grows by less than a factor of 2.
 
         Args:
             A (torch.Tensor): Fine-grid matrix, shape ``(n, n)``.
@@ -125,8 +153,41 @@ class BootCMatchCoarsening:
         Returns:
             tuple[torch.Tensor, DenseTransferOperator]: ``(A_coarse, transfer)``.
         """
+        coarse_matrix, prolongation = self._pairwise(A)
+        n_fine = A.shape[0]
+        for _ in range(self._matching_sweeps - 1):
+            if not 0 < coarse_matrix.shape[0] < n_fine or self._sweep_done(
+                n_fine, coarse_matrix.shape[0]
+            ):
+                break
+            next_matrix, next_prolongation = self._pairwise(coarse_matrix)
+            if not 0 < next_matrix.shape[0] < coarse_matrix.shape[0]:
+                break
+            n_fine = coarse_matrix.shape[0]
+            coarse_matrix, prolongation = next_matrix, prolongation @ next_prolongation
+        else:
+            # The last kept sweep has not been reported to the bound yet.
+            if 0 < coarse_matrix.shape[0] < n_fine:
+                self._sweep_done(n_fine, coarse_matrix.shape[0])
+        self._last_prolongation = prolongation
+        return coarse_matrix, DenseTransferOperator(prolongation)
+
+    def _sweep_done(self, n_fine: int, n_coarse: int) -> bool:
+        """Report one kept sweep to the bound; ``True`` ends the level's sweeps."""
+        return self._bound is not None and self._bound.sweep_done(n_fine, n_coarse)
+
+    def _pairwise(self, A: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """One pairwise matching of ``A``: ``(P^T A P, P)``, storing ``P^T w`` for the coarse grid.
+
+        Args:
+            A (torch.Tensor): Fine-grid matrix, shape ``(n, n)``.
+
+        Returns:
+            tuple[torch.Tensor, torch.Tensor]: Coarse matrix and prolongator.
+        """
         w = self._vectors[A.shape[0]]
         weights, fine_only_mask = bootcmatch_edge_weights(w, A)
+        weights = matching_weight_values(weights, self._weights)
         match_of = bootcmatch_parallel_matching(weights, fine_only_mask)
         row, col, value, n_coarse = bootcmatch_aggregates_from_matching(w, match_of)
 
@@ -135,6 +196,5 @@ class BootCMatchCoarsening:
         prolongation[row, col] = value.to(A.dtype)
 
         coarse_matrix = prolongation.T @ A @ prolongation
-        self._last_prolongation = prolongation
         self._vectors[coarse_matrix.shape[0]] = prolongation.T @ w
-        return coarse_matrix, DenseTransferOperator(prolongation)
+        return coarse_matrix, prolongation

@@ -84,10 +84,14 @@ def test_independent_set_matches_oracle(spd_csr: torch.Tensor, priority: torch.T
     candidates = torch.ones(spd_csr.shape[0], dtype=torch.bool)
     candidates[::3] = False
 
-    got = _independent_set_of(candidates, spd_csr, priority, guidance_graph=spd_csr)
+    fine = torch.ones_like(candidates)
+    fine[::5] = False
+    candidates &= fine
+
+    got = _independent_set_of(candidates, spd_csr, priority, fine, guidance_graph=spd_csr)
 
     assert got.dtype == torch.bool
-    assert torch.equal(got, torch_independent_set(candidates, spd_csr, priority))
+    assert torch.equal(got, torch_independent_set(candidates, spd_csr, priority, fine))
 
 
 def test_independent_set_with_default_graph(spd_csr: torch.Tensor, priority: torch.Tensor) -> None:
@@ -95,9 +99,11 @@ def test_independent_set_with_default_graph(spd_csr: torch.Tensor, priority: tor
 
     candidates = torch.ones(spd_csr.shape[0], dtype=torch.bool)
 
-    got = _independent_set_of(candidates, spd_csr, priority)
+    got = _independent_set_of(candidates, spd_csr, priority, candidates)
 
-    expected = torch_independent_set(candidates, sparse_depth_neighborhood(spd_csr, 1), priority)
+    expected = torch_independent_set(
+        candidates, sparse_depth_neighborhood(spd_csr, 1), priority, candidates
+    )
     assert torch.equal(got, expected)
 
 
@@ -116,10 +122,11 @@ def test_bootstrap_hierarchy_and_iterations_match_oracle(
     monkeypatch.setattr(
         cr_module,
         "_independent_set_of",
-        lambda candidates, matrix, priority, guidance_graph=None: torch_independent_set(
+        lambda candidates, matrix, measure, fine, guidance_graph=None: torch_independent_set(
             candidates,
             guidance_graph if guidance_graph is not None else _default_graph(matrix),
-            priority,
+            measure,
+            fine,
         ),
     )
 

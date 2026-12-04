@@ -11,6 +11,15 @@ anything. They live here once instead of being copied per preset.
 
 No hierarchy-construction formula lives here, only wiring shared by both
 presets.
+
+References:
+    - Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2011). Bootstrap
+      AMG. SIAM J. Sci. Comput. 33(2), 612-632. Cited as [BAMG11].
+    - Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2015). Bootstrap
+      algebraic multigrid: status report, open problems, and outlook. Numer.
+      Math. Theor. Meth. Appl. 8(1), 112-135. arXiv:1406.1819. Cited as
+      [STATUS14]: Table 1 (two-grid results with two pre- and two
+      post-smoothing steps).
 """
 
 from __future__ import annotations
@@ -19,7 +28,7 @@ from collections.abc import Callable
 
 import torch
 
-from torchalg.multigrid.coarse_solve import pseudo_inverse_coarse_solver
+from torchalg.multigrid.coarse_solve import CoarseSolverFactory, pseudo_inverse_coarse_solver
 
 from .cycle import VCycle
 from .protocols import MultigridSmoother
@@ -40,18 +49,25 @@ cycles are built separately so changing their smoother cannot perturb setup.
 """
 
 
-def prebuilt_cycle(smoother: MultigridSmoother, n_pre: int = 1, n_post: int = 1) -> VCycle:
+def prebuilt_cycle(
+    smoother: MultigridSmoother,
+    n_pre: int = 1,
+    n_post: int = 1,
+    coarse_solver_factory: CoarseSolverFactory = pseudo_inverse_coarse_solver,
+) -> VCycle:
     """Build the solve-time cycle for a prebuilt hierarchy preset, V(1,1) by default.
 
     [STATUS14] treats pre/post sweep counts as experiment-specific rather
-    than mandated (its Table 1 sweeps eta = 2, 4, 6, 8; V(2,2) is a reported
-    configuration, not a required setting) - callers may override the
-    historical V(1,1) default.
+    than mandated (its Table 1 reports two-grid methods with two pre- and
+    two post-smoothing steps while it varies the test-vector relaxation
+    count eta = 2, 4, 6, 8; V(2,2) is a reported configuration, not a
+    required setting) - callers may override the historical V(1,1) default.
 
     Args:
         smoother (MultigridSmoother): Solve-time smoothing strategy.
         n_pre (int): Pre-smoothing steps.
         n_post (int): Post-smoothing steps.
+        coarse_solver_factory (CoarseSolverFactory): Coarsest-level solve.
 
     Returns:
         VCycle: Symmetric-step cycle with a pseudo-inverse coarse solve.
@@ -60,7 +76,7 @@ def prebuilt_cycle(smoother: MultigridSmoother, n_pre: int = 1, n_post: int = 1)
         smoother,
         n_pre=n_pre,
         n_post=n_post,
-        coarse_solver_factory=pseudo_inverse_coarse_solver,
+        coarse_solver_factory=coarse_solver_factory,
     )
 
 

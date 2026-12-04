@@ -4,6 +4,8 @@ Run with ``uv run pytest benchmarks -m benchmark``. Each session writes one JSON
 ``artifacts/benchmarks/`` (override with ``TORCHALG_BENCH_OUT``); compare two runs with
 ``python -m benchmarks.compare before.json after.json``. With ``TORCHALG_BENCH_COUNT=1``
 every measurement also carries the operation counts of one extra untimed call.
+``TORCHALG_BENCH_THREADS`` (and optionally ``TORCHALG_BENCH_CPUS``) is required: see
+``benchmarks.execution``; ``benchmarks.ab`` sets both from ``--threads``/``--cpus``.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ import torch
 
 from benchmarks.cases import MatrixCase, default_cases
 from benchmarks.cost.recorder import count_ops
+from benchmarks.execution import ExecutionSession, profile_from_env, start
 from benchmarks.harness import (
     COUNT_ENV,
     DEFAULT_REPEATS,
@@ -45,13 +48,20 @@ def _available_devices() -> list[str]:
     return ["cpu", *(["cuda"] if torch.cuda.is_available() else [])]
 
 
+@pytest.fixture(scope="session", autouse=True)
+def execution() -> ExecutionSession:
+    """Apply the session's execution profile (``TORCHALG_BENCH_THREADS``, ``_CPUS``); required."""
+    return start(profile_from_env(os.environ))
+
+
 @pytest.fixture(scope="session")
-def result_sink() -> Iterator[ResultSink]:
+def result_sink(execution: ExecutionSession) -> Iterator[ResultSink]:
     sink = ResultSink()
     yield sink
+    manifest = execution.finish()  # raises, writing nothing, when the thread cap broke
     if sink.measurements:
         default = RESULTS_DIR / f"{datetime.now(UTC):%Y%m%d-%H%M%S}.json"
-        sink.write(Path(os.environ.get(OUTPUT_ENV, default)))
+        sink.write(Path(os.environ.get(OUTPUT_ENV, default)), manifest)
 
 
 @pytest.fixture(scope="session")
@@ -92,7 +102,11 @@ def rhs(case: MatrixCase, dtype: torch.dtype, device: torch.device) -> torch.Ten
 
 @pytest.fixture
 def record(
-    result_sink: ResultSink, device: torch.device, dtype: torch.dtype, counting: bool
+    result_sink: ResultSink,
+    execution: ExecutionSession,
+    device: torch.device,
+    dtype: torch.dtype,
+    counting: bool,
 ) -> Callable[..., Measurement]:
     """Time ``fn`` and store the measurement; returns it so a test can also assert on ``extra``.
 
@@ -109,7 +123,10 @@ def record(
         warmups: int = DEFAULT_WARMUPS,
         extra: Params | None = None,
     ) -> Measurement:
-        median, minimum, runs = time_callable(fn, device=device, repeats=repeats, warmups=warmups)
+        with execution.monitor():
+            median, minimum, runs = time_callable(
+                fn, device=device, repeats=repeats, warmups=warmups
+            )
         counts = count_ops(fn) if counting else None
         measurement = Measurement(
             level=level,

@@ -11,7 +11,7 @@ Size caps keep the whole suite within minutes on a CPU: dense IC(0)/ILU are mask
 column sweeps and dense adaptive/bootstrap setups cost tens of seconds near n = 3000,
 so they skip the n = 10000 case. Dense Jacobi stops at n = 10000 (dense storage), so the
 large cases (``benchmarks.cases.large_csr_cases``) are CSR-only. Sparse variants run every
-case except sparse bootstrap AMG beyond n = 30 000 (setup about 2.1 s at n = 27 000).
+case except sparse bootstrap AMG beyond n = 30 000 (setup about 1.5 s at n = 27 000).
 """
 
 from __future__ import annotations
@@ -22,8 +22,8 @@ from enum import StrEnum
 from math import ceil, sqrt
 
 import torch
-from scipy.sparse.linalg import splu
 
+from benchmarks.algorithms.snapshots import POD_SNAPSHOTS, make_snapshots
 from benchmarks.cases import BENCHMARK_SEED, MatrixCase
 from torchalg.multigrid import AMGPreconditioner, VCycle
 from torchalg.preconditioners.base import MatrixSetupPreconditioner
@@ -40,7 +40,11 @@ from torchalg.preconditioners.implementations._masked_factorization import dense
 from torchalg.preconditioners.implementations.amg import vcycle_amg
 from torchalg.preconditioners.implementations.amg.bootcmatch import BootCMatchPreconditioner
 from torchalg.preconditioners.implementations.amg.smoothers import GaussSeidelSmoother
-from torchalg.preconditioners.implementations.pod import PODCoarseningStrategy, compute_pod_basis
+from torchalg.preconditioners.implementations.pod import (
+    BasisRoute,
+    PODCoarseningStrategy,
+    compute_pod_basis,
+)
 from torchalg.sparse.preconditioners.amg.adaptive import (
     AdaptiveSAPreconditioner as SparseAdaptiveSAPreconditioner,
 )
@@ -77,18 +81,13 @@ AMG_THETA = 0.02
 1/26.5 of the diagonal, so the default 0.25 marks every connection weak and leaves nothing to
 aggregate (see the report on the empty-aggregate crash)."""
 
-BOOTCMATCH_MAX_LEVELS = 5
-"""BootCMatch depth cap, as in ``benchmarks/sparse_dense/scaling.py``."""
-
-BOOTCMATCH_CAP_FACTOR = 4
-"""BootCMatch's PCG cap is this multiple of ``sqrt(n)``: 5 levels leave a coarsest grid that
-grows with ``n``, so its count grows like ``sqrt(n)`` on the Laplacian (28 at n=484, 107 at
-n=10000, 305 at n=90000, about ``1.0-1.3 sqrt(n)``); a fixed cap would tighten with size."""
+BOOTCMATCH_MAX_ITERATIONS = 150
+"""BootCMatch's PCG cap: its default hierarchy (constant seed vector, double pairwise
+aggregates down to ``40 n^(1/3)``) needs 11-28 iterations on lap2d and box3d up to n=40000."""
 
 POD_RANK = 16
-POD_SNAPSHOTS = 32
-"""POD-2G fit data: ``POD_SNAPSHOTS`` solves of ``A x = b`` for seeded random ``b``,
-truncated to ``POD_RANK`` modes (two grids, so a 16-dimensional coarse space)."""
+"""POD-2G fit data (``pod_snapshots``) truncated to
+``POD_RANK`` modes (two grids, so a 16-dimensional coarse space)."""
 
 SOLVE_RTOL = 1e-8
 """PCG tolerance of the ``solve`` and ``solve_k`` phases."""
@@ -120,12 +119,33 @@ class Problem:
     rhs_block: torch.Tensor
 
 
-def make_snapshots(case: MatrixCase, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-    """Solve ``A x_i = b_i`` for seeded random ``b_i``; rows are the POD snapshot ensemble."""
-    generator = torch.Generator().manual_seed(BENCHMARK_SEED + 1)
-    right_hand_sides = torch.randn(POD_SNAPSHOTS, case.n, dtype=torch.float64, generator=generator)
-    solutions = splu(case.scipy_matrix.tocsc()).solve(right_hand_sides.numpy().T).T
-    return torch.from_numpy(solutions.copy()).to(dtype=dtype, device=device)
+POD_SNAPSHOT_CACHE: dict[tuple[str, torch.dtype, torch.device], torch.Tensor] = {}
+"""``pod_snapshots`` results by (case id, dtype, device); ``MatrixCase`` holds an unhashable
+SciPy matrix, so the id keys it."""
+
+
+def pod_snapshots(case: MatrixCase, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """The single source of POD fit data for every benchmark: converged-solution rows.
+
+    Memoized per (case, dtype, device) because the ``problem`` fixture asks once per spec and
+    each miss costs a sparse LU plus ``POD_SNAPSHOTS`` solves; callers must not mutate the
+    returned tensor.
+
+    Raises:
+        RuntimeError: If any solve was dropped for a residual above the keep bound, since a
+            short snapshot block would silently shrink the POD basis.
+    """
+    key = (case.id, dtype, device)
+    cached = POD_SNAPSHOT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    solutions = make_snapshots(case, dtype, device)
+    if solutions.dropped:
+        raise RuntimeError(
+            f"{case.id}: {solutions.dropped} of {POD_SNAPSHOTS} POD snapshot solves dropped"
+        )
+    POD_SNAPSHOT_CACHE[key] = solutions.snapshots
+    return solutions.snapshots
 
 
 def make_rhs_block(case: MatrixCase, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
@@ -171,7 +191,9 @@ def _fixed_cap(iterations: int) -> Callable[[int], int]:
 
 def _pod_amg(problem: Problem) -> AMGPreconditioner:
     return AMGPreconditioner(
-        coarsening=PODCoarseningStrategy(compute_pod_basis(problem.snapshots, POD_RANK)),
+        coarsening=PODCoarseningStrategy(
+            compute_pod_basis(problem.snapshots, POD_RANK, route=BasisRoute.SVD)
+        ),
         cycle=VCycle(
             resolve_jacobi_default(None, None),
             n_pre=2,
@@ -194,7 +216,7 @@ DENSE_AMG_REASON = (
 DENSE_BOOTSTRAP_CAP = 2744
 DENSE_BOOTSTRAP_REASON = "dense bootstrap/adaptive setup takes tens of seconds at n~3000"
 SPARSE_BOOTSTRAP_CAP = 30000
-SPARSE_BOOTSTRAP_REASON = "sparse bootstrap setup takes ~2.1 s at n=27000; larger is skipped"
+SPARSE_BOOTSTRAP_REASON = "sparse bootstrap setup takes ~1.5 s at n=27000; larger is skipped"
 
 # Iteration caps are generous multiples of the counts first observed; a method needing
 # more than its cap has regressed, not merely slowed.
@@ -315,16 +337,6 @@ REGISTRY: tuple[PreconditionerSpec, ...] = (
         setup_warmups=0,
     ),
     PreconditionerSpec(
-        "adaptive_sa_gs",
-        Tree.CSR,
-        lambda _p: SparseAdaptiveSAPreconditioner(
-            seed=ALGORITHM_SEED, smoother=SparseGaussSeidelSmoother()
-        ),
-        _fixed_cap(80),
-        setup_repeats=1,
-        setup_warmups=0,
-    ),
-    PreconditionerSpec(
         "bootstrap",
         Tree.DENSE,
         lambda _p: BootstrapAMGPreconditioner(seed=ALGORITHM_SEED),
@@ -345,22 +357,10 @@ REGISTRY: tuple[PreconditionerSpec, ...] = (
         setup_warmups=0,
     ),
     PreconditionerSpec(
-        "bootstrap_gs",
-        Tree.CSR,
-        lambda _p: SparseBootstrapAMGPreconditioner(
-            seed=ALGORITHM_SEED, smoother=SparseGaussSeidelSmoother()
-        ),
-        _fixed_cap(150),
-        max_n=SPARSE_BOOTSTRAP_CAP,
-        cap_reason=SPARSE_BOOTSTRAP_REASON,
-        setup_repeats=1,
-        setup_warmups=0,
-    ),
-    PreconditionerSpec(
         "bootcmatch",
         Tree.DENSE,
-        lambda _p: BootCMatchPreconditioner(seed=ALGORITHM_SEED, max_levels=BOOTCMATCH_MAX_LEVELS),
-        _sqrt_cap(BOOTCMATCH_CAP_FACTOR),
+        lambda _p: BootCMatchPreconditioner(seed=ALGORITHM_SEED),
+        _fixed_cap(BOOTCMATCH_MAX_ITERATIONS),
         max_n=DENSE_AMG_CAP,
         cap_reason=DENSE_AMG_REASON,
         setup_repeats=2,
@@ -369,10 +369,8 @@ REGISTRY: tuple[PreconditionerSpec, ...] = (
     PreconditionerSpec(
         "bootcmatch",
         Tree.CSR,
-        lambda _p: SparseBootCMatchPreconditioner(
-            seed=ALGORITHM_SEED, max_levels=BOOTCMATCH_MAX_LEVELS
-        ),
-        _sqrt_cap(BOOTCMATCH_CAP_FACTOR),
+        lambda _p: SparseBootCMatchPreconditioner(seed=ALGORITHM_SEED),
+        _fixed_cap(BOOTCMATCH_MAX_ITERATIONS),
         setup_repeats=2,
         setup_warmups=0,
     ),
@@ -381,17 +379,16 @@ REGISTRY: tuple[PreconditionerSpec, ...] = (
         Tree.CSR,
         lambda _p: SparseBootCMatchPreconditioner(
             seed=ALGORITHM_SEED,
-            max_levels=BOOTCMATCH_MAX_LEVELS,
             smoother=SparseGaussSeidelSmoother(),
         ),
-        _sqrt_cap(BOOTCMATCH_CAP_FACTOR),
+        _fixed_cap(BOOTCMATCH_MAX_ITERATIONS),
         setup_repeats=2,
         setup_warmups=0,
     ),
     PreconditionerSpec(
         "pod2g",
         Tree.DENSE,
-        lambda p: pod2g_preconditioner(p.snapshots, rank=POD_RANK),
+        lambda p: pod2g_preconditioner(p.snapshots, rank=POD_RANK, route=BasisRoute.SVD),
         _sqrt_cap(12),
         max_n=DENSE_AMG_CAP,
         cap_reason=DENSE_AMG_REASON,

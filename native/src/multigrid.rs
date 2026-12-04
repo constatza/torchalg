@@ -8,9 +8,17 @@
 //! the summation order of the products. A cycle writes into a [`Workspace`] allocated once
 //! per hierarchy user (a PCG solve, one Python apply), not into fresh vectors per level.
 //!
-//! Every level smooths with symmetric Gauss-Seidel, a sequential recurrence on either
-//! path. Weighted Jacobi is four products per level, which here run on one thread against
+//! Every level smooths with symmetric Gauss-Seidel in its prepared order: natural (a
+//! sequential recurrence on either path) or multicolour (each colour class one parallel
+//! step, see `gauss_seidel`). Weighted Jacobi is four products per level, which here run on one thread against
 //! torch's several, and measured slower than the torch cycle; it stays there.
+//!
+//! # References
+//!
+//! - Briggs, W. L., Henson, V. E., and `McCormick`, S. F. (2000). *A Multigrid Tutorial*
+//!   (2nd ed.). SIAM. The V-cycle and the `gamma`-cycle.
+//! - Trottenberg, U., Oosterlee, C. W., and Schüller, A. (2001). *Multigrid*. Academic
+//!   Press.
 #![forbid(unsafe_code)]
 
 use crate::csr::{Csr, CsrRef, check};

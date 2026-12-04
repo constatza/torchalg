@@ -17,6 +17,14 @@
 //! rows of each level resolve in parallel with that same expression, so the result is
 //! bitwise faer's. `x` then lives in relaxed `AtomicU64` bits, since `unsafe` is denied
 //! and one level's rows are not contiguous.
+//!
+//! # References
+//!
+//! - Anderson, E., and Saad, Y. (1989). Solving sparse triangular linear systems on
+//!   parallel computers. *International Journal of High Speed Computing*, 1(1), 73-95.
+//!   Level scheduling.
+//! - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.). SIAM.
+//!   §11.6.3, Algorithm 11.8 (forward elimination with level scheduling).
 #![forbid(unsafe_code)]
 
 use crate::csr::{Csr, Order, Structure, check, faer_shape};
