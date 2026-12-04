@@ -340,9 +340,10 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   predicate the native PCG loops use (`utils.native.native_contract` on the finest matrix:
   float64 CPU CSR), and only then looks the device type up in
   `multigrid.cycle.CYCLE_EXPORT_BY_DEVICE`, whose entries only compile (`Compiled`) or
-  refuse (`Refused`); importing this package registers `_native_cycle.compile_native_cycle`
-  for `"cpu"` (every smoother it compiles lives here, so importing one registers it), and
-  no preset wires it separately. `prepare_hierarchy` returns `PreparedLevels`, and
+  refuse (`Refused`); the package `__init__` calls `register_cycle_export("cpu",
+  _native_cycle.compile_native_cycle)` (the registry is a read-only `MappingProxyType`; every
+  smoother it compiles lives here, so importing one registers it), and no preset wires it
+  separately. The compiler maps `VGamma.corrections` / `WGamma.corrections` to the native gamma. `prepare_hierarchy` returns `PreparedLevels`, and
   `PreparedLevels.exported(form)` is the only way to the `PreparedHierarchy` a cycle
   applies (it holds the `PreparedLevels` and the form; a direct construction raises), so
   no hierarchy reaches a solve without a form. The form is a closed sum:
@@ -427,7 +428,7 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   one extension call; BootCMatch's `cycle_form` hands its `Compiled(NativeCycle)` the
   same way (one apply within rel 1e-12 of the torch composite, identical PCG iterations,
   `tests/native/test_bootcmatch_composite_parity.py`). A move (`.to`) turns every form into
-  `Undecided` (`CycleForm.moved_to`), and so does pickling a `Compiled` one (it pickles as
+  `Undecided` (`multigrid.hierarchy.form_after_move`), and so does pickling a `Compiled` one (it pickles as
   `Undecided`); `apply`, `form` and the native loops reject `Undecided`
   (`HierarchyNotPreparedError`), and `AMGPreconditioner` (`_apply`, `__setstate__`) and
   BootCMatch (`_apply`, and `__setstate__` for the sparse class, which then compiles the

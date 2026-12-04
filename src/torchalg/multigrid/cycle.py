@@ -21,7 +21,7 @@ form never depends on which packages happen to be imported. The registry lives h
 that every construction path (presets, ``vcycle_amg``, a hand-built
 ``AMGPreconditioner``/``VCycle``, a custom ``CoarseningStrategy``) exports the same way;
 the backend that compiles a cycle registers itself (``sparse.preconditioners.amg._native_cycle``
-registers ``"cpu"`` when the sparse AMG package is imported, which every exportable
+registers ``"cpu"`` in the package ``__init__``, which every exportable
 smoother's import does). ``apply`` runs a ``Compiled`` form for every right-hand side it
 ``takes``, raises ``NativeLoopUnavailable`` for a ``Refused`` one on a float64 CPU
 right-hand side (no silent torch cycle on the contract), rejects an ``Undecided`` one (a move or a
@@ -31,8 +31,10 @@ and torch references pass ``keep_torch_cycle``.
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import TYPE_CHECKING, assert_never
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Mapping
+from types import MappingProxyType
+from typing import TYPE_CHECKING, ClassVar, assert_never
 
 import torch
 
@@ -44,6 +46,7 @@ from torchalg.utils.grad_mode import reject_autograd_outside_inference
 from .coarse_solve import CoarseSolverFactory, HierarchyNotPreparedError, lu_coarse_solver
 from .hierarchy import (
     Compiled,
+    CycleGamma,
     CycleShape,
     DecidedForm,
     KCycleGamma,
@@ -94,11 +97,13 @@ def keep_torch_cycle(levels: PreparedLevels, shape: CycleShape) -> TorchCycle:
     return TorchCycle(TorchCycleCause.KEPT)
 
 
-CYCLE_EXPORT_BY_DEVICE: dict[str, CycleCompiler] = {}
-"""The one place that maps a device type to its whole-cycle compiler.
+_COMPILERS: dict[str, CycleCompiler] = {}
 
-Filled by ``register_cycle_export``; on the native contract an unlisted device type is
-``Refused``."""
+CYCLE_EXPORT_BY_DEVICE: Mapping[str, CycleCompiler] = MappingProxyType(_COMPILERS)
+"""The one place that maps a device type to its whole-cycle compiler, read-only.
+
+Filled by ``register_cycle_export`` (the sparse AMG package registers ``"cpu"``); on the
+native contract an unlisted device type is ``Refused``."""
 
 
 def register_cycle_export(device_type: str, compiler: CycleCompiler) -> None:
@@ -108,7 +113,7 @@ def register_cycle_export(device_type: str, compiler: CycleCompiler) -> None:
         device_type (str): ``torch.device.type`` the compiler serves, e.g. ``"cpu"``.
         compiler (CycleCompiler): Compiles a cycle over levels on that device, or refuses.
     """
-    CYCLE_EXPORT_BY_DEVICE[device_type] = compiler
+    _COMPILERS[device_type] = compiler
 
 
 def _no_compiler(levels: PreparedLevels, shape: CycleShape) -> Refused:
@@ -209,7 +214,157 @@ def compiled_for(form: DecidedForm, rhs: torch.Tensor) -> CompiledCycle | None:
             assert_never(unreachable)
 
 
-class VCycle:
+class _RecursiveCycle(ABC):
+    """The shared shell of the V, W and K cycles: prepare, form, apply and the level recursion.
+
+    A level pre-smooths from the zero guess, lets ``_coarse_correction`` fold in the coarse
+    grid, and post-smooths; the coarsest level is the prepared direct solve. A subclass
+    defines only its coarse correction.
+
+    Args:
+        smoother (MultigridSmoother): Smoother applied before and after the coarse correction.
+        n_pre (int): Pre-smoothing steps.
+        n_post (int): Post-smoothing steps.
+        coarse_solver_factory (CoarseSolverFactory): Builds the coarsest-level solve once
+            per hierarchy (``prepare``).
+        export (CycleExport): Decides the cycle's form at ``prepare``.
+        gamma (CycleGamma): The coarse correction the compiled form of this cycle must match.
+    """
+
+    def __init__(
+        self,
+        smoother: MultigridSmoother,
+        n_pre: int,
+        n_post: int,
+        coarse_solver_factory: CoarseSolverFactory,
+        export: CycleExport,
+        gamma: CycleGamma,
+    ) -> None:
+        self._smoother = smoother
+        self.placement: Placement = smoother.placement
+        self._n_pre = n_pre
+        self._n_post = n_post
+        self._coarse_solver_factory = coarse_solver_factory
+        self._export = export
+        self._shape = CycleShape(gamma=gamma, n_pre=n_pre, n_post=n_post)
+
+    def prepare(self, hierarchy: MultigridHierarchy | PreparedHierarchy) -> PreparedHierarchy:
+        """Prepare every level once and return the prepared hierarchy.
+
+        Binds the smoother to each non-coarsest level (diagonal inverse, spectral-radius
+        damping, triangular factors, ...) and factorizes the coarsest level. Idempotent.
+        The prepared state lives on the returned hierarchy, not on this cycle, so one cycle
+        instance can serve many matrices.
+
+        Args:
+            hierarchy (MultigridHierarchy | PreparedHierarchy): Hierarchy from
+                ``build_hierarchy``; an already prepared one is returned as is.
+
+        Returns:
+            PreparedHierarchy: Hierarchy that ``apply`` accepts.
+        """
+        return _exported(
+            hierarchy, self._smoother, self._coarse_solver_factory, self._shape, self._export
+        )
+
+    def form(self, hierarchy: PreparedHierarchy) -> DecidedForm:
+        """How ``apply`` runs over ``hierarchy``.
+
+        Args:
+            hierarchy (PreparedHierarchy): Hierarchy returned by ``prepare``.
+
+        Returns:
+            DecidedForm: The hierarchy's form; ``Refused`` when compiled for another shape.
+
+        Raises:
+            HierarchyNotPreparedError: When a move or a load left the form ``Undecided``.
+        """
+        return _form_of(hierarchy, self._shape)
+
+    def apply(self, hierarchy: PreparedHierarchy, rhs: torch.Tensor) -> torch.Tensor:
+        """Compute one cycle from the zero guess, starting from the finest level.
+
+        Args:
+            hierarchy (PreparedHierarchy): Hierarchy returned by ``prepare``.
+            rhs (torch.Tensor): Right-hand side on the finest grid.
+
+        Returns:
+            torch.Tensor: Approximate solution after one cycle.
+
+        Raises:
+            NativeLoopUnavailable: ``NO_EXPORT`` when the hierarchy's form is ``Refused``
+                and ``rhs`` is float64 on the CPU.
+        """
+        prepared = _require_prepared(hierarchy)
+        reject_autograd_outside_inference(rhs)
+        compiled = compiled_for(self.form(prepared), rhs)
+        if compiled is not None:
+            return compiled(rhs)
+        return self._cycle(prepared, rhs, 0)
+
+    def _cycle(
+        self, hierarchy: PreparedHierarchy, rhs: torch.Tensor, level_idx: int
+    ) -> torch.Tensor:
+        if level_idx == len(hierarchy.fine):
+            return hierarchy.coarsest.coarse_solve(rhs)
+        level = hierarchy.fine[level_idx]
+        smoother = level.smoother
+        # Pre-smooth from the zero initial guess (skips the A @ 0 matvec).
+        x = smoother.smooth_from_zero(rhs, self._n_pre)
+        x = self._coarse_correction(hierarchy, level_idx, rhs, x)
+        return smoother.smooth(rhs, x, self._n_post)
+
+    @abstractmethod
+    def _coarse_correction(
+        self, hierarchy: PreparedHierarchy, level_idx: int, rhs: torch.Tensor, x: torch.Tensor
+    ) -> torch.Tensor:
+        """``x`` (the pre-smoothed iterate of level ``level_idx``) with the coarse grid folded in."""
+
+
+class _GammaCycle(_RecursiveCycle):
+    """A cycle whose coarse correction runs ``_GAMMA.corrections`` rounds of restrict, recurse, prolongate.
+
+    Subclasses set ``_GAMMA``: ``VGamma`` for the V-cycle, ``WGamma`` for the W-cycle. The
+    residual is recomputed before each round.
+    """
+
+    _GAMMA: ClassVar[VGamma | WGamma]
+
+    def __init__(
+        self,
+        smoother: MultigridSmoother,
+        n_pre: int = 2,
+        n_post: int = 2,
+        coarse_solver_factory: CoarseSolverFactory = lu_coarse_solver,
+        export: CycleExport = export_registered,
+    ) -> None:
+        """Store the smoother, pre/post-smoothing step counts and coarse solver.
+
+        Args:
+            smoother (MultigridSmoother): Smoother applied before and after the
+                coarse-grid correction.
+            n_pre (int): Pre-smoothing steps.
+            n_post (int): Post-smoothing steps.
+            coarse_solver_factory (CoarseSolverFactory): Builds the coarsest-level
+                solve once per hierarchy.
+            export (CycleExport): Decides the cycle's form at ``prepare``.
+        """
+        super().__init__(smoother, n_pre, n_post, coarse_solver_factory, export, self._GAMMA)
+        self._corrections = self._GAMMA.corrections
+
+    def _coarse_correction(
+        self, hierarchy: PreparedHierarchy, level_idx: int, rhs: torch.Tensor, x: torch.Tensor
+    ) -> torch.Tensor:
+        level = hierarchy.fine[level_idx]
+        transfer, smoother = level.transfer, level.smoother
+        for _ in range(self._corrections):
+            r_coarse = transfer.restrict(smoother.residual(rhs, x))
+            e_coarse = self._cycle(hierarchy, r_coarse, level_idx + 1)
+            x = x + transfer.prolongate(e_coarse)
+        return x
+
+
+class VCycle(_GammaCycle):
     """Standard V-cycle multigrid preconditioner (gamma = 1).
 
     Descends the hierarchy pre-smoothing, computes a coarse-grid correction,
@@ -267,117 +422,10 @@ class VCycle:
           Multigrid. Academic Press. Section 2.2.1.
     """
 
-    def __init__(
-        self,
-        smoother: MultigridSmoother,
-        n_pre: int = 2,
-        n_post: int = 2,
-        coarse_solver_factory: CoarseSolverFactory = lu_coarse_solver,
-        export: CycleExport = export_registered,
-    ) -> None:
-        """Store the smoother, pre/post-smoothing step counts and coarse solver.
-
-        Args:
-            smoother (MultigridSmoother): Smoother applied before and after
-                the coarse-grid correction.
-            n_pre (int): Pre-smoothing steps.
-            n_post (int): Post-smoothing steps.
-            coarse_solver_factory (CoarseSolverFactory): Builds the coarsest-level
-                solve once per hierarchy.
-            export (CycleExport): Decides the cycle's form at ``prepare``.
-        """
-        self._smoother = smoother
-        self.placement: Placement = smoother.placement
-        self._n_pre = n_pre
-        self._n_post = n_post
-        self._coarse_solver_factory = coarse_solver_factory
-        self._export = export
-        self._shape = CycleShape(gamma=VGamma(), n_pre=n_pre, n_post=n_post)
-
-    def prepare(self, hierarchy: MultigridHierarchy | PreparedHierarchy) -> PreparedHierarchy:
-        """Prepare every level once and return the prepared hierarchy.
-
-        Binds the smoother to each non-coarsest level (diagonal inverse, spectral-radius
-        damping, triangular factors, ...) and factorizes the coarsest level. Idempotent.
-        The prepared state lives on the returned hierarchy, not on this cycle, so one cycle
-        instance can serve many matrices.
-
-        Args:
-            hierarchy (MultigridHierarchy | PreparedHierarchy): Hierarchy from
-                ``build_hierarchy``; an already prepared one is returned as is.
-
-        Returns:
-            PreparedHierarchy: Hierarchy that ``apply`` accepts.
-        """
-        return _exported(
-            hierarchy, self._smoother, self._coarse_solver_factory, self._shape, self._export
-        )
-
-    def form(self, hierarchy: PreparedHierarchy) -> DecidedForm:
-        """How ``apply`` runs over ``hierarchy``.
-
-        Args:
-            hierarchy (PreparedHierarchy): Hierarchy returned by ``prepare``.
-
-        Returns:
-            DecidedForm: The hierarchy's form; ``Refused`` when compiled for another shape.
-
-        Raises:
-            HierarchyNotPreparedError: When a move or a load left the form ``Undecided``.
-        """
-        return _form_of(hierarchy, self._shape)
-
-    def apply(self, hierarchy: PreparedHierarchy, rhs: torch.Tensor) -> torch.Tensor:
-        """Compute one V-cycle starting from the finest level.
-
-        Args:
-            hierarchy (PreparedHierarchy): Hierarchy returned by ``prepare``.
-            rhs (torch.Tensor): Right-hand side vector on the finest grid.
-
-        Returns:
-            torch.Tensor: Approximate solution after one V-cycle (zero
-                initial guess).
-
-        Raises:
-            NativeLoopUnavailable: ``NO_EXPORT`` when the hierarchy's form is ``Refused``
-                and ``rhs`` is float64 on the CPU.
-        """
-        prepared = _require_prepared(hierarchy)
-        reject_autograd_outside_inference(rhs)
-        compiled = compiled_for(_form_of(prepared, self._shape), rhs)
-        if compiled is not None:
-            return compiled(rhs)
-        return self._vcycle(prepared, rhs, level_idx=0)
-
-    def _vcycle(
-        self,
-        hierarchy: PreparedHierarchy,
-        rhs: torch.Tensor,
-        level_idx: int,
-    ) -> torch.Tensor:
-        if level_idx == len(hierarchy.fine):
-            return hierarchy.coarsest.coarse_solve(rhs)
-        level = hierarchy.fine[level_idx]
-        transfer, smoother = level.transfer, level.smoother
-
-        # Pre-smooth from the zero initial guess (skips the A @ 0 matvec).
-        x = smoother.smooth_from_zero(rhs, self._n_pre)
-
-        # Restrict residual to coarse grid.
-        r_fine = smoother.residual(rhs, x)
-        r_coarse = transfer.restrict(r_fine)
-
-        # Recursive coarse-grid correction.
-        e_coarse = self._vcycle(hierarchy, r_coarse, level_idx + 1)
-
-        # Prolongate and correct.
-        x = x + transfer.prolongate(e_coarse)
-
-        # Post-smooth.
-        return smoother.smooth(rhs, x, self._n_post)
+    _GAMMA = VGamma()
 
 
-class WCycle:
+class WCycle(_GammaCycle):
     """W-cycle multigrid preconditioner (gamma = 2).
 
     Applies two sequential coarse-grid corrections per level. After the first
@@ -429,111 +477,7 @@ class WCycle:
           J. Comput. Appl. Math., 128(1-2), 281-309.
     """
 
-    def __init__(
-        self,
-        smoother: MultigridSmoother,
-        n_pre: int = 2,
-        n_post: int = 2,
-        coarse_solver_factory: CoarseSolverFactory = lu_coarse_solver,
-        export: CycleExport = export_registered,
-    ) -> None:
-        """Store the smoother, pre/post-smoothing step counts and coarse solver.
-
-        Args:
-            smoother (MultigridSmoother): Smoother applied before and after
-                the coarse-grid corrections.
-            n_pre (int): Pre-smoothing steps.
-            n_post (int): Post-smoothing steps.
-            coarse_solver_factory (CoarseSolverFactory): Builds the coarsest-level
-                solve once per hierarchy.
-            export (CycleExport): Decides the cycle's form at ``prepare``.
-        """
-        self._smoother = smoother
-        self.placement: Placement = smoother.placement
-        self._n_pre = n_pre
-        self._n_post = n_post
-        self._coarse_solver_factory = coarse_solver_factory
-        self._export = export
-        self._shape = CycleShape(gamma=WGamma(), n_pre=n_pre, n_post=n_post)
-
-    def prepare(self, hierarchy: MultigridHierarchy | PreparedHierarchy) -> PreparedHierarchy:
-        """Prepare every level once and return the prepared hierarchy.
-
-        Binds the smoother to each non-coarsest level (diagonal inverse, spectral-radius
-        damping, triangular factors, ...) and factorizes the coarsest level. Idempotent.
-        The prepared state lives on the returned hierarchy, not on this cycle, so one cycle
-        instance can serve many matrices.
-
-        Args:
-            hierarchy (MultigridHierarchy | PreparedHierarchy): Hierarchy from
-                ``build_hierarchy``; an already prepared one is returned as is.
-
-        Returns:
-            PreparedHierarchy: Hierarchy that ``apply`` accepts.
-        """
-        return _exported(
-            hierarchy, self._smoother, self._coarse_solver_factory, self._shape, self._export
-        )
-
-    def form(self, hierarchy: PreparedHierarchy) -> DecidedForm:
-        """How ``apply`` runs over ``hierarchy``.
-
-        Args:
-            hierarchy (PreparedHierarchy): Hierarchy returned by ``prepare``.
-
-        Returns:
-            DecidedForm: The hierarchy's form; ``Refused`` when compiled for another shape.
-
-        Raises:
-            HierarchyNotPreparedError: When a move or a load left the form ``Undecided``.
-        """
-        return _form_of(hierarchy, self._shape)
-
-    def apply(self, hierarchy: PreparedHierarchy, rhs: torch.Tensor) -> torch.Tensor:
-        """Compute one W-cycle starting from the finest level.
-
-        Args:
-            hierarchy (PreparedHierarchy): Hierarchy returned by ``prepare``.
-            rhs (torch.Tensor): Right-hand side vector on the finest grid.
-
-        Returns:
-            torch.Tensor: Approximate solution after one W-cycle (zero
-                initial guess).
-
-        Raises:
-            NativeLoopUnavailable: ``NO_EXPORT`` when the hierarchy's form is ``Refused``
-                and ``rhs`` is float64 on the CPU.
-        """
-        prepared = _require_prepared(hierarchy)
-        reject_autograd_outside_inference(rhs)
-        compiled = compiled_for(_form_of(prepared, self._shape), rhs)
-        if compiled is not None:
-            return compiled(rhs)
-        return self._wcycle(prepared, rhs, level_idx=0)
-
-    def _wcycle(
-        self,
-        hierarchy: PreparedHierarchy,
-        rhs: torch.Tensor,
-        level_idx: int,
-    ) -> torch.Tensor:
-        if level_idx == len(hierarchy.fine):
-            return hierarchy.coarsest.coarse_solve(rhs)
-        level = hierarchy.fine[level_idx]
-        transfer, smoother = level.transfer, level.smoother
-
-        # Pre-smooth from the zero initial guess (skips the A @ 0 matvec).
-        x = smoother.smooth_from_zero(rhs, self._n_pre)
-
-        # gamma = 2: two coarse-grid corrections, recomputing residual each time.
-        for _ in range(2):
-            r_fine = smoother.residual(rhs, x)
-            r_coarse = transfer.restrict(r_fine)
-            e_coarse = self._wcycle(hierarchy, r_coarse, level_idx + 1)
-            x = x + transfer.prolongate(e_coarse)
-
-        # Post-smooth.
-        return smoother.smooth(rhs, x, self._n_post)
+    _GAMMA = WGamma()
 
 
 K_CYCLE_THRESHOLD = 0.25
@@ -546,7 +490,7 @@ def _column_dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return torch.dot(a, b) if a.ndim == 1 else (a * b).sum(0)
 
 
-class KCycle:
+class KCycle(_RecursiveCycle):
     """Notay's K-cycle: two inner flexible-CG steps around each intermediate coarse solve.
 
     At every level a K-cycle pre-smooths, restricts the residual, approximately solves
@@ -617,79 +561,25 @@ class KCycle:
             threshold (float): Residual-reduction fraction that ends an inner solve early.
             export (CycleExport): Decides the form at ``prepare``.
         """
-        self._smoother = smoother
-        self.placement: Placement = smoother.placement
-        self._n_pre = n_pre
-        self._n_post = n_post
-        self._coarse_solver_factory = coarse_solver_factory
-        self._threshold = threshold
-        self._export = export
-        self._shape = CycleShape(gamma=KCycleGamma(threshold), n_pre=n_pre, n_post=n_post)
+        self._gamma = KCycleGamma(threshold)
+        super().__init__(smoother, n_pre, n_post, coarse_solver_factory, export, self._gamma)
 
-    def prepare(self, hierarchy: MultigridHierarchy | PreparedHierarchy) -> PreparedHierarchy:
-        """Prepare every level once (smoothers, coarsest factorization). Idempotent.
+    @property
+    def threshold(self) -> float:
+        """Residual-reduction fraction that ends an inner solve after one step."""
+        return self._gamma.threshold
 
-        Args:
-            hierarchy (MultigridHierarchy | PreparedHierarchy): Hierarchy to prepare; an
-                already prepared one is returned as is.
-
-        Returns:
-            PreparedHierarchy: Hierarchy that ``apply`` accepts.
-        """
-        return _exported(
-            hierarchy, self._smoother, self._coarse_solver_factory, self._shape, self._export
-        )
-
-    def form(self, hierarchy: PreparedHierarchy) -> DecidedForm:
-        """How ``apply`` runs over ``hierarchy``.
-
-        Args:
-            hierarchy (PreparedHierarchy): Hierarchy returned by ``prepare``.
-
-        Returns:
-            DecidedForm: The hierarchy's form; ``Refused`` when compiled for another shape.
-
-        Raises:
-            HierarchyNotPreparedError: When a move or a load left the form ``Undecided``.
-        """
-        return _form_of(hierarchy, self._shape)
-
-    def apply(self, hierarchy: PreparedHierarchy, rhs: torch.Tensor) -> torch.Tensor:
-        """Compute one K-cycle from the zero guess on the finest level.
-
-        Args:
-            hierarchy (PreparedHierarchy): Hierarchy returned by ``prepare``.
-            rhs (torch.Tensor): Right-hand side on the finest grid, a vector ``(n,)`` or a block
-                ``(n, k)`` whose columns each take their own inner steps.
-
-        Returns:
-            torch.Tensor: Approximate solution after one K-cycle.
-
-        Raises:
-            NativeLoopUnavailable: ``NO_EXPORT`` when the hierarchy's form is ``Refused``
-                and ``rhs`` is float64 on the CPU.
-        """
-        prepared = _require_prepared(hierarchy)
-        reject_autograd_outside_inference(rhs)
-        compiled = compiled_for(self.form(prepared), rhs)
-        if compiled is not None:
-            return compiled(rhs)
-        return self._cycle(prepared, rhs, 0)
-
-    def _cycle(
-        self, hierarchy: PreparedHierarchy, rhs: torch.Tensor, level_idx: int
+    def _coarse_correction(
+        self, hierarchy: PreparedHierarchy, level_idx: int, rhs: torch.Tensor, x: torch.Tensor
     ) -> torch.Tensor:
-        if level_idx == len(hierarchy.fine):
-            return hierarchy.coarsest.coarse_solve(rhs)
         level = hierarchy.fine[level_idx]
         transfer, smoother = level.transfer, level.smoother
-        x = smoother.smooth_from_zero(rhs, self._n_pre)
         r_coarse = transfer.restrict(smoother.residual(rhs, x))
         if level_idx + 1 == len(hierarchy.fine):
             e_coarse = hierarchy.coarsest.coarse_solve(r_coarse)
         else:
             e_coarse = self._inner_krylov(hierarchy, r_coarse, level_idx + 1)
-        return smoother.smooth(rhs, x + transfer.prolongate(e_coarse), self._n_post)
+        return x + transfer.prolongate(e_coarse)
 
     def _inner_krylov(
         self, hierarchy: PreparedHierarchy, rhs: torch.Tensor, level_idx: int
@@ -704,7 +594,7 @@ class KCycle:
         one_step = (alpha1 / rho1) * c
         stop = torch.linalg.vector_norm(
             rhs_tilde, dim=0
-        ) <= self._threshold * torch.linalg.vector_norm(rhs, dim=0)
+        ) <= self.threshold * torch.linalg.vector_norm(rhs, dim=0)
         if stop.all():
             return one_step
         d = self._cycle(hierarchy, rhs_tilde, level_idx)

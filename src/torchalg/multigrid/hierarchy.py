@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from dataclasses import InitVar, dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar, Literal
 
 from torchalg.utils.device import moved_to
 
@@ -182,10 +182,14 @@ class MultigridHierarchy:
 class VGamma:
     """The V-cycle's coarse correction: one per visit."""
 
+    corrections: ClassVar[Literal[1]] = 1
+
 
 @dataclass(frozen=True, slots=True)
 class WGamma:
     """The W-cycle's coarse correction: two per visit, the residual recomputed between them."""
+
+    corrections: ClassVar[Literal[2]] = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,19 +242,6 @@ class Compiled:
 
     cycle: CompiledCycle
 
-    def moved_to(self, device: torch.device, dtype: torch.dtype) -> Undecided:
-        """Drop the compiled copy on a move.
-
-        Args:
-            device (torch.device): Target device.
-            dtype (torch.dtype): Target floating dtype.
-
-        Returns:
-            Undecided: The moved hierarchy's form, until a ``prepare``.
-        """
-        del device, dtype
-        return Undecided()
-
     def __reduce__(self) -> tuple[type[Undecided], tuple[()]]:
         """Pickle as ``Undecided``: the extension's copy neither pickles nor rebuilds here.
 
@@ -279,19 +270,6 @@ class TorchCycle:
 
     cause: TorchCycleCause = TorchCycleCause.OFF_CONTRACT
 
-    def moved_to(self, device: torch.device, dtype: torch.dtype) -> Undecided:
-        """A move may land on the contract: the form is decided again.
-
-        Args:
-            device (torch.device): Target device.
-            dtype (torch.dtype): Target floating dtype.
-
-        Returns:
-            Undecided: The moved hierarchy's form, until a ``prepare``.
-        """
-        del device, dtype
-        return Undecided()
-
 
 @dataclass(frozen=True, slots=True)
 class Refused:
@@ -305,19 +283,6 @@ class Refused:
     other right-hand side runs the torch cycle.
     """
 
-    def moved_to(self, device: torch.device, dtype: torch.dtype) -> Undecided:
-        """A move leaves the contract the refusal was decided on.
-
-        Args:
-            device (torch.device): Target device.
-            dtype (torch.dtype): Target floating dtype.
-
-        Returns:
-            Undecided: The moved hierarchy's form, until a ``prepare``.
-        """
-        del device, dtype
-        return Undecided()
-
 
 @dataclass(frozen=True, slots=True)
 class Undecided:
@@ -327,25 +292,28 @@ class Undecided:
     (``apply``, ``form``, the native loops) rejects it with ``HierarchyNotPreparedError``.
     """
 
-    def moved_to(self, device: torch.device, dtype: torch.dtype) -> Undecided:
-        """A move keeps the form undecided.
-
-        Args:
-            device (torch.device): Target device.
-            dtype (torch.dtype): Target floating dtype.
-
-        Returns:
-            Undecided: This form.
-        """
-        del device, dtype
-        return self
-
 
 type DecidedForm = Compiled | TorchCycle | Refused
 """How a prepared hierarchy's cycle runs: decided once, when the cycle prepares it."""
 
 type CycleForm = DecidedForm | Undecided
 """A prepared hierarchy's form: decided, or dropped by a move or a load until ``prepare``."""
+
+
+def form_after_move(form: CycleForm) -> Undecided:
+    """The form a move leaves: every form is decided again by the next ``prepare``.
+
+    A move may land on or leave the native contract, and a compiled copy is bound to the
+    values it was taken from, so no decided form survives it.
+
+    Args:
+        form (CycleForm): The hierarchy's form before the move.
+
+    Returns:
+        Undecided: Always.
+    """
+    del form
+    return Undecided()
 
 
 @dataclass(frozen=True, slots=True)
@@ -439,7 +407,7 @@ class PreparedHierarchy:
         return self.levels.coarsest
 
     def moved_to(self, device: torch.device, dtype: torch.dtype) -> PreparedHierarchy:
-        """The levels moved, with the form a move leaves (``CycleForm.moved_to``).
+        """The levels moved, with the form a move leaves (``form_after_move``).
 
         Args:
             device (torch.device): Target device.
@@ -449,7 +417,7 @@ class PreparedHierarchy:
             PreparedHierarchy: The moved hierarchy; a cycle's ``prepare`` decides its form
                 again.
         """
-        return moved_to(self.levels, device, dtype).exported(self.form.moved_to(device, dtype))
+        return moved_to(self.levels, device, dtype).exported(form_after_move(self.form))
 
 
 def build_hierarchy(

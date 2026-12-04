@@ -40,6 +40,7 @@ from torchalg.multigrid import (
     Undecided,
     keep_torch_cycle,
 )
+from torchalg.multigrid.hierarchy import form_after_move
 from torchalg.preconditioners.base import Identity, Linearity, Preconditioner
 from torchalg.preconditioners.implementations.callable import CallablePreconditioner
 from torchalg.sparse.preconditioners.amg import _native_cycle as native_cycle_module
@@ -405,7 +406,7 @@ def test_moving_a_native_cycle_drops_it(grid_csr: torch.Tensor) -> None:
     form = amg.cycle_form()
     assert isinstance(form, Compiled)
 
-    assert isinstance(form.moved_to(torch.device("cpu"), torch.float64), Undecided)
+    assert isinstance(form_after_move(form), Undecided)
     assert isinstance(pickle.loads(pickle.dumps(form)), Undecided)
 
 

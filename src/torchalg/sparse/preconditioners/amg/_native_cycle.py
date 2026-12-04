@@ -1,9 +1,9 @@
 """Whole multigrid cycles compiled into one extension call on the CPU.
 
-Importing this module registers ``compile_native_cycle`` as the ``"cpu"`` compiler of
-``multigrid.cycle.CYCLE_EXPORT_BY_DEVICE``, which every ``VCycle``, ``WCycle`` and ``KCycle``'s default
+The sparse AMG package ``__init__`` registers ``compile_native_cycle`` as the ``"cpu"`` compiler
+of ``multigrid.cycle.CYCLE_EXPORT_BY_DEVICE``, which every ``VCycle``, ``WCycle`` and ``KCycle``'s default
 export (``export_registered``) calls once it has decided that the finest matrix is on the
-native contract; the sparse AMG package imports it, and so does importing any smoother it
+native contract; importing this module imports the package, and so does importing any smoother it
 compiles (``NativeSymmetricGaussSeidel``, ``PreparedForwardBackwardGaussSeidel``,
 ``PreparedJacobi``), since all live in the package. It copies the hierarchy into the
 extension when every level exports: float64 CSR matrices and transfers whose indices fit
@@ -45,7 +45,6 @@ import torch
 
 from torchalg.multigrid.block_relaxation import PreparedBlockGaussSeidel
 from torchalg.multigrid.coarse_solve import LUCoarseSolve, PseudoInverseCoarseSolve
-from torchalg.multigrid.cycle import register_cycle_export
 from torchalg.multigrid.hierarchy import Compiled, KCycleGamma, Refused, VGamma, WGamma
 from torchalg.sparse.kernels.triangular import ZERO_PIVOT_TOL
 from torchalg.utils import native
@@ -260,9 +259,13 @@ def compile_native_cycle(levels: PreparedLevels, shape: CycleShape) -> Compiled 
                 exported, coarse, threshold, shape.n_pre, shape.n_post
             )
         case VGamma():
-            handle = native.multigrid(exported, coarse, 1, shape.n_pre, shape.n_post)
+            handle = native.multigrid(
+                exported, coarse, VGamma.corrections, shape.n_pre, shape.n_post
+            )
         case WGamma():
-            handle = native.multigrid(exported, coarse, 2, shape.n_pre, shape.n_post)
+            handle = native.multigrid(
+                exported, coarse, WGamma.corrections, shape.n_pre, shape.n_post
+            )
         case unreachable:
             assert_never(unreachable)
     return Compiled(NativeCycle(shape, handle))
@@ -294,6 +297,3 @@ def compile_native_composite(
         return Refused()
     handle = native.multigrid_composite(exported, handles, order)
     return Compiled(NativeCycle(natives[0].shape, handle))
-
-
-register_cycle_export("cpu", compile_native_cycle)

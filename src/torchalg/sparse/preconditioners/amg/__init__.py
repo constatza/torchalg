@@ -12,6 +12,9 @@ engine into a ready-to-``apply()`` ``AMGPreconditioner``); ``coarse_solve
 .dense_coarse_solve`` is the coarsest-level direct-solve adapter they inject.
 """
 
+from torchalg.multigrid.cycle import register_cycle_export
 from torchalg.sparse.preconditioners.amg._native_cycle import compile_native_cycle
+
+register_cycle_export("cpu", compile_native_cycle)
 
 __all__ = ["compile_native_cycle"]

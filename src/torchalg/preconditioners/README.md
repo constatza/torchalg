@@ -270,8 +270,8 @@ the candidate count on each aggregation-coarsened level, as in PyAMG's BSR level
 the cycle's `CycleForm` (`Compiled | TorchCycle | Refused`) through its `export`, by
 default `multigrid.cycle.export_registered`: off the native contract
 (`utils.native.native_contract` on the finest matrix) `TorchCycle` (`TorchCycleCause.OFF_CONTRACT`; `keep_torch_cycle` gives `KEPT`), on it the compiler of
-the device registry `CYCLE_EXPORT_BY_DEVICE`, `Refused` for a device with none (see
-`sparse/README.md` for the CPU compiler). `PreparedLevels.exported(form)` gives the
+the read-only device registry `CYCLE_EXPORT_BY_DEVICE` (filled by `register_cycle_export`), `Refused` for a device with none (see
+`sparse/README.md` for the CPU compiler). `VCycle`, `WCycle` and `KCycle` share one private `_RecursiveCycle` (prepare, form, apply, level recursion) and each defines only its coarse correction; `VGamma.corrections` and `WGamma.corrections` name the V and W counts, and a `KCycle`'s threshold lives only in its `KCycleGamma`. `PreparedLevels.exported(form)` gives the
 `PreparedHierarchy` it applies, which holds the `PreparedLevels` and the form and cannot
 be built any other way. A cycle's `apply` takes a `PreparedHierarchy`, runs a `Compiled`
 form for the operands it takes, raises `NativeLoopUnavailable(NO_EXPORT)` for a `Refused`
