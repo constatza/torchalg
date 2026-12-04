@@ -72,9 +72,8 @@ it. Both implementations expose `solve(target)` with results equal to rounding:
   the extension checks). A `solve` target off the host or float64 raises
   `NativeLoopUnavailable(OPERAND_OFF_PREPARED)`. Equal to MKL to rounding (rel <= 1e-12). Inside the native PCG
   loop at more than one thread, a triangle whose dependency levels average at least 4096
-  rows substitutes level by level, rows of a level in parallel, bitwise equal to faer. A target that is not
-  float64 takes the inherited path, so the level-scheduled torch solve and
-  `with_identity_rows` (which rebuilds the copy) are inherited. `.to()` rebuilds the
+  rows substitutes level by level, rows of a level in parallel, bitwise equal to faer.
+  `with_identity_rows` (which rebuilds the copy) is inherited. `.to()` rebuilds the
   copy for the moved triangle or drops it; `copy`/`deepcopy` of the handle share it.
   The copy does not pickle: pickling drops it and a load rebuilds it, as `.to()` does.
   `native_copy` exposes that handle; `export_copy()` is what the native PCG loop reads: the

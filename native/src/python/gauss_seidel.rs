@@ -26,7 +26,7 @@ impl GaussSeidel {
     /// `j` is bitwise the one-column result either way.
     ///
     /// `active`, a boolean `(n,)` mask, freezes every row outside it at its starting value.
-    /// `threads` above one runs the call on the shared pool of that size, where a
+    /// The call runs on the shared pool of `threads` threads (one included), where a
     /// multicolour sweep (and a natural one with wide levels) updates rows in parallel.
     #[pyo3(signature = (rhs, x, steps, active=None, threads=1))]
     fn smooth<'py>(

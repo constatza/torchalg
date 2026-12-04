@@ -179,8 +179,8 @@ class GaussSeidel:
     ) -> NDArray[np.float64]:
         """Return the iterate after ``steps`` symmetric iterations from ``x`` (``None``: zero).
 
-        Rows outside ``active`` keep their starting value. ``threads`` above one runs on the
-        shared pool of that size; the result does not depend on it.
+        Rows outside ``active`` keep their starting value. The call runs on the shared pool
+        of ``threads`` threads; the result does not depend on it.
         """
     def __deepcopy__(self, memo: object) -> Self: ...
     def __copy__(self) -> Self: ...
