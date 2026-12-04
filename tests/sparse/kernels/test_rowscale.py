@@ -18,8 +18,4 @@ class TestSparseRowScale:
         expected = scale.unsqueeze(1) * poisson_1d_dense
         actual = sparse_row_scale(poisson_1d_csr, scale)
         torch.testing.assert_close(actual.to_dense(), expected)
-
-    def test_returns_sparse_csr(self, poisson_1d_csr: torch.Tensor) -> None:
-        """The scaled result stays sparse CSR."""
-        scale = torch.ones(poisson_1d_csr.shape[0], dtype=poisson_1d_csr.dtype)
-        assert sparse_row_scale(poisson_1d_csr, scale).layout == torch.sparse_csr
+        assert actual.layout == torch.sparse_csr

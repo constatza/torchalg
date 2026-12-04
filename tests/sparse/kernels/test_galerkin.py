@@ -38,12 +38,4 @@ class TestFormSparseSparse:
         prolongation_sparse = aggregation_prolongation_dense.to_sparse_csr()
         actual = form_sparse_sparse(prolongation_sparse, poisson_1d_csr)
         torch.testing.assert_close(actual.to_dense(), expected)
-
-    def test_returns_sparse_csr_tensor(
-        self, poisson_1d_csr: torch.Tensor, aggregation_prolongation_dense: torch.Tensor
-    ) -> None:
-        """The coarse operator stays sparse CSR, never densified - so a multi-level
-        hierarchy keeps every non-coarsest level sparse."""
-        actual = form_sparse_sparse(aggregation_prolongation_dense.to_sparse_csr(), poisson_1d_csr)
         assert actual.layout == torch.sparse_csr
-        assert actual.shape == (_RANK, _RANK)
