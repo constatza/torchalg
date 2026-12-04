@@ -165,19 +165,22 @@ def test_log_product_matching_matches_the_dense_oracle_and_the_raw_matching(
 def test_fixed_bound_never_stops_the_sweeps() -> None:
     bound = CoarseBound(max_coarse=10, rule=CoarseSizeRule.FIXED)
 
-    assert not bound.sweep_done(1000, 999)
-    assert not bound.sweep_done(20, 5)
+    assert bound.sweep_done(1000, 999) == (bound, False)
+    assert bound.sweep_done(20, 5) == (bound, False)
     assert bound.limit == 10
 
 
 def test_slow_coarsening_raises_the_bound_for_the_rest_of_the_hierarchy() -> None:
     bound = CoarseBound(max_coarse=10, rule=CoarseSizeRule.SLOW_COARSENING)
 
-    assert not bound.sweep_done(1000, 500)
+    bound, stop = bound.sweep_done(1000, 500)
+    assert not stop
     assert bound.limit == 10
-    assert bound.sweep_done(110, 100)
+    bound, stop = bound.sweep_done(110, 100)
+    assert stop
     assert bound.limit == 10 * SLOW_COARSENING_FACTOR
-    assert bound.sweep_done(100, 50)
+    bound, stop = bound.sweep_done(100, 50)
+    assert stop
     assert bound.limit == 10 * SLOW_COARSENING_FACTOR
 
 

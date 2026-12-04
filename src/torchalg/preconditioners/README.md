@@ -641,7 +641,12 @@ The test vectors are drawn uniform on `[0, 1)` (the `draw` source), whereas
 [STATUS14] draws them from `N(0, 1)` (Sec. 3, before Table 1). This is a
 known deviation, kept as it is.
 
-`BootCMatchPreconditioner` (`amg/bootcmatch.py`, CSR sibling in `torchalg.sparse`) runs
+`BootCMatchPreconditioner` (`amg/bootcmatch.py`, CSR sibling in `torchalg.sparse`) is a thin
+subclass of `multigrid.bootcmatch_composite.BootCMatchComposite` (setup, apply, device moves,
+`hierarchies`), which each tree parameterizes with one frozen `BootCMatchBackend` record
+(coarsening class, Jacobi default, V-cycle builder, random source, and a `setup_export` for
+the bootstrap's own cycle); the dense tree has no native export, the sparse subclass adds the
+composite's `cycle_form` and `native_pcg_preconditioner`. It runs
 `multigrid.bootcmatch_setup.BootCMatchSetup`: hierarchies built by compatible weighted
 matching, composed multiplicatively until the measured rate meets `rho_desired`, and
 applied in symmetrized order (`B_0 .. B_{r-1} .. B_0`). Its

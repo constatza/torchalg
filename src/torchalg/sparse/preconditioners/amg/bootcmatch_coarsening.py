@@ -43,7 +43,12 @@ from torchalg.sparse.kernels.bootcmatch_weights import bootcmatch_edge_weights
 from torchalg.sparse.kernels.galerkin import form_sparse_sparse
 from torchalg.sparse.kernels.prolongation import sparse_interpolation_prolongation
 from torchalg.utils.bootcmatch_aggregation import bootcmatch_aggregates_from_matching
-from torchalg.utils.bootcmatch_options import CoarseBound, MatchingWeights, matching_weight_values
+from torchalg.utils.bootcmatch_options import (
+    UNBOUNDED,
+    CoarseBound,
+    MatchingWeights,
+    matching_weight_values,
+)
 
 from .transfer import SparseTransferOperator
 
@@ -59,8 +64,8 @@ class BootCMatchCoarsening:
             (TOMS Section 3): ``s`` sweeps multiply ``s`` consecutive pairwise
             prolongators, so aggregates hold up to ``2^s`` nodes.
         weights (MatchingWeights): Transform of the edge weights before matching.
-        bound (CoarseBound | None): The hierarchy's coarse-size bound, told of every
-            sweep and able to end a level's sweeps early; ``None`` runs every sweep.
+        bound (CoarseBound): The hierarchy's coarse-size bound, told of every sweep and
+            able to end a level's sweeps early; the default never ends one.
     """
 
     def __init__(
@@ -68,7 +73,7 @@ class BootCMatchCoarsening:
         w: torch.Tensor,
         matching_sweeps: int = 1,
         weights: MatchingWeights = MatchingWeights.RAW,
-        bound: CoarseBound | None = None,
+        bound: CoarseBound = UNBOUNDED,
     ) -> None:
         """Store the finest-level smooth vector, the sweeps per level and the options.
 
@@ -76,13 +81,22 @@ class BootCMatchCoarsening:
             w (torch.Tensor): Smooth vector, shape ``(n,)``.
             matching_sweeps (int): Pairwise matchings composed into one level.
             weights (MatchingWeights): Transform of the edge weights before matching.
-            bound (CoarseBound | None): The hierarchy's coarse-size bound, or ``None``.
+            bound (CoarseBound): The hierarchy's coarse-size bound.
         """
         self._vectors: dict[int, torch.Tensor] = {w.shape[0]: w}
         self._matching_sweeps = matching_sweeps
         self._weights = weights
         self._bound = bound
         self._last_prolongation: torch.Tensor | None = None
+
+    @property
+    def bound(self) -> CoarseBound:
+        """The coarse-size bound after every sweep reported so far.
+
+        Returns:
+            CoarseBound: The current bound; it grows once a sweep coarsens slowly.
+        """
+        return self._bound
 
     def smooth_vector_for(self, matrix: torch.Tensor) -> torch.Tensor:
         """Currently stored smooth vector for ``matrix``'s dimension.
@@ -178,7 +192,8 @@ class BootCMatchCoarsening:
 
     def _sweep_done(self, n_fine: int, n_coarse: int) -> bool:
         """Report one kept sweep to the bound; ``True`` ends the level's sweeps."""
-        return self._bound is not None and self._bound.sweep_done(n_fine, n_coarse)
+        self._bound, stop = self._bound.sweep_done(n_fine, n_coarse)
+        return stop
 
     def _pairwise(self, A: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """One pairwise matching of ``A``: ``(P^T A P, P)``, storing ``P^T w`` for the coarse grid.
