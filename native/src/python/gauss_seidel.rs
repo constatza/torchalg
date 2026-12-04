@@ -49,14 +49,13 @@ impl GaussSeidel {
             let rhs_block = row_major(&b);
             let start_block = start.as_ref().map(row_major);
             let run = || smooth_block(&self.handle, &rhs_block, start_block.as_deref(), k, steps);
-            let swept = py.detach(|| if threads > 1 { install(pool, run) } else { run() })?;
+            let swept = py.detach(|| install(pool, run))?;
             let out = Array2::from_shape_vec((n, k), swept).expect("n x k holds n * k entries");
             return Ok(out.into_pyarray(py));
         }
         let sweep = |b_col: &[f64], x_col: Option<&[f64]>| {
             let run = || with_handle!(&self.handle, |g| g.smooth(b_col, x_col, steps, mask));
-            // One thread stays on the caller's thread rather than hop onto a pool.
-            if threads > 1 { install(pool, run) } else { run() }
+            install(pool, run)
         };
         if k == 1 {
             let x_col = start.as_ref().map(|s| contiguous(&s.column(0)));

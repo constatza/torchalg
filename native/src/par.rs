@@ -448,6 +448,15 @@ mod tests {
     }
 
     #[test]
+    fn install_runs_on_a_pool_of_exactly_its_size() {
+        for count in [1, 2, 3] {
+            let threads = Threads::new(count).expect("positive");
+            let seen = install(threads, || Ok(rayon::current_num_threads())).expect("pool starts");
+            assert_eq!(seen, count);
+        }
+    }
+
+    #[test]
     fn dot_is_bitwise_equal_on_every_pool_size() {
         let (a, b) = (vector(50_000, 1), vector(50_000, 2));
         let one = on_pool(1, || dot(&a, &b));
