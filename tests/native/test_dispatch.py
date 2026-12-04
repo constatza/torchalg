@@ -7,7 +7,6 @@ Python side) and solves that track ``x_exact``.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
 
 import pytest
 import torch
@@ -137,17 +136,3 @@ def test_pcg_plan_keeps_torch(
     plan: Plan, x_exact: torch.Tensor | None, reason: DesignatedReason
 ) -> None:
     assert plan(x_exact) is reason
-
-
-@pytest.fixture
-def pcg_calls(monkeypatch: pytest.MonkeyPatch) -> list[torch.Tensor]:
-    """Matrices handed to the native PCG loop."""
-    calls: list[torch.Tensor] = []
-    real = native.pcg
-
-    def spy(matrix: torch.Tensor, *args: Any, **kwargs: Any) -> native.PcgRun:
-        calls.append(matrix)
-        return real(matrix, *args, **kwargs)
-
-    monkeypatch.setattr(native, "pcg", spy)
-    return calls

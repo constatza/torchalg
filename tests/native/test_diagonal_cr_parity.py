@@ -6,8 +6,8 @@ import pytest
 import torch
 
 import torchalg.sparse.kernels.diagonal as diagonal_module
-from tests.native.conftest import _kron_sum, _laplacian_1d
 from tests.support.reference_native import torch_independent_set
+from tests.support.stencils import kron_sum, laplacian_1d
 from torchalg import pcg
 from torchalg.sparse.kernels.diagonal import _torch_diagonal, sparse_diagonal
 from torchalg.sparse.preconditioners.amg._compatible_relaxation import _independent_set_of
@@ -42,7 +42,7 @@ def missing_diagonal_csr(spd_dense: torch.Tensor, index_dtype: torch.dtype) -> t
 @pytest.fixture
 def box3d_setup_dense() -> torch.Tensor:
     """7-point 3-D Laplacian on a 10^3 grid: the 6^3 ``box3d_dense`` is too small for CR to coarsen."""
-    return _kron_sum(*[_laplacian_1d(10)] * 3)
+    return kron_sum(*[laplacian_1d(10)] * 3)
 
 
 @pytest.fixture

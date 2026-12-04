@@ -31,12 +31,17 @@ def products(request: pytest.FixtureRequest) -> SweepProducts:
     return request.param
 
 
-@pytest.fixture(params=["spd", "nonsymmetric"])
-def gs_csr(
-    request: pytest.FixtureRequest, spd_csr: torch.Tensor, ilu_csr: torch.Tensor
-) -> torch.Tensor:
-    """SPD and nonsymmetric CSR matrices in both index widths."""
-    return spd_csr if request.param == "spd" else ilu_csr
+@pytest.fixture(params=["lap2d", "random_spd", "nonsymmetric"])
+def gs_csr(request: pytest.FixtureRequest, index_dtype: torch.dtype) -> torch.Tensor:
+    """Each SPD and the nonsymmetric matrix once (lap2d is shared by both source fixtures)."""
+    csr = request.getfixturevalue(f"{request.param}_dense").to_sparse_csr()
+    return torch.sparse_csr_tensor(
+        csr.crow_indices().to(index_dtype),
+        csr.col_indices().to(index_dtype),
+        csr.values(),
+        csr.shape,
+        check_invariants=False,
+    )
 
 
 @pytest.fixture

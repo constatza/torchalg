@@ -15,7 +15,7 @@ def wide_csr() -> torch.Tensor:
 
 
 @pytest.fixture
-def float32_csr(wide_csr: torch.Tensor) -> torch.Tensor:
+def float32_wide_csr(wide_csr: torch.Tensor) -> torch.Tensor:
     """``wide_csr`` in float32."""
     return wide_csr.to(torch.float32)
 
@@ -53,8 +53,8 @@ def test_csr_operand_narrows_int64_indices(wide_csr: torch.Tensor) -> None:
     assert narrowed.crow_indices().dtype == narrowed.col_indices().dtype == torch.int32
 
 
-def test_csr_operand_refuses_float32(float32_csr: torch.Tensor) -> None:
-    assert native.csr_operand(float32_csr) is None
+def test_csr_operand_refuses_float32(float32_wide_csr: torch.Tensor) -> None:
+    assert native.csr_operand(float32_wide_csr) is None
 
 
 def test_csr_operand_refuses_a_dense_matrix(dense_matrix: torch.Tensor) -> None:

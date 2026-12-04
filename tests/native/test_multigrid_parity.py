@@ -153,6 +153,18 @@ def test_one_apply_matches_the_torch_cycle(
     assert _relative(native_amg.apply(rhs), torch_amg.apply(rhs)) <= _REL_TOL
 
 
+@pytest.mark.slow
+def test_one_apply_matches_the_torch_cycle_at_10k(lap2d_10k_csr: torch.Tensor) -> None:
+    generator = torch.Generator().manual_seed(7)
+    rhs_10k = torch.rand(lap2d_10k_csr.shape[0], generator=generator, dtype=torch.float64)
+    native_amg = _gauss_seidel_amg(vcycle_amg, lap2d_10k_csr, GaussSeidelSmoother)
+    assert _is_native(_hierarchy(native_amg))
+    unset = vcycle_amg(n_levels=_N_LEVELS, theta=_THETA, smoother=GaussSeidelSmoother())
+    torch_amg = with_cycle_export(unset, keep_torch_cycle).setup(lap2d_10k_csr)
+
+    assert _relative(native_amg.apply(rhs_10k), torch_amg.apply(rhs_10k)) <= _REL_TOL
+
+
 def test_single_column_block_takes_the_native_cycle(
     native_amg: AMGPreconditioner, torch_amg: AMGPreconditioner, rhs: torch.Tensor
 ) -> None:

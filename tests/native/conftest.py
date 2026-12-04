@@ -8,6 +8,7 @@ from contextlib import AbstractContextManager, contextmanager
 import pytest
 import torch
 
+from tests.support.stencils import kron_sum, laplacian_1d
 from torchalg.multigrid import (
     AMGPreconditioner,
     CycleExport,
@@ -23,39 +24,16 @@ from torchalg.sparse.preconditioners.amg.smoothers import resolve_jacobi_default
 from torchalg.utils.pod_basis import compute_pod_basis
 
 
-def _laplacian_1d(side: int) -> torch.Tensor:
-    off = -torch.ones(side - 1, dtype=torch.float64)
-    return (
-        torch.diag(torch.full((side,), 2.0, dtype=torch.float64))
-        + torch.diag(off, 1)
-        + torch.diag(off, -1)
-    )
-
-
-def _kron_sum(*factors: torch.Tensor) -> torch.Tensor:
-    """Kronecker sum of 1-D operators: the lattice Laplacian of their product grid."""
-    sizes = [f.shape[0] for f in factors]
-    total = torch.zeros(torch.Size([int(torch.tensor(sizes).prod())] * 2), dtype=torch.float64)
-    for axis, factor in enumerate(factors):
-        term = torch.ones(1, 1, dtype=torch.float64)
-        for other, size in enumerate(sizes):
-            term = torch.kron(
-                term, factor if other == axis else torch.eye(size, dtype=torch.float64)
-            )
-        total += term
-    return total
-
-
 @pytest.fixture
 def lap2d_dense() -> torch.Tensor:
     """5-point 2-D Laplacian on a 12 x 12 grid (n = 144)."""
-    return _kron_sum(_laplacian_1d(12), _laplacian_1d(12))
+    return kron_sum(laplacian_1d(12), laplacian_1d(12))
 
 
 @pytest.fixture
 def box3d_dense() -> torch.Tensor:
     """7-point 3-D Laplacian on a 6 x 6 x 6 grid (n = 216)."""
-    return _kron_sum(_laplacian_1d(6), _laplacian_1d(6), _laplacian_1d(6))
+    return kron_sum(laplacian_1d(6), laplacian_1d(6), laplacian_1d(6))
 
 
 @pytest.fixture
@@ -69,13 +47,13 @@ def random_spd_dense() -> torch.Tensor:
     return symmetric + torch.diag(symmetric.abs().sum(dim=1) + 1.0)
 
 
-@pytest.fixture(params=["lap2d", "box3d", "random_spd"])
+@pytest.fixture(params=["lap2d", "random_spd"])
 def spd_dense(request: pytest.FixtureRequest) -> torch.Tensor:
     """Each SPD test matrix in dense float64 form."""
     return request.getfixturevalue(f"{request.param}_dense")
 
 
-@pytest.fixture(params=[torch.int32, torch.int64], ids=["int32", "int64"])
+@pytest.fixture(params=[torch.int32], ids=["int32"])
 def index_dtype(request: pytest.FixtureRequest) -> torch.dtype:
     """CSR index width."""
     return request.param
@@ -168,7 +146,7 @@ def nonsymmetric_dense() -> torch.Tensor:
     return weights + torch.diag(weights.abs().sum(dim=1) + 1.0)
 
 
-@pytest.fixture(params=["lap2d", "box3d", "nonsymmetric"])
+@pytest.fixture(params=["lap2d", "nonsymmetric"])
 def ilu_dense(request: pytest.FixtureRequest) -> torch.Tensor:
     """Each ILU(0) test matrix in dense float64 form: symmetric and not."""
     return request.getfixturevalue(f"{request.param}_dense")
@@ -235,13 +213,9 @@ def lap2d_10k_csr() -> torch.Tensor:
     return coo.coalesce().to_sparse_csr()
 
 
-@pytest.fixture(
-    params=["lap2d", "box3d", pytest.param("lap2d_10k", marks=pytest.mark.slow)],
-)
+@pytest.fixture(params=["lap2d", "box3d"])
 def grid_csr(request: pytest.FixtureRequest) -> torch.Tensor:
-    """Sparse SPD grid operator: two small fixtures and n = 10 000 (slow)."""
-    if request.param == "lap2d_10k":
-        return request.getfixturevalue("lap2d_10k_csr")
+    """Sparse SPD grid operator: the 2-D and 3-D small fixtures."""
     return request.getfixturevalue(f"{request.param}_dense").to_sparse_csr()
 
 

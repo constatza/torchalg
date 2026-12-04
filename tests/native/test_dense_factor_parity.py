@@ -15,7 +15,7 @@ REL_TOL = 1e-12
 
 
 @pytest.fixture
-def nonsymmetric_dense() -> torch.Tensor:
+def signed_nonsymmetric_dense() -> torch.Tensor:
     """Seeded sparse, nonsymmetric, diagonally dominant matrix (n = 120)."""
     generator = torch.Generator().manual_seed(4321)
     n = 120
@@ -74,12 +74,12 @@ def test_ilu0_matches_torch_path(spd_dense: torch.Tensor, request: pytest.Fixtur
 
 
 def test_ilu0_nonsymmetric_matches_torch_path(
-    nonsymmetric_dense: torch.Tensor, request: pytest.FixtureRequest
+    signed_nonsymmetric_dense: torch.Tensor, request: pytest.FixtureRequest
 ) -> None:
-    result = masked.dense_ilu0(nonsymmetric_dense)
+    result = masked.dense_ilu0(signed_nonsymmetric_dense)
     request.getfixturevalue("force_torch")
 
-    _assert_close(result, masked.dense_ilu0(nonsymmetric_dense))
+    _assert_close(result, masked.dense_ilu0(signed_nonsymmetric_dense))
 
 
 def test_ilu0_zero_pivot_propagates_like_torch(request: pytest.FixtureRequest) -> None:

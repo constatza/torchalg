@@ -68,6 +68,19 @@ def _parts(m: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, i
     return m.crow_indices(), m.col_indices(), m.values(), m.shape[0]
 
 
+def _upper(m: torch.Tensor) -> torch.Tensor:
+    """The upper triangle of ``m`` keeping its ``crow`` and ``col`` dtypes."""
+    crow, col = m.crow_indices(), m.col_indices()
+    row = torch.repeat_interleave(torch.arange(m.shape[0]), crow.diff().long())
+    keep = col.long() >= row
+    kept_crow = torch.cat(
+        [crow[:1], torch.cumsum(torch.bincount(row[keep], minlength=m.shape[0]), 0)]
+    )
+    return torch.sparse_csr_tensor(
+        kept_crow.to(crow.dtype), col[keep], m.values()[keep], m.shape, check_invariants=False
+    )
+
+
 CALLS: dict[str, Callable[[torch.Tensor, torch.Tensor], Any]] = {
     "csr_diagonal": lambda m, _: native.csr_diagonal(
         m.crow_indices(), m.col_indices(), m.values(), *m.shape
@@ -88,6 +101,12 @@ CALLS: dict[str, Callable[[torch.Tensor, torch.Tensor], Any]] = {
     ),
     "gauss_seidel": lambda m, b: native.gauss_seidel_smooth(
         native.gauss_seidel(m, 0.0), b.unsqueeze(1), None, 2
+    ),
+    "ls_candidates": lambda m, b: native.ls_candidates(
+        m.crow_indices(), m.col_indices(), b.cumsum(0) % 3 == 0, 2
+    ),
+    "triangular_solve_backward": lambda m, b: native.triangular_solve(
+        native.triangular_solver(_upper(m), "backward"), b.unsqueeze(1)
     ),
     "arnoldi": lambda m, b: native.arnoldi(m, b / b.norm(), 4),
 }
