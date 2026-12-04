@@ -185,13 +185,16 @@ class GaussSeidel:
     def __deepcopy__(self, memo: object) -> Self: ...
     def __copy__(self) -> Self: ...
 
+type SweepOrderName = Literal["natural", "multicolor"]
+"""The row orders of ``gauss_seidel``: the values of ``utils.native.SweepOrder``."""
+
 def gauss_seidel(
     crow: IndexArray,
     col: IndexArray,
     values: NDArray[np.float64],
     n: int,
     zero_pivot_tol: float,
-    order: str = "natural",
+    order: SweepOrderName = "natural",
 ) -> GaussSeidel:
     """Return symmetric Gauss-Seidel on a square CSR matrix swept in ``order``; small pivots freeze their row."""
 

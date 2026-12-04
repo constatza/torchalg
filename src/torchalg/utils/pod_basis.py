@@ -50,6 +50,11 @@ class FixedRank:
 
     count: int
 
+    def __post_init__(self) -> None:
+        """Refuse a count below 1."""
+        if self.count < 1:
+            raise ValueError(f"rank must be at least 1, got {self.count}")
+
 
 @dataclass(frozen=True, slots=True)
 class EnergyFraction:
@@ -161,8 +166,6 @@ def _resolve_rank(singular_values: torch.Tensor, rank: RankSpec, max_rank: int) 
             resolved = int((cumulative < threshold).sum().item()) + 1
             return min(resolved, max_rank)
         case FixedRank(count):
-            if count < 1:
-                raise ValueError(f"rank must be at least 1, got {count}")
             if count > max_rank:
                 raise ValueError(
                     f"rank ({count}) cannot exceed min(n_samples, n_dofs) ({max_rank})"

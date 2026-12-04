@@ -9,7 +9,7 @@ import functools
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Concatenate, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Concatenate, Literal, Protocol, assert_never
 
 import torch
 from numpy.typing import NDArray
@@ -468,6 +468,17 @@ def triangular_solve(solver: TriangularSolver, rhs: torch.Tensor) -> torch.Tenso
     return torch.from_numpy(solver.solve(_view(rhs)))
 
 
+def _order_name(order: SweepOrder) -> Literal["natural", "multicolor"]:
+    """The literal the extension's ``gauss_seidel`` takes for ``order``."""
+    match order:
+        case SweepOrder.NATURAL:
+            return "natural"
+        case SweepOrder.MULTICOLOR:
+            return "multicolor"
+        case _:
+            assert_never(order)
+
+
 def gauss_seidel(
     matrix: torch.Tensor, zero_pivot_tol: float, order: SweepOrder = SweepOrder.NATURAL
 ) -> GaussSeidel:
@@ -490,7 +501,7 @@ def gauss_seidel(
         _view(matrix.values()),
         matrix.shape[0],
         zero_pivot_tol,
-        order,
+        _order_name(order),
     )
 
 

@@ -43,7 +43,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, assert_never
+from typing import TYPE_CHECKING, Concatenate, assert_never
 
 import torch
 
@@ -237,20 +237,43 @@ def _export_inverse_coarse(coarse: PseudoInverseCoarseSolve) -> native.CoarseInv
 # Keyed on the exact prepared type, read at prepare time only: a type outside a registry has
 # no native form and refuses the cycle, as an unknown level piece always has. No prepared
 # type is subclassed, so the exact-type lookup accepts what the class patterns did.
-_SMOOTHER_EXPORTERS: dict[type, Callable[[Any, _Narrow], _NativeSmoother | None]] = {
-    NativeSymmetricGaussSeidel: _export_symmetric_gauss_seidel,
-    PreparedForwardBackwardGaussSeidel: _export_forward_backward_gauss_seidel,
-    PreparedBlockGaussSeidel: _export_block_gauss_seidel,
-    PreparedJacobi: _export_jacobi,
-}
-_TRANSFER_EXPORTERS: dict[type, Callable[[Any, _Narrow], _NativeTransfer | None]] = {
-    SparseTransferOperator: _export_sparse_transfer,
-    DenseTransferOperator: _export_dense_transfer,
-}
-_COARSE_EXPORTERS: dict[type, Callable[[Any], _NativeCoarse | None]] = {
-    LUCoarseSolve: _export_lu_coarse,
-    PseudoInverseCoarseSolve: _export_inverse_coarse,
-}
+def _entry[T, **P, X](
+    key: type[T], exporter: Callable[Concatenate[T, P], X]
+) -> tuple[type, Callable[Concatenate[object, P], X]]:
+    """A registry row whose exporter is checked against its key type.
+
+    The lookup holds an ``object`` whose exact type is the key, so the row's callable takes
+    ``object`` and narrows by ``isinstance`` before calling the typed exporter.
+    """
+
+    def run(obj: object, /, *args: P.args, **kwargs: P.kwargs) -> X:
+        if not isinstance(obj, key):
+            raise TypeError(f"{type(obj).__name__} is not a {key.__name__}")
+        return exporter(obj, *args, **kwargs)
+
+    return key, run
+
+
+_SMOOTHER_EXPORTERS: dict[type, Callable[[object, _Narrow], _NativeSmoother | None]] = dict(
+    (
+        _entry(NativeSymmetricGaussSeidel, _export_symmetric_gauss_seidel),
+        _entry(PreparedForwardBackwardGaussSeidel, _export_forward_backward_gauss_seidel),
+        _entry(PreparedBlockGaussSeidel, _export_block_gauss_seidel),
+        _entry(PreparedJacobi, _export_jacobi),
+    )
+)
+_TRANSFER_EXPORTERS: dict[type, Callable[[object, _Narrow], _NativeTransfer | None]] = dict(
+    (
+        _entry(SparseTransferOperator, _export_sparse_transfer),
+        _entry(DenseTransferOperator, _export_dense_transfer),
+    )
+)
+_COARSE_EXPORTERS: dict[type, Callable[[object], _NativeCoarse | None]] = dict(
+    (
+        _entry(LUCoarseSolve, _export_lu_coarse),
+        _entry(PseudoInverseCoarseSolve, _export_inverse_coarse),
+    )
+)
 NATIVE_SMOOTHER_BY_TYPE = MappingProxyType(_SMOOTHER_EXPORTERS)
 NATIVE_TRANSFER_BY_TYPE = MappingProxyType(_TRANSFER_EXPORTERS)
 NATIVE_COARSE_BY_TYPE = MappingProxyType(_COARSE_EXPORTERS)

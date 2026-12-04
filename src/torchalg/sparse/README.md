@@ -299,7 +299,7 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   differ. On the CPU a float64 matrix gets `NativeSymmetricGaussSeidel` with
   `order=native.SweepOrder.MULTICOLOR` (a `StrEnum` whose values are the strings the
   extension takes; `prepare_csr_gauss_seidel` accepts either the member or its string and
-  converts once, and `_TORCH_SWEEPS_BY_ORDER` maps the order to its torch sweeps; the torch fallback sweeps with `multigrid.multicolor`'s `ColorClass` and
+  converts once, and `_prepare_torch` matches the order to its torch sweeps; the torch fallback sweeps with `multigrid.multicolor`'s `ColorClass` and
   `multicolor_sweeps`, shared with the dense tree): the extension stores each row's entries by colour (a counting
   sort per row) and runs each class as one parallel level over `torch.get_num_threads()`
   threads when some class exceeds 512 rows (`levels::splits`), else row by row in the
@@ -435,7 +435,7 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   one extension call; BootCMatch's `cycle_form` hands its `Compiled(NativeCycle)` the
   same way (one apply within rel 1e-12 of the torch composite, identical PCG iterations,
   `tests/native/test_bootcmatch_composite_parity.py`). A move (`.to`) turns every form into
-  `Undecided` (`multigrid.hierarchy.form_after_move`), and so does pickling a `Compiled` one (it pickles as
+  `Undecided` (`PreparedHierarchy.moved_to`), and so does pickling a `Compiled` one (it pickles as
   `Undecided`); `apply`, `form` and the native loops reject `Undecided`
   (`HierarchyNotPreparedError`), and `AMGPreconditioner` (`_apply`, `__setstate__`) and
   BootCMatch (`_apply`, and `__setstate__` for the sparse class, which then compiles the

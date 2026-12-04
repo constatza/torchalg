@@ -19,6 +19,7 @@ from typing import Self
 import torch
 from torch import nn
 
+from torchalg.models.execution import RefusalReason
 from torchalg.preconditioners.base import LinearPreconditioner, PreconditionerContext
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.utils import native
@@ -118,17 +119,17 @@ class JacobiPreconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
         )
         return 1.0 / safe_diag
 
-    def native_pcg_preconditioner(self) -> native.PcgJacobi | None:
+    def native_pcg_preconditioner(self) -> native.PcgJacobi | RefusalReason:
         """The native PCG loop's copy of ``apply``: the inverse diagonal itself.
 
         Returns:
-            native.PcgJacobi | None: ``None`` before ``setup`` or when ``inv_diag`` is
+            native.PcgJacobi | RefusalReason: ``NO_EXPORT`` before ``setup`` or when ``inv_diag`` is
                 not a CPU tensor. A float32 ``inv_diag`` is widened to
                 float64, which holds its values exactly.
         """
         inv_diag = self.inv_diag
         if inv_diag is None or not native.widenable(inv_diag):
-            return None
+            return RefusalReason.NO_EXPORT
         return native.PcgJacobi(inv_diag.to(torch.float64))
 
     def apply(

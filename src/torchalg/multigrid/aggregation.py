@@ -14,7 +14,7 @@ subclass; control flow, kernel order and arguments are the trees' common ones.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, assert_never
 
 import torch
 
@@ -278,6 +278,8 @@ class AggregationCoarseningCore[T: TransferOperator]:
                     tentative.shape[1], 1, dtype=vectors.dtype, device=vectors.device
                 )
                 return tentative, coarse
+            case _:
+                assert_never(self._tentative)
 
     def build_hierarchy(self, matrix: torch.Tensor, n_levels: int) -> MultigridHierarchy:
         """Build ``n_levels`` levels, each aggregating against its finer level's ``R``.
@@ -301,12 +303,26 @@ class AggregationCoarseningCore[T: TransferOperator]:
         return assemble_hierarchy(matrices, transfers, block_sizes)
 
 
+class _CoarseningBuilder[T: TransferOperator](Protocol):
+    """A tree's ``AggregationCoarsening`` constructor, as the theta search calls it."""
+
+    def __call__(
+        self,
+        theta: float = ...,
+        omega: float | torch.Tensor | None = ...,
+        *,
+        improve_candidates: int = ...,
+    ) -> AggregationCoarseningCore[T]:
+        """The coarsening at ``theta`` with the given damping and candidate sweeps."""
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class TargetDimensionBackend[T: TransferOperator]:
     """What one storage format contributes to the theta search.
 
     Attributes:
-        coarsening_cls (Callable[..., AggregationCoarseningCore]): The tree's
+        coarsening_cls (_CoarseningBuilder[T]): The tree's
             ``AggregationCoarsening``, built once at the winning theta.
         cached_build (Callable[[torch.Tensor, float, float | None], tuple[torch.Tensor,
             T]]): That build memoized by ``(A, theta, omega)``.
@@ -314,7 +330,7 @@ class TargetDimensionBackend[T: TransferOperator]:
             matrix, the cheap strength-and-aggregation probe at a theta.
     """
 
-    coarsening_cls: Callable[..., AggregationCoarseningCore[T]]
+    coarsening_cls: _CoarseningBuilder[T]
     cached_build: Callable[[torch.Tensor, float, float | None], tuple[torch.Tensor, T]]
     aggregate_at: Callable[[torch.Tensor], Callable[[float], torch.Tensor]]
 

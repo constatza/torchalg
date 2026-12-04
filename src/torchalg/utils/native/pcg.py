@@ -54,12 +54,12 @@ type PcgExport = PcgPreconditioner | RefusalReason
 class ExportsPcgPreconditioner(Protocol):
     """A preconditioner the native PCG loop can apply itself."""
 
-    def native_pcg_preconditioner(self) -> PcgPreconditioner | RefusalReason | None:
+    def native_pcg_preconditioner(self) -> PcgExport:
         """The loop's copy of this preconditioner, or why it has none.
 
         Returns:
-            PcgPreconditioner | RefusalReason | None: The export; a ``RefusalReason`` that
-                names why there is none; ``None`` for ``NO_EXPORT``.
+            PcgExport: The export, or the ``RefusalReason`` that names why there is none
+                (``NO_EXPORT`` when the preconditioner has no native form).
         """
         ...
 
@@ -72,12 +72,11 @@ def pcg_export(candidate: object) -> PcgExport:
 
     Returns:
         PcgExport: Its export; ``NO_EXPORT`` when it does not implement
-            ``ExportsPcgPreconditioner`` or returns ``None``.
+            ``ExportsPcgPreconditioner``.
     """
     if not isinstance(candidate, ExportsPcgPreconditioner):
         return RefusalReason.NO_EXPORT
-    export = candidate.native_pcg_preconditioner()
-    return RefusalReason.NO_EXPORT if export is None else export
+    return candidate.native_pcg_preconditioner()
 
 
 class PcgStatus(Enum):

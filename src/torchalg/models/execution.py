@@ -70,7 +70,8 @@ class RefusalReason(StrEnum):
     NO_DEVICE_LOOP = "no_device_loop"
     """No native loop is registered for the CPU; only an emptied registry does this."""
     NO_EXPORT = "no_export"
-    """The preconditioner has no native form."""
+    """The preconditioner has no native form: another type or subclass, no ``setup`` yet, or an
+    operand the extension cannot take (not a CPU tensor, another implementation)."""
     PRECONDITIONER_OFF_CONTRACT = "preconditioner_off_contract"
     """The preconditioner was set up off the native contract (another dtype or device), so a
     solve on the contract finds its multigrid cycle uncompiled. Set it up, or move it, onto

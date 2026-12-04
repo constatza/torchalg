@@ -34,6 +34,7 @@ from torch import nn
 
 from torchalg.preconditioners.base import MatrixSetupPreconditioner, PreconditionerContext
 from torchalg.utils.bootcmatch_options import (
+    CoarseBound,
     CoarseSizeRule,
     CompositeOrder,
     MatchingWeights,
@@ -72,12 +73,26 @@ class PrebuiltCycleFactory(Protocol):
         ...
 
 
+class _BootCMatchCoarseningBuilder(Protocol):
+    """A tree's ``BootCMatchCoarsening`` constructor, as the composite's setup calls it."""
+
+    def __call__(
+        self,
+        w: torch.Tensor,
+        matching_sweeps: int = ...,
+        weights: MatchingWeights = ...,
+        bound: CoarseBound = ...,
+    ) -> BoundedCoarsening:
+        """A coarsening seeded with ``w``, reporting its sweeps to ``bound``."""
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class BootCMatchBackend:
     """What one storage format contributes to the BootCMatch composite.
 
     Attributes:
-        coarsening_cls (Callable[..., BoundedCoarsening]): The tree's
+        coarsening_cls (_BootCMatchCoarseningBuilder): The tree's
             ``BootCMatchCoarsening``, called as ``(w, matching_sweeps=, weights=, bound=)``.
         prebuilt_cycle (PrebuiltCycleFactory): The tree's V-cycle builder.
         resolve_smoother (Callable[[MultigridSmoother | None, float | None],
@@ -91,7 +106,7 @@ class BootCMatchBackend:
             whose rounding picks the later hierarchies, so it runs the torch cycle.
     """
 
-    coarsening_cls: Callable[..., BoundedCoarsening]
+    coarsening_cls: _BootCMatchCoarseningBuilder
     prebuilt_cycle: PrebuiltCycleFactory
     resolve_smoother: Callable[[MultigridSmoother | None, float | None], MultigridSmoother]
     seeded_draw: Callable[[int], Callable[[int], torch.Tensor]]

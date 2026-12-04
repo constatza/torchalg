@@ -13,6 +13,7 @@ from torchalg.sparse.kernels.triangular import NativeTriangularSolve
 from torchalg.sparse.preconditioners.ic0 import IC0Preconditioner, sparse_ic0
 from torchalg.sparse.preconditioners.icholesky import ICholeskyPreconditioner
 from torchalg.sparse.preconditioners.ilu import ILUPreconditioner
+from torchalg.utils import native
 
 type Triangular = IC0Preconditioner | ILUPreconditioner | ICholeskyPreconditioner
 
@@ -50,4 +51,4 @@ def test_round_trip_rebuilds_the_native_copies(triangular: Triangular) -> None:
     for half in (solves.forward_solve, solves.backward_solve):
         assert isinstance(half, NativeTriangularSolve)
         assert half.native_copy is not None
-    assert _round_trip(triangular).native_pcg_preconditioner() is not None
+    assert isinstance(_round_trip(triangular).native_pcg_preconditioner(), native.PcgTriangularPair)

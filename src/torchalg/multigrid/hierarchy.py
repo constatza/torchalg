@@ -300,22 +300,6 @@ type CycleForm = DecidedForm | Undecided
 """A prepared hierarchy's form: decided, or dropped by a move or a load until ``prepare``."""
 
 
-def form_after_move(form: CycleForm) -> Undecided:
-    """The form a move leaves: every form is decided again by the next ``prepare``.
-
-    A move may land on or leave the native contract, and a compiled copy is bound to the
-    values it was taken from, so no decided form survives it.
-
-    Args:
-        form (CycleForm): The hierarchy's form before the move.
-
-    Returns:
-        Undecided: Always.
-    """
-    del form
-    return Undecided()
-
-
 @dataclass(frozen=True, slots=True)
 class PreparedLevels:
     """Every level prepared, the cycle's form not yet decided; no cycle applies it.
@@ -407,7 +391,10 @@ class PreparedHierarchy:
         return self.levels.coarsest
 
     def moved_to(self, device: torch.device, dtype: torch.dtype) -> PreparedHierarchy:
-        """The levels moved, with the form a move leaves (``form_after_move``).
+        """The levels moved, with ``Undecided`` as the form.
+
+        A move may land on or leave the native contract and a compiled copy is bound to the
+        values it was taken from.
 
         Args:
             device (torch.device): Target device.
@@ -417,7 +404,7 @@ class PreparedHierarchy:
             PreparedHierarchy: The moved hierarchy; a cycle's ``prepare`` decides its form
                 again.
         """
-        return moved_to(self.levels, device, dtype).exported(form_after_move(self.form))
+        return moved_to(self.levels, device, dtype).exported(Undecided())
 
 
 def build_hierarchy(

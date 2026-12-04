@@ -18,6 +18,7 @@ from typing import Self
 import torch
 from torch import nn
 
+from torchalg.models.execution import RefusalReason
 from torchalg.preconditioners.base import PreconditionerNotReadyError
 from torchalg.sparse.kernels.triangular import (
     LibraryTriangularSolve,
@@ -75,22 +76,22 @@ class PreparedTriangularPair(nn.Module):
         """
         return self.backward_solve.solve(self.forward_solve.solve(residual))
 
-    def native_pcg_preconditioner(self) -> native.PcgTriangularPair | None:
+    def native_pcg_preconditioner(self) -> native.PcgTriangularPair | RefusalReason:
         """Both substitutions' extension copies, when both halves hold one.
 
         Returns:
-            native.PcgTriangularPair | None: The pair the native PCG loop applies as
-                ``solve`` does, or ``None`` when either half runs another implementation.
+            native.PcgTriangularPair | RefusalReason: The pair the native PCG loop applies
+                as ``solve`` does, or ``NO_EXPORT`` when either half runs another implementation.
         """
         forward, backward = self.forward_solve, self.backward_solve
         if not (
             isinstance(forward, LibraryTriangularSolve)
             and isinstance(backward, LibraryTriangularSolve)
         ):
-            return None
+            return RefusalReason.NO_EXPORT
         forward_copy, backward_copy = forward.export_copy(), backward.export_copy()
         if forward_copy is None or backward_copy is None:
-            return None
+            return RefusalReason.NO_EXPORT
         return native.PcgTriangularPair(forward_copy, backward_copy)
 
 
@@ -149,15 +150,15 @@ class PreparedTriangularMixin:
             )
         return self._prepared
 
-    def native_pcg_preconditioner(self) -> native.PcgTriangularPair | None:
+    def native_pcg_preconditioner(self) -> native.PcgTriangularPair | RefusalReason:
         """The native PCG loop's copy of the substitution pair ``apply`` runs.
 
         Returns:
-            native.PcgTriangularPair | None: ``None`` before ``setup`` or when either
+            native.PcgTriangularPair | RefusalReason: ``NO_EXPORT`` before ``setup`` or when either
                 substitution runs another implementation.
         """
         if self._prepared is None:
-            return None
+            return RefusalReason.NO_EXPORT
         return self._prepared.solves.native_pcg_preconditioner()
 
 

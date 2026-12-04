@@ -215,7 +215,7 @@ path = "torchalg.sparse.preconditioners._ilu0_pattern"
 depends_on = ["torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners._pattern_index"]
 [[modules]]
 path = "torchalg.sparse.preconditioners._triangular"
-depends_on = ["torchalg.preconditioners.base", "torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners._ic0_pattern", "torchalg.sparse.preconditioners._ilu0_pattern", "torchalg.utils.native"]
+depends_on = ["torchalg.models.execution", "torchalg.preconditioners.base", "torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners._ic0_pattern", "torchalg.sparse.preconditioners._ilu0_pattern", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.ic0"
 depends_on = ["torchalg.execution", "torchalg.preconditioners.base", "torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners._ic0_pattern", "torchalg.sparse.preconditioners._pattern_index", "torchalg.sparse.preconditioners._triangular", "torchalg.utils.native"]
@@ -227,7 +227,7 @@ path = "torchalg.sparse.preconditioners.ilu"
 depends_on = ["torchalg.execution", "torchalg.preconditioners.base", "torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners._ilu0_pattern", "torchalg.sparse.preconditioners._pattern_index", "torchalg.sparse.preconditioners._triangular", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.jacobi"
-depends_on = ["torchalg.preconditioners.base", "torchalg.sparse.kernels.diagonal", "torchalg.utils.native", "torchalg.utils.numerics"]
+depends_on = ["torchalg.models.execution", "torchalg.preconditioners.base", "torchalg.sparse.kernels.diagonal", "torchalg.utils.native", "torchalg.utils.numerics"]
 [[modules]]
 path = "torchalg.sparse.preconditioners"
 depends_on = ["torchalg.sparse.preconditioners.amg", "torchalg.sparse.preconditioners.ic0", "torchalg.sparse.preconditioners.icholesky", "torchalg.sparse.preconditioners.ilu", "torchalg.sparse.preconditioners.jacobi"]
@@ -246,7 +246,7 @@ depends_on = ["torchalg.models.execution", "torchalg.models.history", "torchalg.
 # Stable preconditioner abstractions.
 [[modules]]
 path = "torchalg.preconditioners.base"
-depends_on = ["torchalg.utils.grad_mode", "torchalg.utils.native"]
+depends_on = ["torchalg.models.execution", "torchalg.utils.grad_mode", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.preconditioners.ports"
 depends_on = []

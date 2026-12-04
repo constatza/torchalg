@@ -49,6 +49,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum, auto
 from types import MappingProxyType
+from typing import assert_never
 
 import torch
 
@@ -708,30 +709,12 @@ def _prepare_torch_natural(matrix: torch.Tensor, products: SweepProducts) -> Tor
     )
 
 
-def _prepare_torch_multicolor_sweeps(
-    matrix: torch.Tensor, products: SweepProducts
-) -> TorchGaussSeidel:
-    """``_prepare_torch_multicolor``, which ignores ``products``."""
-    return _prepare_torch_multicolor(matrix)
-
-
-_TORCH_SWEEPS_BY_ORDER: Mapping[
-    native.SweepOrder, Callable[[torch.Tensor, SweepProducts], TorchGaussSeidel]
-] = MappingProxyType(
-    {
-        native.SweepOrder.NATURAL: _prepare_torch_natural,
-        native.SweepOrder.MULTICOLOR: _prepare_torch_multicolor_sweeps,
-    }
-)
-"""The one place that maps a sweep order to the preparation of its torch sweeps."""
-
-
 def _prepare_torch(
     matrix: torch.Tensor,
     products: SweepProducts,
     order: native.SweepOrder = native.SweepOrder.NATURAL,
 ) -> TorchGaussSeidel:
-    """Prepare the torch sweeps of ``order`` (see ``_TORCH_SWEEPS_BY_ORDER``).
+    """Prepare the torch sweeps of ``order``.
 
     Args:
         matrix (torch.Tensor): Sparse CSR matrix ``A``, shape ``(n, n)``.
@@ -742,7 +725,13 @@ def _prepare_torch(
     Returns:
         TorchGaussSeidel: Reusable sweeps over ``matrix``.
     """
-    return _TORCH_SWEEPS_BY_ORDER[order](matrix, products)
+    match order:
+        case native.SweepOrder.NATURAL:
+            return _prepare_torch_natural(matrix, products)
+        case native.SweepOrder.MULTICOLOR:
+            return _prepare_torch_multicolor(matrix)
+        case _:
+            assert_never(order)
 
 
 # Float32 operands keep the torch sweeps: the extension is float64-only.
