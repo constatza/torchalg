@@ -48,7 +48,7 @@ pub use composite::{Composite, CompositeWorkspace};
 pub use smoother::{BlockGaussSeidel, Jacobi, Smoother};
 pub use transfer::{DenseTransfer, Transfer};
 pub use workspace::Workspace;
-use workspace::{KrylovWork, LevelWork};
+use workspace::{CycleScratch, Descent, Inner, KrylovWork, LevelWork, Step};
 
 use crate::csr::{CsrRef, check};
 use crate::error::NativeError;
@@ -176,12 +176,12 @@ impl Hierarchy {
     /// The scratch [`Self::apply_block_into`] needs for `k`-column blocks.
     #[must_use]
     pub fn block_workspace(&self, k: usize) -> Workspace {
-        let width = self.level_width(k);
+        let shape = self.workspace_shape(k);
         let levels = self
             .fine
             .iter()
             .map(|level| {
-                let (n, next) = (level.n() * width, level.transfer.coarse_n() * width);
+                let (n, next) = (shape.rows(level), shape.coarse_rows(level));
                 LevelWork {
                     carried: vec![0.0; n],
                     atomic: AtomicScratch::new(),
@@ -191,52 +191,50 @@ impl Hierarchy {
                 }
             })
             .collect();
-        let krylov = self
-            .krylov_levels()
-            .iter()
-            .map(|level| {
-                let n = level.n();
-                KrylovWork {
-                    v: vec![0.0; n],
-                    tilde: vec![0.0; n],
-                    d: vec![0.0; n],
-                    w: vec![0.0; n],
-                    partials: vec![0.0; chunks(n)],
-                }
-            })
-            .collect();
-        let column = self.column_len(k);
-        Workspace {
-            levels,
-            krylov,
-            column_rhs: vec![0.0; column],
-            column_x: vec![0.0; column],
-            k,
-        }
+        let cycle = match shape.k_cycle {
+            None => CycleScratch::Plain,
+            Some(KCycleShape {
+                levels: inner,
+                column,
+            }) => CycleScratch::K {
+                krylov: inner
+                    .iter()
+                    .map(|level| {
+                        let n = level.n();
+                        KrylovWork {
+                            v: vec![0.0; n],
+                            tilde: vec![0.0; n],
+                            d: vec![0.0; n],
+                            w: vec![0.0; n],
+                            partials: vec![0.0; chunks(n)],
+                        }
+                    })
+                    .collect(),
+                column_rhs: vec![0.0; column],
+                column_x: vec![0.0; column],
+            },
+        };
+        Workspace { levels, cycle, k }
     }
 
-    /// The columns one level workspace holds for a `k`-column apply: a K-cycle runs a
-    /// block one column at a time.
-    fn level_width(&self, k: usize) -> usize {
+    /// The sizes of a `k`-column workspace: the single source for both building it and
+    /// checking one.
+    fn workspace_shape(&self, k: usize) -> WorkspaceShape<'_> {
         match self.gamma {
-            Gamma::V | Gamma::W => k,
-            Gamma::K { .. } => 1,
-        }
-    }
-
-    /// The fine levels a K-cycle solves with inner flexible-CG steps: all but the finest.
-    fn krylov_levels(&self) -> &[FineLevel] {
-        match self.gamma {
-            Gamma::V | Gamma::W => &[],
-            Gamma::K { .. } => self.fine.get(1..).unwrap_or_default(),
-        }
-    }
-
-    /// Entries of the one-column copies a `k`-column K-cycle block runs through.
-    fn column_len(&self, k: usize) -> usize {
-        match (self.gamma, k) {
-            (Gamma::K { .. }, 2..) => self.n(),
-            (Gamma::V | Gamma::W | Gamma::K { .. }, _) => 0,
+            // A K-cycle runs a block one column at a time; its inner steps sit on every
+            // fine level but the finest, and a block of two or more columns copies one
+            // column of `rhs` and of the result.
+            Gamma::K { .. } => WorkspaceShape {
+                width: 1,
+                k_cycle: Some(KCycleShape {
+                    levels: self.fine.get(1..).unwrap_or_default(),
+                    column: if k >= 2 { self.n() } else { 0 },
+                }),
+            },
+            Gamma::V | Gamma::W => WorkspaceShape {
+                width: k,
+                k_cycle: None,
+            },
         }
     }
 
@@ -263,7 +261,7 @@ impl Hierarchy {
         out: &mut [f64],
     ) -> Result<(), NativeError> {
         self.check_block(work, rhs, out, 1)?;
-        self.cycle(&self.fine, &mut work.levels, &mut work.krylov, rhs, out, 1);
+        self.cycle(work.descent(&self.fine), rhs, out, 1);
         Ok(())
     }
 
@@ -284,32 +282,61 @@ impl Hierarchy {
         k: usize,
     ) -> Result<(), NativeError> {
         self.check_block(work, rhs, out, k)?;
-        match (self.gamma, k) {
+        let Workspace { levels, cycle, .. } = work;
+        match (cycle, k) {
             (_, 0) => {}
-            (Gamma::V | Gamma::W, _) | (Gamma::K { .. }, 1) => {
-                self.cycle(&self.fine, &mut work.levels, &mut work.krylov, rhs, out, k);
+            (CycleScratch::Plain, _) => {
+                let descent = Descent {
+                    levels: &self.fine,
+                    work: levels,
+                    krylov: &mut [],
+                };
+                self.cycle(descent, rhs, out, k);
             }
-            (Gamma::K { .. }, _) => self.columns(work, rhs, out, k),
+            (CycleScratch::K { krylov, .. }, 1) => {
+                let descent = Descent {
+                    levels: &self.fine,
+                    work: levels,
+                    krylov,
+                };
+                self.cycle(descent, rhs, out, 1);
+            }
+            (
+                CycleScratch::K {
+                    krylov,
+                    column_rhs,
+                    column_x,
+                },
+                _,
+            ) => {
+                let descent = Descent {
+                    levels: &self.fine,
+                    work: levels,
+                    krylov,
+                };
+                self.columns(descent, (column_rhs, column_x), rhs, out, k);
+            }
         }
         Ok(())
     }
 
-    /// The K-cycle of each column of the row-major `k`-column block `rhs` into `out`.
+    /// The K-cycle of each column of the row-major `k`-column block `rhs` into `out`, through
+    /// the `(rhs, result)` column copies.
     // shortcut: a K-cycle block runs column by column (each column's inner steps stop on
     // their own); fuse the columns when batched K-cycle solves need the speed.
-    fn columns(&self, work: &mut Workspace, rhs: &[f64], out: &mut [f64], k: usize) {
-        let Workspace {
-            levels,
-            krylov,
-            column_rhs,
-            column_x,
-            ..
-        } = work;
+    fn columns(
+        &self,
+        mut descent: Descent<'_>,
+        (column_rhs, column_x): (&mut [f64], &mut [f64]),
+        rhs: &[f64],
+        out: &mut [f64],
+        k: usize,
+    ) {
         for j in 0..k {
             for (c, row) in column_rhs.iter_mut().zip(rhs.chunks_exact(k)) {
                 *c = row[j];
             }
-            self.cycle(&self.fine, levels, krylov, column_rhs, column_x, 1);
+            self.cycle(descent.reborrow(), column_rhs, column_x, 1);
             for (row, &c) in out.chunks_exact_mut(k).zip(column_x.iter()) {
                 row[j] = c;
             }
@@ -338,38 +365,55 @@ impl Hierarchy {
         check("rhs", len, rhs.len())?;
         check("out", len, out.len())?;
         check("workspace columns", k, work.k)?;
+        let shape = self.workspace_shape(k);
         check("workspace levels", self.fine.len(), work.levels.len())?;
-        let width = self.level_width(k);
         for (level, scratch) in self.fine.iter().zip(&work.levels) {
-            check("workspace rows", level.n() * width, scratch.carried.len())?;
+            check("workspace rows", shape.rows(level), scratch.carried.len())?;
             check(
                 "workspace coarse rows",
-                level.transfer.coarse_n() * width,
+                shape.coarse_rows(level),
                 scratch.coarse_x.len(),
             )?;
         }
-        let krylov = self.krylov_levels();
-        check("workspace krylov levels", krylov.len(), work.krylov.len())?;
-        for (level, scratch) in krylov.iter().zip(&work.krylov) {
-            check("workspace krylov rows", level.n(), scratch.v.len())?;
+        match (&shape.k_cycle, &work.cycle) {
+            (None, CycleScratch::Plain) => Ok(()),
+            (
+                Some(expected),
+                CycleScratch::K {
+                    krylov,
+                    column_rhs,
+                    column_x,
+                },
+            ) => {
+                check(
+                    "workspace krylov levels",
+                    expected.levels.len(),
+                    krylov.len(),
+                )?;
+                for (level, scratch) in expected.levels.iter().zip(krylov) {
+                    check("workspace krylov rows", level.n(), scratch.v.len())?;
+                }
+                check("workspace column rhs", expected.column, column_rhs.len())?;
+                check("workspace column", expected.column, column_x.len())
+            }
+            // A V or W workspace for a K-cycle hierarchy, or the reverse.
+            (expected, found) => check(
+                "workspace K-cycle scratch",
+                usize::from(expected.is_some()),
+                usize::from(matches!(found, CycleScratch::K { .. })),
+            ),
         }
-        check("workspace column", self.column_len(k), work.column_x.len())?;
-        Ok(())
     }
 
-    /// The cycle from `levels[0]` down on a row-major `k`-column block, written into `x`;
-    /// `work` pairs with `levels`, and a K-cycle's `krylov` (one column) with `levels[1..]`.
-    fn cycle(
-        &self,
-        levels: &[FineLevel],
-        work: &mut [LevelWork],
-        krylov: &mut [KrylovWork],
-        rhs: &[f64],
-        x: &mut [f64],
-        k: usize,
-    ) {
-        let (Some((level, coarser)), Some((here, deeper))) =
-            (levels.split_first(), work.split_first_mut())
+    /// The cycle from the first level of `descent` down on a row-major `k`-column block,
+    /// written into `x`.
+    fn cycle(&self, descent: Descent<'_>, rhs: &[f64], x: &mut [f64], k: usize) {
+        let Some(Step {
+            level,
+            here,
+            mut below,
+            mut inner,
+        }) = descent.split_first()
         else {
             if k == 1 {
                 self.coarsest.solve_into(rhs, x);
@@ -397,25 +441,18 @@ impl Hierarchy {
             level
                 .transfer
                 .restrict(&here.residual, &mut here.coarse_rhs, k);
-            match (self.gamma, krylov.split_first_mut()) {
-                (Gamma::K { threshold }, Some((inner, rest))) => self.inner_krylov(
+            match (self.gamma, inner.as_mut()) {
+                (Gamma::K { threshold }, Some(inner)) => self.inner_krylov(
                     threshold,
-                    coarser,
-                    deeper,
+                    below.reborrow(),
                     inner,
-                    rest,
                     &here.coarse_rhs,
                     &mut here.coarse_x,
                 ),
                 // The level above the coarsest, and every V- and W-cycle level, recurse.
-                (Gamma::V | Gamma::W | Gamma::K { .. }, _) => self.cycle(
-                    coarser,
-                    deeper,
-                    krylov,
-                    &here.coarse_rhs,
-                    &mut here.coarse_x,
-                    k,
-                ),
+                (Gamma::V | Gamma::W | Gamma::K { .. }, _) => {
+                    self.cycle(below.reborrow(), &here.coarse_rhs, &mut here.coarse_x, k);
+                }
             }
             level.transfer.prolongate_add(&here.coarse_x, x, k);
         }
@@ -431,31 +468,31 @@ impl Hierarchy {
         );
     }
 
-    /// At most two flexible-CG steps from zero on `levels[0]` into `out`, each
-    /// preconditioned by one K-cycle from that level; the torch `KCycle._inner_krylov`
-    /// literally, its scalars in the same expressions. `inner` is this level's vectors,
-    /// `deeper` those of the levels below.
-    #[allow(clippy::too_many_arguments)]
+    /// At most two flexible-CG steps from zero on the first level of `descent` into `out`,
+    /// each preconditioned by one K-cycle from that level; the torch
+    /// `KCycle._inner_krylov` literally, its scalars in the same expressions. `inner` is
+    /// this level's vectors and matrix.
     fn inner_krylov(
         &self,
         threshold: f64,
-        levels: &[FineLevel],
-        work: &mut [LevelWork],
-        inner: &mut KrylovWork,
-        deeper: &mut [KrylovWork],
+        mut descent: Descent<'_>,
+        inner: &mut Inner<'_>,
         rhs: &[f64],
         out: &mut [f64],
     ) {
-        let KrylovWork {
-            v,
-            tilde,
-            d,
-            w,
-            partials,
+        let Inner {
+            work:
+                KrylovWork {
+                    v,
+                    tilde,
+                    d,
+                    w,
+                    partials,
+                },
+            a,
         } = inner;
-        let a = levels[0].a();
         // `c` lives in `out` until the final combination overwrites it in place.
-        self.cycle(levels, work, deeper, rhs, out, 1);
+        self.cycle(descent.reborrow(), rhs, out, 1);
         a.mul_into(out, v);
         let rho1 = dot_in(out, v, partials);
         let alpha1 = dot_in(out, rhs, partials);
@@ -472,7 +509,7 @@ impl Hierarchy {
                 .for_each(|c| *c *= step);
             return;
         }
-        self.cycle(levels, work, deeper, tilde, d, 1);
+        self.cycle(descent, tilde, d, 1);
         a.mul_into(d, w);
         let gamma = dot_in(d, v, partials);
         let beta = dot_in(d, w, partials);
@@ -484,6 +521,31 @@ impl Hierarchy {
             .zip(&*d)
             .with_min_len(ROW_MIN)
             .for_each(|(c, d)| *c = along_c * *c + along_d * d);
+    }
+}
+
+/// The row counts a [`Workspace`] holds for one hierarchy and block width.
+struct WorkspaceShape<'a> {
+    /// Columns of each level's vectors.
+    width: usize,
+    /// A K-cycle's extra vectors; `None` for V and W.
+    k_cycle: Option<KCycleShape<'a>>,
+}
+
+struct KCycleShape<'a> {
+    /// The fine levels with inner steps: all but the finest.
+    levels: &'a [FineLevel],
+    /// Entries of each one-column copy; zero below two columns.
+    column: usize,
+}
+
+impl WorkspaceShape<'_> {
+    fn rows(&self, level: &FineLevel) -> usize {
+        level.n() * self.width
+    }
+
+    fn coarse_rows(&self, level: &FineLevel) -> usize {
+        level.transfer.coarse_n() * self.width
     }
 }
 

@@ -706,7 +706,7 @@ fn rejects_a_v_cycle_workspace_for_a_k_cycle() {
     assert_eq!(
         k_cycle.apply_into(&mut v_cycle.workspace(), &vec![1.0; n], &mut out),
         Err(NativeError::Length {
-            what: "workspace krylov levels",
+            what: "workspace K-cycle scratch",
             expected: 1,
             got: 0
         })
