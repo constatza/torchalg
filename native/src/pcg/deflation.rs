@@ -18,15 +18,20 @@ impl<'a> Deflation<'a> {
     /// The projection of the `k`-column basis `z`, its image `az` and `E`'s factor.
     ///
     /// # Errors
-    /// [`NativeError::Length`] when `k` is zero, `az` and `z` differ in length, their length
-    /// is not a multiple of `k` or `factor` does not have `k * k` entries.
+    /// [`NativeError::Empty`] when `k` is zero; [`NativeError::Length`] when `az` and `z`
+    /// differ in length, their length is not a multiple of `k` or `factor` does not have
+    /// `k * k` entries.
     pub fn new(
         az: &'a [f64],
         z: &'a [f64],
         factor: &'a [f64],
         k: usize,
     ) -> Result<Self, NativeError> {
-        check("deflation columns", 1, k.min(1))?;
+        if k == 0 {
+            return Err(NativeError::Empty {
+                what: "deflation basis",
+            });
+        }
         check("A Z", z.len(), az.len())?;
         check("Z", z.len() / k * k, z.len())?;
         check("E factor", k * k, factor.len())?;

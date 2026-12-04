@@ -7,7 +7,7 @@ use crate::csr::check;
 use crate::error::NativeError;
 use crate::par::install;
 use crate::pcg::{
-    BlockScratch, Deflation, Preconditioner, Run, Status, Tolerance, pcg as run_pcg,
+    BlockScratch, Deflation, PcgOptions, Preconditioner, Run, Status, Tolerance, pcg as run_pcg,
     pcg_block as run_block,
 };
 use ndarray::{Array2, Array3};
@@ -140,7 +140,18 @@ fn pcg<'py>(
     let run = matrix.with_view(|a| {
         Ok(py.detach(|| {
             install(threads, || {
-                run_pcg(a, b, x0, &m, stop, maxiter, x_exact, deflation)
+                run_pcg(
+                    a,
+                    b,
+                    x0,
+                    &m,
+                    PcgOptions {
+                        stop,
+                        maxiter,
+                        x_exact,
+                        deflation,
+                    },
+                )
             })
         })?)
     })?;

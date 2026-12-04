@@ -596,8 +596,121 @@ pub struct Run {
     pub status: Status,
 }
 
-/// Runs PCG on `A x = b` from `x0` (zero when `None`) until `stop` is met, for at most
-/// `maxiter` iterations.
+/// What bounds and observes a [`pcg`] run, beyond its operands.
+#[derive(Clone, Copy)]
+pub struct PcgOptions<'a> {
+    /// The stopping test on the residual norm.
+    pub stop: Stop,
+    /// At most this many iterations.
+    pub maxiter: usize,
+    /// When given, the run records [`energy_error`] after every residual norm.
+    pub x_exact: Option<&'a [f64]>,
+    /// When given, the loop runs on `P A` instead of `A`.
+    pub deflation: Option<Deflation<'a>>,
+}
+
+impl PcgOptions<'_> {
+    /// A run to `stop` for at most `maxiter` iterations, without `x_exact` or a deflation.
+    #[must_use]
+    pub fn new(stop: Stop, maxiter: usize) -> Self {
+        Self {
+            stop,
+            maxiter,
+            x_exact: None,
+            deflation: None,
+        }
+    }
+}
+
+/// Checks every operand of [`pcg`] against the `n` rows of `A`.
+fn validate(
+    a: CsrRef<'_>,
+    b: &[f64],
+    m: &Preconditioner<'_>,
+    options: &PcgOptions<'_>,
+) -> Result<(), NativeError> {
+    let n = a.n_rows();
+    check("A columns", n, a.n_cols())?;
+    check("b", n, b.len())?;
+    if let Some(x_exact) = options.x_exact {
+        check("x_exact", n, x_exact.len())?;
+    }
+    m.check(n)?;
+    if let Some(deflation) = &options.deflation {
+        deflation.check(n)?;
+    }
+    Ok(())
+}
+
+/// The vectors and scalars of a run before its first iteration.
+struct PcgState<'a> {
+    x: Vec<f64>,
+    r: Vec<f64>,
+    w: Vec<f64>,
+    d: Vec<f64>,
+    q: Vec<f64>,
+    partials: Vec<f64>,
+    projector: Option<Projector<'a>>,
+    stage: Stage<'a>,
+    /// `(r, w)` of the first iteration.
+    rw: f64,
+    /// `(d, q)` of the first iteration.
+    curvature: f64,
+    residual_norm: f64,
+}
+
+impl<'a> PcgState<'a> {
+    /// The initial residual (`b - P A x0` with a deflation), the first preconditioned
+    /// residual and direction, and their products. Operands are already validated, except
+    /// `x0`.
+    #[allow(clippy::many_single_char_names)] // the algorithm's own names
+    fn init(
+        a: CsrRef<'_>,
+        b: &[f64],
+        x0: Option<&[f64]>,
+        m: &Preconditioner<'a>,
+        deflation: Option<Deflation<'a>>,
+    ) -> Result<Self, NativeError> {
+        let n = a.n_rows();
+        let mut projector = deflation.map(|deflation| Projector::new(deflation, n));
+        // One partial per chunk, reused by every reduction but the ahead stage's `(r, w)`.
+        let mut partials = vec![0.0; chunks(n)];
+        let (x, r) = match x0 {
+            None => (vec![0.0; n], b.to_vec()),
+            Some(x0) => {
+                check("x0", n, x0.len())?;
+                (
+                    x0.to_vec(),
+                    initial_residual(a, &mut projector, b, x0, &mut partials),
+                )
+            }
+        };
+        let residual_norm = dot_with(&r, &r, &mut partials).sqrt();
+        let mut stage = m.stage(n);
+        let mut w = vec![0.0; n];
+        // `(r, w)` and `(d, q)` of the next iteration, computed as soon as their vectors are.
+        let rw = stage.apply(&r, &mut w, &mut partials)?;
+        let d = w.clone();
+        let mut q = vec![0.0; n];
+        let curvature = projected_product(a, &mut projector, &d, &mut q, &mut partials);
+        Ok(Self {
+            x,
+            r,
+            w,
+            d,
+            q,
+            partials,
+            projector,
+            stage,
+            rw,
+            curvature,
+            residual_norm,
+        })
+    }
+}
+
+/// Runs PCG on `A x = b` from `x0` (zero when `None`) until `options.stop` is met, for at
+/// most `options.maxiter` iterations.
 ///
 /// Given a `deflation` the loop runs on `P A` instead of `A` (the caller passes `P b` as
 /// `b`): the initial residual is `b - P A x0` and every product is projected.
@@ -613,41 +726,34 @@ pub struct Run {
 /// a lower then an upper substitution; a substitution's or multigrid cycle's own errors;
 /// [`NativeError::Length`] when a deflation's `Z` does not have `n` rows.
 #[allow(clippy::many_single_char_names)] // the algorithm's own names
-#[allow(clippy::too_many_arguments)] // one operand per input of the solve
-pub fn pcg(
+pub fn pcg<'a>(
     a: CsrRef<'_>,
     b: &[f64],
     x0: Option<&[f64]>,
-    m: &Preconditioner<'_>,
-    stop: Stop,
-    maxiter: usize,
-    x_exact: Option<&[f64]>,
-    deflation: Option<Deflation<'_>>,
+    m: &Preconditioner<'a>,
+    options: PcgOptions<'a>,
 ) -> Result<Run, NativeError> {
+    validate(a, b, m, &options)?;
+    let PcgOptions {
+        stop,
+        maxiter,
+        x_exact,
+        deflation,
+    } = options;
     let n = a.n_rows();
-    check("A columns", n, a.n_cols())?;
-    check("b", n, b.len())?;
-    if let Some(x_exact) = x_exact {
-        check("x_exact", n, x_exact.len())?;
-    }
-    m.check(n)?;
-    if let Some(deflation) = &deflation {
-        deflation.check(n)?;
-    }
-    let mut projector = deflation.map(|deflation| Projector::new(deflation, n));
-    // One partial per chunk, reused by every reduction but the ahead stage's `(r, w)`.
-    let mut partials = vec![0.0; chunks(n)];
-    let (mut x, mut r) = match x0 {
-        None => (vec![0.0; n], b.to_vec()),
-        Some(x0) => {
-            check("x0", n, x0.len())?;
-            (
-                x0.to_vec(),
-                initial_residual(a, &mut projector, b, x0, &mut partials),
-            )
-        }
-    };
-    let mut residual_norm = dot_with(&r, &r, &mut partials).sqrt();
+    let PcgState {
+        mut x,
+        mut r,
+        mut w,
+        mut d,
+        mut q,
+        mut partials,
+        mut projector,
+        mut stage,
+        mut rw,
+        mut curvature,
+        mut residual_norm,
+    } = PcgState::init(a, b, x0, m, deflation)?;
     let mut residual_norms = vec![residual_norm];
     let mut energy_decrements = Vec::new();
     // `x_exact - x`, allocated once when the run tracks the error.
@@ -659,13 +765,6 @@ pub fn pcg(
         }
     };
     track_error(&x, &r, &mut partials);
-    let mut stage = m.stage(n);
-    let mut w = vec![0.0; n];
-    // `(r, w)` and `(d, q)` of the next iteration, computed as soon as their vectors are.
-    let mut rw = stage.apply(&r, &mut w, &mut partials)?;
-    let mut d = w.clone();
-    let mut q = vec![0.0; n];
-    let mut curvature = projected_product(a, &mut projector, &d, &mut q, &mut partials);
     let mut rw_prev: Option<f64> = None;
     let mut iterations = 0;
     let status = loop {
@@ -766,10 +865,7 @@ mod tests {
             b,
             None,
             m,
-            TOL.stop(norm(b)),
-            maxiter,
-            None,
-            None,
+            PcgOptions::new(TOL.stop(norm(b)), maxiter),
         )
     }
 
@@ -884,10 +980,12 @@ mod tests {
             &b,
             None,
             &m,
-            TOL.stop(norm(&b)),
-            maxiter,
-            probe,
-            None,
+            PcgOptions {
+                stop: TOL.stop(norm(&b)),
+                maxiter,
+                x_exact: probe,
+                deflation: None,
+            },
         )
         .unwrap();
         (run, x_exact)
@@ -955,10 +1053,12 @@ mod tests {
             &b,
             None,
             &m,
-            TOL.stop(norm(&b)),
-            10,
-            Some(&[1.0; 3]),
-            None,
+            PcgOptions {
+                stop: TOL.stop(norm(&b)),
+                maxiter: 10,
+                x_exact: Some(&[1.0; 3]),
+                deflation: None,
+            },
         );
         assert!(matches!(
             short,
@@ -1075,7 +1175,7 @@ mod tests {
             let a = self.a.as_ref();
             let want = reference::pcg(a, &self.b, x0, m, stop, maxiter);
             each_pool(&[1, 3, 7], |threads| {
-                let got = pcg(a, &self.b, x0, m, stop, maxiter, None, None).unwrap();
+                let got = pcg(a, &self.b, x0, m, PcgOptions::new(stop, maxiter)).unwrap();
                 assert_bitwise(&got, &want, &format!("{case}, {threads} threads"));
             });
             want
@@ -1115,10 +1215,7 @@ mod tests {
             &[1.0; 2],
             None,
             &identity,
-            stop,
-            10,
-            None,
-            None,
+            PcgOptions::new(stop, 10),
         )
         .unwrap();
         assert_bitwise(&got, &want, "non-finite");
@@ -1146,10 +1243,7 @@ mod tests {
                                     &column(&b, k, j),
                                     None,
                                     m,
-                                    Stop::Never,
-                                    iterations,
-                                    None,
-                                    None,
+                                    PcgOptions::new(Stop::Never, iterations),
                                 )
                                 .unwrap();
                                 assert_eq!(
@@ -1213,10 +1307,7 @@ mod tests {
                     &column(&b, k, j),
                     None,
                     &m,
-                    Stop::Never,
-                    step,
-                    None,
-                    None,
+                    PcgOptions::new(Stop::Never, step),
                 )
                 .unwrap();
                 assert_eq!(bits(&column(&trace[step].0, k, j)), bits(&run.r));
@@ -1247,10 +1338,7 @@ mod tests {
             &column(&b, 2, 1),
             None,
             &Preconditioner::Identity,
-            Stop::Never,
-            3,
-            None,
-            None,
+            PcgOptions::new(Stop::Never, 3),
         )
         .unwrap();
         assert_eq!(bits(&column(&x, 2, 1)), bits(&want.x));
@@ -1360,7 +1448,7 @@ mod tests {
         let stop = Tolerance::new(1e-8, 1e-12).unwrap().stop(0.0);
         let a = laplacian(4);
         let m = Preconditioner::Identity;
-        let run = pcg(a.as_ref(), &[0.0; 4], None, &m, stop, 10, None, None).unwrap();
+        let run = pcg(a.as_ref(), &[0.0; 4], None, &m, PcgOptions::new(stop, 10)).unwrap();
         assert_eq!((run.status, run.iterations), (Status::Converged, 0));
     }
 
@@ -1515,10 +1603,12 @@ mod tests {
                 &b,
                 None,
                 &Preconditioner::Identity,
-                stop,
-                10 * n,
-                None,
-                deflation,
+                PcgOptions {
+                    stop,
+                    maxiter: 10 * n,
+                    x_exact: None,
+                    deflation,
+                },
             )
             .unwrap()
         };
@@ -1541,7 +1631,17 @@ mod tests {
                 on_pool(threads, || {
                     let stop = TOL.stop(norm(&b));
                     let deflation = Some(basis.deflation());
-                    pcg(a.as_ref(), &b, x0, &m, stop, 25, None, deflation).unwrap()
+                    pcg(
+                        a.as_ref(),
+                        &b,
+                        x0,
+                        &m,
+                        PcgOptions {
+                            deflation,
+                            ..PcgOptions::new(stop, 25)
+                        },
+                    )
+                    .unwrap()
                 })
             };
             let one = run(1);
@@ -1549,6 +1649,16 @@ mod tests {
                 assert_bitwise(&run(threads), &one, &format!("{threads} threads"));
             }
         }
+    }
+
+    #[test]
+    fn a_deflation_without_columns_is_empty() {
+        assert_eq!(
+            Deflation::new(&[], &[], &[], 0).err(),
+            Some(NativeError::Empty {
+                what: "deflation basis"
+            })
+        );
     }
 
     #[test]
@@ -1563,7 +1673,6 @@ mod tests {
                 "{what}"
             );
         };
-        rejects(&z, &factor, 0, "deflation columns");
         rejects(&z[..4], &factor, 2, "A Z");
         rejects(&z, &factor, 4, "Z");
         rejects(&z, &factor[..3], 2, "E factor");
@@ -1574,10 +1683,12 @@ mod tests {
             &[1.0; 4],
             None,
             &Preconditioner::Identity,
-            Stop::Never,
-            10,
-            None,
-            Some(deflation),
+            PcgOptions {
+                stop: Stop::Never,
+                maxiter: 10,
+                x_exact: None,
+                deflation: Some(deflation),
+            },
         );
         assert!(matches!(short, Err(NativeError::Length { what: "Z", .. })));
     }

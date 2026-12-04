@@ -70,6 +70,7 @@ impl From<NativeError> for PyErr {
             NativeError::ThreadPool { .. } => PyRuntimeError::new_err(e.to_string()),
             NativeError::Allocation { .. } => PyMemoryError::new_err(e.to_string()),
             NativeError::Length { .. }
+            | NativeError::Empty { .. }
             | NativeError::NegativeIndex { .. }
             | NativeError::RowPointer { .. }
             | NativeError::Column { .. }
