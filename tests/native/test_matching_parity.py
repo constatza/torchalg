@@ -7,7 +7,6 @@ import torch
 
 from torchalg.sparse.kernels import bootcmatch_matching as matching_module
 from torchalg.sparse.kernels.bootcmatch_matching import (
-    MATCHING_BY_DEVICE,
     _torch_matching,
     bootcmatch_parallel_matching,
 )
@@ -104,21 +103,28 @@ def cycle_mask() -> torch.Tensor:
 
 
 @pytest.fixture
-def force_torch_matching(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Empty ``MATCHING_BY_DEVICE`` so every matching takes the torch path."""
-    monkeypatch.setattr(matching_module, "MATCHING_BY_DEVICE", {})
+def native_calls(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Counts native matching calls; the real kernel still runs."""
+    calls: list[int] = []
+    real = native.bootcmatch_matching
 
+    def spy(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
 
-def test_cpu_registry_entry_exists() -> None:
-    assert "cpu" in MATCHING_BY_DEVICE
+    monkeypatch.setattr(native, "bootcmatch_matching", spy)
+    return calls
 
 
 def test_native_equals_torch_on_caller_weights(
-    caller_weights: tuple[torch.Tensor, torch.Tensor],
+    caller_weights: tuple[torch.Tensor, torch.Tensor], native_calls: list[int]
 ) -> None:
     weights, mask = caller_weights
 
-    assert torch.equal(bootcmatch_parallel_matching(weights, mask), _oracle(weights, mask))
+    got = bootcmatch_parallel_matching(weights, mask)
+
+    assert native_calls == [1]
+    assert torch.equal(got, _oracle(weights, mask))
 
 
 @pytest.mark.parametrize("fixture", ["tied_weights", "infinite_weights", "nan_weights"])
@@ -141,22 +147,6 @@ def test_native_raises_on_pointer_cycle(
             pointer_cycle.values(),
             cycle_mask,
         )
-
-
-def test_native_is_called(
-    caller_weights: tuple[torch.Tensor, torch.Tensor], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    calls: list[int] = []
-    real = native.bootcmatch_matching
-
-    def spy(*args, **kwargs):
-        calls.append(1)
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(native, "bootcmatch_matching", spy)
-    bootcmatch_parallel_matching(*caller_weights)
-
-    assert calls == [1]
 
 
 def test_float32_weights_stay_torch(

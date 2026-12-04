@@ -130,7 +130,7 @@ class TestBootCMatchSetupRun:
 
 
 class TestTomsMaxCoarse:
-    @pytest.mark.parametrize(("n", "expected"), [(1000, 399), (5041, 685), (27000, 1199)])
+    @pytest.mark.parametrize(("n", "expected"), [(1000, 399), (27000, 1199)])
     def test_truncates_forty_times_the_cube_root_like_the_reference(
         self, n: int, expected: int
     ) -> None:

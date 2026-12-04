@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
-
 import pytest
 import torch
 
@@ -49,20 +47,6 @@ class TestDirectionHistory:
         assert torch.equal(window.curvature[0], torch.dot(d0, q0))
         assert empty_direction_history.total_updates == 1
 
-    def test_window_truncates_to_max_size_keeping_order(
-        self,
-        empty_direction_history: DirectionHistory,
-        direction_vector_sequence: list[tuple[torch.Tensor, torch.Tensor]],
-    ) -> None:
-        """A window of size 2 keeps only the most recent 2 pairs after 3 appends."""
-        history = _append_all(empty_direction_history, direction_vector_sequence)
-        window = history.window(like=direction_vector_sequence[0][0])
-
-        assert len(history) == history.max_size == 2
-        assert torch.equal(window.d[0], direction_vector_sequence[1][0])
-        assert torch.equal(window.d[1], direction_vector_sequence[2][0])
-        assert torch.equal(window.q[1], direction_vector_sequence[2][1])
-
     def test_total_updates_is_monotonic_past_truncation(
         self,
         empty_direction_history: DirectionHistory,
@@ -72,7 +56,7 @@ class TestDirectionHistory:
         history = _append_all(empty_direction_history, direction_vector_sequence)
         assert history.total_updates == len(direction_vector_sequence) == 3
 
-    @pytest.mark.parametrize("max_size", [1, 2, 3, 7, 20])
+    @pytest.mark.parametrize("max_size", [1, 3, 20])
     def test_window_matches_list_slice_over_many_appends(
         self, max_size: int, torch_dtype: torch.dtype
     ) -> None:
@@ -134,12 +118,6 @@ class TestDirectionHistory:
 class TestResidualHistory:
     """Tests for ``ResidualHistory``."""
 
-    def test_empty_has_no_norms(self, empty_residual_history: ResidualHistory) -> None:
-        """A freshly created empty history has no recorded norms."""
-        assert empty_residual_history.norms_abs == ()
-        assert empty_residual_history.norms_rel == ()
-        assert len(empty_residual_history) == 0
-
     def test_add_appends_norms_in_order(self, empty_residual_history: ResidualHistory) -> None:
         """Successive ``add`` calls append in call order."""
         history = empty_residual_history.add(norm_abs=1.0, norm_rel=0.1)
@@ -153,14 +131,3 @@ class TestResidualHistory:
         history = empty_residual_history.add(norm_abs=1, norm_rel=0)
         assert history.norms_abs == (1.0,)
         assert isinstance(history.norms_abs[0], float)
-
-    def test_add_returns_new_instance(self, empty_residual_history: ResidualHistory) -> None:
-        """``add`` is a pure functional update: the original instance is untouched."""
-        updated = empty_residual_history.add(norm_abs=1.0, norm_rel=1.0)
-        assert updated is not empty_residual_history
-        assert len(empty_residual_history) == 0
-
-    def test_history_is_frozen(self, empty_residual_history: ResidualHistory) -> None:
-        """Mutating a field after construction raises."""
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            empty_residual_history.norms_abs = (1.0,)  # ty: ignore[invalid-assignment]

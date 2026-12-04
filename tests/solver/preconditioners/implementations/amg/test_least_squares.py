@@ -224,36 +224,6 @@ def scale_factors() -> tuple[float, ...]:
     return (1.0, 1e-4, 1e-8, 1e-12)
 
 
-def test_select_interpolatory_set_is_non_empty_in_the_non_degenerate_case(
-    anisotropic_2d_factory,
-    caliber_bound_test_vectors: torch.Tensor,
-    caliber_bound_candidates: torch.Tensor,
-    caliber_bound_weights: torch.Tensor,
-    scale_factors: tuple[float, ...],
-) -> None:
-    """Reasonable test vectors + reasonable caliber + available candidates must give a non-empty ``C_i``.
-
-    A genuine lower bound (the upper bound is
-    ``test_select_interpolatory_set_respects_caliber``): an empty set means
-    an all-zero prolongation row, i.e. an F-point invisible to the coarse
-    grid. Asserted at every scale in ``scale_factors`` because [AD11] Sec.
-    4.3's penalization rule is only meaningful on a *relative* residual -
-    an implementation comparing raw functional values collapses to the
-    empty set as soon as the test vectors are small.
-    """
-    matrix = anisotropic_2d_factory(4, 0.1)
-    for scale in scale_factors:
-        interp_set = select_interpolatory_set(
-            caliber_bound_candidates,
-            caliber_bound_test_vectors * scale,
-            matrix,
-            target=0,
-            weights=caliber_bound_weights,
-            caliber=3,
-        )
-        assert interp_set.numel() > 0, f"empty interpolatory set at test-vector scale {scale}"
-
-
 def test_select_interpolatory_set_is_scale_invariant(
     anisotropic_2d_factory,
     caliber_bound_test_vectors: torch.Tensor,
@@ -277,6 +247,7 @@ def test_select_interpolatory_set_is_scale_invariant(
         weights=caliber_bound_weights,
         caliber=3,
     )
+    assert reference.numel() > 0, "empty reference interpolatory set in the non-degenerate case"
     for scale in scale_factors:
         scaled = select_interpolatory_set(
             caliber_bound_candidates,

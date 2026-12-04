@@ -35,16 +35,6 @@ def prolongation_4_to_2(torch_dtype: torch.dtype) -> torch.Tensor:
     return torch.tensor([[1.0, 0.0], [0.5, 0.5], [0.0, 1.0], [0.0, 0.5]], dtype=torch_dtype)
 
 
-def test_composite_transfer_metrics_finest_level_is_identity(
-    torch_dtype: torch.dtype,
-) -> None:
-    """[BAMG11]/[STATUS14]: ``T = I`` on the finest level, where ``P_0`` is the identity."""
-    metrics = composite_transfer_metrics([], n0=5, dtype=torch_dtype, device=torch.device("cpu"))
-
-    assert len(metrics) == 1
-    assert torch.equal(metrics[0], torch.eye(5, dtype=torch_dtype))
-
-
 def test_composite_transfer_metrics_matches_direct_gram_product(
     prolongation_4_to_2: torch.Tensor, torch_dtype: torch.dtype
 ) -> None:

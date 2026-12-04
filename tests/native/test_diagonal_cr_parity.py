@@ -6,14 +6,12 @@ import pytest
 import torch
 
 import torchalg.sparse.kernels.diagonal as diagonal_module
-from tests.native.conftest import _kron_sum, _laplacian_1d
 from tests.support.reference_native import torch_independent_set
 from torchalg import pcg
 from torchalg.sparse.kernels.diagonal import _torch_diagonal, sparse_diagonal
 from torchalg.sparse.preconditioners.amg._compatible_relaxation import _independent_set_of
 from torchalg.sparse.preconditioners.amg.bootstrap import BootstrapAMGPreconditioner
 
-_LEVEL_FIXTURES = ["lap2d_dense", "box3d_setup_dense"]
 _PCG_RTOL = 1e-8
 _PCG_MAXITER = 200
 _PRIORITY_SEED = 11
@@ -37,12 +35,6 @@ def missing_diagonal_csr(spd_dense: torch.Tensor, index_dtype: torch.dtype) -> t
     idx = torch.arange(0, dense.shape[0], 5)
     dense[idx, idx] = 0.0
     return _csr_with(dense, index_dtype)
-
-
-@pytest.fixture
-def box3d_setup_dense() -> torch.Tensor:
-    """7-point 3-D Laplacian on a 10^3 grid: the 6^3 ``box3d_dense`` is too small for CR to coarsen."""
-    return _kron_sum(*[_laplacian_1d(10)] * 3)
 
 
 @pytest.fixture
@@ -107,13 +99,12 @@ def test_independent_set_with_default_graph(spd_csr: torch.Tensor, priority: tor
     assert torch.equal(got, expected)
 
 
-@pytest.mark.parametrize("fixture_name", _LEVEL_FIXTURES)
 def test_bootstrap_hierarchy_and_iterations_match_oracle(
-    fixture_name: str, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+    lap2d_dense: torch.Tensor, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import torchalg.sparse.preconditioners.amg._compatible_relaxation as cr_module
 
-    csr = request.getfixturevalue(fixture_name).to_sparse_csr()
+    csr = lap2d_dense.to_sparse_csr()
     rhs = torch.rand(csr.shape[0], generator=torch.Generator().manual_seed(3), dtype=torch.float64)
 
     native_sizes, native_iterations = _solve(csr, rhs)

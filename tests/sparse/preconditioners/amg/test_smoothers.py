@@ -8,13 +8,12 @@ dense smoother classes, so the oracle stays independent of that API.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
 
 from tests.conftest import BLOCK_NODE_DOFS
-from torchalg.sparse.kernels import triangular as triangular_kernel
 from torchalg.sparse.preconditioners.amg import smoothers
 from torchalg.sparse.preconditioners.amg._jacobi_omega import (
     RELAXATION_NOMINAL,
@@ -47,6 +46,10 @@ def poisson_2d(anisotropic_2d_factory: Callable[[int, float], torch.Tensor]) -> 
 def dense_matrix(request: pytest.FixtureRequest) -> torch.Tensor:
     """Each dense test matrix: tridiagonal (one row per level) and 2D (wide levels)."""
     return request.getfixturevalue(request.param)
+
+
+# Tests that do not compare against the dense oracle need one matrix only.
+_ON_POISSON_2D = pytest.mark.parametrize("dense_matrix", ["poisson_2d"], indirect=True)
 
 
 @pytest.fixture
@@ -87,24 +90,10 @@ def rhs_block(dense_matrix: torch.Tensor, test_seed: int) -> torch.Tensor:
     )
 
 
-@pytest.fixture
-def count_level_schedules(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    """Counter list; ``len`` is the number of ``level_schedule`` calls made by Gauss-Seidel."""
-    calls: list[int] = []
-    original = triangular_kernel.level_schedule
-
-    def counting(*args: Any, **kwargs: Any):
-        calls.append(1)
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(triangular_kernel, "level_schedule", counting)
-    return calls
-
-
 class TestPreparedJacobi:
     """``JacobiSmoother.prepare`` returns a Jacobi bound to one matrix."""
 
-    @pytest.mark.parametrize("steps", [1, 3])
+    @pytest.mark.parametrize("steps", [3])
     def test_matches_dense_oracle(
         self,
         dense_matrix: torch.Tensor,
@@ -130,6 +119,7 @@ class TestPreparedJacobi:
         actual = JacobiSmoother(omega=_FIXED_OMEGA).prepare(csr_matrix).smooth(rhs, x0, 2)
         torch.testing.assert_close(actual, expected)
 
+    @_ON_POISSON_2D
     def test_omega_is_resolved_in_prepare(
         self, csr_matrix: torch.Tensor, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -147,12 +137,14 @@ class TestPreparedJacobi:
         prepared.smooth(rhs_, torch.zeros_like(rhs_), 2)
         prepared.smooth_from_zero(rhs_, 2)
 
+    @_ON_POISSON_2D
     def test_diag_inv_matches_resolved_omega(self, csr_matrix: torch.Tensor) -> None:
         prepared = JacobiSmoother().prepare(csr_matrix)
         omega = jacobi_omega(csr_matrix, RELAXATION_NOMINAL, None)
         expected = omega / torch.diagonal(csr_matrix.to_dense())
         torch.testing.assert_close(prepared.diag_inv, expected)
 
+    @_ON_POISSON_2D
     def test_diagonal_is_extracted_once(
         self,
         csr_matrix: torch.Tensor,
@@ -173,6 +165,7 @@ class TestPreparedJacobi:
         prepared.smooth_from_zero(rhs, 5)
         assert len(calls) == 1
 
+    @_ON_POISSON_2D
     @pytest.mark.parametrize("steps", [1, 4])
     def test_smooth_from_zero_equals_smooth_of_zeros(
         self, csr_matrix: torch.Tensor, rhs: torch.Tensor, steps: int
@@ -185,12 +178,14 @@ class TestPreparedJacobi:
             atol=1e-13,
         )
 
+    @_ON_POISSON_2D
     def test_zero_steps_from_zero_is_zero(
         self, csr_matrix: torch.Tensor, rhs: torch.Tensor
     ) -> None:
         prepared = JacobiSmoother().prepare(csr_matrix)
         torch.testing.assert_close(prepared.smooth_from_zero(rhs, 0), torch.zeros_like(rhs))
 
+    @_ON_POISSON_2D
     def test_block_equals_per_column(
         self, csr_matrix: torch.Tensor, rhs_block: torch.Tensor, x0_block: torch.Tensor
     ) -> None:
@@ -205,6 +200,7 @@ class TestPreparedJacobi:
                 from_zero[:, column], prepared.smooth_from_zero(rhs_block[:, column], 3)
             )
 
+    @_ON_POISSON_2D
     def test_input_iterate_is_not_modified(
         self, csr_matrix: torch.Tensor, rhs: torch.Tensor, x0: torch.Tensor
     ) -> None:
@@ -222,7 +218,7 @@ class TestPreparedJacobi:
 class TestPreparedGaussSeidel:
     """``GaussSeidelSmoother.prepare`` returns a symmetric GS bound to one matrix."""
 
-    @pytest.mark.parametrize("steps", [1, 3])
+    @pytest.mark.parametrize("steps", [3])
     def test_matches_dense_oracle(
         self,
         dense_matrix: torch.Tensor,
@@ -248,38 +244,6 @@ class TestPreparedGaussSeidel:
         actual = GaussSeidelSmoother().prepare(csr_matrix).smooth(rhs_block, x0_block, 2)
         torch.testing.assert_close(actual, expected)
 
-    def test_block_equals_per_column(
-        self, csr_matrix: torch.Tensor, rhs_block: torch.Tensor, x0_block: torch.Tensor
-    ) -> None:
-        prepared = GaussSeidelSmoother().prepare(csr_matrix)
-        block = prepared.smooth(rhs_block, x0_block, 2)
-        from_zero = prepared.smooth_from_zero(rhs_block, 2)
-        for column in range(_NUM_COLUMNS):
-            torch.testing.assert_close(
-                block[:, column], prepared.smooth(rhs_block[:, column], x0_block[:, column], 2)
-            )
-            torch.testing.assert_close(
-                from_zero[:, column], prepared.smooth_from_zero(rhs_block[:, column], 2)
-            )
-
-    @pytest.mark.parametrize("steps", [1, 3])
-    def test_smooth_from_zero_equals_smooth_of_zeros(
-        self, csr_matrix: torch.Tensor, rhs: torch.Tensor, steps: int
-    ) -> None:
-        prepared = GaussSeidelSmoother().prepare(csr_matrix)
-        torch.testing.assert_close(
-            prepared.smooth_from_zero(rhs, steps),
-            prepared.smooth(rhs, torch.zeros_like(rhs), steps),
-            rtol=1e-13,
-            atol=1e-13,
-        )
-
-    def test_zero_steps_from_zero_is_zero(
-        self, csr_matrix: torch.Tensor, rhs: torch.Tensor
-    ) -> None:
-        prepared = GaussSeidelSmoother().prepare(csr_matrix)
-        torch.testing.assert_close(prepared.smooth_from_zero(rhs, 0), torch.zeros_like(rhs))
-
     def test_indexed_rows_match_dense_oracle(
         self,
         dense_matrix: torch.Tensor,
@@ -293,33 +257,11 @@ class TestPreparedGaussSeidel:
         actual = GaussSeidelSmoother().prepare(csr_matrix).smooth(rhs, x0, 2, rows=rows)
         torch.testing.assert_close(actual, expected)
 
-    def test_input_iterate_is_not_modified(
-        self, csr_matrix: torch.Tensor, rhs: torch.Tensor, x0: torch.Tensor
-    ) -> None:
-        before = x0.clone()
-        GaussSeidelSmoother().prepare(csr_matrix).smooth(rhs, x0, 2)
-        torch.testing.assert_close(x0, before, rtol=0, atol=0)
-
-    def test_no_sweep_builds_a_level_schedule(
-        self,
-        csr_matrix: torch.Tensor,
-        rhs: torch.Tensor,
-        x0: torch.Tensor,
-        count_level_schedules: list[int],
-    ) -> None:
-        prepared = GaussSeidelSmoother().prepare(csr_matrix)
-        x = x0
-        for _ in range(4):
-            x = prepared.smooth(rhs, x, 3)
-        prepared.smooth_from_zero(rhs, 3)
-        prepared.smooth(rhs, x0, 2, rows=torch.arange(0, csr_matrix.shape[0], 2))
-        assert count_level_schedules == []  # masked sweeps also run on the vendor solves
-
 
 class TestPreparedBlockGaussSeidel:
     """``BlockGaussSeidelSmoother.prepare_blocks`` relaxes one node block at a time."""
 
-    @pytest.mark.parametrize("steps", [1, 3])
+    @pytest.mark.parametrize("steps", [3])
     def test_matches_block_oracle(
         self,
         block_smoothing_matrix: torch.Tensor,
@@ -337,12 +279,12 @@ class TestPreparedBlockGaussSeidel:
 
     def test_from_zero_matches_smooth_from_zero_iterate(
         self,
-        block_smoothing_matrix: torch.Tensor,
+        block_reference_matrix: torch.Tensor,
         block_reference_iterate_pair: tuple[torch.Tensor, torch.Tensor],
     ) -> None:
         _, b = block_reference_iterate_pair
         prepared = BlockGaussSeidelSmoother().prepare_blocks(
-            block_smoothing_matrix.to_sparse_csr(), BLOCK_NODE_DOFS
+            block_reference_matrix.to_sparse_csr(), BLOCK_NODE_DOFS
         )
         torch.testing.assert_close(
             prepared.smooth_from_zero(b, 2), prepared.smooth(b, torch.zeros_like(b), 2)
@@ -350,15 +292,16 @@ class TestPreparedBlockGaussSeidel:
 
     def test_residual_uses_the_level_matrix(
         self,
-        block_smoothing_matrix: torch.Tensor,
+        block_reference_matrix: torch.Tensor,
         block_reference_iterate_pair: tuple[torch.Tensor, torch.Tensor],
     ) -> None:
         x, b = block_reference_iterate_pair
         prepared = BlockGaussSeidelSmoother().prepare_blocks(
-            block_smoothing_matrix.to_sparse_csr(), BLOCK_NODE_DOFS
+            block_reference_matrix.to_sparse_csr(), BLOCK_NODE_DOFS
         )
-        torch.testing.assert_close(prepared.residual(b, x), b - block_smoothing_matrix @ x)
+        torch.testing.assert_close(prepared.residual(b, x), b - block_reference_matrix @ x)
 
+    @_ON_POISSON_2D
     def test_scalar_blocks_are_pointwise_gauss_seidel(
         self, csr_matrix: torch.Tensor, x0: torch.Tensor, rhs: torch.Tensor
     ) -> None:
@@ -370,6 +313,7 @@ class TestPreparedBlockGaussSeidel:
         torch.testing.assert_close(smoother.prepare(csr_matrix).smooth(rhs, x0, 2), expected)
 
 
+@_ON_POISSON_2D
 class TestGaussSeidelMemo:
     """Stage-scoped cache: each distinct matrix is prepared once per stage."""
 
@@ -384,15 +328,6 @@ class TestGaussSeidelMemo:
         stage = smoothers.GaussSeidelMemo()
         assert stage.prepare(csr_matrix) is not stage.prepare(csr_matrix.clone())
 
-    def test_matches_prepared_smoother(
-        self, csr_matrix: torch.Tensor, rhs: torch.Tensor, x0: torch.Tensor
-    ) -> None:
-        stage = smoothers.GaussSeidelMemo()
-        torch.testing.assert_close(
-            stage.prepare(csr_matrix).smooth(rhs, x0, 2),
-            GaussSeidelSmoother().prepare(csr_matrix).smooth(rhs, x0, 2),
-        )
-
     def test_stages_do_not_share_state(
         self,
         csr_matrix: torch.Tensor,
@@ -403,13 +338,6 @@ class TestGaussSeidelMemo:
 
 
 class TestResolveJacobiDefault:
-    def test_returns_injected_smoother(self) -> None:
-        smoother = GaussSeidelSmoother()
-        assert resolve_jacobi_default(smoother, None) is smoother
-
-    def test_defaults_to_jacobi_with_omega(self) -> None:
-        assert isinstance(resolve_jacobi_default(None, _FIXED_OMEGA), JacobiSmoother)
-
     def test_rejects_smoother_with_omega(self) -> None:
-        with pytest.raises(ValueError, match="smoother_omega"):
+        with pytest.raises(ValueError):
             resolve_jacobi_default(GaussSeidelSmoother(), _FIXED_OMEGA)

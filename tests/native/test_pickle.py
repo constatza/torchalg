@@ -39,16 +39,14 @@ def _round_trip[T: MatrixSetupPreconditioner](preconditioner: T) -> T:
     return pickle.loads(pickle.dumps(preconditioner))
 
 
-def test_round_trip_applies_the_same(triangular: Triangular, rhs: torch.Tensor) -> None:
+def test_round_trip_applies_the_same_and_rebuilds_the_native_copies(
+    triangular: Triangular, rhs: torch.Tensor
+) -> None:
     loaded = _round_trip(triangular)
 
     assert torch.equal(loaded.apply(rhs), triangular.apply(rhs))
-
-
-def test_round_trip_rebuilds_the_native_copies(triangular: Triangular) -> None:
-    solves = _round_trip(triangular)._state().solves
-
+    solves = loaded._state().solves
     for half in (solves.forward_solve, solves.backward_solve):
         assert isinstance(half, NativeTriangularSolve)
         assert half.native_copy is not None
-    assert isinstance(_round_trip(triangular).native_pcg_preconditioner(), native.PcgTriangularPair)
+    assert isinstance(loaded.native_pcg_preconditioner(), native.PcgTriangularPair)

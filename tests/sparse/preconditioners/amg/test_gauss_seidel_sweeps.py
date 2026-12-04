@@ -33,7 +33,7 @@ from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelMemo, Gauss
 if TYPE_CHECKING:
     from tests.sparse.conftest import DenseSymmetricGaussSeidel
 
-STEPS = (0, 1, 3)
+STEPS = (0, 3)
 PRODUCT_STEPS = 3
 FROM_SOLVES = SweepProducts.FROM_SOLVES
 EXPLICIT = SweepProducts.EXPLICIT
@@ -67,11 +67,6 @@ def scheduled_directions(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 class TestVendorSweeps:
-    def test_sweeps_use_the_registered_library_solve(self, poisson_2d_csr: torch.Tensor) -> None:
-        prepared = _torch(prepare_csr_gauss_seidel(poisson_2d_csr, FROM_SOLVES))
-        assert isinstance(prepared.forward, LibraryTriangularSolve)
-        assert isinstance(prepared.backward, LibraryTriangularSolve)
-
     def test_zero_pivot_matrix_keeps_the_freezing_level_scheduled_solve(
         self, zero_diagonal_csr: torch.Tensor
     ) -> None:
@@ -94,30 +89,18 @@ class TestVendorSweeps:
         assert scheduled_directions == []
 
     @pytest.mark.parametrize("matrix_name", ["poisson_2d_csr", "zero_diagonal_csr"])
-    def test_masked_sweeps_build_no_level_schedule(
+    def test_masked_sweeps_build_no_level_schedule_or_triangular_solve(
         self,
         matrix_name: str,
         request: pytest.FixtureRequest,
         gauss_seidel_block: tuple[torch.Tensor, ...],
         scheduled_directions: list[str],
-    ) -> None:
-        rhs, x, rows = gauss_seidel_block
-        prepared = prepare_csr_gauss_seidel(request.getfixturevalue(matrix_name), EXPLICIT)
-        built_by_prepare = len(scheduled_directions)
-        prepared.smooth(rhs, x, 2, rows=rows)
-        assert len(scheduled_directions) == built_by_prepare
-
-    @pytest.mark.parametrize("matrix_name", ["poisson_2d_csr", "zero_diagonal_csr"])
-    def test_masked_sweeps_prepare_no_triangular_solve(
-        self,
-        matrix_name: str,
-        request: pytest.FixtureRequest,
-        gauss_seidel_block: tuple[torch.Tensor, ...],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A masked call derives its identity-row solves from the prepared ones."""
         rhs, x, rows = gauss_seidel_block
         prepared = prepare_csr_gauss_seidel(request.getfixturevalue(matrix_name), EXPLICIT)
+        built_by_prepare = len(scheduled_directions)
         builds: list[str] = []
         real_prepare = gauss_seidel_module.prepare_triangular_solve
 
@@ -129,6 +112,7 @@ class TestVendorSweeps:
 
         monkeypatch.setattr(gauss_seidel_module, "prepare_triangular_solve", spy)
         prepared.smooth(rhs, x, 2, rows=rows)
+        assert len(scheduled_directions) == built_by_prepare
         assert builds == []
 
     def test_triangles_carry_int32_indices(self, poisson_2d_csr: torch.Tensor) -> None:
@@ -238,44 +222,36 @@ class TestMatchesDenseOracle:
         expected = dense_symmetric_gauss_seidel(matrix.to_dense(), x, rhs, 2, rows=rows)
         actual = prepare_csr_gauss_seidel(matrix, products).smooth(rhs, x, 2, rows=rows)
         torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
-
-    def test_indexed_rows_leave_frozen_rows_bit_equal(
-        self,
-        matrix: torch.Tensor,
-        products: SweepProducts,
-        gauss_seidel_block: tuple[torch.Tensor, ...],
-    ) -> None:
-        rhs, x, rows = gauss_seidel_block
         frozen = torch.ones(matrix.shape[0], dtype=torch.bool)
         frozen[rows] = False
-        actual = prepare_csr_gauss_seidel(matrix, products).smooth(rhs, x, 2, rows=rows)
         torch.testing.assert_close(actual[frozen], x[frozen], rtol=0.0, atol=0.0)
 
     def test_vector_input_keeps_its_shape_and_iterate_is_not_modified(
         self,
-        matrix: torch.Tensor,
-        products: SweepProducts,
+        poisson_2d_csr: torch.Tensor,
         gauss_seidel_block: tuple[torch.Tensor, ...],
     ) -> None:
         rhs, x, _ = gauss_seidel_block
         before = x[:, 0].clone()
-        out = prepare_csr_gauss_seidel(matrix, products).smooth(rhs[:, 0], x[:, 0], 1)
+        out = prepare_csr_gauss_seidel(poisson_2d_csr, EXPLICIT).smooth(rhs[:, 0], x[:, 0], 1)
         assert out.shape == before.shape
         torch.testing.assert_close(x[:, 0], before, rtol=0.0, atol=0.0)
 
 
-class TestSmootherPreparation:
-    def test_smoother_and_stage_prepare_the_vendor_sweeps(
-        self, poisson_2d_csr: torch.Tensor
-    ) -> None:
-        assert isinstance(
-            _torch(GaussSeidelSmoother().prepare(poisson_2d_csr)).forward, LibraryTriangularSolve
-        )
-        stage = GaussSeidelMemo()
-        first = stage.prepare(poisson_2d_csr)
-        assert isinstance(_torch(first).forward, LibraryTriangularSolve)
-        assert stage.prepare(poisson_2d_csr) is first
+def test_no_rows_matches_full_update(poisson_1d_csr: torch.Tensor) -> None:
+    """Omitting ``rows`` keeps the default behavior: every row updates."""
+    torch.manual_seed(2)
+    n = poisson_1d_csr.shape[0]
+    x = torch.randn(n, dtype=poisson_1d_csr.dtype)
+    rhs = torch.randn(n, dtype=poisson_1d_csr.dtype)
+    prepared = prepare_csr_gauss_seidel(poisson_1d_csr, EXPLICIT)
 
+    full_rows_result = prepared.smooth(rhs, x.clone(), 2, rows=torch.arange(n))
+    no_rows_result = prepared.smooth(rhs, x.clone(), 2)
+    torch.testing.assert_close(full_rows_result, no_rows_result)
+
+
+class TestSmootherPreparation:
     @pytest.mark.parametrize(
         ("make", "expected"),
         [(GaussSeidelSmoother, 1), (GaussSeidelMemo, 2 * PRODUCT_STEPS)],

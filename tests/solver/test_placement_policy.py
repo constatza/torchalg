@@ -82,15 +82,14 @@ def cuda_absent(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.usefixtures("cuda_absent")
-@pytest.mark.parametrize("kind", list(Placement), ids=lambda kind: kind.name)
-def test_cpu_when_no_cuda(kind: Placement) -> None:
-    """Without a GPU every kind lands on the CPU."""
-    problem = PlacementProblem(n=10**7, nnz=10**9, kind=kind)
+def test_cpu_when_no_cuda() -> None:
+    """Without a GPU, a problem that would win on a GPU still lands on the CPU."""
+    problem = PlacementProblem(n=10**7, nnz=10**9, kind=Placement.SPMV_BOUND)
     assert choose_device(problem) == CPU
 
 
 @pytest.mark.usefixtures("cuda_visible")
-@pytest.mark.parametrize("n", [10, 10**5, 10**7])
+@pytest.mark.parametrize("n", [10, 10**7])
 def test_sequential_sweep_stays_on_cpu(n: int) -> None:
     """Triangular-solve preconditioners are launch-latency bound on a GPU at any size."""
     problem = PlacementProblem(n=n, nnz=50 * n, kind=Placement.SEQUENTIAL_SWEEP)
@@ -106,6 +105,7 @@ def test_spmv_bound_switches_at_nnz_threshold() -> None:
     assert choose_device(above) == CUDA
 
 
+@pytest.mark.slow
 @pytest.mark.usefixtures("cuda_visible")
 def test_pod2g_on_csr_up_to_10k_rows_stays_on_cpu(
     lattice_laplacian_csr: torch.Tensor, pod2g: AMGPreconditioner

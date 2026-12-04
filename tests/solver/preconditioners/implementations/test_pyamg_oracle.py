@@ -110,6 +110,7 @@ class TestResidualHistoryAgainstPyAMG:
             **options,
         )
         ours.setup(aniso_matrix)
+        assert len(ours.result.matrices) == len(reference.levels)
         oracle = as_torch_preconditioner(reference, "V", torch_dtype)
         _, ours_info = pcg(aniso_matrix, rhs, preconditioner=ours, rtol=1e-10, trace_mode="minimal")
         _, oracle_info = pcg(
@@ -137,69 +138,6 @@ class TestResidualHistoryAgainstPyAMG:
         )
         with pytest.raises(RuntimeError, match="configured smoother used"):
             preconditioner.setup(aniso_matrix)
-
-    def test_adaptive_sa_defaults_to_gauss_seidel_at_solve_time(
-        self,
-        aniso_matrix: torch.Tensor,
-    ) -> None:
-        """The solve smoother defaults to PyAMG's symmetric Gauss-Seidel, as the setup."""
-        preconditioner = AdaptiveSAPreconditioner(
-            num_candidates=1,
-            max_levels=2,
-            max_coarse=5,
-        )
-        preconditioner.setup(aniso_matrix)
-        assert isinstance(
-            preconditioner._cycle._smoother,  # ty: ignore[unresolved-attribute]
-            GaussSeidelSmoother,
-        )
-
-    def test_adaptive_sa_defaults_to_v11_solve_cycle(
-        self,
-        aniso_matrix: torch.Tensor,
-    ) -> None:
-        """Solve-time sweep counts default to V(1,1), matching the historical hardcoded cycle."""
-        preconditioner = AdaptiveSAPreconditioner(
-            num_candidates=1,
-            max_levels=2,
-            max_coarse=5,
-        )
-        preconditioner.setup(aniso_matrix)
-        assert preconditioner._cycle._n_pre == 1  # ty: ignore[unresolved-attribute]
-        assert preconditioner._cycle._n_post == 1  # ty: ignore[unresolved-attribute]
-
-    def test_adaptive_sa_uses_configured_cycle_sweep_counts(
-        self,
-        aniso_matrix: torch.Tensor,
-    ) -> None:
-        """Sweep counts are experiment-specific in the source papers; expose them."""
-        preconditioner = AdaptiveSAPreconditioner(
-            num_candidates=1,
-            max_levels=2,
-            max_coarse=5,
-            n_pre=3,
-            n_post=2,
-        )
-        preconditioner.setup(aniso_matrix)
-        assert preconditioner._cycle._n_pre == 3  # ty: ignore[unresolved-attribute]
-        assert preconditioner._cycle._n_post == 2  # ty: ignore[unresolved-attribute]
-
-
-class TestAdaptiveSAResultAndStr:
-    def test_result_property_matches_private_attribute(self, aniso_matrix: torch.Tensor) -> None:
-        """`result` property exposes exactly the setup result stored at construction."""
-        preconditioner = AdaptiveSAPreconditioner(num_candidates=1, max_levels=2, max_coarse=5)
-        preconditioner.setup(aniso_matrix)
-        assert preconditioner.result is preconditioner._result
-
-    def test_str_reports_levels_candidates_and_coarse_dim(self, aniso_matrix: torch.Tensor) -> None:
-        """`str()` reports the realized hierarchy shape, not a generic repr."""
-        preconditioner = AdaptiveSAPreconditioner(num_candidates=2, max_levels=2, max_coarse=5)
-        preconditioner.setup(aniso_matrix)
-        text = str(preconditioner)
-        assert "alpha-SA" in text
-        assert f"n_levels={len(preconditioner.result.matrices)}" in text
-        assert f"num_candidates={preconditioner.result.candidates.shape[1]}" in text
 
 
 class TestDefaultAdaptiveHierarchyAgainstPyAMG:

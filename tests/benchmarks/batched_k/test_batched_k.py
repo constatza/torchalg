@@ -17,7 +17,6 @@ from benchmarks.algorithms.batched_k import (
     panel_widths,
     panels_of,
     per_column_difference,
-    runs_native_block,
     torch_loop,
 )
 
@@ -35,18 +34,12 @@ NATIVE_BATCHED_METHODS = list(Method)
 """The methods ``BatchedPCGSolver`` dispatches to the native batched loop."""
 
 
-def test_one_column_costs_the_same_in_both_native_loops(system_shape: SystemShape) -> None:
-    single = iteration_bytes(Leg.NATIVE_SINGLE, system_shape, 1).total
-    assert iteration_bytes(Leg.NATIVE_BATCHED, system_shape, 1).total == pytest.approx(single)
+def test_one_column_costs_the_same_in_both_native_loops(ic0_system_shape: SystemShape) -> None:
+    single = iteration_bytes(Leg.NATIVE_SINGLE, ic0_system_shape, 1).total
+    assert iteration_bytes(Leg.NATIVE_BATCHED, ic0_system_shape, 1).total == pytest.approx(single)
 
 
-@pytest.mark.parametrize("k", [2, 16])
-def test_native_single_repeats_every_byte_per_column(system_shape: SystemShape, k: int) -> None:
-    single = iteration_bytes(Leg.NATIVE_SINGLE, system_shape, 1).total
-    assert iteration_bytes(Leg.NATIVE_SINGLE, system_shape, k).total == pytest.approx(k * single)
-
-
-@pytest.mark.parametrize("k", [2, 16])
+@pytest.mark.parametrize("k", [16])
 def test_native_batched_reads_each_matrix_once(system_shape: SystemShape, k: int) -> None:
     one, two = (iteration_bytes(Leg.NATIVE_BATCHED, system_shape, c).total for c in (1, 2))
     batched = iteration_bytes(Leg.NATIVE_BATCHED, system_shape, k).total
@@ -59,7 +52,7 @@ def test_torch_ic0_reads_the_factor_once_per_four_columns(ic0_system_shape: Syst
     assert totals[2] - totals[1] > totals[1] - totals[0]
 
 
-def test_panels_win_only_when_the_full_block_spills(system_shape: SystemShape) -> None:
+def test_panels_win_only_when_the_full_block_spills(ic0_system_shape: SystemShape) -> None:
     def flat(_working_set: float, _threads: int) -> float:
         return BANDWIDTH
 
@@ -67,26 +60,24 @@ def test_panels_win_only_when_the_full_block_spills(system_shape: SystemShape) -
         return BANDWIDTH if working_set <= CACHE_BYTES else BANDWIDTH / 10
 
     k = 16
-    unpanelled = iteration_bytes(Leg.NATIVE_BATCHED, system_shape, k).total / BANDWIDTH
-    assert native_batched_seconds(system_shape, k, 1, flat) == pytest.approx(unpanelled)
-    assert native_batched_seconds(system_shape, k, 1, tiered) < unpanelled * 10
+    unpanelled = iteration_bytes(Leg.NATIVE_BATCHED, ic0_system_shape, k).total / BANDWIDTH
+    assert native_batched_seconds(ic0_system_shape, k, 1, flat) == pytest.approx(unpanelled)
+    assert native_batched_seconds(ic0_system_shape, k, 1, tiered) < unpanelled * 10
 
 
 def test_every_method_runs_the_native_single_loop(preconditioner: Preconditioner) -> None:
     assert not isinstance(preconditioner_export(preconditioner), RefusalReason)
 
 
+@pytest.mark.parametrize("widths", [(), (PANEL,)], ids=["whole", "panelled"])
 def test_batched_and_per_column_solves_agree(
-    matrix: torch.Tensor, preconditioner: Preconditioner, block: torch.Tensor
+    matrix: torch.Tensor,
+    preconditioner: Preconditioner,
+    block: torch.Tensor,
+    widths: tuple[int, ...],
 ) -> None:
-    difference = per_column_difference(matrix, preconditioner, block, FIXED_ITERATIONS)
+    difference = per_column_difference(matrix, preconditioner, block, FIXED_ITERATIONS, widths)
     assert difference <= AGREEMENT
-
-
-def test_native_block_runs_for_every_method(
-    matrix: torch.Tensor, preconditioner: Preconditioner, block: torch.Tensor
-) -> None:
-    assert runs_native_block(matrix, preconditioner, block)
 
 
 def test_torch_loop_pins_the_batched_solver_to_torch() -> None:
@@ -105,7 +96,7 @@ def test_native_block_and_its_panels_equal_native_columns_bitwise(
     )
 
 
-@pytest.mark.parametrize(("k", "widths"), [(1, ()), (4, ()), (16, (4, 8)), (64, (4, 8, 16))])
+@pytest.mark.parametrize(("k", "widths"), [(4, ()), (16, (4, 8))])
 def test_panels_split_the_block_into_two_or_more(k: int, widths: tuple[int, ...]) -> None:
     assert panel_widths(k) == widths
 
@@ -114,15 +105,6 @@ def test_panels_rebuild_the_block(block: torch.Tensor) -> None:
     panels = panels_of(block, PANEL)
     assert all(panel.is_contiguous() for panel in panels)
     assert torch.equal(torch.cat(panels, dim=1), block)
-
-
-def test_panelled_and_per_column_solves_agree(
-    matrix: torch.Tensor, preconditioner: Preconditioner, block: torch.Tensor
-) -> None:
-    difference = per_column_difference(
-        matrix, preconditioner, block, FIXED_ITERATIONS, widths=(PANEL,)
-    )
-    assert difference <= AGREEMENT
 
 
 def test_amg_block_apply_matches_per_column_applies(

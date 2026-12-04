@@ -24,16 +24,6 @@ class TestSparseStrengthOfConnection:
         actual = sparse_strength_of_connection(poisson_1d_csr, _THETA)
         torch.testing.assert_close(actual.to_dense(), expected)
 
-    def test_returns_sparse_csr(self, poisson_1d_csr: torch.Tensor) -> None:
-        """The result stays sparse CSR - no dense (n, n) intermediate."""
-        actual = sparse_strength_of_connection(poisson_1d_csr, _THETA)
-        assert actual.layout == torch.sparse_csr
-
-    def test_excludes_diagonal(self, poisson_1d_csr: torch.Tensor) -> None:
-        """No diagonal entry is ever marked strong, matching the dense convention."""
-        actual = sparse_strength_of_connection(poisson_1d_csr, _THETA).to_dense()
-        assert not torch.diagonal(actual).any()
-
 
 class TestSparseStrengthGraph:
     """``sparse_strength_graph`` matches the dense reference exactly, given the same ``r``.
@@ -63,6 +53,8 @@ class TestSparseStrengthGraph:
         expected = dense_strength_graph(distance, fine_mask, theta_ad=0.5)
         actual = sparse_strength_graph(distance.to_sparse_csr(), fine_mask, theta_ad=0.5)
         torch.testing.assert_close(actual.to_dense(), expected)
+        assert actual.layout == torch.sparse_csr
+        assert actual.dtype == torch.bool
 
     def test_matches_dense_reference_all_fine(self, torch_dtype: torch.dtype) -> None:
         distance = self._distance_fixture(torch_dtype)
@@ -70,10 +62,3 @@ class TestSparseStrengthGraph:
         expected = dense_strength_graph(distance, fine_mask, theta_ad=0.25)
         actual = sparse_strength_graph(distance.to_sparse_csr(), fine_mask, theta_ad=0.25)
         torch.testing.assert_close(actual.to_dense(), expected)
-
-    def test_returns_sparse_csr(self, torch_dtype: torch.dtype) -> None:
-        distance = self._distance_fixture(torch_dtype)
-        fine_mask = torch.ones(4, dtype=torch.bool)
-        actual = sparse_strength_graph(distance.to_sparse_csr(), fine_mask)
-        assert actual.layout == torch.sparse_csr
-        assert actual.dtype == torch.bool

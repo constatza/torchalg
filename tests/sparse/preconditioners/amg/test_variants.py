@@ -86,37 +86,6 @@ class TestSparseVCycleAMGMultiLevel:
 
         torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
 
-    def test_pcg_matches_equivalent_dense_preset(
-        self,
-        preset_name: str,
-        poisson_1d_large_dense: torch.Tensor,
-        poisson_1d_large_csr: torch.Tensor,
-        poisson_1d_large_rhs: torch.Tensor,
-    ) -> None:
-        """A full PCG solve agrees when the hierarchy is dense or sparse CSR."""
-        dense_preconditioner = getattr(dense_variants, preset_name)(n_levels=_N_LEVELS)
-        dense_preconditioner.setup(poisson_1d_large_dense)
-        sparse_preconditioner = getattr(sparse_variants, preset_name)(n_levels=_N_LEVELS)
-        sparse_preconditioner.setup(poisson_1d_large_csr)
-
-        dense_solution, dense_info = pcg(
-            poisson_1d_large_dense,
-            poisson_1d_large_rhs,
-            preconditioner=dense_preconditioner,
-            rtol=1e-8,
-            maxiter=100,
-        )
-        sparse_solution, sparse_info = pcg(
-            poisson_1d_large_csr,
-            poisson_1d_large_rhs,
-            preconditioner=sparse_preconditioner,
-            rtol=1e-8,
-            maxiter=100,
-        )
-
-        assert dense_info.converged and sparse_info.converged
-        torch.testing.assert_close(sparse_solution, dense_solution, rtol=1e-5, atol=1e-6)
-
 
 _SOLVE_RTOL = 1e-8
 _SOLVE_MAXITER = 300

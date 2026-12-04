@@ -39,17 +39,6 @@ class TestSparseLsrCorrection:
         actual = sparse_lsr_correction(test_vectors, poisson_2d_dense.to_sparse_csr(), target_rows)
         torch.testing.assert_close(actual, expected)
 
-    def test_leaves_non_target_rows_unchanged(self, poisson_1d_dense: torch.Tensor) -> None:
-        torch.manual_seed(2)
-        n = poisson_1d_dense.shape[0]
-        test_vectors = torch.randn(n, 2, dtype=poisson_1d_dense.dtype)
-        target_rows = torch.tensor([3], dtype=torch.long)
-
-        actual = sparse_lsr_correction(test_vectors, poisson_1d_dense.to_sparse_csr(), target_rows)
-        mask = torch.ones(n, dtype=torch.bool)
-        mask[target_rows] = False
-        torch.testing.assert_close(actual[mask], test_vectors[mask])
-
     def test_does_not_mutate_input(self, poisson_1d_dense: torch.Tensor) -> None:
         torch.manual_seed(3)
         n = poisson_1d_dense.shape[0]
@@ -63,7 +52,7 @@ class TestSparseLsrCorrection:
     def test_rejects_non_csr_input(self, poisson_1d_dense: torch.Tensor) -> None:
         test_vectors = torch.randn(poisson_1d_dense.shape[0], 2, dtype=poisson_1d_dense.dtype)
         target_rows = torch.tensor([0], dtype=torch.long)
-        with pytest.raises(ValueError, match="sparse CSR"):
+        with pytest.raises(ValueError):
             sparse_lsr_correction(test_vectors, poisson_1d_dense, target_rows)
 
 

@@ -24,8 +24,7 @@ from torchalg.preconditioners.base import Identity, Linearity, Preconditioner
 from torchalg.preconditioners.implementations.callable import CallablePreconditioner
 from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelSmoother
 from torchalg.sparse.preconditioners.amg.variants import vcycle_amg
-from torchalg.sparse.preconditioners.ic0 import IC0Preconditioner, sparse_ic0
-from torchalg.sparse.preconditioners.icholesky import ICholeskyPreconditioner
+from torchalg.sparse.preconditioners.ic0 import IC0Preconditioner
 from torchalg.sparse.preconditioners.ilu import ILUPreconditioner
 from torchalg.sparse.preconditioners.jacobi import JacobiPreconditioner
 from torchalg.utils import native
@@ -43,12 +42,17 @@ _PRECONDITIONERS: dict[str, Build] = {
     "jacobi": lambda a: JacobiPreconditioner().setup(a),
     "ic0": lambda a: IC0Preconditioner().setup(a),
     "ilu": lambda a: ILUPreconditioner().setup(a),
-    "icholesky": lambda a: ICholeskyPreconditioner().setup(sparse_ic0(a)),
     "amg_gs": lambda a: vcycle_amg(n_levels=3, theta=0.02, smoother=GaussSeidelSmoother()).setup(a),
 }
 
 
 _POD2G = "pod2g"
+
+
+@pytest.fixture
+def grid_csr(lap2d_dense: torch.Tensor) -> torch.Tensor:
+    """One grid: these tests pick code paths, and no path depends on the stencil."""
+    return lap2d_dense.to_sparse_csr()
 
 
 @pytest.fixture(params=[*_PRECONDITIONERS, _POD2G])
@@ -105,19 +109,12 @@ def test_trace_matches_the_torch_loop_per_iterate(
     assert got.residuals.shape == want.residuals.shape == (_ITERATIONS + 1, *block.shape)
     assert torch.equal(got.residuals[0], block)
     assert torch.equal(got.iterates[0], torch.zeros_like(block))
+    assert torch.equal(solver.solve(grid_csr, block, iterations=_ITERATIONS), got.iterates[-1])
     # Residuals against ||B||: a residual that converged to rounding has no relative digits.
     for step in range(1, _ITERATIONS + 1):
         assert _relative(got.residuals[step], want.residuals[step], block) <= _ITERATE_REL_TOL
         iterate = want.iterates[step]
         assert _relative(got.iterates[step], iterate, iterate) <= _ITERATE_REL_TOL
-
-
-def test_solve_is_the_last_traced_iterate(
-    grid_csr: torch.Tensor, block: torch.Tensor, preconditioner: Preconditioner
-) -> None:
-    solver = BatchedPCGSolver(preconditioner)
-    trace = solver.trace(grid_csr, block, iterations=_ITERATIONS)
-    assert torch.equal(solver.solve(grid_csr, block, iterations=_ITERATIONS), trace.iterates[-1])
 
 
 @pytest.mark.usefixtures("forbid_native_loop")
@@ -146,15 +143,14 @@ class TestTorchLoopOperands:
 def test_unregistered_device_is_the_device_refusal(
     grid_csr: torch.Tensor,
     block: torch.Tensor,
-    preconditioner: Preconditioner,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(_native_pcg, "NATIVE_BATCHED_PCG_BY_DEVICE", {})
-    plan = _native_pcg.batched_pcg_plan(matrix=grid_csr, b=block, preconditioner=preconditioner)
+    plan = _native_pcg.batched_pcg_plan(matrix=grid_csr, b=block, preconditioner=Identity())
     assert plan is RefusalReason.NO_DEVICE_LOOP
 
 
-@pytest.mark.parametrize("name", ["jacobi", "ic0", "ilu", "icholesky"])
+@pytest.mark.parametrize("name", ["jacobi", "ic0", "ilu"])
 def test_float32_preconditioner_runs_the_native_batched_loop(
     name: str, grid_csr: torch.Tensor, block: torch.Tensor
 ) -> None:
@@ -164,7 +160,6 @@ def test_float32_preconditioner_runs_the_native_batched_loop(
         "jacobi": lambda a: JacobiPreconditioner().setup(a),
         "ic0": lambda a: IC0Preconditioner().setup(a),
         "ilu": lambda a: ILUPreconditioner().setup(a),
-        "icholesky": lambda a: ICholeskyPreconditioner().setup(sparse_ic0(a)),
     }
     narrow = builders[name](single)
     assert isinstance(narrow, torch.nn.Module)

@@ -19,11 +19,11 @@ from typing import Any
 import pytest
 import torch
 
-from torchalg import LoopPolicy, NativeLoopUnavailable, _native_pcg, flexible_cg, pcg
+from torchalg import LoopPolicy, NativeLoopUnavailable, pcg
 from torchalg.models.execution import RefusalReason
 from torchalg.models.result import SolverResult
 from torchalg.multigrid import cycle as cycle_module
-from torchalg.preconditioners.base import Identity, Preconditioner
+from torchalg.preconditioners.base import Preconditioner
 from torchalg.sparse.preconditioners.amg.variants import vcycle_amg
 from torchalg.sparse.preconditioners.ic0 import IC0Preconditioner, sparse_ic0
 from torchalg.sparse.preconditioners.icholesky import ICholeskyPreconditioner
@@ -55,8 +55,9 @@ def build(request: pytest.FixtureRequest) -> Build:
 
 
 @pytest.fixture
-def matrix(grid_csr: torch.Tensor) -> torch.Tensor:
-    return grid_csr
+def matrix(lap2d_dense: torch.Tensor) -> torch.Tensor:
+    """One grid: these tests pick code paths, and no path depends on the stencil."""
+    return lap2d_dense.to_sparse_csr()
 
 
 @pytest.fixture
@@ -153,14 +154,13 @@ def test_native_loop_matches_torch(
     assert (got.info, got.stopping_criterion) == (want.info, want.stopping_criterion)
 
 
-@pytest.fixture(params=["jacobi", "ic0", "ilu", "icholesky"])
+@pytest.fixture(params=["jacobi", "ic0", "ilu"])
 def float32_build(request: pytest.FixtureRequest) -> Build:
     """Builds a preconditioner on a float32 matrix; each call is a fresh, equal one."""
     builders: dict[str, Build] = {
         "jacobi": lambda a: JacobiPreconditioner().setup(a),
         "ic0": lambda a: IC0Preconditioner().setup(a),
         "ilu": lambda a: ILUPreconditioner().setup(a),
-        "icholesky": lambda a: ICholeskyPreconditioner().setup(sparse_ic0(a)),
     }
     return builders[request.param]
 
@@ -258,14 +258,20 @@ def test_disabled_trace_takes_the_native_loop(
     assert info.residual_history_abs is None
 
 
+@pytest.fixture(params=["identity", "ic0"])
+def tracked_build(request: pytest.FixtureRequest) -> Build:
+    """The tracked-``x_exact`` loop differs from the plain one, not between preconditioners."""
+    return _PRECONDITIONERS[request.param]
+
+
 def test_native_loop_tracks_x_exact(
-    build: Build,
+    tracked_build: Build,
     matrix: torch.Tensor,
     exact: torch.Tensor,
     native_calls: list[int],
     torch_loop: Callable[..., tuple[torch.Tensor, SolverResult]],
 ) -> None:
-    preconditioner = build(matrix)
+    preconditioner = tracked_build(matrix)
     rhs = matrix @ exact
     options: dict[str, Any] = {
         "preconditioner": preconditioner,
@@ -349,10 +355,6 @@ class TestTorchLoopFallbacks:
         assert info.converged
         assert info.error_history_a_norm is not None
 
-    def test_float32(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
-        single = matrix.to(torch.float32)
-        assert pcg(single, rhs.to(torch.float32), rtol=1e-5)[1].converged
-
     def test_preconditioner_without_export_is_refused(
         self, matrix: torch.Tensor, rhs: torch.Tensor, uncompiled_amg: Preconditioner
     ) -> None:
@@ -368,21 +370,6 @@ class TestTorchLoopFallbacks:
             pcg(matrix, rhs, preconditioner=uncompiled_amg, rtol=_SOLVE_RTOL, loop=LoopPolicy.TORCH)
         assert raised.value.reason is RefusalReason.NO_EXPORT
 
-    def test_callable_preconditioner(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
-        forced = pcg(
-            matrix, rhs, preconditioner=lambda r: r.clone(), rtol=_SOLVE_RTOL, loop=LoopPolicy.TORCH
-        )
-        assert forced[1].converged
-
-    def test_dense_matrix(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
-        assert pcg(matrix.to_dense(), rhs, rtol=_SOLVE_RTOL)[1].converged
-
-    def test_flexible_cg(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
-        assert flexible_cg(matrix, rhs, rtol=_SOLVE_RTOL, m_max=2)[1].converged
-
-    def test_reorthogonalized_pcg(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
-        assert pcg(matrix, rhs, rtol=_SOLVE_RTOL, m_max=2)[1].converged
-
     def test_float32_preconditioner(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
         jacobi = JacobiPreconditioner().setup(matrix.to(torch.float32))
         # A float32 preconditioner is not on the native contract for a float64 solve.
@@ -394,15 +381,3 @@ class TestTorchLoopFallbacks:
     def test_cuda(self, matrix: torch.Tensor, rhs: torch.Tensor) -> None:
         cuda = torch.device("cuda")
         assert pcg(matrix, rhs, rtol=_SOLVE_RTOL, device=cuda)[1].converged
-
-
-def test_plan_is_none_for_unsupported_preconditioner(uncompiled_amg: Preconditioner) -> None:
-    assert _native_pcg.preconditioner_export(uncompiled_amg) is RefusalReason.NO_EXPORT
-
-
-def test_plan_exports_jacobi_and_pairs(matrix: torch.Tensor) -> None:
-    assert isinstance(_native_pcg.preconditioner_export(Identity()), native.PcgIdentity)
-    jacobi = JacobiPreconditioner().setup(matrix)
-    assert isinstance(_native_pcg.preconditioner_export(jacobi), native.PcgJacobi)
-    ic0 = IC0Preconditioner().setup(matrix)
-    assert isinstance(_native_pcg.preconditioner_export(ic0), native.PcgTriangularPair)

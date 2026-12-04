@@ -23,6 +23,13 @@ APPLY_RTOL = 1e-12
 
 
 @pytest.fixture
+def spd_dense(box3d_dense: torch.Tensor) -> torch.Tensor:
+    """The 3-D box Laplacian only: MKL's ``A @ P0`` leaves its rows unsorted, the case where
+    the torch prolongation must still hold each column once."""
+    return box3d_dense
+
+
+@pytest.fixture
 def tentative(spd_csr: torch.Tensor) -> torch.Tensor:
     """Piecewise-constant tentative prolongation of ``spd_csr``'s strong aggregates."""
     aggregate = aggregation.sparse_strong_aggregation(spd_csr, _THETA)
@@ -80,19 +87,8 @@ def test_smoothed_prolongation_matches_torch(
 
     _assert_csr_matches(got, prolongation)
     _assert_rows_ascend(got)
-
-
-def test_torch_prolongation_stores_each_column_once(
-    spd_csr: torch.Tensor, tentative: torch.Tensor, prolongation: torch.Tensor
-) -> None:
-    """MKL's ``A @ P0`` leaves box3d rows unsorted; ``P`` must still hold each column once."""
-    narrowed = native.csr_operand(spd_csr)
-    assert narrowed is not None
-    expected = native.smoothed_prolongation(narrowed, tentative, _OMEGA, ZERO_PIVOT_TOL)
-
     _assert_rows_ascend(prolongation)
-    assert prolongation._nnz() == expected._nnz()
-    _assert_csr_matches(prolongation, expected)
+    assert got._nnz() == prolongation._nnz()
 
 
 def test_galerkin_matches_torch(spd_csr: torch.Tensor, prolongation: torch.Tensor) -> None:

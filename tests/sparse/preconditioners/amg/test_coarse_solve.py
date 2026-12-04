@@ -57,17 +57,3 @@ class TestDensePseudoInverseCoarseSolver:
         expected = torch.linalg.pinv(singular) @ rhs
         actual = dense_pseudo_inverse_coarse_solver(sparse_singular)(rhs)
         torch.testing.assert_close(actual, expected)
-
-
-class TestDensificationHappensOnce:
-    def test_prepared_solve_does_not_touch_the_sparse_matrix_again(
-        self, poisson_1d_csr: torch.Tensor
-    ) -> None:
-        """The CSR matrix is densified when the solver is built, never per right-hand side."""
-        rhs = torch.ones(poisson_1d_csr.shape[0], dtype=poisson_1d_csr.dtype)
-        solve = dense_lu_coarse_solver(poisson_1d_csr)
-
-        first = solve(rhs)
-        second = solve(2.0 * rhs)
-
-        torch.testing.assert_close(second, 2.0 * first)

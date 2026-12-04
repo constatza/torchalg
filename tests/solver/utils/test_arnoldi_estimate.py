@@ -13,9 +13,7 @@ from tests.support.arnoldi_reference import reference_spectral_radius
 from torchalg.utils import spectral
 from torchalg.utils.csr_index import compact_csr_indices
 from torchalg.utils.spectral import (
-    ORTHOGONALIZER_BY_DEVICE,
     _classical_gram_schmidt,
-    _modified_gram_schmidt,
     approximate_spectral_radius,
 )
 from torchalg.utils.weak_cache import fresh_memos
@@ -66,26 +64,28 @@ class TestArnoldiEquivalence:
         torch.testing.assert_close(new, old, rtol=ESTIMATE_RTOL, atol=0.0)
 
     def test_classical_variant_matches_reference(
-        self, arnoldi_matrix: torch.Tensor, test_seed: int, monkeypatch: pytest.MonkeyPatch
+        self,
+        nonsymmetric_arnoldi_matrix: torch.Tensor,
+        test_seed: int,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """The block variant used on a GPU gives the same estimate to rounding."""
         monkeypatch.setattr(
             spectral, "ORTHOGONALIZER_BY_DEVICE", MappingProxyType({"cpu": _classical_gram_schmidt})
         )
-        new = approximate_spectral_radius(arnoldi_matrix, _seeded_draw(test_seed))
-        old = reference_spectral_radius(arnoldi_matrix, _seeded_draw(test_seed))
+        new = approximate_spectral_radius(nonsymmetric_arnoldi_matrix, _seeded_draw(test_seed))
+        old = reference_spectral_radius(nonsymmetric_arnoldi_matrix, _seeded_draw(test_seed))
         torch.testing.assert_close(new, old, rtol=ESTIMATE_RTOL, atol=0.0)
-
-    def test_registry_maps_cuda_to_the_block_variant(self) -> None:
-        assert ORTHOGONALIZER_BY_DEVICE["cuda"] is _classical_gram_schmidt
-        assert ORTHOGONALIZER_BY_DEVICE["cpu"] is _modified_gram_schmidt
 
 
 class TestArnoldiSyncBudget:
     """One restart-free pass converts at most two tensors to Python scalars."""
 
     def test_scalar_conversions_per_pass(
-        self, arnoldi_matrix: torch.Tensor, test_seed: int, monkeypatch: pytest.MonkeyPatch
+        self,
+        budget_arnoldi_matrix: torch.Tensor,
+        test_seed: int,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Per-step breakdown checks must not convert a tensor each Krylov step."""
         calls: list[str] = []
@@ -97,7 +97,7 @@ class TestArnoldiSyncBudget:
                 return _original(self, *args)
 
             monkeypatch.setattr(torch.Tensor, name, counted)
-        approximate_spectral_radius(arnoldi_matrix, _seeded_draw(test_seed), restart=0)
+        approximate_spectral_radius(budget_arnoldi_matrix, _seeded_draw(test_seed), restart=0)
         assert len(calls) <= 2
 
 
@@ -105,14 +105,20 @@ class TestArnoldiLaunchBudget:
     """Orthogonalization launches are independent of the basis size."""
 
     def test_launches_per_pass_do_not_grow_with_the_basis(
-        self, arnoldi_matrix: torch.Tensor, test_seed: int, monkeypatch: pytest.MonkeyPatch
+        self,
+        budget_arnoldi_matrix: torch.Tensor,
+        test_seed: int,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         monkeypatch.setattr(
             spectral, "ORTHOGONALIZER_BY_DEVICE", MappingProxyType({"cpu": _classical_gram_schmidt})
         )
         with _LaunchCounter() as counter:
             approximate_spectral_radius(
-                arnoldi_matrix, _seeded_draw(test_seed), restart=0, maxiter=KRYLOV_DIMENSION
+                budget_arnoldi_matrix,
+                _seeded_draw(test_seed),
+                restart=0,
+                maxiter=KRYLOV_DIMENSION,
             )
         assert counter.count <= MAX_DISPATCHES_PER_KRYLOV_STEP * KRYLOV_DIMENSION
 

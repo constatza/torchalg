@@ -26,7 +26,7 @@ def x_exact_vector() -> torch.Tensor:
     return torch.tensor([0.5, 0.5, 0.5], dtype=torch.float64)
 
 
-@pytest.fixture(params=[TraceMode.MINIMAL, "minimal"])
-def minimal_trace_mode(request: pytest.FixtureRequest) -> TraceMode | str:
-    """Fixture: minimal trace mode as enum and string input."""
-    return request.param
+@pytest.fixture
+def minimal_trace_mode() -> TraceMode:
+    """Fixture: minimal trace mode."""
+    return TraceMode.MINIMAL

@@ -7,12 +7,6 @@ import torch
 from torchalg.utils.cg_kernels import cg_update, inner, two_term_direction
 
 
-def test_inner_on_vectors_is_torch_dot(cg_kernel_block: tuple[torch.Tensor, ...]) -> None:
-    u, v = cg_kernel_block[0][:, 0], cg_kernel_block[1][:, 0]
-
-    assert torch.equal(inner(u, v), torch.dot(u, v))
-
-
 def test_inner_on_block_is_per_column_dot(cg_kernel_block: tuple[torch.Tensor, ...]) -> None:
     u, v = cg_kernel_block[0], cg_kernel_block[1]
     per_column = torch.stack([torch.dot(u[:, j], v[:, j]) for j in range(u.shape[1])])

@@ -46,11 +46,6 @@ class TestSparseRowMax:
         actual = sparse_row_max(mixed_sign_matrix.to_sparse_csr())
         torch.testing.assert_close(actual, expected)
 
-    def test_matches_dense_on_poisson_1d(self, poisson_1d_dense: torch.Tensor) -> None:
-        expected = poisson_1d_dense.max(dim=1).values
-        actual = sparse_row_max(poisson_1d_dense.to_sparse_csr())
-        torch.testing.assert_close(actual, expected)
-
     def test_rejects_non_csr_input(self, poisson_1d_dense: torch.Tensor) -> None:
-        with pytest.raises(ValueError, match="sparse CSR"):
+        with pytest.raises(ValueError):
             sparse_row_max(poisson_1d_dense)

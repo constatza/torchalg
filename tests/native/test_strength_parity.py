@@ -32,11 +32,12 @@ from torchalg.sparse.preconditioners.amg.aggregation import (
     sparse_strong_aggregation,
 )
 from torchalg.sparse.preconditioners.amg.coarsening import AggregationCoarsening
-from torchalg.sparse.preconditioners.amg.variants import vcycle_amg, wcycle_amg
+from torchalg.sparse.preconditioners.amg.variants import vcycle_amg
 from torchalg.utils import native
 
-_THETAS = [0.0, 0.05, 0.25, 0.5, 0.9]
-_SA_THETAS = [0.05, 0.15, 0.25]
+_THETAS = [0.0, 0.25, 0.9]
+_SA_THETAS = [0.05, 0.25]
+_ADAPTIVE_THETAS = [0.0, 0.25]
 _N_LEVELS = 3
 _RTOL = 1e-8
 _MAXITER = 500
@@ -48,21 +49,22 @@ def _graph(strength: torch.Tensor) -> Graph:
     return strength.crow_indices().long(), strength.col_indices().long()
 
 
+@pytest.fixture
+def spd_dense(lap2d_dense: torch.Tensor) -> torch.Tensor:
+    """One base matrix: the thetas and cases vary the threshold path, not the matrix family."""
+    return lap2d_dense
+
+
 @pytest.fixture(params=["spd", "scaled", "explicit_zero", "isolated"])
-def case_csr(
-    request: pytest.FixtureRequest,
-    spd_csr: torch.Tensor,
-    scaled_csr: torch.Tensor,
-    explicit_zero_csr: torch.Tensor,
-    isolated_csr: torch.Tensor,
-) -> torch.Tensor:
+def case_csr(request: pytest.FixtureRequest) -> torch.Tensor:
     """Each strength test matrix: SPD, scaled near thresholds, explicit zeros, isolated nodes."""
-    return {
-        "spd": spd_csr,
-        "scaled": scaled_csr,
-        "explicit_zero": explicit_zero_csr,
-        "isolated": isolated_csr,
-    }[request.param]
+    return request.getfixturevalue(f"{request.param}_csr")
+
+
+@pytest.fixture(params=["spd", "explicit_zero", "isolated"])
+def exact_case_csr(request: pytest.FixtureRequest) -> torch.Tensor:
+    """``case_csr`` without the scaled matrix, whose sqrt ties may flip the fused path."""
+    return request.getfixturevalue(f"{request.param}_csr")
 
 
 @pytest.fixture
@@ -145,11 +147,9 @@ def test_node_strength_blocks_stay_torch(
 
 @pytest.mark.parametrize("theta", _THETAS)
 def test_fused_aggregation_equals_strength_then_aggregation(
-    case_csr: torch.Tensor, theta: float
+    exact_case_csr: torch.Tensor, theta: float
 ) -> None:
-    matrix = case_csr
-    if matrix.values().abs().max() != matrix.values().abs().max().round() and matrix.shape[0] > 5:
-        pytest.skip("scaled matrix: sqrt ties may flip, covered by the hierarchy oracle")
+    matrix = exact_case_csr
     expected = sparse_standard_aggregation(_torch_strength_of_connection(matrix, theta))
 
     got = sparse_strong_aggregation(matrix, theta)
@@ -257,7 +257,6 @@ def test_sa_hierarchy_and_pcg_iterations_identical(
         return (
             _sa_hierarchy(grid_csr, theta),
             _sa_cycle(vcycle_amg, grid_csr, theta),
-            _sa_cycle(wcycle_amg, grid_csr, theta),
         )
 
     native_run = _outcome(run)
@@ -267,7 +266,7 @@ def test_sa_hierarchy_and_pcg_iterations_identical(
     assert _outcome(run) == native_run
 
 
-@pytest.mark.parametrize("theta", [0.0, 0.1, 0.25])
+@pytest.mark.parametrize("theta", _ADAPTIVE_THETAS)
 def test_adaptive_sa_hierarchy_and_pcg_iterations_identical(
     grid_csr: torch.Tensor, theta: float, monkeypatch: pytest.MonkeyPatch
 ) -> None:

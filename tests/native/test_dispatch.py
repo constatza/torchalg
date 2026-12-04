@@ -7,7 +7,6 @@ Python side) and solves that track ``x_exact``.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
 
 import pytest
 import torch
@@ -15,40 +14,15 @@ import torch
 from torchalg import _native_pcg
 from torchalg.models.execution import DesignatedReason, RefusalReason
 from torchalg.preconditioners.base import Identity
-from torchalg.sparse.preconditioners.ic0 import IC0_FACTORS_BY_DEVICE, sparse_ic0
+from torchalg.sparse.preconditioners.ic0 import sparse_ic0
 from torchalg.strategies.convergence import CombinedToleranceCriterion
 from torchalg.strategies.direction import TwoTermRecurrenceStrategy
-from torchalg.utils import native
-
-
-@pytest.fixture
-def native_calls(monkeypatch: pytest.MonkeyPatch) -> list[torch.Tensor]:
-    """Value tensors handed to the native factorization."""
-    calls: list[torch.Tensor] = []
-    real = native.ic0_factor
-
-    def spy(crow: torch.Tensor, col: torch.Tensor, values: torch.Tensor, n: int):
-        calls.append(values)
-        return real(crow, col, values, n)
-
-    monkeypatch.setattr(native, "ic0_factor", spy)
-    return calls
 
 
 def _with_values(matrix: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
     return torch.sparse_csr_tensor(
         matrix.crow_indices(), matrix.col_indices(), values, matrix.shape, check_invariants=False
     )
-
-
-def test_cpu_registry_entry_exists() -> None:
-    assert "cpu" in IC0_FACTORS_BY_DEVICE
-
-
-def test_plain_float64_goes_native(spd_csr: torch.Tensor, native_calls: list[torch.Tensor]) -> None:
-    sparse_ic0(spd_csr)
-
-    assert len(native_calls) == 1
 
 
 def test_grad_requiring_values_under_no_grad_go_native(
@@ -137,17 +111,3 @@ def test_pcg_plan_keeps_torch(
     plan: Plan, x_exact: torch.Tensor | None, reason: DesignatedReason
 ) -> None:
     assert plan(x_exact) is reason
-
-
-@pytest.fixture
-def pcg_calls(monkeypatch: pytest.MonkeyPatch) -> list[torch.Tensor]:
-    """Matrices handed to the native PCG loop."""
-    calls: list[torch.Tensor] = []
-    real = native.pcg
-
-    def spy(matrix: torch.Tensor, *args: Any, **kwargs: Any) -> native.PcgRun:
-        calls.append(matrix)
-        return real(matrix, *args, **kwargs)
-
-    monkeypatch.setattr(native, "pcg", spy)
-    return calls

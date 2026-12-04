@@ -2,10 +2,8 @@
 
 Tests the dense masked incomplete LU factorization preconditioner to
 ensure:
-- Its combined ``L``/``U`` factorization approximately satisfies
-  ``A ≈ LU``, checked against ``scipy.sparse.linalg.spilu`` as an
-  independent test-only oracle (scipy stays a legitimate *test* dependency for exactly this
-  kind of ground-truth comparison, even though ``src/`` is scipy-free).
+- Its factorization equals an independent numpy ILU(0) reference on a
+  2D Poisson matrix, where fill outside the pattern is dropped.
 - Accepts dense matrices and produces finite, correctly shaped output.
 - Preserves the working dtype.
 - On a diagonal matrix, exactly matches Jacobi (ILU(0) is exact for
@@ -14,8 +12,13 @@ ensure:
 
 from __future__ import annotations
 
+import numpy as np
+import pytest
 import torch
+from scipy.linalg import solve_triangular
 
+from tests.support.ilu0_reference import ilu0_reference
+from tests.support.stencils import kron_sum, laplacian_1d
 from torchalg.preconditioners.implementations import ILUPreconditioner
 
 
@@ -47,48 +50,33 @@ def test_ilu_improves_convergence(
     assert result_ilu.iterations <= result_identity.iterations
 
 
-def test_ilu_factorization_matches_scipy_spilu_oracle(
-    tridiagonal_spd_small_torch: torch.Tensor,
-) -> None:
-    """Verify the dense ILU(0) factorization matches scipy's ``spilu`` oracle.
+@pytest.fixture
+def poisson_2d_12x12() -> torch.Tensor:
+    """5-point Poisson on a 12x12 grid: elimination creates fill outside the pattern."""
+    side = laplacian_1d(12)
+    return kron_sum(side, side)
+
+
+def test_ilu_matches_numpy_ilu0_reference_with_dropped_fill(poisson_2d_12x12: torch.Tensor) -> None:
+    """Verify ``(LU)^{-1}`` equals the numpy ILU(0) reference when fill is dropped.
 
     Theory:
-        For a tridiagonal matrix, Gaussian elimination produces no fill-in
-        under natural ordering - the (L, U) factors are exact regardless of
-        "incompleteness", so both this dense masked ILU(0) and scipy's
-        ``spilu`` should reduce ``M^{-1} @ A`` to (numerically) the
-        identity, and closely agree with each other.
+        On a 2D grid the exact LU fills in outside A's pattern, so ILU(0)
+        (Saad, Alg. 10.4) has ``LU != A``. The numpy IKJ reference restricted
+        to the pattern fixes ``L`` and ``U`` uniquely; applying the
+        preconditioner to the identity must give ``U^{-1} L^{-1}``.
     """
-    from scipy.sparse import csc_matrix
-    from scipy.sparse.linalg import spilu
-
-    a = tridiagonal_spd_small_torch
+    a = poisson_2d_12x12
     n = a.shape[0]
-    a_csc = csc_matrix(a.numpy())
-    scipy_ilu = spilu(a_csc)
+    lower, upper = ilu0_reference(a.numpy())
+    assert not np.allclose(lower @ upper, a.numpy())  # fill really was dropped
 
     precond = ILUPreconditioner()
     precond.setup(a)
-    identity = torch.eye(n, dtype=a.dtype)
+    ours = precond.apply(torch.eye(n, dtype=a.dtype)).numpy()
+    expected = solve_triangular(upper, solve_triangular(lower, np.eye(n), lower=True), lower=False)
 
-    m_inv_a_torch = torch.stack([precond.apply(a @ identity[:, i]) for i in range(n)], dim=1)
-    m_inv_a_scipy = torch.stack(
-        [
-            torch.from_numpy(scipy_ilu.solve((a @ identity[:, i]).numpy())).to(a.dtype)
-            for i in range(n)
-        ],
-        dim=1,
-    )
-
-    # Loose threshold, matching the reference's expected ILU approximation
-    # quality bound.
-    ilu_approximation_threshold = 0.5
-    assert torch.linalg.norm(m_inv_a_torch - identity, ord="fro") < ilu_approximation_threshold
-
-    # Tighter, direct oracle comparison: for this tridiagonal fixture, dense
-    # ILU(0) and scipy's spilu agree almost to machine precision (verified
-    # empirically - both reduce to the exact LU factorization here).
-    torch.testing.assert_close(m_inv_a_torch, m_inv_a_scipy, rtol=1e-8, atol=1e-8)
+    np.testing.assert_allclose(ours, expected, rtol=1e-12, atol=1e-12)
 
 
 def test_ilu_on_diagonal_matrix_matches_jacobi(

@@ -28,7 +28,7 @@ def test_level_schedule_matches_recurrence_oracle(
     assert torch.equal(schedule.level_sizes, sizes)
 
 
-@pytest.mark.parametrize("depth", [1, 2, 3])
+@pytest.mark.parametrize("depth", [1, 3])
 def test_depth_neighborhood_matches_torch_oracle(spd_csr: torch.Tensor, depth: int) -> None:
     expected = torch_depth_neighborhood(spd_csr, depth)
 

@@ -39,9 +39,6 @@ def test_pcg_converges_with_bootcmatch_preconditioner(
     )
     preconditioner.setup(poisson_64)
 
-    assert not preconditioner.requires_flexible_cg
-    assert len(preconditioner.hierarchies) >= 1
-
     solution, info = pcg(
         poisson_64,
         poisson_64_rhs,

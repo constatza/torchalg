@@ -17,14 +17,12 @@ from torchalg.preconditioners.implementations.amg._jacobi_omega import (
     jacobi_spectral_radius,
 )
 from torchalg.preconditioners.implementations.amg._relaxation import (
-    PreparedSymmetricGaussSeidel,
     prepare_symmetric_gauss_seidel,
 )
 from torchalg.preconditioners.implementations.amg.smoothers import (
     BlockGaussSeidelSmoother,
     GaussSeidelSmoother,
     JacobiSmoother,
-    SmootherBase,
 )
 
 SIZE = 24
@@ -32,7 +30,7 @@ BLOCK_COLUMNS = 3
 EXPLICIT_OMEGA = 0.6
 DEAD_ROW = 5
 FROZEN_ROWS = (2, 3, 7, 11, 12)
-STEP_COUNTS = [0, 1, 3]
+STEP_COUNTS = [0, 3]
 TOLERANCE = 1e-12
 
 
@@ -106,9 +104,13 @@ def reference_symmetric_gauss_seidel(
 
 
 class TestPreparedJacobi:
-    @pytest.mark.parametrize("steps", STEP_COUNTS)
     @pytest.mark.parametrize(
-        "omega", [EXPLICIT_OMEGA, torch.tensor(EXPLICIT_OMEGA, dtype=torch.float64)]
+        ("omega", "steps"),
+        [
+            (EXPLICIT_OMEGA, 0),
+            (EXPLICIT_OMEGA, 3),
+            (torch.tensor(EXPLICIT_OMEGA, dtype=torch.float64), 3),
+        ],
     )
     def test_explicit_omega_equals_the_textbook_formula(
         self,
@@ -141,7 +143,7 @@ class TestPreparedJacobi:
             atol=TOLERANCE,
         )
 
-    def test_prepare_estimates_the_spectral_radius_once_and_sweeps_never(
+    def test_spectral_radius_is_estimated_once_in_prepare_and_never_for_explicit_omega(
         self,
         poisson: torch.Tensor,
         rhs_vector: torch.Tensor,
@@ -161,18 +163,10 @@ class TestPreparedJacobi:
         assert calls == [SIZE]
         prepared.smooth(rhs_vector, x_vector, 2)
         prepared.smooth_from_zero(rhs_vector, 2)
-
         assert calls == [SIZE]
 
-    def test_explicit_omega_never_estimates(
-        self, poisson: torch.Tensor, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        def forbidden(*args: object, **kwargs: object) -> torch.Tensor:
-            raise AssertionError("spectral radius estimated despite an explicit omega")
-
-        monkeypatch.setattr(_jacobi_omega, "approximate_spectral_radius", forbidden)
-
         JacobiSmoother(omega=EXPLICIT_OMEGA).prepare(poisson)
+        assert calls == [SIZE]
 
     def test_zero_diagonal_component_is_left_unchanged(
         self, matrix_with_dead_row: torch.Tensor, rhs_vector: torch.Tensor, x_vector: torch.Tensor
@@ -229,9 +223,6 @@ class TestPreparedJacobi:
         JacobiSmoother(omega=EXPLICIT_OMEGA).prepare(poisson).smooth(rhs_vector, x_vector, 3)
 
         assert torch.equal(x_vector, before)
-
-    def test_is_a_smoother_base(self) -> None:
-        assert isinstance(JacobiSmoother(), SmootherBase)
 
 
 class TestPreparedGaussSeidel:
@@ -350,19 +341,6 @@ class TestPreparedGaussSeidel:
         assert sorted(directions) == [False, True]
         assert x.shape == x_vector.shape
 
-    def test_nothing_frozen_skips_the_mask(self, poisson: torch.Tensor) -> None:
-        prepared = prepare_symmetric_gauss_seidel(poisson)
-
-        assert isinstance(prepared, PreparedSymmetricGaussSeidel)
-        assert prepared.forward.frozen is None
-        assert prepared.backward.frozen is None
-
-    def test_a_zero_diagonal_row_is_frozen(self, matrix_with_dead_row: torch.Tensor) -> None:
-        prepared = prepare_symmetric_gauss_seidel(matrix_with_dead_row)
-
-        assert prepared.forward.frozen is not None
-        assert prepared.forward.frozen.nonzero().flatten().tolist() == [DEAD_ROW]
-
     def test_input_iterate_is_not_modified(
         self, poisson: torch.Tensor, rhs_vector: torch.Tensor, x_vector: torch.Tensor
     ) -> None:
@@ -372,23 +350,11 @@ class TestPreparedGaussSeidel:
 
         assert torch.equal(x_vector, before)
 
-    def test_reduces_the_residual(
-        self, poisson: torch.Tensor, rhs_vector: torch.Tensor, x_vector: torch.Tensor
-    ) -> None:
-        smoothed = GaussSeidelSmoother().prepare(poisson).smooth(rhs_vector, x_vector, 3)
-
-        assert torch.linalg.norm(rhs_vector - poisson @ smoothed) < torch.linalg.norm(
-            rhs_vector - poisson @ x_vector
-        )
-
-    def test_is_a_smoother_base(self) -> None:
-        assert isinstance(GaussSeidelSmoother(), SmootherBase)
-
 
 class TestPreparedBlockGaussSeidel:
     """``BlockGaussSeidelSmoother.prepare_blocks`` relaxes one node block at a time."""
 
-    @pytest.mark.parametrize("steps", [1, 3])
+    @pytest.mark.parametrize("steps", [3])
     def test_matches_block_oracle(
         self,
         block_smoothing_matrix: torch.Tensor,

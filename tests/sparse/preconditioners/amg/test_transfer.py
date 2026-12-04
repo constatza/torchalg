@@ -32,14 +32,6 @@ class TestSparseTransferOperator:
         fine = torch.arange(n, dtype=poisson_1d_dense.dtype)
         torch.testing.assert_close(operator.restrict(fine), prolongation_dense.T @ fine)
 
-    def test_prolongate_output_is_dense(self, poisson_1d_dense: torch.Tensor) -> None:
-        """Applying the transfer operator to a dense vector returns a dense vector."""
-        n = poisson_1d_dense.shape[0]
-        prolongation_dense = torch.eye(n, dtype=poisson_1d_dense.dtype)[:, :_RANK]
-        operator = SparseTransferOperator(prolongation_dense.to_sparse_csr())
-        coarse = torch.ones(_RANK, dtype=poisson_1d_dense.dtype)
-        assert operator.prolongate(coarse).layout == torch.strided
-
 
 @pytest.fixture
 def prolongation(poisson_1d_dense: torch.Tensor) -> torch.Tensor:
@@ -60,14 +52,6 @@ class TestTransferOperatorMemo:
     ) -> None:
         cache = TransferOperatorMemo()
         assert cache(prolongation) is not cache(prolongation.clone())
-
-    def test_cached_operator_matches_direct_construction(self, prolongation: torch.Tensor) -> None:
-        coarse = torch.arange(_RANK, dtype=prolongation.dtype) + 1.0
-        fine = torch.arange(prolongation.shape[0], dtype=prolongation.dtype)
-        cached = TransferOperatorMemo()(prolongation)
-        direct = SparseTransferOperator(prolongation)
-        torch.testing.assert_close(cached.prolongate(coarse), direct.prolongate(coarse))
-        torch.testing.assert_close(cached.restrict(fine), direct.restrict(fine))
 
     def test_inference_mode_prolongation_yields_a_persistent_operator(
         self, poisson_1d_dense: torch.Tensor

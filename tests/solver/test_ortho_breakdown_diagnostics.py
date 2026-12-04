@@ -76,13 +76,21 @@ def test_ortho_breakdown_reaches_termination_diagnostics(
     rhs_ones_small: NDArray,
     to_torch: Callable[[NDArray], torch.Tensor],
 ) -> None:
-    """A stub strategy that always breaks down sets ``ortho_breakdown_at`` to iteration 1."""
+    """Repeated breakdown records the first iteration and never stops the solve.
+
+    Per Notay (2000): truncated-orthogonalization quality loss is a
+    convergence-rate signal, not a hard breakdown requiring termination
+    (see ``models/state.py::CGState.ortho_breakdown_at``'s docstring).
+    """
     matrix = to_torch(tridiagonal_spd_small)
     rhs = to_torch(rhs_ones_small)
     solver = FCGSolver(orthogonalization=_AlwaysBreaksDown())
 
-    _, result = solver.solve(matrix, rhs, rtol=1e-10, atol=1e-14, maxiter=5)
+    _, result = solver.solve(matrix, rhs, rtol=1e-10, atol=1e-14, maxiter=20)
 
+    assert result.iterations > 1
+    assert result.converged is True
+    assert result.breakdown is False
     assert result.diagnostics.ortho_breakdown_at == 1
 
 
@@ -99,43 +107,3 @@ def test_ortho_breakdown_at_is_none_when_never_reported(
     _, result = solver.solve(matrix, rhs, rtol=1e-10, atol=1e-14, maxiter=5)
 
     assert result.diagnostics.ortho_breakdown_at is None
-
-
-def test_ortho_breakdown_at_records_first_occurrence_only(
-    tridiagonal_spd_small: NDArray,
-    rhs_ones_small: NDArray,
-    to_torch: Callable[[NDArray], torch.Tensor],
-) -> None:
-    """``ortho_breakdown_at`` stays at the first iteration it occurred, not the last."""
-    matrix = to_torch(tridiagonal_spd_small)
-    rhs = to_torch(rhs_ones_small)
-    solver = FCGSolver(orthogonalization=_AlwaysBreaksDown())
-
-    _, result = solver.solve(matrix, rhs, rtol=1e-10, atol=1e-14, maxiter=5)
-
-    # Breakdown is reported every iteration by the stub, but the diagnostic
-    # records the *first* occurrence (iteration 1), not a running/last value.
-    assert result.iterations > 1
-    assert result.diagnostics.ortho_breakdown_at == 1
-
-
-def test_ortho_breakdown_is_purely_diagnostic_not_terminal(
-    tridiagonal_spd_small: NDArray,
-    rhs_ones_small: NDArray,
-    to_torch: Callable[[NDArray], torch.Tensor],
-) -> None:
-    """Orthogonalization breakdown does not stop the solve or mark it broken.
-
-    Per Notay (2000): truncated-orthogonalization quality loss is a
-    convergence-rate signal, not a hard breakdown requiring termination
-    (see ``models/state.py::CGState.ortho_breakdown_at``'s docstring).
-    """
-    matrix = to_torch(tridiagonal_spd_small)
-    rhs = to_torch(rhs_ones_small)
-    solver = FCGSolver(orthogonalization=_AlwaysBreaksDown())
-
-    _, result = solver.solve(matrix, rhs, rtol=1e-10, atol=1e-14, maxiter=20)
-
-    assert result.converged is True
-    assert result.breakdown is False
-    assert result.diagnostics.ortho_breakdown_at == 1

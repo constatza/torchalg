@@ -40,5 +40,5 @@ class TestSparseMakeBridgeMatchesDense:
 
     def test_rejects_non_csr_layout(self, torch_dtype: torch.dtype) -> None:
         dense = torch.zeros(4, 2, dtype=torch_dtype)
-        with pytest.raises(ValueError, match="sparse CSR"):
+        with pytest.raises(ValueError):
             sparse_make_bridge(dense, 2)

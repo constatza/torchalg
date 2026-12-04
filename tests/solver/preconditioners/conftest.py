@@ -5,10 +5,9 @@ Ported from the reference (``dl-experiments``'s
 numpy to torch tensors. All test data is created via fixtures - never
 inline in test functions - per project convention.
 
-Stage 7 adds the ``minimal_predictor``/``capturing_predictor`` fixtures
-(backed by ``_MinimalPredictor``/``_CapturingPredictor`` test doubles),
-mirroring the reference's ``PredictorPort``/``ExtraInputPredictorPort``
-fixtures - now these ports exist (``preconditioners/ports.py``).
+Stage 7 adds the ``minimal_predictor`` fixture (backed by the
+``_MinimalPredictor`` test double), mirroring the reference's
+``PredictorPort`` fixture (``preconditioners/ports.py``).
 """
 
 from __future__ import annotations
@@ -19,9 +18,8 @@ import pytest
 import torch
 
 from torchalg.preconditioners.base import Placement, PreconditionerContext
-from torchalg.preconditioners.implementations.jacobi import JacobiPreconditioner
 from torchalg.preconditioners.implementations.pod import compute_pod_basis
-from torchalg.preconditioners.ports import ExtraInputPredictorPort, PredictorPort
+from torchalg.preconditioners.ports import PredictorPort
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -46,31 +44,6 @@ class _RaisingSmoother:
 def raising_smoother() -> MultigridSmoother:
     """Smoother test double that raises when a cycle prepares it for a level."""
     return _RaisingSmoother()
-
-
-@pytest.fixture
-def small_diagonal_matrix(torch_dtype: torch.dtype) -> torch.Tensor:
-    """Small 3x3 diagonal matrix for base/bind_inputs tests.
-
-    Returns:
-        torch.Tensor: 3x3 diagonal matrix with entries ``[2, 4, 8]``.
-    """
-    return torch.diag(torch.tensor([2.0, 4.0, 8.0], dtype=torch_dtype))
-
-
-@pytest.fixture
-def jacobi(small_diagonal_matrix: torch.Tensor) -> JacobiPreconditioner:
-    """``JacobiPreconditioner`` built from ``small_diagonal_matrix``.
-
-    Args:
-        small_diagonal_matrix: 3x3 diagonal matrix fixture.
-
-    Returns:
-        JacobiPreconditioner: Fresh instance, already ``setup()``.
-    """
-    precond = JacobiPreconditioner()
-    precond.setup(small_diagonal_matrix)
-    return precond
 
 
 @pytest.fixture
@@ -122,49 +95,6 @@ class _MinimalPredictor(PredictorPort):
         """No-op cleanup."""
 
 
-class _CapturingPredictor(ExtraInputPredictorPort):
-    """``ExtraInputPredictorPort`` that records extra inputs for assertion."""
-
-    def __init__(self) -> None:
-        """Initialize with an empty extra-inputs record."""
-        self.last_extra: dict[str, torch.Tensor] = {}
-
-    @property
-    def required_inputs(self) -> tuple[str, ...]:
-        """Return an empty tuple - capturing predictor accepts any inputs.
-
-        Returns:
-            tuple[str, ...]: Empty tuple of required input names.
-        """
-        return ()
-
-    def apply(self, residual: torch.Tensor, **extra_inputs: torch.Tensor) -> torch.Tensor:
-        """Record extra inputs and return a clone of the residual.
-
-        Args:
-            residual (torch.Tensor): Input residual vector.
-            **extra_inputs (torch.Tensor): Named extra tensors to capture.
-
-        Returns:
-            torch.Tensor: Clone of the residual.
-        """
-        self.last_extra = extra_inputs
-        return residual.clone()
-
-    def cleanup(self) -> None:
-        """No-op cleanup."""
-
-
-@pytest.fixture
-def capturing_predictor() -> _CapturingPredictor:
-    """``ExtraInputPredictorPort`` that captures extra inputs passed to ``apply()``.
-
-    Returns:
-        _CapturingPredictor: Fresh instance.
-    """
-    return _CapturingPredictor()
-
-
 @pytest.fixture
 def minimal_predictor() -> _MinimalPredictor:
     """Minimal ``PredictorPort`` implementation - passes residual through unchanged.
@@ -173,23 +103,6 @@ def minimal_predictor() -> _MinimalPredictor:
         _MinimalPredictor: Fresh instance.
     """
     return _MinimalPredictor()
-
-
-@pytest.fixture
-def small_diagonal_matrix_residual(small_diagonal_matrix: torch.Tensor) -> torch.Tensor:
-    """Residual vector matching ``small_diagonal_matrix``'s diagonal entries.
-
-    Chosen so that Jacobi scaling (``z = D^{-1}r``) reduces every component
-    to exactly ``1.0``, giving a hand-computable expected result.
-
-    Args:
-        small_diagonal_matrix: 3x3 diagonal matrix fixture.
-
-    Returns:
-        torch.Tensor: ``[2.0, 4.0, 8.0]``, cloned from
-            ``small_diagonal_matrix``'s diagonal.
-    """
-    return torch.diagonal(small_diagonal_matrix).clone()
 
 
 @pytest.fixture

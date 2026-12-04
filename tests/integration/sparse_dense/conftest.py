@@ -15,16 +15,12 @@ _SMALL_N = 200
 _RANK = 20
 
 
-@pytest.fixture
-def sparse_prolongation_shape() -> tuple[int, int, int]:
-    """Small ``(n, rank, nnz_per_row)`` case for structural prolongation tests."""
-    return 50, 12, 4
-
-
-@pytest.fixture
-def rank_clamped_prolongation_shape() -> tuple[int, int, int]:
-    """Case whose requested row sparsity exceeds its coarse rank."""
-    return 10, 3, 100
+@pytest.fixture(
+    params=[(50, 12, 4, 4), (10, 3, 100, 3)], ids=["exact_nnz_per_row", "clamped_to_rank"]
+)
+def prolongation_case(request: pytest.FixtureRequest) -> tuple[int, int, int, int]:
+    """``(n, rank, requested nnz_per_row, expected nnz per row)``; the second exceeds its rank."""
+    return request.param
 
 
 @pytest.fixture
@@ -48,13 +44,6 @@ def matrix_size(small_dense_matrix: torch.Tensor) -> int:
 
 
 @pytest.fixture
-def small_vector(matrix_size: int, torch_dtype: torch.dtype, test_seed: int) -> torch.Tensor:
-    """Fixed-seed random vector matching ``small_dense_matrix``'s size."""
-    generator = torch.Generator().manual_seed(test_seed)
-    return torch.randn(matrix_size, dtype=torch_dtype, generator=generator)
-
-
-@pytest.fixture
 def prolongation_dense(matrix_size: int, torch_dtype: torch.dtype, test_seed: int) -> torch.Tensor:
     """Dense random ``(n, r)`` transfer operator ``P`` for the Galerkin-product checks."""
     generator = torch.Generator().manual_seed(test_seed)
@@ -72,10 +61,3 @@ def coarse_vector(torch_dtype: torch.dtype, test_seed: int) -> torch.Tensor:
     """Fixed-seed random ``(r,)`` vector for coarse-space operations."""
     generator = torch.Generator().manual_seed(test_seed)
     return torch.randn(_RANK, dtype=torch_dtype, generator=generator)
-
-
-@pytest.fixture
-def snapshot_matrix(matrix_size: int, torch_dtype: torch.dtype, test_seed: int) -> torch.Tensor:
-    """Thin ``(n_samples, n_dofs)`` snapshot matrix, matching POD's actual SVD call shape."""
-    generator = torch.Generator().manual_seed(test_seed)
-    return torch.randn(30, matrix_size, dtype=torch_dtype, generator=generator)

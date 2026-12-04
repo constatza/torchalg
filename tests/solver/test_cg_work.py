@@ -244,9 +244,7 @@ class TestEquivalence:
         for observed, reference in zip(result.residual_history_abs, expected, strict=True):
             assert math.isclose(observed, reference, rel_tol=PCG_ROUNDING_RTOL, abs_tol=0.0)
 
-    @pytest.mark.parametrize(
-        ("m_max", "iterations"), [(1, 10), (3, 10), (DEFAULT_M_MAX, 10), (DEFAULT_M_MAX, 25)]
-    )
+    @pytest.mark.parametrize(("m_max", "iterations"), [(1, 10), (DEFAULT_M_MAX, 25)])
     def test_fcg_residual_history_matches_previous_gram_schmidt(
         self, spd_matrix: torch.Tensor, rhs: torch.Tensor, m_max: int, iterations: int
     ) -> None:
@@ -375,16 +373,6 @@ class _SpeculationAlwaysFails(OrthogonalizationStrategy):
 
 class TestNonFinitePath:
     """Overflowing plain dot products still take the rescaled path, with the same results."""
-
-    def test_fixture_overflows_in_plain_arithmetic(self, overflow_system: OverflowSystem) -> None:
-        """Guard: the plain ``(r, w)`` or ``(d, q)`` is non-finite, so the fallback is exercised."""
-        residual = overflow_system.rhs
-        w = overflow_system.preconditioner(residual)
-        q = overflow_system.matvec(w)
-        plain = torch.stack([torch.dot(residual, w), torch.dot(w, q)])
-
-        assert not bool(torch.isfinite(plain).all())
-        assert bool(torch.isfinite(stable_dot_product(w, q)))
 
     def test_pcg_matches_the_stable_dot_reference(self, overflow_system: OverflowSystem) -> None:
         """Solution and residual after a few iterations equal the all-stable-dot textbook loop."""

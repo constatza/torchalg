@@ -63,11 +63,6 @@ def small_matrix() -> torch.Tensor:
     return torch.eye(3, dtype=torch.float64) * 2.0
 
 
-def test_extra_input_names_stored(neural_with_matrix: NeuralPreconditioner) -> None:
-    """Test that extra_input_names property returns declared inputs."""
-    assert neural_with_matrix.extra_input_names == ("matrix",)
-
-
 def test_bind_inputs_filters_to_declared_names(
     predictor: _RecordingPredictor,
     neural_with_matrix: NeuralPreconditioner,
@@ -103,25 +98,18 @@ def test_apply_after_bind_forwards_extra(
     assert torch.equal(extra["matrix"], small_matrix)
 
 
-def test_no_extra_input_names_by_default(predictor: _RecordingPredictor) -> None:
-    """Test that NeuralPreconditioner has empty extra_input_names by default."""
-    assert NeuralPreconditioner(predictor).extra_input_names == ()
-
-
-def test_extra_input_names_fall_back_to_predictor_required_inputs() -> None:
-    """NeuralPreconditioner exposes predictor-declared extras without redeclaration."""
-    precond = NeuralPreconditioner(_RecordingPredictor(required_inputs=("matrix",)))
-
-    assert precond.extra_input_names == ("matrix",)
-
-
-def test_bind_inputs_keeps_predictor_required_inputs(
+def test_extra_input_names_fall_back_to_predictor_required_inputs(
     residual: torch.Tensor,
     small_matrix: torch.Tensor,
 ) -> None:
-    """Binding honors predictor-declared extras when constructor names are omitted."""
+    """NeuralPreconditioner exposes predictor-declared extras without redeclaration.
+
+    Binding honors predictor-declared extras when constructor names are omitted.
+    """
     predictor = _RecordingPredictor(required_inputs=("matrix",))
     precond = NeuralPreconditioner(predictor)
+
+    assert precond.extra_input_names == ("matrix",)
 
     precond.bind_inputs(matrix=small_matrix, ignored_key=torch.ones(3))
     precond.apply(residual)

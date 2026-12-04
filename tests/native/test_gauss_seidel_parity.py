@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import copy
-
 import pytest
 import torch
 
@@ -31,12 +29,23 @@ def products(request: pytest.FixtureRequest) -> SweepProducts:
     return request.param
 
 
-@pytest.fixture(params=["spd", "nonsymmetric"])
-def gs_csr(
-    request: pytest.FixtureRequest, spd_csr: torch.Tensor, ilu_csr: torch.Tensor
-) -> torch.Tensor:
-    """SPD and nonsymmetric CSR matrices in both index widths."""
-    return spd_csr if request.param == "spd" else ilu_csr
+@pytest.fixture
+def spd_dense(lap2d_dense: torch.Tensor) -> torch.Tensor:
+    """Vector tests run one matrix: the native sweep does not branch on the matrix."""
+    return lap2d_dense
+
+
+@pytest.fixture(params=["lap2d", "nonsymmetric"])
+def gs_csr(request: pytest.FixtureRequest, index_dtype: torch.dtype) -> torch.Tensor:
+    """A symmetric and a nonsymmetric matrix: the sweeps read both triangles."""
+    csr = request.getfixturevalue(f"{request.param}_dense").to_sparse_csr()
+    return torch.sparse_csr_tensor(
+        csr.crow_indices().to(index_dtype),
+        csr.col_indices().to(index_dtype),
+        csr.values(),
+        csr.shape,
+        check_invariants=False,
+    )
 
 
 @pytest.fixture
@@ -55,15 +64,25 @@ def zero_pivot_csr(spd_csr: torch.Tensor) -> torch.Tensor:
     )
 
 
-@pytest.fixture(params=[1, 4], ids=["k1", "k4"])
-def block(request: pytest.FixtureRequest, gs_csr: torch.Tensor) -> tuple[torch.Tensor, ...]:
-    """Seeded ``(rhs, x)`` of shape ``(n, k)``."""
+def _pair(shape: tuple[int, ...]) -> tuple[torch.Tensor, torch.Tensor]:
     generator = torch.Generator().manual_seed(11)
-    shape = (gs_csr.shape[0], request.param)
     return (
         torch.randn(shape, generator=generator, dtype=torch.float64),
         torch.randn(shape, generator=generator, dtype=torch.float64),
     )
+
+
+@pytest.fixture(params=[None, 1, 4], ids=["vector", "k1", "k4"])
+def block(request: pytest.FixtureRequest, gs_csr: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """Seeded ``(rhs, x)`` of shape ``(n,)`` or ``(n, k)``."""
+    n = gs_csr.shape[0]
+    return _pair((n,) if request.param is None else (n, request.param))
+
+
+@pytest.fixture
+def block4(gs_csr: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """Seeded ``(rhs, x)`` of shape ``(n, 4)``."""
+    return _pair((gs_csr.shape[0], 4))
 
 
 @pytest.fixture
@@ -111,20 +130,6 @@ def test_smooth_from_zero_matches_torch(
     assert _close(_native(gs_csr, products).smooth_from_zero(rhs, STEPS), expected)
 
 
-def test_residual_matches_torch(gs_csr: torch.Tensor, block: tuple[torch.Tensor, ...]) -> None:
-    rhs, x = block
-    native = _native(gs_csr, SweepProducts.FROM_SOLVES)
-    assert torch.equal(native.residual(rhs, x), rhs - gs_csr @ x)
-
-
-def test_vector_keeps_its_shape(spd_csr: torch.Tensor, vector: tuple[torch.Tensor, ...]) -> None:
-    rhs, x = vector
-    native = _native(spd_csr, SweepProducts.FROM_SOLVES)
-    torch_path = _torch(spd_csr, SweepProducts.FROM_SOLVES)
-    assert _close(native.smooth(rhs, x, STEPS), torch_path.smooth(rhs, x, STEPS))
-    assert _close(native.smooth_from_zero(rhs, STEPS), torch_path.smooth_from_zero(rhs, STEPS))
-
-
 def test_masked_rows_match_torch(
     spd_csr: torch.Tensor,
     vector: tuple[torch.Tensor, ...],
@@ -166,17 +171,6 @@ def test_zero_steps_return_the_start(
     assert torch.equal(native.smooth_from_zero(rhs, 0), torch.zeros_like(rhs))
 
 
-def test_float32_stays_torch(spd_csr: torch.Tensor) -> None:
-    prepared = prepare_csr_gauss_seidel(spd_csr.to(torch.float32), SweepProducts.FROM_SOLVES)
-    assert isinstance(prepared, PreparedSymmetricGaussSeidel)
-
-
-def test_deepcopy_and_copy_share_the_native_handle(spd_csr: torch.Tensor) -> None:
-    native = _native(spd_csr, SweepProducts.FROM_SOLVES)
-    assert copy.deepcopy(native.handle) is native.handle
-    assert copy.copy(native.handle) is native.handle
-
-
 @pytest.fixture
 def native_sweeps(monkeypatch: pytest.MonkeyPatch) -> list[torch.Tensor]:
     """Right-hand sides handed to the native sweep."""
@@ -205,9 +199,9 @@ def test_host_float64_columns_and_blocks_go_native(
 
 
 def test_block_is_its_one_column_sweeps_bitwise(
-    gs_csr: torch.Tensor, block: tuple[torch.Tensor, ...]
+    gs_csr: torch.Tensor, block4: tuple[torch.Tensor, ...]
 ) -> None:
-    rhs, x = block
+    rhs, x = block4
     native = _native(gs_csr, SweepProducts.EXPLICIT)
     for got, columns in (
         (native.smooth(rhs, x, STEPS), (native.smooth(r, s, STEPS) for r, s in zip(rhs.T, x.T))),

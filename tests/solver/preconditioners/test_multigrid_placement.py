@@ -44,12 +44,7 @@ def snapshots() -> torch.Tensor:
     ids=["jacobi", "gauss_seidel"],
 )
 class TestSmootherPlacement:
-    def test_smoother_declares_its_kind(
-        self, smoother: JacobiSmoother | GaussSeidelSmoother, expected: Placement
-    ) -> None:
-        assert smoother.placement is expected
-
-    @pytest.mark.parametrize("cycle_class", [VCycle, WCycle])
+    @pytest.mark.parametrize("cycle_class", [VCycle])
     def test_cycle_exposes_the_smoother_kind(
         self,
         cycle_class: type[VCycle | WCycle],
@@ -74,17 +69,6 @@ _PRESET_FACTORIES: dict[str, Callable[..., Preconditioner]] = {
 
 @pytest.mark.parametrize("factory", _PRESET_FACTORIES.values(), ids=list(_PRESET_FACTORIES))
 class TestPresetPlacement:
-    def test_jacobi_is_spmv_bound(
-        self, factory: Callable[..., Preconditioner], snapshots: torch.Tensor
-    ) -> None:
-        assert factory(JacobiSmoother(), snapshots).placement is Placement.SPMV_BOUND
-
-    def test_gauss_seidel_is_sequential(
-        self, factory: Callable[..., Preconditioner], snapshots: torch.Tensor
-    ) -> None:
-        precond = factory(GaussSeidelSmoother(), snapshots)
-        assert precond.placement is Placement.SEQUENTIAL_SWEEP
-
     def test_instance_placement_does_not_leak_to_the_class(
         self, factory: Callable[..., Preconditioner], snapshots: torch.Tensor
     ) -> None:

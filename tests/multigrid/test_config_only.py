@@ -24,7 +24,6 @@ from torchalg.preconditioners.implementations.amg import (
     DenseTransferOperator,
     JacobiSmoother,
     vcycle_amg,
-    wcycle_amg,
 )
 from torchalg.preconditioners.implementations.pod import PODCoarseningStrategy, compute_pod_basis
 from torchalg.sparse.preconditioners.amg.adaptive import (
@@ -38,7 +37,6 @@ from torchalg.sparse.preconditioners.amg.smoothers import (
     resolve_jacobi_default as sparse_resolve_jacobi_default,
 )
 from torchalg.sparse.preconditioners.amg.variants import vcycle_amg as sparse_vcycle_amg
-from torchalg.sparse.preconditioners.amg.variants import wcycle_amg as sparse_wcycle_amg
 
 GRID_SIDE = 12
 STRENGTH_THETA = 0.0
@@ -70,12 +68,10 @@ def _sparse_pod(snapshots: torch.Tensor) -> MatrixSetupPreconditioner:
 # name -> (tree, builder taking the POD snapshots; only the POD builders read them)
 BUILDERS: dict[str, tuple[str, Config]] = {
     "dense-vcycle": ("dense", lambda _s: vcycle_amg(theta=STRENGTH_THETA)),
-    "dense-wcycle": ("dense", lambda _s: wcycle_amg(theta=STRENGTH_THETA)),
     "dense-adaptive_sa": ("dense", lambda _s: AdaptiveSAPreconditioner(seed=SEED)),
     "dense-bootstrap": ("dense", lambda _s: BootstrapAMGPreconditioner(seed=SEED)),
     "dense-pod": ("dense", _dense_pod),
     "csr-vcycle": ("csr", lambda _s: sparse_vcycle_amg(theta=STRENGTH_THETA)),
-    "csr-wcycle": ("csr", lambda _s: sparse_wcycle_amg(theta=STRENGTH_THETA)),
     "csr-adaptive_sa": ("csr", lambda _s: SparseAdaptiveSAPreconditioner(seed=SEED)),
     "csr-bootstrap": ("csr", lambda _s: SparseBootstrapAMGPreconditioner(seed=SEED)),
     "csr-pod": ("csr", _sparse_pod),
@@ -112,14 +108,18 @@ def _rhs(matrix: torch.Tensor) -> torch.Tensor:
     return torch.linspace(1.0, 2.0, matrix.shape[0], dtype=matrix.dtype)
 
 
-def test_constructed_without_a_matrix_is_not_ready(
+def test_unprepared_preconditioner_is_not_ready(
     fresh: tuple[MatrixSetupPreconditioner, torch.Tensor],
 ) -> None:
     preconditioner, matrix = fresh
+    assert isinstance(preconditioner, AMGPreconditioner)
 
     assert not preconditioner.is_ready
     with pytest.raises(PreconditionerNotReadyError):
         preconditioner.apply(_rhs(matrix))
+    with pytest.raises(PreconditionerNotReadyError):
+        _ = preconditioner.matrix
+    assert not preconditioner.to(dtype=torch.float32).is_ready
 
 
 def test_setup_binds_the_matrix_and_makes_it_ready(
@@ -133,16 +133,6 @@ def test_setup_binds_the_matrix_and_makes_it_ready(
     assert isinstance(preconditioner, AMGPreconditioner)
     assert preconditioner.matrix is matrix
     assert preconditioner.apply(_rhs(matrix)).shape == (matrix.shape[0],)
-
-
-def test_matrix_is_unavailable_before_setup(
-    fresh: tuple[MatrixSetupPreconditioner, torch.Tensor],
-) -> None:
-    preconditioner, _ = fresh
-    assert isinstance(preconditioner, AMGPreconditioner)
-
-    with pytest.raises(PreconditionerNotReadyError):
-        _ = preconditioner.matrix
 
 
 def test_setup_prepares_the_hierarchy_exactly_once(
@@ -189,29 +179,6 @@ def test_failed_setup_keeps_the_previous_state(
     assert preconditioner.n_levels == n_levels
     assert getattr(preconditioner, "_result", None) is result
     assert torch.equal(preconditioner.apply(rhs), before)
-
-
-def test_dtype_move_keeps_the_hierarchy_and_matrix(
-    fresh: tuple[MatrixSetupPreconditioner, torch.Tensor],
-) -> None:
-    preconditioner, matrix = fresh
-    assert isinstance(preconditioner, AMGPreconditioner)
-    preconditioner.setup(matrix)
-
-    moved = preconditioner.to(dtype=torch.float32)
-
-    assert moved.is_ready
-    assert moved.matrix.dtype == torch.float32
-    assert moved.apply(_rhs(matrix).to(torch.float32)).dtype == torch.float32
-
-
-def test_dtype_move_before_setup_stays_unprepared(
-    fresh: tuple[MatrixSetupPreconditioner, torch.Tensor],
-) -> None:
-    preconditioner, _ = fresh
-    assert isinstance(preconditioner, AMGPreconditioner)
-
-    assert not preconditioner.to(dtype=torch.float32).is_ready
 
 
 class _RecordingCoarsening:

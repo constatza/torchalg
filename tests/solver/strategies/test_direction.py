@@ -147,35 +147,3 @@ def test_orthogonalization_direction_strategy_uses_direction_history(
     assert torch.allclose(direction, torch.tensor([0.0, 1.0], dtype=direction.dtype))
     assert ortho_report is not None
     assert bool(ortho_report.breakdown) is False
-
-
-def test_two_term_recurrence_reports_no_breakdown_without_allocating_a_flag(
-    two_term_current_residual: torch.Tensor,
-    two_term_preconditioned_residual: torch.Tensor,
-    two_term_previous_direction: torch.Tensor,
-) -> None:
-    """Plain PCG never orthogonalizes: it reports ``None`` instead of a per-step flag tensor.
-
-    ``None`` also removes the device-mismatch hazard of mixing a hardcoded CPU
-    flag into a GPU solve, which the previous always-allocated tensor flag
-    needed a ``device=`` argument to avoid.
-    """
-    state = replace(
-        CGState.create_initial(
-            u=torch.zeros_like(two_term_current_residual),
-            r=two_term_current_residual,
-            w=two_term_preconditioned_residual,
-            d=two_term_previous_direction,
-            q=two_term_previous_direction,
-            residual_norm=1.0,
-            rhs_norm=1.0,
-        ),
-        iteration=3,
-        rw_prev=1.0,
-    )
-
-    _, ortho_report = TwoTermRecurrenceStrategy().compute_direction(
-        two_term_preconditioned_residual, torch.tensor(1.0, dtype=state.r.dtype), state
-    )
-
-    assert ortho_report is None

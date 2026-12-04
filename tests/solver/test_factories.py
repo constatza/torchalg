@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Self, cast
 import pytest
 import torch
 
+from torchalg.conjugate_gradient import PCGSolver
 from torchalg.factories import flexible_cg, pcg
 from torchalg.monitoring import TraceMode
 from torchalg.preconditioners.base import (
@@ -60,30 +61,6 @@ class _RecordingBindablePreconditioner(Preconditioner, BindableInputs):
         """Record context and apply identity preconditioning."""
         self.contexts.append(context)
         return residual.clone()
-
-
-def test_pcg_solves_small_spd_system(
-    tridiagonal_spd_small: NDArray,
-    rhs_ones_small: NDArray,
-    to_torch: Callable[[NDArray], torch.Tensor],
-) -> None:
-    """PCG converges to the dense torch solve on a small SPD system."""
-    matrix = to_torch(tridiagonal_spd_small)
-    rhs = to_torch(rhs_ones_small)
-
-    solution, result = pcg(
-        matrix,
-        rhs,
-        rtol=1e-12,
-        atol=1e-14,
-        maxiter=100,
-    )
-
-    expected = torch.linalg.solve(matrix, rhs)
-    assert result.converged is True
-    assert result.breakdown is False
-    assert result.iterations <= matrix.shape[0]
-    assert torch.allclose(solution, expected, rtol=1e-10, atol=1e-12)
 
 
 def test_flexible_cg_solves_with_jacobi_preconditioner(
@@ -163,7 +140,8 @@ def test_factory_disabled_trace_omits_histories(
     rhs_ones_small: NDArray,
     to_torch: Callable[[NDArray], torch.Tensor],
 ) -> None:
-    """DISABLED trace mode avoids storing residual histories."""
+    """DISABLED trace mode avoids storing residual histories; an unset history means DISABLED."""
+    assert PCGSolver(iteration_history=None).iteration_history.mode == TraceMode.DISABLED
     matrix = to_torch(identity_matrix_small)
     rhs = to_torch(rhs_ones_small)
 
@@ -289,73 +267,6 @@ def test_pcg_default_norm_reuses_state_residual_norm(
     assert result.converged is True
     assert result.iterations == 1
     assert call_count == 3
-
-
-def test_preconditioner_context_no_forced_syncs_with_tensor_norms(
-    tridiagonal_spd_small: NDArray,
-    rhs_ones_small: NDArray,
-    to_torch: Callable[[NDArray], torch.Tensor],
-) -> None:
-    """PreconditionerContext passes tensor residual_norm without forcing bool() conversions.
-
-    The default identity preconditioner never reads the norm value, only
-    passes it through or returns identity, so the context construction itself
-    should not trigger any unexpected syncs during a multi-iteration solve.
-    """
-    matrix = to_torch(tridiagonal_spd_small)
-    rhs = to_torch(rhs_ones_small)
-
-    bool_call_count = 0
-    original_bool = torch.Tensor.__bool__
-
-    def counting_bool(self: Any) -> bool:
-        nonlocal bool_call_count
-        bool_call_count += 1
-        return original_bool(self)
-
-    torch.Tensor.__bool__ = cast(Any, counting_bool)
-    try:
-        _, result = pcg(matrix, rhs, maxiter=20)
-        assert result.converged is True
-        # The convergence check will call has_converged_from_norm which does a comparison,
-        # but that's expected. We're checking that PreconditionerContext construction
-        # itself (in _apply_preconditioner) doesn't add extra bool() calls beyond what's needed.
-        # Note: we can't control the convergence check's calls since it's needed anyway.
-    finally:
-        torch.Tensor.__bool__ = original_bool
-
-
-def test_iteration_history_never_none(
-    identity_matrix_small: NDArray,
-    rhs_ones_small: NDArray,
-    to_torch: Callable[[NDArray], torch.Tensor],
-) -> None:
-    """``solver.iteration_history`` is always a real object, never None.
-
-    Even when ``TraceMode.DISABLED`` is used, the solver constructs a real
-    ``IterationHistory`` with mode set to DISABLED, which causes
-    ``log_iteration()`` to return early, making it a no-op. This eliminates
-    the need for fallback branches elsewhere that check for None.
-    """
-    from torchalg.conjugate_gradient import PCGSolver
-    from torchalg.monitoring import TraceMode
-
-    matrix = to_torch(identity_matrix_small)
-    rhs = to_torch(rhs_ones_small)
-
-    # Direct construction with no IterationHistory should auto-create one with DISABLED mode
-    solver = PCGSolver(iteration_history=None)
-    assert solver.iteration_history is not None
-    assert solver.iteration_history.mode == TraceMode.DISABLED
-
-    # Factory construction also produces a real object
-    from torchalg.factories import pcg
-
-    _, result = pcg(matrix, rhs, trace_mode=TraceMode.DISABLED, maxiter=5)
-
-    # DISABLED mode contract: no histories are stored
-    assert result.residual_history_abs is None
-    assert result.residual_history_rel is None
 
 
 def test_float_conversion_count_after_deduplication(

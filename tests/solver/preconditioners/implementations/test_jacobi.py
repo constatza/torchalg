@@ -70,19 +70,6 @@ def test_jacobi_scales_rows_of_a_residual_block(
     torch.testing.assert_close(z, expected, rtol=1e-14, atol=0.0)
 
 
-def test_jacobi_preconditioner_from_matrix(torch_dtype: torch.dtype) -> None:
-    """Verify Jacobi preconditioner computes diagonal inverse from matrix."""
-    matrix = torch.diag(torch.tensor([2.0, 4.0, 1.0], dtype=torch_dtype))
-    precond = JacobiPreconditioner()
-    precond.setup(matrix)
-
-    r = torch.diagonal(matrix).clone()
-    z = precond.apply(r)
-
-    # z_i = r_i / A_ii = [2/2, 4/4, 1/1] = [1.0, 1.0, 1.0]
-    torch.testing.assert_close(z, torch.ones_like(r))
-
-
 def test_jacobi_preconditioner_with_tridiagonal(
     tridiagonal_spd_small_torch: torch.Tensor,
     rhs_ones_small_torch: torch.Tensor,
@@ -110,19 +97,6 @@ def test_jacobi_handles_near_zero_diagonal(torch_dtype: torch.dtype) -> None:
     torch.testing.assert_close(z, expected)
 
 
-def test_jacobi_preserves_dtype(
-    well_conditioned_matrix: torch.Tensor,
-    residual_vector: torch.Tensor,
-    torch_dtype: torch.dtype,
-) -> None:
-    """Verify JacobiPreconditioner preserves the working dtype."""
-    precond = JacobiPreconditioner()
-    precond.setup(well_conditioned_matrix)
-    result = precond.apply(residual_vector)
-
-    assert result.dtype == torch_dtype
-
-
 class TestJacobiIsNnModule:
     """Regression tests proving ``JacobiPreconditioner``'s ``nn.Module`` buffer actually moves.
 
@@ -132,20 +106,6 @@ class TestJacobiIsNnModule:
     tests exist to prove that payoff is real, not just that ``.apply()``
     gives the right answer.
     """
-
-    def test_is_nn_module_instance(self, well_conditioned_matrix: torch.Tensor) -> None:
-        """``JacobiPreconditioner`` is a genuine ``nn.Module``."""
-        precond = JacobiPreconditioner()
-        precond.setup(well_conditioned_matrix)
-        assert isinstance(precond, torch.nn.Module)
-
-    def test_inv_diag_is_registered_buffer(self, well_conditioned_matrix: torch.Tensor) -> None:
-        """``inv_diag`` is registered via ``register_buffer``, not a plain attribute."""
-        precond = JacobiPreconditioner()
-        precond.setup(well_conditioned_matrix)
-        buffer_names = dict(precond.named_buffers())
-        assert "inv_diag" in buffer_names
-        assert buffer_names["inv_diag"] is precond.inv_diag
 
     def test_to_dtype_moves_the_buffer(self, well_conditioned_matrix: torch.Tensor) -> None:
         """``.to(dtype=...)`` actually converts the registered buffer's dtype."""

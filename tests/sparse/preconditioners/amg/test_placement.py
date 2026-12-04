@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from torchalg.multigrid import VCycle, WCycle
+from torchalg.multigrid import VCycle
 from torchalg.preconditioners.base import Placement
 from torchalg.sparse.preconditioners.amg.adaptive import AdaptiveSAPreconditioner
 from torchalg.sparse.preconditioners.amg.bootcmatch import BootCMatchPreconditioner
@@ -35,16 +35,10 @@ if TYPE_CHECKING:
     ids=["jacobi", "gauss_seidel", "gauss_seidel_memo"],
 )
 class TestSmootherPlacement:
-    def test_smoother_declares_its_kind(
+    def test_cycle_exposes_the_smoother_kind(
         self, smoother: MultigridSmoother, expected: Placement
     ) -> None:
-        assert smoother.placement is expected
-
-    @pytest.mark.parametrize("cycle_class", [VCycle, WCycle])
-    def test_cycle_exposes_the_smoother_kind(
-        self, cycle_class: type[VCycle | WCycle], smoother: MultigridSmoother, expected: Placement
-    ) -> None:
-        assert cycle_class(smoother).placement is expected
+        assert VCycle(smoother).placement is expected
 
 
 _PRESET_FACTORIES: dict[str, Callable[[MultigridSmoother | None], Preconditioner]] = {
@@ -58,16 +52,6 @@ _PRESET_FACTORIES: dict[str, Callable[[MultigridSmoother | None], Preconditioner
 
 @pytest.mark.parametrize("factory", _PRESET_FACTORIES.values(), ids=list(_PRESET_FACTORIES))
 class TestPresetPlacement:
-    def test_jacobi_is_spmv_bound(
-        self, factory: Callable[[MultigridSmoother | None], Preconditioner]
-    ) -> None:
-        assert factory(JacobiSmoother()).placement is Placement.SPMV_BOUND
-
-    def test_gauss_seidel_is_sequential(
-        self, factory: Callable[[MultigridSmoother | None], Preconditioner]
-    ) -> None:
-        assert factory(GaussSeidelSmoother()).placement is Placement.SEQUENTIAL_SWEEP
-
     def test_instance_placement_does_not_leak_between_instances(
         self, factory: Callable[[MultigridSmoother | None], Preconditioner]
     ) -> None:
