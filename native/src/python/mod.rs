@@ -37,6 +37,7 @@ use crate::csr::{Csr, CsrRef, Order};
 use crate::error::NativeError;
 use faer::Index;
 use index::unsigned;
+use ndarray::ArrayView2;
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
 use pyo3::{
     create_exception,
@@ -44,6 +45,15 @@ use pyo3::{
     prelude::*,
 };
 use std::borrow::Cow;
+
+/// A matrix in row-major logical order: borrowed when contiguous, else copied. LAPACK
+/// leaves LU factors column-major, and a basis may arrive in either order.
+pub(crate) fn row_major<'a>(block: &ArrayView2<'a, f64>) -> Cow<'a, [f64]> {
+    match block.to_slice() {
+        Some(s) => Cow::Borrowed(s),
+        None => Cow::Owned(block.iter().copied().collect()),
+    }
+}
 
 create_exception!(
     torchalg._rust,

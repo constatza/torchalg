@@ -1,6 +1,6 @@
 //! Bindings for the prepared multigrid cycle.
 
-use super::{CsrArg, NarrowParts, frozen_self_copy, slice};
+use super::{CsrArg, NarrowParts, frozen_self_copy, row_major, slice};
 use crate::csr::check;
 use crate::error::NativeError;
 use crate::gauss_seidel::{GaussSeidel, NaturalGaussSeidel};
@@ -107,7 +107,7 @@ impl TransferArg<'_> {
             },
             TransferArg::Dense(phi) => {
                 let (n, c) = (phi.shape()[0], phi.shape()[1]);
-                Transfer::Dense(DenseTransfer::new(n, c, &row_major(phi))?)
+                Transfer::Dense(DenseTransfer::new(n, c, &row_major(&phi.as_array()))?)
             }
         })
     }
@@ -266,23 +266,18 @@ enum CoarseArg<'py> {
     Inverse(PyReadonlyArray2<'py, f64>),
 }
 
-/// Row-major copy in logical order: LAPACK leaves the LU factors column-major, and a
-/// basis may arrive in either order.
-fn row_major(matrix: &PyReadonlyArray2<'_, f64>) -> Vec<f64> {
-    matrix.as_array().iter().copied().collect()
-}
-
 impl CoarseArg<'_> {
     fn owned(&self) -> Result<Coarse, NativeError> {
         Ok(match self {
             CoarseArg::Lu(lu, pivots) => Coarse::Lu(Lu::new(
                 lu.shape()[0],
-                &row_major(lu),
+                &row_major(&lu.as_array()),
                 slice("coarse_pivots", pivots)?,
             )?),
-            CoarseArg::Inverse(inverse) => {
-                Coarse::Inverse(Inverse::new(inverse.shape()[0], &row_major(inverse))?)
-            }
+            CoarseArg::Inverse(inverse) => Coarse::Inverse(Inverse::new(
+                inverse.shape()[0],
+                &row_major(&inverse.as_array()),
+            )?),
         })
     }
 }

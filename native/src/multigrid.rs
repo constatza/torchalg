@@ -211,19 +211,38 @@ pub struct DenseTransfer {
     phi_t: RowMajor,
 }
 
+/// Rows of `Phi` transposed per tile. Within a tile, column `j` reads one cache line per
+/// row and the next 7 columns reuse those lines, so the live read set is about 64 lines
+/// (4 KiB) whatever `c` is, and each destination column gets one contiguous 512 B write
+/// run. Untiled alternatives lose: a j-outer loop re-walks all `n` rows per column, a
+/// working set of `n` lines (about 3 MiB at n = 50176) evicted before reuse, and an
+/// i-outer loop writes `c` streams `n * 8` bytes apart, which map to one L1 set and
+/// conflict when `n * 8` is a multiple of the 4 KiB set period. Residual: a power-of-two
+/// `c >= 128` maps a tile's rows to few L1 sets, so reads then hit L2, still amortized
+/// per line.
+const TRANSPOSE_TILE: usize = 64;
+
 impl DenseTransfer {
-    /// Copies the row-major `n x c` basis and its transpose.
+    /// Copies the row-major `n x c` basis (the one copy of `phi`) and builds its
+    /// transpose with sequential reads of `phi`.
     ///
     /// # Errors
     /// [`NativeError::Length`] when `phi` is not `n * c` long.
     pub fn new(n: usize, c: usize, phi: &[f64]) -> Result<Self, NativeError> {
-        let phi = RowMajor::new("dense prolongation", n, c, phi.to_vec())?;
-        let transposed = (0..c)
-            .flat_map(|j| (0..n).map(move |i| (i, j)))
-            .map(|(i, j)| phi.values[i * c + j])
-            .collect();
-        let phi_t = RowMajor::new("dense restriction", c, n, transposed)?;
-        Ok(Self { phi, phi_t })
+        check("dense prolongation", n.saturating_mul(c), phi.len())?;
+        let mut transposed = vec![0.0; phi.len()];
+        for (tile, rows) in phi.chunks(TRANSPOSE_TILE * c.max(1)).enumerate() {
+            let first = tile * TRANSPOSE_TILE;
+            for j in 0..c {
+                for (i, row) in rows.chunks_exact(c).enumerate() {
+                    transposed[j * n + first + i] = row[j];
+                }
+            }
+        }
+        Ok(Self {
+            phi: RowMajor::new("dense prolongation", n, c, phi.to_vec())?,
+            phi_t: RowMajor::new("dense restriction", c, n, transposed)?,
+        })
     }
 }
 
@@ -2075,5 +2094,30 @@ mod tests {
                 got: 3
             })
         );
+    }
+
+    fn basis(n: usize, c: usize) -> Vec<f64> {
+        (0..n * c)
+            .map(|i| (i as f64).sin() + 1.0 / (1.0 + i as f64))
+            .collect()
+    }
+
+    #[test]
+    fn dense_transfer_stores_phi_and_its_transpose_bitwise() {
+        for (n, c) in [(37, 5), (9, 1), (130, 3), (0, 4), (4, 0)] {
+            let phi = basis(n, c);
+            let dense = DenseTransfer::new(n, c, &phi).unwrap();
+            let reference: Vec<f64> = (0..c)
+                .flat_map(|j| (0..n).map(move |i| (i, j)))
+                .map(|(i, j)| phi[i * c + j])
+                .collect();
+            assert_eq!(bits(&dense.phi.values), bits(&phi));
+            assert_eq!(bits(&dense.phi_t.values), bits(&reference));
+        }
+    }
+
+    #[test]
+    fn dense_transfer_rejects_a_wrong_length_basis() {
+        assert!(DenseTransfer::new(4, 3, &[0.0; 11]).is_err());
     }
 }

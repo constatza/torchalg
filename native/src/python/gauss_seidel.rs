@@ -1,11 +1,13 @@
 //! Bindings for the prepared symmetric Gauss-Seidel.
 
-use super::{Handle, IndexPair, Indices, frozen_self_copy, prepare, slice, with_handle, with_pair};
+use super::{
+    Handle, IndexPair, Indices, frozen_self_copy, prepare, row_major, slice, with_handle, with_pair,
+};
 use crate::coloring;
 use crate::error::NativeError;
 use crate::gauss_seidel::{GaussSeidel as Sweeps, Start, SweepOrder};
 use crate::par::install;
-use ndarray::{Array2, ArrayView1, ArrayView2};
+use ndarray::{Array2, ArrayView1};
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::{exceptions::PyValueError, prelude::*};
 use std::borrow::Cow;
@@ -151,14 +153,6 @@ fn smooth_block(
         &mut carried
     ))?;
     Ok(out)
-}
-
-/// A block in row-major order: borrowed when it already is, else copied.
-fn row_major<'a>(block: &ArrayView2<'a, f64>) -> Cow<'a, [f64]> {
-    match block.to_slice() {
-        Some(s) => Cow::Borrowed(s),
-        None => Cow::Owned(block.iter().copied().collect()),
-    }
 }
 
 /// The greedy colour of each row of an `n x n` CSR pattern (`coloring::greedy`), as
