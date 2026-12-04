@@ -41,7 +41,11 @@ from torchalg.multigrid import cycle as cycle_module
 from torchalg.multigrid.protocols import PreparedSmoother
 from torchalg.preconditioners.base import Placement
 from torchalg.preconditioners.implementations.amg.smoothers import JacobiSmoother
-from torchalg.sparse.preconditioners.amg._native_cycle import NativeCycle
+from torchalg.sparse.preconditioners.amg._native_cycle import (
+    NATIVE_SMOOTHER_BY_TYPE,
+    NativeCycle,
+    compile_native_cycle,
+)
 from torchalg.sparse.preconditioners.amg.adaptive import AdaptiveSAPreconditioner
 from torchalg.sparse.preconditioners.amg.bootstrap import BootstrapAMGPreconditioner
 from torchalg.sparse.preconditioners.amg.smoothers import resolve_jacobi_default
@@ -274,6 +278,13 @@ def test_refusal_narrows_nothing_and_is_decided_once(
     assert isinstance(export_registered(hierarchy.levels, shape), Refused)
     assert csr_operand_calls == []
     assert refused_pod2g._cycle.prepare(hierarchy) is hierarchy
+
+
+def test_unregistered_smoother_type_refuses_the_compile(refused_pod2g: AMGPreconditioner) -> None:
+    levels = _hierarchy(refused_pod2g).levels
+    assert type(levels.fine[0].smoother) not in NATIVE_SMOOTHER_BY_TYPE
+    shape = CycleShape(gamma=VGamma(), n_pre=2, n_post=2)
+    assert isinstance(compile_native_cycle(levels, shape), Refused)
 
 
 def test_on_contract_hierarchy_without_a_compiler_is_refused(

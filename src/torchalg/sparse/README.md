@@ -387,7 +387,9 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   `AutogradUnsupported` at setup and solve). A `Refused` hierarchy has no silent torch
   cycle on the contract: an apply to a float64 CPU right-hand side (a direct `apply`, FCG,
   a forced torch loop) raises `NativeLoopUnavailable(NO_EXPORT)`, as does a native PCG
-  plan; other right-hand sides run the torch cycle. `KCycle` compiles through the same
+  plan; other right-hand sides run the torch cycle. Each level piece's native exporter lives in `NATIVE_SMOOTHER_BY_TYPE`,
+  `NATIVE_TRANSFER_BY_TYPE` or `NATIVE_COARSE_BY_TYPE` (`amg/_native_cycle.py`, read-only maps
+  keyed on the exact prepared type, consulted at prepare time); a type outside them refuses the cycle. `KCycle` compiles through the same
   default export (`CycleShape` gamma `KCycleGamma(threshold)`, one of the closed `VGamma | WGamma |
   KCycleGamma` the compiler matches exhaustively; `Gamma::K` in
   `multigrid/mod.rs`): below every intermediate level the inner flexible-CG steps keep the
