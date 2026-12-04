@@ -32,10 +32,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from torchalg.multigrid import AMGPreconditioner, VCycle, WCycle
+from torchalg.multigrid.aggregation import IMPROVE_CANDIDATE_SWEEPS
 
 from ._jacobi_omega import SMOOTHING_NOMINAL
 from .coarse_solve import dense_lu_coarse_solver
-from .coarsening import IMPROVE_CANDIDATE_SWEEPS, AggregationCoarsening
+from .coarsening import AggregationCoarsening
 from .smoothers import resolve_jacobi_default
 
 if TYPE_CHECKING:

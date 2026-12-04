@@ -444,6 +444,13 @@ AMG hierarchy depth is counted as total levels, including the finest matrix.
 plus one coarse level; `n_levels=1` is rejected because it would bypass
 coarsening and reduce to a direct dense solve on the original system.
 
+Both trees' `AggregationCoarsening` and `TargetDimensionCoarsening` subclass
+`multigrid.aggregation.AggregationCoarseningCore` and `TargetDimensionCoarseningCore`
+(level build, near-null-space handling, theta search); a tree supplies one frozen
+`AggregationKernels` record (its aggregation, tentative, prolongation, Galerkin and
+transfer kernels) and one `TargetDimensionBackend` (its probe, candidate class and
+memoized build), and keeps the public name and the Cost-documented `build_transfer`.
+
 `TargetDimensionCoarsening` wraps `AggregationCoarsening` from the outside to
 give it the same "set the coarse dimension directly" ergonomics
 `PODCoarseningStrategy`'s `rank` already has: realized coarse dimension vs.
