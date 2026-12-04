@@ -92,6 +92,19 @@ type TorchReason = DesignatedReason | RefusalReason
 
 
 @dataclass(frozen=True, slots=True)
+class NativeDirectionSpec:
+    """A direction strategy the native loop implements: the Fletcher-Reeves two-term recurrence."""
+
+
+@dataclass(frozen=True, slots=True)
+class NativeStoppingSpec:
+    """A stopping test the native loop implements: Euclidean ``||r|| <= max(rtol * ||b||, atol)``."""
+
+    rtol: float
+    atol: float
+
+
+@dataclass(frozen=True, slots=True)
 class NativeLoop:
     """The whole loop ran in the extension, applying ``apply``."""
 
@@ -142,6 +155,35 @@ class NativeLoopUnavailable(RuntimeError):
             )
         super().__init__(message)
         self.reason = reason
+
+
+def resolve_attempt[T](
+    policy: LoopPolicy, outcome: T | DesignatedReason | RefusalReason
+) -> T | DesignatedReason:
+    """Apply the loop policy to a native attempt's outcome.
+
+    A refusal always raises. A designated torch path raises under ``LoopPolicy.NATIVE``
+    and is handed back otherwise. Callers return before attempting under
+    ``LoopPolicy.TORCH``, so the attempt is not computed for nothing.
+
+    Args:
+        policy (LoopPolicy): The solve's loop policy.
+        outcome (T | DesignatedReason | RefusalReason): A plan or final state, or why none.
+
+    Returns:
+        T | DesignatedReason: The plan or final state, or the designated reason torch runs.
+
+    Raises:
+        NativeLoopUnavailable: ``outcome`` is a refusal, or a designated reason under
+            ``LoopPolicy.NATIVE``.
+    """
+    match outcome:
+        case RefusalReason():
+            raise NativeLoopUnavailable(outcome)
+        case DesignatedReason() if policy is LoopPolicy.NATIVE:
+            raise NativeLoopUnavailable(outcome)
+        case _:
+            return outcome
 
 
 class PlacementSource(StrEnum):

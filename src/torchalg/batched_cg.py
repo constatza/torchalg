@@ -25,7 +25,6 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from typing import assert_never
 
 import torch
 
@@ -40,8 +39,7 @@ from torchalg.base import LinearSystemOperator
 from torchalg.models.execution import (
     DesignatedReason,
     LoopPolicy,
-    NativeLoopUnavailable,
-    RefusalReason,
+    resolve_attempt,
 )
 from torchalg.preconditioners.base import (
     Identity,
@@ -225,18 +223,10 @@ class BatchedPCGSolver:
         """
         if loop is LoopPolicy.TORCH:
             return None
-        plan = batched_pcg_plan(matrix=A, b=B, preconditioner=self.preconditioner)
-        match plan:
-            case BatchedPcgPlan():
-                return plan
-            case RefusalReason():
-                raise NativeLoopUnavailable(plan)
-            case DesignatedReason() if loop is LoopPolicy.NATIVE:
-                raise NativeLoopUnavailable(plan)
-            case DesignatedReason():
-                return None
-            case unreachable:
-                assert_never(unreachable)
+        plan = resolve_attempt(
+            loop, batched_pcg_plan(matrix=A, b=B, preconditioner=self.preconditioner)
+        )
+        return None if isinstance(plan, DesignatedReason) else plan
 
     def _steps(
         self, op: _Operator, B: torch.Tensor, iterations: int

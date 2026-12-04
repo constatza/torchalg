@@ -42,9 +42,10 @@ from torchalg.preconditioners.base import (
     PreconditionerContext,
     PreconditionerNotReadyError,
 )
+from torchalg.utils import native
 from torchalg.utils.device import moved_to
 
-from .cycle import KCycle
+from .cycle import KCycle, cycle_export
 from .hierarchy import MultigridHierarchy, PreparedHierarchy, Refused, build_hierarchy
 from .protocols import CompilesCycle
 
@@ -350,6 +351,17 @@ class AMGPreconditioner(MatrixSetupPreconditioner, nn.Module):
         if not isinstance(self._cycle, CompilesCycle):
             return Refused()
         return self._cycle.form(self._hierarchy)
+
+    def native_pcg_preconditioner(self) -> native.PcgExport:
+        """The native PCG loop's form of this preconditioner, or why it has none.
+
+        Returns:
+            native.PcgExport: The compiled cycle's export, else the refusal.
+
+        Raises:
+            PreconditionerNotReadyError: If ``setup()`` has not been called.
+        """
+        return cycle_export(self.cycle_form())
 
     def _make_hierarchy(self, matrix: torch.Tensor) -> MultigridHierarchy:
         """Build the unprepared hierarchy of ``matrix``.

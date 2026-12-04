@@ -421,8 +421,8 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   native against torch at lap2d n = 50 176 and 99 856 and box3d n = 64 000, 4 threads:
   aggregation 0.98x, 1.17x and 0.99x (parity within the 5 % run-to-run scatter), POD
   two-grid 1.14-1.19x, BootCMatch V 1.21-1.81x and K 1.37-1.80x. A single-hierarchy preconditioner whose
-  cycle compiled also runs inside the native PCG and batched PCG loops: `AMGPreconditioner.cycle_form`
-  hands the `Compiled` form to `_native_pcg.preconditioner_export`, which matches the form
+  cycle compiled also runs inside the native PCG and batched PCG loops: `AMGPreconditioner.native_pcg_preconditioner`
+  hands its `cycle_form` to `multigrid.cycle.cycle_export`, which matches the form
   exhaustively and takes the `NativeCycle`'s
   `native_pcg_preconditioner()` (`utils.native.PcgMultigrid`), so a whole PCG solve is
   one extension call; BootCMatch's `cycle_form` hands its `Compiled(NativeCycle)` the

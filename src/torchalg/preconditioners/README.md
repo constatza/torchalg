@@ -7,7 +7,8 @@ predictor ports, and concrete torch-native preconditioner implementations.
 depend on those abstractions; `factories.py` is the composition root that may
 instantiate concrete implementations such as `JacobiPreconditioner`. `Identity` is
 defined in `base.py` (the null object a solver defaults to) and re-exported by
-`implementations`, so the solver needs no concrete import.
+`implementations`, so the solver needs no concrete import. `Identity` exports itself to the
+native PCG loop (`native_pcg_preconditioner()`, exact type only).
 
 Every public dense preconditioner, smoother and coarsening (and the
 `vcycle_amg`/`wcycle_amg`/`pod2g_preconditioner` factories) documents its cost in
@@ -271,7 +272,7 @@ the cycle's `CycleForm` (`Compiled | TorchCycle | Refused`) through its `export`
 default `multigrid.cycle.export_registered`: off the native contract
 (`utils.native.native_contract` on the finest matrix) `TorchCycle` (`TorchCycleCause.OFF_CONTRACT`; `keep_torch_cycle` gives `KEPT`), on it the compiler of
 the read-only device registry `CYCLE_EXPORT_BY_DEVICE` (filled by `register_cycle_export`), `Refused` for a device with none (see
-`sparse/README.md` for the CPU compiler). `VCycle`, `WCycle` and `KCycle` share one private `_RecursiveCycle` (prepare, form, apply, level recursion) and each defines only its coarse correction; `VGamma.corrections` and `WGamma.corrections` name the V and W counts, and a `KCycle`'s threshold lives only in its `KCycleGamma`. `PreparedLevels.exported(form)` gives the
+`sparse/README.md` for the CPU compiler). `VCycle`, `WCycle` and `KCycle` share one private `_RecursiveCycle` (prepare, form, apply, level recursion) and each defines only its coarse correction; `VGamma.corrections` and `WGamma.corrections` name the V and W counts, and a `KCycle`'s threshold lives only in its `KCycleGamma`. `multigrid.cycle.cycle_export(form)` is the form's `utils.native.PcgExport` (a `Compiled` cycle's export, else the `RefusalReason` of its `TorchCycle` cause or `Refused`); `AMGPreconditioner.native_pcg_preconditioner()` returns it. `PreparedLevels.exported(form)` gives the
 `PreparedHierarchy` it applies, which holds the `PreparedLevels` and the form and cannot
 be built any other way. A cycle's `apply` takes a `PreparedHierarchy`, runs a `Compiled`
 form for the operands it takes, raises `NativeLoopUnavailable(NO_EXPORT)` for a `Refused`

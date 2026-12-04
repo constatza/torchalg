@@ -16,11 +16,11 @@ from torchalg.models.execution import (
     LoopReport,
     NativeApply,
     NativeLoop,
-    NativeLoopUnavailable,
     PlacementDecision,
     PlacementSource,
     RefusalReason,
     TorchLoop,
+    resolve_attempt,
 )
 from torchalg.models.protocols import HasEnergyDecrement, HasVectors
 from torchalg.models.result import SolverResult
@@ -378,11 +378,9 @@ class IterativeSolverBase[S: SolverState](ABC):
         if policy is LoopPolicy.TORCH:
             return TorchLoop(DesignatedReason.FORCED)
         attempt = self._native_final_state(A, b, x0, maxiter)
-        if isinstance(attempt, NativeRefusal):
-            raise NativeLoopUnavailable(attempt.reason)
-        if policy is LoopPolicy.NATIVE and isinstance(attempt, TorchLoop):
-            raise NativeLoopUnavailable(attempt.reason)
-        return attempt
+        if isinstance(attempt, NativeFinal):
+            return attempt
+        return TorchLoop(resolve_attempt(policy, attempt.reason))
 
     def _native_final_state(
         self,

@@ -55,6 +55,7 @@ from typing import Protocol, Self, runtime_checkable
 
 import torch
 
+from torchalg.utils import native
 from torchalg.utils.grad_mode import reject_autograd, reject_autograd_outside_inference
 
 
@@ -616,3 +617,12 @@ class Identity(StaticSetupPreconditioner):
                 caller that writes ``z`` in place writes ``r``.
         """
         return residual
+
+    def native_pcg_preconditioner(self) -> native.PcgIdentity | None:
+        """The native PCG loop's copy: ``w = r``.
+
+        Returns:
+            native.PcgIdentity | None: The identity for this exact type; ``None`` for a
+                subclass, whose ``apply`` the loop cannot assume is the identity.
+        """
+        return native.PcgIdentity() if type(self) is Identity else None

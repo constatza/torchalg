@@ -68,6 +68,8 @@ from torchalg.utils.native.multigrid import (
 )
 from torchalg.utils.native.pcg import (
     DeflationOperands,
+    ExportsPcgPreconditioner,
+    PcgExport,
     PcgIdentity,
     PcgJacobi,
     PcgMultigrid,
@@ -79,6 +81,7 @@ from torchalg.utils.native.pcg import (
     pcg,
     pcg_block,
     pcg_block_trace,
+    pcg_export,
 )
 from torchalg.utils.native.predicates import (
     csr_fits,
@@ -95,6 +98,7 @@ __all__ = [
     "CoarseLu",
     "CsrArrays",
     "DeflationOperands",
+    "ExportsPcgPreconditioner",
     "GaussSeidel",
     "IC0Breakdown",
     "Ic0Arrays",
@@ -112,6 +116,7 @@ __all__ = [
     "PcgIdentity",
     "PcgJacobi",
     "PcgMultigrid",
+    "PcgExport",
     "PcgPreconditioner",
     "PcgRun",
     "PcgScratch",
@@ -149,6 +154,7 @@ __all__ = [
     "node_strength",
     "pcg",
     "pcg_block",
+    "pcg_export",
     "pcg_block_trace",
     "smoothed_prolongation",
     "standard_aggregation",

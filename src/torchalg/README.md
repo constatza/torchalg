@@ -248,15 +248,20 @@ Native PCG loop (`_native_pcg.py`): after placement, `IterativeSolverBase.solve`
 asks `_native_final_state` for a `NativeFinal` (final state and `NativeApply`) before
 running the torch loop; the other answer is a `TorchLoop(reason)`.
 `ConjugateGradientSolver` answers with a native run when the pure capability check
-`pcg_plan` returns a plan (else a `DesignatedReason` or a `RefusalReason` for the first condition that fails): Fletcher-Reeves PCG without reorthogonalization, `CombinedToleranceCriterion`
-on the Euclidean norm, an `x_exact` (if any) shaped
+`pcg_plan` returns a plan (else a `DesignatedReason` or a `RefusalReason` for the first condition that fails): Fletcher-Reeves PCG without reorthogonalization (`DirectionStrategy.native_loop()`:
+`NativeDirectionSpec`, else `DIRECTION_STRATEGY`), `CombinedToleranceCriterion`
+on the Euclidean norm (`IConvergenceCriterion.native_loop()`: `NativeStoppingSpec`, else
+`CRITERION_NOT_COMBINED` or `CRITERION_NORM`), an `x_exact` (if any) shaped
 as `b` in float64 on its device, a float64 CSR matrix whose indices
 fit 32 bits on a device in `NATIVE_PCG_BY_DEVICE` (`"cpu"`), and a preconditioner that
-exports a `utils.native.PcgPreconditioner` (`Identity`; sparse Jacobi, IC(0), ILU(0)
-and incomplete Cholesky through `native_pcg_preconditioner()`; an `AMGPreconditioner`
-or a `BootCMatchPreconditioner` whose `cycle_form()` is `Compiled(NativeCycle)` (a hierarchy's
-handle or BootCMatch's composite handle), the `HasCycleForm` hop, matched
-exhaustively: a `Refused` form is `NO_EXPORT`, a `TorchCycle` one, by its `TorchCycleCause`: `OFF_CONTRACT` (set up off the
+exports a `utils.native.PcgPreconditioner` through the one protocol
+`utils.native.ExportsPcgPreconditioner` (`native_pcg_preconditioner()`, read by
+`utils.native.pcg_export`): `Identity` (exact type only); sparse Jacobi, IC(0), ILU(0)
+and incomplete Cholesky; an `AMGPreconditioner`
+or a `BootCMatchPreconditioner`, whose `cycle_form()` is passed to
+`multigrid.cycle.cycle_export`, matched
+exhaustively: `Compiled(NativeCycle)` (a hierarchy's
+handle or BootCMatch's composite handle) exports itself, a `Refused` form is `NO_EXPORT`, a `TorchCycle` one, by its `TorchCycleCause`: `OFF_CONTRACT` (set up off the
 contract) is `PRECONDITIONER_OFF_CONTRACT`, `KEPT` (`keep_torch_cycle`) is `TORCH_CYCLE_KEPT`). The extension runs
 the whole loop in one call with the same recurrence, stopping threshold and
 preconditioner cores, and returns `x, r, w, d, q`, every residual norm and energy

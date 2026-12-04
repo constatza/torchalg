@@ -30,7 +30,7 @@ from torch import nn
 
 from torchalg.multigrid import KCycle, PreparedHierarchy, keep_torch_cycle
 from torchalg.multigrid.bootcmatch_setup import BootCMatchSetup
-from torchalg.multigrid.cycle import compiled_for
+from torchalg.multigrid.cycle import compiled_for, cycle_export
 from torchalg.multigrid.hierarchy import (
     Compiled,
     CycleForm,
@@ -45,6 +45,7 @@ from torchalg.preconditioners.base import (
     PreconditionerContext,
     PreconditionerNotReadyError,
 )
+from torchalg.utils import native
 from torchalg.utils.bootcmatch_options import (
     TOMS_MAX_LEVELS,
     CoarseSizeRule,
@@ -350,6 +351,17 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
                 )
             case Compiled() | TorchCycle() | Refused() as form:
                 return form
+
+    def native_pcg_preconditioner(self) -> native.PcgExport:
+        """The native PCG loop's form of the composite, or why it has none.
+
+        Returns:
+            native.PcgExport: The compiled composite's export, else the refusal.
+
+        Raises:
+            PreconditionerNotReadyError: If ``setup()`` has not been called.
+        """
+        return cycle_export(self.cycle_form())
 
     @property
     def requires_flexible_cg(self) -> bool:

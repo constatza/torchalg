@@ -122,6 +122,37 @@ def _no_compiler(levels: PreparedLevels, shape: CycleShape) -> Refused:
     return Refused()
 
 
+def cycle_export(form: DecidedForm) -> native.PcgExport:
+    """The native PCG loop's form of a cycle, or why it has none.
+
+    The shared cycle decides the contract on the hierarchy's own finest matrix and again
+    after every move and load, so a ``TorchCycle`` meets an on-contract solve only when the
+    preconditioner was set up off the contract (another dtype or device):
+    ``PRECONDITIONER_OFF_CONTRACT``. ``Refused`` is ``NO_EXPORT``.
+
+    Args:
+        form (DecidedForm): The cycle's decided form.
+
+    Returns:
+        native.PcgExport: The compiled cycle's export, else the refusal.
+    """
+    match form:
+        case Compiled(cycle=compiled):
+            return native.pcg_export(compiled)
+        case TorchCycle(cause=cause):
+            match cause:
+                case TorchCycleCause.OFF_CONTRACT:
+                    return RefusalReason.PRECONDITIONER_OFF_CONTRACT
+                case TorchCycleCause.KEPT:
+                    return RefusalReason.TORCH_CYCLE_KEPT
+                case unreachable:
+                    assert_never(unreachable)
+        case Refused():
+            return RefusalReason.NO_EXPORT
+        case unreachable:
+            assert_never(unreachable)
+
+
 def export_registered(levels: PreparedLevels, shape: CycleShape) -> DecidedForm:
     """The default ``CycleExport``: decide the contract, then the device's compiler.
 

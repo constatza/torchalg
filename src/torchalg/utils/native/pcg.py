@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import torch
 from numpy.typing import NDArray
 
 from torchalg import _rust
+from torchalg.models.execution import RefusalReason
 from torchalg.utils.native._arrays import _csr, _view
 from torchalg.utils.native.kernels import TriangularSolver
 from torchalg.utils.native.multigrid import Multigrid, MultigridComposite
@@ -44,6 +45,39 @@ class PcgMultigrid:
 
 type PcgPreconditioner = PcgIdentity | PcgJacobi | PcgTriangularPair | PcgMultigrid
 """A preconditioner the native PCG loop applies without returning to Python."""
+
+type PcgExport = PcgPreconditioner | RefusalReason
+"""The native loop's form of a preconditioner, or why the loop does not apply it."""
+
+
+@runtime_checkable
+class ExportsPcgPreconditioner(Protocol):
+    """A preconditioner the native PCG loop can apply itself."""
+
+    def native_pcg_preconditioner(self) -> PcgPreconditioner | RefusalReason | None:
+        """The loop's copy of this preconditioner, or why it has none.
+
+        Returns:
+            PcgPreconditioner | RefusalReason | None: The export; a ``RefusalReason`` that
+                names why there is none; ``None`` for ``NO_EXPORT``.
+        """
+        ...
+
+
+def pcg_export(candidate: object) -> PcgExport:
+    """The native loop's form of ``candidate``, or why the loop cannot apply it.
+
+    Args:
+        candidate (object): A preconditioner or a compiled cycle.
+
+    Returns:
+        PcgExport: Its export; ``NO_EXPORT`` when it does not implement
+            ``ExportsPcgPreconditioner`` or returns ``None``.
+    """
+    if not isinstance(candidate, ExportsPcgPreconditioner):
+        return RefusalReason.NO_EXPORT
+    export = candidate.native_pcg_preconditioner()
+    return RefusalReason.NO_EXPORT if export is None else export
 
 
 class PcgStatus(Enum):
