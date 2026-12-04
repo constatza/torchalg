@@ -35,7 +35,7 @@ from torchalg._native_pcg import (
     solve_batched_plan,
     trace_batched_plan,
 )
-from torchalg.base import LinearSystemOperator
+from torchalg.base import LinearSystemOperator, matvec_operator
 from torchalg.models.execution import (
     DesignatedReason,
     LoopPolicy,
@@ -47,7 +47,6 @@ from torchalg.preconditioners.base import (
     require_fixed_preconditioner,
 )
 from torchalg.utils.cg_kernels import cg_update, inner, two_term_direction
-from torchalg.utils.csr_index import compact_csr_indices
 from torchalg.utils.grad_mode import reject_autograd
 from torchalg.utils.numerics import is_finite
 from torchalg.utils.validation import validate_matrix
@@ -136,24 +135,18 @@ class BatchedPCGSolver:
         Raises:
             NativeLoopUnavailable: The native batched loop refused a solve that must run it.
             AutogradUnsupported: Grad mode is on and ``A`` or ``B`` requires grad.
-
-        Returns:
-            ``x_iterations``, shape ``(n, k)``.
-
-        Raises:
             ValueError: If the preconditioner requires flexible CG (use ``flexible_cg``),
                 ``iterations < 0``, ``B`` is not 2-D or not finite, or a
                 tensor ``A`` is not square, not finite, or has another row count.
+
+        Returns:
+            ``x_iterations``, shape ``(n, k)``.
         """
-        reject_autograd(A if isinstance(A, torch.Tensor) else None, B)
-        require_fixed_preconditioner(self.preconditioner, "Batched PCG")
+        plan = self._prepare(A, B, iterations, loop)
         with torch.inference_mode():
-            _validate(A, B, iterations)
-            plan = self._plan(A, B, loop)
             if plan is not None:
                 return solve_batched_plan(plan, B, iterations, self._native_scratch())
-            _require_finite(B)
-            last = deque(self._steps(_as_operator(A), B, iterations), maxlen=1)
+            last = deque(self._steps(matvec_operator(A), B, iterations), maxlen=1)
             return last[0][1]
 
     def trace(
@@ -176,31 +169,45 @@ class BatchedPCGSolver:
         Raises:
             NativeLoopUnavailable: The native batched loop refused a solve that must run it.
             AutogradUnsupported: Grad mode is on and ``A`` or ``B`` requires grad.
-
-        Returns:
-            Both histories, shape ``(iterations + 1, n, k)`` each.
-
-        Raises:
             ValueError: If the preconditioner requires flexible CG (use ``flexible_cg``),
                 ``iterations < 0``, ``B`` is not 2-D or not finite, or a
                 tensor ``A`` is not square, not finite, or has another row count.
+
+        Returns:
+            Both histories, shape ``(iterations + 1, n, k)`` each.
         """
-        reject_autograd(A if isinstance(A, torch.Tensor) else None, B)
-        require_fixed_preconditioner(self.preconditioner, "Batched PCG")
+        plan = self._prepare(A, B, iterations, loop)
         with torch.inference_mode():
-            _validate(A, B, iterations)
-            plan = self._plan(A, B, loop)
             if plan is not None:
                 residuals, iterates = trace_batched_plan(plan, B, iterations)
                 return BatchedTrace(residuals=residuals, iterates=iterates)
-            _require_finite(B)
-            steps = self._steps(_as_operator(A), B, iterations)
+            steps = self._steps(matvec_operator(A), B, iterations)
             residuals = B.new_empty((iterations + 1, *B.shape))
             iterates = B.new_empty((iterations + 1, *B.shape))
             for step, (r, x) in enumerate(steps):
                 residuals[step] = r
                 iterates[step] = x
             return BatchedTrace(residuals=residuals, iterates=iterates)
+
+    def _prepare(
+        self, A: LinearSystemOperator, B: torch.Tensor, iterations: int, loop: LoopPolicy
+    ) -> BatchedPcgPlan | None:
+        """Guard and validate the call, then the native plan, or ``None`` for the torch loop.
+
+        Raises:
+            AutogradUnsupported: Grad mode is on and ``A`` or ``B`` requires grad.
+            ValueError: As ``solve``; for the torch loop ``B`` must also be finite.
+            NativeLoopUnavailable: As ``_plan``.
+        """
+        reject_autograd(A if isinstance(A, torch.Tensor) else None, B)
+        require_fixed_preconditioner(self.preconditioner, "Batched PCG")
+        # Guards run before inference_mode, which switches grad mode off.
+        with torch.inference_mode():
+            _validate(A, B, iterations)
+            plan = self._plan(A, B, loop)
+            if plan is None:
+                _require_finite(B)
+            return plan
 
     def _native_scratch(self) -> BatchedScratch:
         """The solver's native working blocks, created on the first native solve.
@@ -288,15 +295,3 @@ def _require_finite(B: torch.Tensor) -> None:
     """
     if not is_finite(B):
         raise ValueError("B must be finite")
-
-
-def _as_operator(A: LinearSystemOperator) -> _Operator:
-    """A matrix as ``V -> A @ V`` with int32 CSR indices, or a callable as is.
-
-    Narrowed as in ``IterativeSolverBase._prepare_operator``: the CPU sparse BLAS works
-    on 32-bit indices and would otherwise narrow them on every product.
-    """
-    if not isinstance(A, torch.Tensor):
-        return A
-    matrix = compact_csr_indices(A)
-    return lambda v: matrix @ v

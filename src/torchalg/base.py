@@ -40,6 +40,29 @@ DEFAULT_ATOL = 1e-14
 type LinearSystemOperator = Callable[[torch.Tensor], torch.Tensor] | torch.Tensor
 
 
+def matvec_operator(A: LinearSystemOperator) -> Callable[[torch.Tensor], torch.Tensor]:
+    """Wrap dense tensors and callables behind a matvec callable.
+
+    Cost:
+        A CSR system matrix is applied through int32 indices when they
+        address it (``compact_csr_indices``): the CPU sparse BLAS works on
+        32-bit indices, so with int64 ones every ``A @ v`` first copies and
+        narrows both index arrays, about 8% of one iteration at lap2d
+        ``n = 10 000``. The narrowing costs ``O(n + nnz)`` once per solve and
+        reuses the values tensor; the caller's matrix is not modified. Dense, COO and
+        callable operators are untouched.
+    """
+    if not isinstance(A, torch.Tensor):
+        return A
+
+    matrix = compact_csr_indices(A)
+
+    def _matvec(vector: torch.Tensor) -> torch.Tensor:
+        return matrix @ vector
+
+    return _matvec
+
+
 @dataclass(frozen=True, slots=True)
 class NativeFinal[S]:
     """A loop that ran whole in the extension: its final state and the apply it ran."""
@@ -325,26 +348,8 @@ class IterativeSolverBase[S: SolverState](ABC):
         return PlacementDecision(device, PlacementSource.POLICY)
 
     def _prepare_operator(self, A: LinearSystemOperator) -> Callable[[torch.Tensor], torch.Tensor]:
-        """Wrap dense tensors and callables behind a matvec callable.
-
-        Cost:
-            A CSR system matrix is applied through int32 indices when they
-            address it (``compact_csr_indices``): the CPU sparse BLAS works on
-            32-bit indices, so with int64 ones every ``A @ v`` first copies and
-            narrows both index arrays, about 8% of one iteration at lap2d
-            ``n = 10 000``. The narrowing costs ``O(n + nnz)`` once per solve and
-            reuses the values tensor; the caller's matrix is not modified. Dense, COO and callable operators are
-            untouched.
-        """
-        if not isinstance(A, torch.Tensor):
-            return A
-
-        matrix = compact_csr_indices(A)
-
-        def _matvec(vector: torch.Tensor) -> torch.Tensor:
-            return matrix @ vector
-
-        return _matvec
+        """Wrap dense tensors and callables behind a matvec callable; see ``matvec_operator``."""
+        return matvec_operator(A)
 
     def _torch_final_state(
         self,

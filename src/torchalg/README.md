@@ -311,8 +311,8 @@ once at their load boundary.
 System-matrix index width: `_place_on_device` narrows a CSR system matrix to
 int32 indices (`utils.csr_index.compact_csr_indices`, a shared leaf so
 `torchalg.base` need not import `torchalg.sparse`) before moving it, so a
-host-to-device copy carries half the index bytes, and `_prepare_operator`
-applies it through those indices (its own narrowing is then a no-op): the CPU
+host-to-device copy carries half the index bytes, and `_prepare_operator` (module function
+`matvec_operator`, shared with `BatchedPCGSolver`) applies it through those indices (its own narrowing is then a no-op): the CPU
 sparse BLAS works on 32-bit indices and otherwise narrows them on every
 product. The narrowed
 tensor shares the values and is local to the solve; the caller's matrix is
