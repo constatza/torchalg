@@ -78,3 +78,79 @@ REPORT_CASE_ID = "lap2d-n16"
 @pytest.fixture
 def report_case_id() -> str:
     return REPORT_CASE_ID
+
+
+PHASED_DOCSTRING = """Summary.
+
+    Cost:
+        Setup, ``z = nnz``:
+            ``W = z + 4n``, ``Q = 3Vz``, ``D = m``, ``L = 15``, ``S = 0``.
+        Apply, ``k`` columns:
+            ``W = nk``, ``Q = 3Vnk``, ``D = 1``, ``L = 1``, ``S = 0``.
+
+            Complexity: ``O(nk)``
+            apply.
+
+            Roofline: apply is memory-bound | 0.04 flop per byte.
+
+    Args:
+        x: Input.
+    """
+
+WHOLE_DOCSTRING = """Summary.
+
+    Cost:
+        ``W = 2zk``, ``D = log n``, ``L = 3``.
+    """
+
+
+@pytest.fixture
+def phased_docstring() -> str:
+    return PHASED_DOCSTRING
+
+
+@pytest.fixture
+def whole_docstring() -> str:
+    return WHOLE_DOCSTRING
+
+
+TWO_PHASE_DOCSTRING = """Summary.
+
+    Cost:
+        Setup:
+            ``W = 2z``, ``D = m``, ``L = 4``.
+
+            Complexity: ``O(z)``.
+
+            Roofline: setup is compute-bound.
+        Apply:
+            ``W = nk``, ``D = 1``, ``L = 1``.
+
+            Complexity: ``O(nk)``.
+
+            Work-depth: ``W/D = nk``.
+
+    Args:
+        x: Input.
+    """
+
+SHARED_LABEL_DOCSTRING = """Summary.
+
+    Cost:
+        Roofline: memory-bound.
+
+        Setup:
+            ``W = 2z``, ``D = m``, ``L = 4``.
+        Apply:
+            ``W = nk``, ``D = 1``, ``L = 1``.
+    """
+
+
+@pytest.fixture
+def two_phase_docstring() -> str:
+    return TWO_PHASE_DOCSTRING
+
+
+@pytest.fixture
+def shared_label_docstring() -> str:
+    return SHARED_LABEL_DOCSTRING
