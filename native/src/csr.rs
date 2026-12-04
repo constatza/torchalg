@@ -43,7 +43,7 @@ pub enum Order {
 ///
 /// # Errors
 /// [`NativeError::Length`] on a mismatch.
-pub fn check(what: &'static str, expected: usize, got: usize) -> Result<(), NativeError> {
+pub(crate) fn check(what: &'static str, expected: usize, got: usize) -> Result<(), NativeError> {
     if expected == got {
         Ok(())
     } else {

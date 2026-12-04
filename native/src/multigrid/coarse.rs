@@ -165,13 +165,8 @@ impl Inverse {
     ///
     /// # Errors
     /// [`NativeError::Length`] when `values` is not `n * n` long.
-    pub fn new(n: usize, values: &[f64]) -> Result<Self, NativeError> {
-        Ok(Self(RowMajor::new(
-            "coarse inverse",
-            n,
-            n,
-            values.to_vec(),
-        )?))
+    pub fn new(n: usize, values: Vec<f64>) -> Result<Self, NativeError> {
+        Ok(Self(RowMajor::new("coarse inverse", n, n, values)?))
     }
 
     pub(super) fn solve_into(&self, rhs: &[f64], out: &mut [f64]) {

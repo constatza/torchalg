@@ -13,7 +13,7 @@ fn laplacian(n: usize) -> GaussSeidel<u32> {
 
 /// Weighted Jacobi with `omega = 2 / 3` on `tridiag(-1, 2, -1)` of size `n`.
 pub(crate) fn jacobi(n: usize) -> Jacobi {
-    Jacobi::new(crate::testing::laplacian(n), &vec![1.0 / 3.0; n]).unwrap()
+    Jacobi::new(crate::testing::laplacian(n), vec![1.0 / 3.0; n]).unwrap()
 }
 
 /// Prolongation and restriction aggregating runs of 8 rows.
@@ -64,7 +64,7 @@ pub(crate) fn level(n: usize, kind: Kind) -> FineLevel {
     };
     let dense = || {
         let (c, phi) = basis(n);
-        Transfer::Dense(DenseTransfer::new(n, c, &phi).unwrap())
+        Transfer::Dense(DenseTransfer::new(n, c, phi).unwrap())
     };
     let (smoother, transfer) = match kind {
         Kind::GaussSeidelSparse => (Smoother::GaussSeidel(laplacian(n)), sparse()),
@@ -130,7 +130,7 @@ pub(crate) fn hierarchy_of(
                 .collect();
             Coarse::Lu(Lu::new(nc, &dense, &pivots).unwrap())
         }
-        Dense::Inverse => Coarse::Inverse(Inverse::new(nc, &dense).unwrap()),
+        Dense::Inverse => Coarse::Inverse(Inverse::new(nc, dense).unwrap()),
     };
     let levels = sizes
         .iter()

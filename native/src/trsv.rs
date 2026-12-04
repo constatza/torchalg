@@ -45,7 +45,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// in levels of exactly `w` rows at 6 threads: 0.83-1.38x faer at `w = 2048`, 1.19-1.64x
 /// at 4096. A substitution has half the work per row of a Gauss-Seidel iteration, so it
 /// needs wider levels to pay for each fork-join.
-pub const LEVEL_WIDTH_MIN: usize = 4096;
+pub(crate) const LEVEL_WIDTH_MIN: usize = 4096;
 
 /// Which triangle of a square matrix, and so which way its rows are resolved.
 ///

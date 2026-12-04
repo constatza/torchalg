@@ -303,7 +303,7 @@ fn block_level_residual_is_on_the_level_matrix() {
 fn dense_transfer_applies_the_basis_and_its_transpose() {
     let (n, k) = (19, 1);
     let (c, phi) = testing::basis(n);
-    let transfer = Transfer::Dense(DenseTransfer::new(n, c, &phi).unwrap());
+    let transfer = Transfer::Dense(DenseTransfer::new(n, c, phi.clone()).unwrap());
     assert_eq!(transfer.chain(n), Ok(c));
     let r = crate::testing::seeded(n, 3);
     let mut coarse = vec![f64::NAN; c];
@@ -340,7 +340,7 @@ fn jacobi_dense_cycle_matches_the_hand_assembled_one() {
     let level = testing::level(n, testing::Kind::JacobiDense);
     let h = Hierarchy::new(
         vec![level],
-        Coarse::Inverse(Inverse::new(c, &inverse).unwrap()),
+        Coarse::Inverse(Inverse::new(c, inverse.to_vec()).unwrap()),
         Gamma::V,
         2,
         2,
@@ -368,21 +368,21 @@ fn jacobi_dense_cycle_matches_the_hand_assembled_one() {
 fn rejects_jacobi_and_dense_transfer_shapes() {
     let rectangular = csr((2, 4), &[0, 2, 4], &[0, 1, 2, 3], &[1.0; 4]);
     assert!(matches!(
-        Jacobi::new(rectangular, &[1.0; 2]),
+        Jacobi::new(rectangular, vec![1.0; 2]),
         Err(NativeError::Length {
             what: "jacobi matrix columns",
             ..
         })
     ));
     assert!(matches!(
-        Jacobi::new(crate::testing::laplacian(4), &[1.0; 3]),
+        Jacobi::new(crate::testing::laplacian(4), vec![1.0; 3]),
         Err(NativeError::Length {
             what: "jacobi scale",
             ..
         })
     ));
     assert!(matches!(
-        DenseTransfer::new(4, 2, &[1.0; 7]),
+        DenseTransfer::new(4, 2, vec![1.0; 7]),
         Err(NativeError::Length {
             what: "dense prolongation",
             ..
@@ -391,7 +391,7 @@ fn rejects_jacobi_and_dense_transfer_shapes() {
     let (_, phi) = testing::basis(8);
     let level = FineLevel::new(
         Smoother::Jacobi(testing::jacobi(4)),
-        Transfer::Dense(DenseTransfer::new(8, 1, &phi).unwrap()),
+        Transfer::Dense(DenseTransfer::new(8, 1, phi).unwrap()),
     );
     let lu = Lu::new(1, &[1.0], &[1]).unwrap();
     assert_eq!(
@@ -408,7 +408,7 @@ fn rejects_jacobi_and_dense_transfer_shapes() {
 fn coarse_inverse_matches_the_coarse_lu() {
     // (R A P)^-1 = [[2, -1], [-1, 2]]^-1 = [[2, 1], [1, 2]] / 3.
     let third = 1.0 / 3.0;
-    let inverse = Inverse::new(2, &[2.0 * third, third, third, 2.0 * third]).unwrap();
+    let inverse = Inverse::new(2, vec![2.0 * third, third, third, 2.0 * third]).unwrap();
     let two_level_lu = two_level(Gamma::V, 1, 2);
     let (p, r) = transfers();
     let level = gauss_seidel_level(p, r);
@@ -453,7 +453,7 @@ fn rejects_out_of_range_pivots_and_coarse_shapes() {
         })
     );
     assert_eq!(
-        Inverse::new(2, &[1.0; 3]).err(),
+        Inverse::new(2, vec![1.0; 3]).err(),
         Some(NativeError::Length {
             what: "coarse inverse",
             expected: 4,
@@ -876,7 +876,7 @@ fn basis(n: usize, c: usize) -> Vec<f64> {
 fn dense_transfer_stores_phi_and_its_transpose_bitwise() {
     for (n, c) in [(37, 5), (9, 1), (130, 3), (0, 4), (4, 0)] {
         let phi = basis(n, c);
-        let dense = DenseTransfer::new(n, c, &phi).unwrap();
+        let dense = DenseTransfer::new(n, c, phi.clone()).unwrap();
         let reference: Vec<f64> = (0..c)
             .flat_map(|j| (0..n).map(move |i| (i, j)))
             .map(|(i, j)| phi[i * c + j])
@@ -888,5 +888,5 @@ fn dense_transfer_stores_phi_and_its_transpose_bitwise() {
 
 #[test]
 fn dense_transfer_rejects_a_wrong_length_basis() {
-    assert!(DenseTransfer::new(4, 3, &[0.0; 11]).is_err());
+    assert!(DenseTransfer::new(4, 3, vec![0.0; 11]).is_err());
 }

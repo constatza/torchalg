@@ -18,14 +18,11 @@ impl Jacobi {
     ///
     /// # Errors
     /// [`NativeError::Length`] on either mismatch.
-    pub fn new(a: Csr, scale: &[f64]) -> Result<Self, NativeError> {
+    pub fn new(a: Csr, scale: Vec<f64>) -> Result<Self, NativeError> {
         let (n, n_cols) = (a.as_ref().n_rows(), a.as_ref().n_cols());
         check("jacobi matrix columns", n, n_cols)?;
         check("jacobi scale", n, scale.len())?;
-        Ok(Self {
-            a,
-            scale: scale.to_vec(),
-        })
+        Ok(Self { a, scale })
     }
 
     /// `steps` sweeps in place on the row-major `k`-column block `x` from `start`;

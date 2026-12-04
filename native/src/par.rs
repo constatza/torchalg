@@ -249,7 +249,7 @@ pub fn dot_with(a: &[f64], b: &[f64], partials: &mut [f64]) -> f64 {
 
 /// Operands a [`pass`] splits on [`DOT_CHUNK`] boundaries: a slice by chunk, [`Slots`]
 /// by entry, a pair chunk by chunk.
-pub trait Chunks: Send + Sized {
+pub(crate) trait Chunks: Send + Sized {
     /// One chunk.
     type Chunk: Send;
 
@@ -285,7 +285,7 @@ impl<'a> Chunks for &'a mut [f64] {
 }
 
 /// One entry per chunk, such as a second partial a [`pass`] writes beside its own.
-pub struct Slots<'a>(pub &'a mut [f64]);
+pub(crate) struct Slots<'a>(pub &'a mut [f64]);
 
 impl<'a> Chunks for Slots<'a> {
     type Chunk = &'a mut f64;
@@ -313,7 +313,7 @@ impl<A: Chunks, B: Chunks> Chunks for (A, B) {
 
 /// A row-major block of `.1` columns split into [`DOT_CHUNK`]-row chunks, so chunk `c`
 /// of every block operand holds the same rows; `.1` must be positive.
-pub struct Block<T>(pub T, pub usize);
+pub(crate) struct Block<T>(pub T, pub usize);
 
 impl<'a> Chunks for Block<&'a [f64]> {
     type Chunk = &'a [f64];
@@ -343,7 +343,7 @@ impl<'a> Chunks for Block<&'a mut [f64]> {
 /// chunk c, partials of chunk c)` writes one dot partial per column, and `sums[j]` adds
 /// column `j`'s partials in chunk order. Column `j` is therefore bitwise the one-column
 /// [`pass`] on any pool size. `partials` holds `k` entries per chunk; `k` is positive.
-pub fn block_pass<C: Chunks>(
+pub(crate) fn block_pass<C: Chunks>(
     operands: C,
     k: usize,
     partials: &mut [f64],
@@ -355,7 +355,7 @@ pub fn block_pass<C: Chunks>(
 }
 
 /// [`block_pass`] that leaves the partials for a later [`column_sums`].
-pub fn block_partials<C: Chunks>(
+pub(crate) fn block_partials<C: Chunks>(
     operands: C,
     k: usize,
     partials: &mut [f64],
@@ -410,7 +410,7 @@ pub fn block_dot_chunk(a: &[f64], b: &[f64], k: usize, partials: &mut [f64]) {
 /// Runs `body(k, chunk k)` over the chunks of `operands`, writing the dot partial each
 /// returns to `partials[k]`, and adds the partials in chunk order: one fused pass of a
 /// reduction, bitwise the same on any pool size. A plain loop when [`serial`].
-pub fn pass<C: Chunks>(
+pub(crate) fn pass<C: Chunks>(
     operands: C,
     partials: &mut [f64],
     body: impl Fn(usize, C::Chunk) -> f64 + Sync,

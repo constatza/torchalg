@@ -1422,7 +1422,7 @@ mod tests {
     #[test]
     fn exact_multigrid_converges_in_one_iteration() {
         let third = 1.0 / 3.0;
-        let inverse = Inverse::new(2, &[2.0 * third, third, third, 2.0 * third]).unwrap();
+        let inverse = Inverse::new(2, vec![2.0 * third, third, third, 2.0 * third]).unwrap();
         let exact = Hierarchy::new(vec![], Coarse::Inverse(inverse), Gamma::V, 1, 1).unwrap();
         let m = Preconditioner::Multigrid(&exact);
         let run = solve_with(&laplacian(2), &[1.0, -2.0], &m, 10).unwrap();

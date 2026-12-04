@@ -85,12 +85,12 @@ pub struct DenseTransfer {
 const TRANSPOSE_TILE: usize = 64;
 
 impl DenseTransfer {
-    /// Copies the row-major `n x c` basis (the one copy of `phi`) and builds its
-    /// transpose with sequential reads of `phi`.
+    /// Takes the row-major `n x c` basis and builds its transpose with sequential reads
+    /// of `phi`.
     ///
     /// # Errors
     /// [`NativeError::Length`] when `phi` is not `n * c` long.
-    pub fn new(n: usize, c: usize, phi: &[f64]) -> Result<Self, NativeError> {
+    pub fn new(n: usize, c: usize, phi: Vec<f64>) -> Result<Self, NativeError> {
         check("dense prolongation", n.saturating_mul(c), phi.len())?;
         let mut transposed = vec![0.0; phi.len()];
         for (tile, rows) in phi.chunks(TRANSPOSE_TILE * c.max(1)).enumerate() {
@@ -102,7 +102,7 @@ impl DenseTransfer {
             }
         }
         Ok(Self {
-            phi: RowMajor::new("dense prolongation", n, c, phi.to_vec())?,
+            phi: RowMajor::new("dense prolongation", n, c, phi)?,
             phi_t: RowMajor::new("dense restriction", c, n, transposed)?,
         })
     }

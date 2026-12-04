@@ -90,7 +90,7 @@ fn load(v: &AtomicU64) -> f64 {
 /// Fewest mean rows per level for a level-scheduled sweep. Measured on 2^18 rows in
 /// levels of exactly `w` rows at 6 threads: 0.88-1.12x the row sweep at `w = 1024`,
 /// 1.38-1.60x at 2048. One level's fork-join costs more than narrower levels save.
-pub const LEVEL_WIDTH_MIN: usize = 2048;
+pub(crate) const LEVEL_WIDTH_MIN: usize = 2048;
 
 /// How a sweep resolves one row.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -220,9 +220,14 @@ impl<I: Index> GaussSeidel<I> {
     ) -> Result<Self, NativeError> {
         let owned = Csr::from_cow((n, n), crow.into(), col.into(), values, Order::Sorted)?;
         let (a, sequence, rank) = match order {
-            SweepOrder::Natural => (owned, Sequence::Natural(OnceLock::new()), (0..n).collect()),
-            SweepOrder::Multicolor => colored(&owned),
+            SweepOrder::Natural => (owned, Sequence::Natural(OnceLock::new()), None),
+            SweepOrder::Multicolor => {
+                let (a, sequence, rank) = colored(&owned);
+                (a, sequence, Some(rank))
+            }
         };
+        // The natural order ranks a row as its own index, so it needs no table.
+        let rank = |row: usize| rank.as_ref().map_or(row, |ranks| ranks[row]);
         let mut lower_end = Vec::with_capacity(n);
         let mut upper_start = Vec::with_capacity(n);
         let mut pivots = Vec::with_capacity(n);
@@ -232,7 +237,7 @@ impl<I: Index> GaussSeidel<I> {
             // one entry of the row's own position in the order.
             let range = view.structure().range(row);
             let cols = view.structure().row(row);
-            let before = cols.partition_point(|c| rank[c.zx()] < rank[row]);
+            let before = cols.partition_point(|c| rank(c.zx()) < rank(row));
             let diagonal = cols
                 .get(before)
                 .filter(|c| c.zx() == row)

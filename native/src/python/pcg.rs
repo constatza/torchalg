@@ -2,7 +2,7 @@
 
 use super::multigrid::{Multigrid, MultigridComposite};
 use super::trsv::TriangularSolver;
-use super::{CsrArg, slice};
+use super::{CsrArg, block, shaped2, slice};
 use crate::csr::check;
 use crate::error::NativeError;
 use crate::par::install;
@@ -10,7 +10,7 @@ use crate::pcg::{
     BlockScratch, Deflation, PcgOptions, Preconditioner, Run, Status, Tolerance, pcg as run_pcg,
     pcg_block as run_block,
 };
-use ndarray::{Array2, Array3};
+use ndarray::Array3;
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2,
     PyUntypedArrayMethods,
@@ -178,15 +178,6 @@ fn preconditioner_of<'a>(arg: Option<&'a PreconditionerArg<'_>>) -> PyResult<Pre
     })
 }
 
-/// The row-major `(n, k)` entries of a C-contiguous block.
-fn block<'a>(what: &'static str, b: &'a PyReadonlyArray2<'_, f64>) -> PyResult<&'a [f64]> {
-    // `as_slice` also accepts Fortran order, which is not the row-major block.
-    if !b.is_c_contiguous() {
-        return Err(NativeError::NotContiguous { what }.into());
-    }
-    Ok(slice(what, b)?)
-}
-
 /// The working blocks of [`pcg_block`], kept between calls so they are not refaulted. One
 /// owner (a solver) holds it; a call borrows it mutably, so a second thread entering with
 /// the same handle raises `RuntimeError` ("Already borrowed") instead of sharing it.
@@ -238,9 +229,7 @@ fn pcg_block<'py>(
             })
         })?)
     })?;
-    Ok(Array2::from_shape_vec((rows, columns), x)
-        .expect("the loop keeps n * k entries")
-        .into_pyarray(py))
+    Ok(shaped2(py, (rows, columns), x)?)
 }
 
 /// The residual and iterate histories of a block trace.

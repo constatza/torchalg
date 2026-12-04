@@ -37,8 +37,10 @@ use crate::csr::{Csr, CsrRef, Order};
 use crate::error::NativeError;
 use faer::Index;
 use index::unsigned;
-use ndarray::ArrayView2;
-use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
+use ndarray::{Array2, ArrayView2};
+use numpy::{
+    IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
+};
 use pyo3::{
     create_exception,
     exceptions::{PyMemoryError, PyRuntimeError, PyValueError},
@@ -249,6 +251,13 @@ pub(crate) struct NarrowParts<'a> {
     pub(crate) shape: (usize, usize),
 }
 
+impl NarrowParts<'_> {
+    /// A validated owned copy; columns may come in any order.
+    pub(crate) fn owned(&self) -> Result<Csr, NativeError> {
+        Ok(CsrRef::new(self.shape, &self.crow, &self.col, self.values, Order::Any)?.to_owned())
+    }
+}
+
 impl CsrArg<'_> {
     /// The `u32` parts; an int64 matrix whose dimensions or `nnz` do not fit raises
     /// `ValueError`.
@@ -330,6 +339,36 @@ pub(crate) fn slice<'a, T: numpy::Element, D: ndarray::Dimension>(
 ) -> Result<&'a [T], NativeError> {
     a.as_slice()
         .map_err(|_| NativeError::NotContiguous { what })
+}
+
+/// The row-major `(n, k)` entries of a C-contiguous block.
+pub(crate) fn block<'a>(
+    what: &'static str,
+    b: &'a PyReadonlyArray2<'_, f64>,
+) -> Result<&'a [f64], NativeError> {
+    // `as_slice` also accepts Fortran order, which is not the row-major block.
+    if !b.is_c_contiguous() {
+        return Err(NativeError::NotContiguous { what });
+    }
+    slice(what, b)
+}
+
+/// `v` as a row-major `(n, k)` result array.
+///
+/// # Errors
+/// [`NativeError::Length`] when `v` is not `n * k` long.
+pub(crate) fn shaped2(
+    py: Python<'_>,
+    (n, k): (usize, usize),
+    v: Vec<f64>,
+) -> Result<Bound<'_, PyArray2<f64>>, NativeError> {
+    let got = v.len();
+    let array = Array2::from_shape_vec((n, k), v).map_err(|_| NativeError::Length {
+        what: "result block",
+        expected: n.saturating_mul(k),
+        got,
+    })?;
+    Ok(array.into_pyarray(py))
 }
 
 /// Widens `usize` results to an int64 array.
