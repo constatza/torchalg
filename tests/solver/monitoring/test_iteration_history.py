@@ -6,7 +6,7 @@ import math
 
 import torch
 
-from torchalg.monitoring import IterationHistory, TraceMode
+from torchalg.monitoring import FromVectors, GivenNorm, IterationHistory, TraceMode
 
 
 def test_minimal_mode_logs_residual_norms_only(
@@ -19,8 +19,7 @@ def test_minimal_mode_logs_residual_norms_only(
 
     history.log_iteration(
         residual_norm=2.0,
-        residual=residual_vector,
-        solution=solution_vector,
+        error=FromVectors(residual=residual_vector, solution=solution_vector),
     )
     history.log_iteration(residual_norm=1.0)
 
@@ -40,8 +39,7 @@ def test_x_exact_populates_error_norms_in_minimal_mode(
 
     history.log_iteration(
         residual_norm=1.0,
-        residual=residual_vector,
-        solution=solution_vector,
+        error=FromVectors(residual=residual_vector, solution=solution_vector),
     )
 
     expected = math.sqrt(
@@ -58,7 +56,9 @@ def test_without_x_exact_error_norms_stays_empty(
     """No ``x_exact`` means ``error_norms`` never gets populated."""
     history = IterationHistory(mode=minimal_trace_mode)
 
-    history.log_iteration(residual_norm=1.0, residual=residual_vector, solution=solution_vector)
+    history.log_iteration(
+        residual_norm=1.0, error=FromVectors(residual=residual_vector, solution=solution_vector)
+    )
 
     assert history.error_norms.to_list() == []
 
@@ -97,3 +97,12 @@ def test_snapshots_do_not_change_when_more_iterations_are_logged() -> None:
     assert history.residual_norms.to_list() == [2.0, 1.0]
     assert history.energy_decrements.to_list() == [0.5, 0.25]
     assert history.iteration_count() == 2
+
+
+def test_given_norm_is_recorded_in_place_of_vectors(x_exact_vector: torch.Tensor) -> None:
+    """``GivenNorm`` records the caller's value even when ``x_exact`` is set."""
+    history = IterationHistory(mode=TraceMode.MINIMAL, x_exact=x_exact_vector)
+
+    history.log_iteration(residual_norm=1.0, error=GivenNorm(0.75))
+
+    assert history.error_norms.to_list() == [0.75]

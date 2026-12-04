@@ -1,11 +1,12 @@
 //! Bindings for the prepared symmetric Gauss-Seidel.
 
 use super::{
-    Handle, IndexPair, Indices, frozen_self_copy, prepare, row_major, slice, with_handle, with_pair,
+    Handle, IndexPair, Indices, frozen_self_copy, int64, prepare, row_major, shaped2, slice,
+    with_handle, with_pair,
 };
 use crate::coloring;
 use crate::error::NativeError;
-use crate::gauss_seidel::{GaussSeidel as Sweeps, Start, SweepOrder};
+use crate::gauss_seidel::{AtomicScratch, GaussSeidel as Sweeps, Start, SweepOrder};
 use crate::par::install;
 use ndarray::{Array2, ArrayView1};
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
@@ -25,7 +26,7 @@ impl GaussSeidel {
     /// `j` is bitwise the one-column result either way.
     ///
     /// `active`, a boolean `(n,)` mask, freezes every row outside it at its starting value.
-    /// `threads` above one runs the call on the shared pool of that size, where a
+    /// The call runs on the shared pool of `threads` threads (one included), where a
     /// multicolour sweep (and a natural one with wide levels) updates rows in parallel.
     #[pyo3(signature = (rhs, x, steps, active=None, threads=1))]
     fn smooth<'py>(
@@ -50,8 +51,7 @@ impl GaussSeidel {
             let start_block = start.as_ref().map(row_major);
             let run = || smooth_block(&self.handle, &rhs_block, start_block.as_deref(), k, steps);
             let swept = py.detach(|| install(pool, run))?;
-            let out = Array2::from_shape_vec((n, k), swept).expect("n x k holds n * k entries");
-            return Ok(out.into_pyarray(py));
+            return Ok(shaped2(py, (n, k), swept)?);
         }
         let sweep = |b_col: &[f64], x_col: Option<&[f64]>| {
             let run = || with_handle!(&self.handle, |g| g.smooth(b_col, x_col, steps, mask));
@@ -60,8 +60,7 @@ impl GaussSeidel {
         if k == 1 {
             let x_col = start.as_ref().map(|s| contiguous(&s.column(0)));
             let swept = py.detach(|| sweep(&contiguous(&b.column(0)), x_col.as_deref()))?;
-            let out = Array2::from_shape_vec((n, 1), swept).expect("n x 1 holds n entries");
-            return Ok(out.into_pyarray(py));
+            return Ok(shaped2(py, (n, 1), swept)?);
         }
         let mut out = Array2::zeros(b.dim());
         py.detach(|| -> Result<(), NativeError> {
@@ -99,6 +98,7 @@ pub(super) fn sweep_order(name: &str) -> PyResult<SweepOrder> {
 #[pyfunction]
 #[pyo3(signature = (crow, col, values, n, zero_pivot_tol, order="natural"))]
 fn gauss_seidel(
+    py: Python<'_>,
     crow: Indices<'_>,
     col: Indices<'_>,
     values: PyReadonlyArray1<'_, f64>,
@@ -108,14 +108,15 @@ fn gauss_seidel(
 ) -> PyResult<GaussSeidel> {
     let v = slice("values", &values)?;
     let order = sweep_order(order)?;
-    let handle = prepare!(&crow, &col, n, |r, c| Sweeps::with_order(
+    // The copy, colouring and sort run without the GIL, over borrowed views of the arrays.
+    let handle = prepare!(&crow, &col, n, |r, c| py.detach(|| Sweeps::with_order(
         n,
         r,
         c,
         v,
         zero_pivot_tol,
         order
-    )?);
+    ))?);
     Ok(GaussSeidel { handle })
 }
 
@@ -149,7 +150,8 @@ fn smooth_block(
         k,
         from,
         steps,
-        &mut carried
+        &mut carried,
+        &mut AtomicScratch::new()
     ))?;
     Ok(out)
 }
@@ -165,12 +167,7 @@ fn greedy_coloring<'py>(
 ) -> PyResult<Bound<'py, PyArray1<i64>>> {
     let colors = with_pair!(IndexPair::csr(&crow, &col)?, |r, c| py
         .detach(|| coloring::greedy_csr(n, r, c))?);
-    // A colour is below the row count, which an index array of this size bounds.
-    let out: Vec<i64> = colors
-        .into_iter()
-        .map(|c| i64::try_from(c).expect("a colour fits an index"))
-        .collect();
-    Ok(out.into_pyarray(py))
+    Ok(int64(py, colors)?)
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

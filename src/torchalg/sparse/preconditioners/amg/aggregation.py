@@ -29,11 +29,7 @@ from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.sparse.kernels.rowscale import sparse_row_scale
 from torchalg.sparse.kernels.strength import sparse_strength_of_connection
 from torchalg.utils import native
-
-_NEAR_ZERO_DIAGONAL_TOL = 1e-14
-"""Diagonal entries with magnitude below this are treated as 1.0 when
-normalizing (protects against division by near-zero) - matches the dense
-``_aggregation.py`` constant."""
+from torchalg.utils.numerics import ZERO_PIVOT_TOL
 
 # TODO(parallel-algorithm): Add a distinct MIS-based aggregation coarsening
 # strategy for tensor-parallel CPU/GPU setup. Do not vectorize or replace this
@@ -151,7 +147,7 @@ def _torch_smoothed_prolongation(
 ) -> torch.Tensor:
     diag = sparse_diagonal(matrix)
     diag_safe = torch.where(
-        diag.abs() > _NEAR_ZERO_DIAGONAL_TOL,
+        diag.abs() > ZERO_PIVOT_TOL,
         diag,
         torch.ones_like(diag),
     )
@@ -180,7 +176,7 @@ def _native_smoothed_prolongation(
     tensor_omega = isinstance(omega, torch.Tensor)
     if a is None or p0 is None or (tensor_omega and not native.host_operand(omega)):
         return _torch_smoothed_prolongation(matrix, tentative, omega)
-    return native.smoothed_prolongation(a, p0, float(omega), _NEAR_ZERO_DIAGONAL_TOL)
+    return native.smoothed_prolongation(a, p0, float(omega), ZERO_PIVOT_TOL)
 
 
 type SmoothedProlongation = Callable[

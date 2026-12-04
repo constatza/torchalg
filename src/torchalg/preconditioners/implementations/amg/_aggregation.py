@@ -33,10 +33,7 @@ from __future__ import annotations
 
 import torch
 
-_NEAR_ZERO_DIAGONAL_TOL = 1e-14
-"""Diagonal entries with magnitude below this are treated as 1.0 when
-normalizing strength-of-connection ratios (protects against division by
-near-zero)."""
+from torchalg.utils.numerics import ZERO_PIVOT_TOL
 
 
 def strength_ratios(matrix: torch.Tensor) -> torch.Tensor:
@@ -53,7 +50,7 @@ def strength_ratios(matrix: torch.Tensor) -> torch.Tensor:
         torch.Tensor: Ratios, shape ``(n, n)``, ``-inf`` where no connection exists.
     """
     diag = torch.diagonal(matrix).abs()
-    diag_safe = torch.where(diag > _NEAR_ZERO_DIAGONAL_TOL, diag, torch.ones_like(diag))
+    diag_safe = torch.where(diag > ZERO_PIVOT_TOL, diag, torch.ones_like(diag))
     normalizer = torch.sqrt(diag_safe.unsqueeze(1) * diag_safe.unsqueeze(0))
     ratios = (matrix.abs() / normalizer).masked_fill_(matrix == 0, -torch.inf)
     ratios.fill_diagonal_(-torch.inf)
@@ -273,7 +270,7 @@ def smoothed_prolongation(
     """
     diag = torch.diagonal(matrix)
     diag_safe = torch.where(
-        diag.abs() > _NEAR_ZERO_DIAGONAL_TOL,
+        diag.abs() > ZERO_PIVOT_TOL,
         diag,
         torch.ones_like(diag),
     )

@@ -1,18 +1,19 @@
 //! Bindings for the prepared multigrid cycle.
 
-use super::{CsrArg, NarrowParts, frozen_self_copy, row_major, slice};
+use super::gauss_seidel::sweep_order;
+use super::{CsrArg, NarrowParts, block, frozen_self_copy, row_major, shaped2, slice};
 use crate::csr::check;
 use crate::error::NativeError;
-use crate::gauss_seidel::{GaussSeidel, NaturalGaussSeidel};
+use crate::gauss_seidel::{GaussSeidel, NaturalGaussSeidel, SweepOrder};
 use crate::multigrid::{
     BlockGaussSeidel, Coarse, Composite, CompositeWorkspace, DenseTransfer, FineLevel, Gamma,
     Hierarchy, Inverse, Jacobi, Lu, Smoother, Transfer, Workspace,
 };
-use ndarray::Array2;
 use numpy::{IntoPyArray, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::pybacked::PyBackedStr;
 use pyo3::types::PyTuple;
 use pyo3::{exceptions::PyValueError, prelude::*};
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// A level's smoother, tagged by the `torchalg.utils.native` `Level*` class it exports:
@@ -21,8 +22,8 @@ enum SmootherArg<'py> {
     /// `("jacobi", A, omega / diag(A))`: weighted Jacobi.
     Jacobi(CsrArg<'py>, PyReadonlyArray1<'py, f64>),
     /// `("gauss_seidel", A, zero_pivot_tol, order)`: symmetric Gauss-Seidel; `A`'s rows
-    /// ascend and `order` names its sweep order (`"natural"` or `"multicolor"`).
-    GaussSeidel(CsrArg<'py>, f64, String),
+    /// ascend and `order` is its sweep order.
+    GaussSeidel(CsrArg<'py>, f64, SweepOrder),
     /// `("forward_backward_gauss_seidel", A, zero_pivot_tol)`: forward Gauss-Seidel
     /// pre-smoothing, backward post-smoothing, in the natural order; `A`'s rows ascend.
     ForwardBackwardGaussSeidel(CsrArg<'py>, f64),
@@ -33,15 +34,14 @@ enum SmootherArg<'py> {
 }
 
 /// The arguments of [`SmootherArg::BlockGaussSeidel`].
-#[derive(FromPyObject)]
-struct BlockGaussSeidelArg<'py>(
-    CsrArg<'py>,
-    PyReadonlyArray1<'py, f64>,
-    usize,
-    CsrArg<'py>,
-    f64,
-    String,
-);
+struct BlockGaussSeidelArg<'py> {
+    matrix: CsrArg<'py>,
+    inverse: PyReadonlyArray1<'py, f64>,
+    block: usize,
+    scaled: CsrArg<'py>,
+    zero_pivot_tol: f64,
+    order: SweepOrder,
+}
 
 impl<'py> FromPyObject<'_, 'py> for SmootherArg<'py> {
     type Error = PyErr;
@@ -56,78 +56,144 @@ impl<'py> FromPyObject<'_, 'py> for SmootherArg<'py> {
                 SmootherArg::Jacobi(matrix, scale)
             }
             "gauss_seidel" => {
-                let (matrix, zero_pivot_tol, order) = arguments.extract()?;
-                SmootherArg::GaussSeidel(matrix, zero_pivot_tol, order)
+                let (matrix, zero_pivot_tol, order): (_, _, PyBackedStr) = arguments.extract()?;
+                SmootherArg::GaussSeidel(matrix, zero_pivot_tol, sweep_order(&order)?)
             }
             "forward_backward_gauss_seidel" => {
                 let (matrix, zero_pivot_tol) = arguments.extract()?;
                 SmootherArg::ForwardBackwardGaussSeidel(matrix, zero_pivot_tol)
             }
-            "block_gauss_seidel" => SmootherArg::BlockGaussSeidel(arguments.extract()?),
+            "block_gauss_seidel" => {
+                let (matrix, inverse, block, scaled, zero_pivot_tol, order): (
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    PyBackedStr,
+                ) = arguments.extract()?;
+                SmootherArg::BlockGaussSeidel(BlockGaussSeidelArg {
+                    matrix,
+                    inverse,
+                    block,
+                    scaled,
+                    zero_pivot_tol,
+                    order: sweep_order(&order)?,
+                })
+            }
             other => return Err(PyValueError::new_err(format!("unknown smoother {other:?}"))),
         })
     }
 }
 
+/// Borrowed views of a level's inputs, taken while the GIL is held, so the O(nnz) work of
+/// [`Self::build`] (copies, colouring, sorting, transposes) can run without it.
+enum SmootherParts<'a> {
+    Jacobi(NarrowParts<'a>, &'a [f64]),
+    GaussSeidel(NarrowParts<'a>, f64, SweepOrder),
+    ForwardBackwardGaussSeidel(NarrowParts<'a>, f64),
+    BlockGaussSeidel {
+        matrix: NarrowParts<'a>,
+        inverse: &'a [f64],
+        block: usize,
+        scaled: NarrowParts<'a>,
+        zero_pivot_tol: f64,
+        order: SweepOrder,
+    },
+}
+
 impl SmootherArg<'_> {
-    fn owned(&self) -> PyResult<Smoother> {
+    fn parts(&self) -> PyResult<SmootherParts<'_>> {
         Ok(match self {
             SmootherArg::Jacobi(matrix, scale) => {
-                Smoother::Jacobi(Jacobi::new(matrix.owned()?, slice("scale", scale)?)?)
+                SmootherParts::Jacobi(matrix.narrow_parts()?, slice("scale", scale)?)
             }
             SmootherArg::GaussSeidel(matrix, zero_pivot_tol, order) => {
-                let order = super::gauss_seidel::sweep_order(order)?;
-                let NarrowParts {
-                    crow,
-                    col,
-                    values,
-                    shape: (n, _),
-                } = square(matrix)?;
-                let gs = GaussSeidel::with_order(n, crow, col, values, *zero_pivot_tol, order)?;
-                Smoother::GaussSeidel(gs)
+                SmootherParts::GaussSeidel(matrix.narrow_parts()?, *zero_pivot_tol, *order)
             }
             SmootherArg::ForwardBackwardGaussSeidel(matrix, zero_pivot_tol) => {
+                SmootherParts::ForwardBackwardGaussSeidel(matrix.narrow_parts()?, *zero_pivot_tol)
+            }
+            SmootherArg::BlockGaussSeidel(arg) => SmootherParts::BlockGaussSeidel {
+                matrix: arg.matrix.narrow_parts()?,
+                inverse: slice("inverse blocks", &arg.inverse)?,
+                block: arg.block,
+                scaled: arg.scaled.narrow_parts()?,
+                zero_pivot_tol: arg.zero_pivot_tol,
+                order: arg.order,
+            },
+        })
+    }
+}
+
+impl SmootherParts<'_> {
+    fn build(&self) -> Result<Smoother, NativeError> {
+        Ok(match self {
+            SmootherParts::Jacobi(matrix, scale) => {
+                Smoother::Jacobi(Jacobi::new(matrix.owned()?, scale.to_vec())?)
+            }
+            SmootherParts::GaussSeidel(matrix, zero_pivot_tol, order) => {
+                Smoother::GaussSeidel(sweeps(matrix, *zero_pivot_tol, *order)?)
+            }
+            SmootherParts::ForwardBackwardGaussSeidel(matrix, zero_pivot_tol) => {
                 let NarrowParts {
                     crow,
                     col,
                     values,
                     shape: (n, _),
                 } = square(matrix)?;
-                let gs = NaturalGaussSeidel::new(n, crow, col, values, *zero_pivot_tol)?;
+                let gs = NaturalGaussSeidel::new(
+                    *n,
+                    Cow::Borrowed(&**crow),
+                    Cow::Borrowed(&**col),
+                    values,
+                    *zero_pivot_tol,
+                )?;
                 Smoother::ForwardBackwardGaussSeidel(gs)
             }
-            SmootherArg::BlockGaussSeidel(BlockGaussSeidelArg(
+            SmootherParts::BlockGaussSeidel {
                 matrix,
                 inverse,
                 block,
                 scaled,
                 zero_pivot_tol,
                 order,
-            )) => {
-                let order = super::gauss_seidel::sweep_order(order)?;
-                let NarrowParts {
-                    crow,
-                    col,
-                    values,
-                    shape: (n, _),
-                } = square(scaled)?;
-                let sweeps = GaussSeidel::with_order(n, crow, col, values, *zero_pivot_tol, order)?;
-                Smoother::BlockGaussSeidel(BlockGaussSeidel::new(
-                    matrix.owned()?,
-                    slice("inverse blocks", inverse)?,
-                    *block,
-                    sweeps,
-                )?)
-            }
+            } => Smoother::BlockGaussSeidel(BlockGaussSeidel::new(
+                matrix.owned()?,
+                inverse.to_vec(),
+                *block,
+                sweeps(scaled, *zero_pivot_tol, *order)?,
+            )?),
         })
     }
 }
 
-/// The `u32` parts of `matrix`, which must be square.
-fn square<'a>(matrix: &'a CsrArg<'_>) -> PyResult<NarrowParts<'a>> {
-    let parts = matrix.narrow_parts()?;
-    check("matrix columns", parts.shape.0, parts.shape.1)?;
-    Ok(parts)
+/// Symmetric Gauss-Seidel on the square `matrix`, sweeping in `order`.
+fn sweeps(
+    matrix: &NarrowParts<'_>,
+    zero_pivot_tol: f64,
+    order: SweepOrder,
+) -> Result<GaussSeidel<u32>, NativeError> {
+    let NarrowParts {
+        crow,
+        col,
+        values,
+        shape: (n, _),
+    } = square(matrix)?;
+    GaussSeidel::with_order(
+        *n,
+        Cow::Borrowed(&**crow),
+        Cow::Borrowed(&**col),
+        values,
+        zero_pivot_tol,
+        order,
+    )
+}
+
+/// `matrix`'s parts, which must be square.
+fn square<'a, 'b>(matrix: &'b NarrowParts<'a>) -> Result<&'b NarrowParts<'a>, NativeError> {
+    check("matrix columns", matrix.shape.0, matrix.shape.1)?;
+    Ok(matrix)
 }
 
 /// A level's transfers: CSR `(P, R)` or one dense `(n, c)` basis `Phi` with `R = Phi^T`.
@@ -137,16 +203,40 @@ enum TransferArg<'py> {
     Dense(PyReadonlyArray2<'py, f64>),
 }
 
+/// Borrowed views of a [`TransferArg`] (see [`SmootherParts`]).
+enum TransferParts<'a> {
+    Sparse(NarrowParts<'a>, NarrowParts<'a>),
+    Dense {
+        n: usize,
+        c: usize,
+        phi: Cow<'a, [f64]>,
+    },
+}
+
 impl TransferArg<'_> {
-    fn owned(&self) -> PyResult<Transfer> {
+    fn parts(&self) -> PyResult<TransferParts<'_>> {
         Ok(match self {
-            TransferArg::Sparse(p, r) => Transfer::Sparse {
+            TransferArg::Sparse(p, r) => {
+                TransferParts::Sparse(p.narrow_parts()?, r.narrow_parts()?)
+            }
+            TransferArg::Dense(phi) => TransferParts::Dense {
+                n: phi.shape()[0],
+                c: phi.shape()[1],
+                phi: row_major(&phi.as_array()),
+            },
+        })
+    }
+}
+
+impl TransferParts<'_> {
+    fn build(&self) -> Result<Transfer, NativeError> {
+        Ok(match self {
+            TransferParts::Sparse(p, r) => Transfer::Sparse {
                 p: p.owned()?,
                 r: r.owned()?,
             },
-            TransferArg::Dense(phi) => {
-                let (n, c) = (phi.shape()[0], phi.shape()[1]);
-                Transfer::Dense(DenseTransfer::new(n, c, &row_major(&phi.as_array()))?)
+            TransferParts::Dense { n, c, phi } => {
+                Transfer::Dense(DenseTransfer::new(*n, *c, phi.to_vec())?)
             }
         })
     }
@@ -156,9 +246,27 @@ impl TransferArg<'_> {
 #[derive(FromPyObject)]
 struct LevelArg<'py>(SmootherArg<'py>, TransferArg<'py>);
 
+/// Borrowed views of a [`LevelArg`].
+struct LevelParts<'a> {
+    smoother: SmootherParts<'a>,
+    transfer: TransferParts<'a>,
+}
+
 impl LevelArg<'_> {
-    fn owned(&self) -> PyResult<FineLevel> {
-        Ok(FineLevel::new(self.0.owned()?, self.1.owned()?))
+    fn parts(&self) -> PyResult<LevelParts<'_>> {
+        Ok(LevelParts {
+            smoother: self.0.parts()?,
+            transfer: self.1.parts()?,
+        })
+    }
+}
+
+impl LevelParts<'_> {
+    fn build(&self) -> Result<FineLevel, NativeError> {
+        Ok(FineLevel::new(
+            self.smoother.build()?,
+            self.transfer.build()?,
+        ))
     }
 }
 
@@ -223,14 +331,9 @@ fn apply_rhs<'py>(
         }
         RhsArg::Block(rhs) => {
             let (n, k) = (rhs.shape()[0], rhs.shape()[1]);
-            // `as_slice` also accepts Fortran order, which is not the row-major block.
-            if !rhs.is_c_contiguous() {
-                return Err(NativeError::NotContiguous { what: "rhs" }.into());
-            }
-            let b = slice("rhs", &rhs)?;
+            let b = block("rhs", &rhs)?;
             let x = py.detach(|| crate::par::install(threads, || apply_block(b, k)))?;
-            let x = Array2::from_shape_vec((n, k), x).expect("the apply keeps n * k entries");
-            Ok(x.into_pyarray(py).into_any())
+            Ok(shaped2(py, (n, k), x)?.into_any())
         }
     }
 }
@@ -305,18 +408,42 @@ enum CoarseArg<'py> {
     Inverse(PyReadonlyArray2<'py, f64>),
 }
 
+/// Borrowed views of a [`CoarseArg`].
+enum CoarseParts<'a> {
+    Lu {
+        n: usize,
+        lu: Cow<'a, [f64]>,
+        pivots: &'a [i32],
+    },
+    Inverse {
+        n: usize,
+        values: Cow<'a, [f64]>,
+    },
+}
+
 impl CoarseArg<'_> {
-    fn owned(&self) -> Result<Coarse, NativeError> {
+    fn parts(&self) -> PyResult<CoarseParts<'_>> {
         Ok(match self {
-            CoarseArg::Lu(lu, pivots) => Coarse::Lu(Lu::new(
-                lu.shape()[0],
-                &row_major(&lu.as_array()),
-                slice("coarse_pivots", pivots)?,
-            )?),
-            CoarseArg::Inverse(inverse) => Coarse::Inverse(Inverse::new(
-                inverse.shape()[0],
-                &row_major(&inverse.as_array()),
-            )?),
+            CoarseArg::Lu(lu, pivots) => CoarseParts::Lu {
+                n: lu.shape()[0],
+                lu: row_major(&lu.as_array()),
+                pivots: slice("coarse_pivots", pivots)?,
+            },
+            CoarseArg::Inverse(inverse) => CoarseParts::Inverse {
+                n: inverse.shape()[0],
+                values: row_major(&inverse.as_array()),
+            },
+        })
+    }
+}
+
+impl CoarseParts<'_> {
+    fn build(&self) -> Result<Coarse, NativeError> {
+        Ok(match self {
+            CoarseParts::Lu { n, lu, pivots } => Coarse::Lu(Lu::new(*n, lu, pivots)?),
+            CoarseParts::Inverse { n, values } => {
+                Coarse::Inverse(Inverse::new(*n, values.to_vec())?)
+            }
         })
     }
 }
@@ -328,6 +455,7 @@ impl CoarseArg<'_> {
 /// levels whose dimensions do not chain.
 #[pyfunction]
 fn multigrid(
+    py: Python<'_>,
     levels: Vec<LevelArg<'_>>,
     coarse: CoarseArg<'_>,
     gamma: usize,
@@ -343,7 +471,7 @@ fn multigrid(
             )));
         }
     };
-    hierarchy(&levels, &coarse, gamma, n_pre, n_post)
+    hierarchy(py, &levels, &coarse, gamma, n_pre, n_post)
 }
 
 /// Builds a K-cycle hierarchy (Notay's, the torch `KCycle`) from `(smoother, transfer)`
@@ -353,27 +481,38 @@ fn multigrid(
 /// Raises `ValueError` on a CSR violation or levels whose dimensions do not chain.
 #[pyfunction]
 fn k_cycle_multigrid(
+    py: Python<'_>,
     levels: Vec<LevelArg<'_>>,
     coarse: CoarseArg<'_>,
     threshold: f64,
     n_pre: usize,
     n_post: usize,
 ) -> PyResult<Multigrid> {
-    hierarchy(&levels, &coarse, Gamma::K { threshold }, n_pre, n_post)
+    hierarchy(py, &levels, &coarse, Gamma::K { threshold }, n_pre, n_post)
 }
 
+/// Builds the hierarchy from borrowed views of the arguments, taken under the GIL; the
+/// copies, colourings and factor reshaping run without it.
 fn hierarchy(
+    py: Python<'_>,
     levels: &[LevelArg<'_>],
     coarse: &CoarseArg<'_>,
     gamma: Gamma,
     n_pre: usize,
     n_post: usize,
 ) -> PyResult<Multigrid> {
-    let fine = levels
+    let levels = levels
         .iter()
-        .map(LevelArg::owned)
-        .collect::<Result<Vec<_>, _>>()?;
-    let hierarchy = Hierarchy::new(fine, coarse.owned()?, gamma, n_pre, n_post)?;
+        .map(LevelArg::parts)
+        .collect::<PyResult<Vec<_>>>()?;
+    let coarse = coarse.parts()?;
+    let hierarchy = py.detach(|| {
+        let fine = levels
+            .iter()
+            .map(LevelParts::build)
+            .collect::<Result<Vec<_>, _>>()?;
+        Hierarchy::new(fine, coarse.build()?, gamma, n_pre, n_post)
+    })?;
     Ok(Multigrid {
         hierarchy: Arc::new(hierarchy),
         column: ColumnScratch::new(),

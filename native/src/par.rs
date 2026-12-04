@@ -79,6 +79,18 @@ pub fn install<T: Send>(
 /// `(0 + 1) + (2 + 3)`, so the combine is written for four.
 pub const LANES: usize = 4;
 
+/// The [`LANES`] partial sums and the tail added pairwise as `(0 + 1) + (2 + 3)`, then
+/// the tail: the one combine every lane kernel shares, so they round alike.
+#[inline(always)]
+#[allow(
+    clippy::inline_always,
+    reason = "a five-instruction combine that must fold into every lane kernel"
+)]
+#[must_use]
+pub(crate) fn combine(lanes: [f64; LANES], tail: f64) -> f64 {
+    ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3])) + tail
+}
+
 /// `a . b` over [`LANES`] interleaved partial sums, so the loop vectorizes; `a` and `b`
 /// have the same length.
 #[must_use]
@@ -93,7 +105,7 @@ pub fn dense_dot(a: &[f64], b: &[f64]) -> f64 {
         }
     }
     let tail = at.iter().zip(bt).fold(0.0, |s, (x, y)| s + x * y);
-    ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3])) + tail
+    combine(lanes, tail)
 }
 
 /// Columns a block kernel carries at once. A row-major `(n, k)` block is worked in
@@ -112,7 +124,14 @@ pub fn groups(k: usize) -> impl Iterator<Item = (usize, usize)> + Clone {
 /// `k`-column block.
 #[must_use]
 pub fn block_row_min(k: usize) -> usize {
-    (ROW_MIN / k.max(1)).max(1)
+    min_len(ROW_MIN, k)
+}
+
+/// Fewest items a task takes when each costs `per_item` of a `budget` of work, at least
+/// one; a zero `per_item` counts as one.
+#[must_use]
+pub fn min_len(budget: usize, per_item: usize) -> usize {
+    (budget / per_item.max(1)).max(1)
 }
 
 /// Runs `$body` with the const `$width` bound to the runtime column-group width `$w`
@@ -191,7 +210,7 @@ pub fn dot_pairs<const W: usize>(
             tail[j] += x[j] * y[j];
         }
     }
-    std::array::from_fn(|j| ((lanes[0][j] + lanes[1][j]) + (lanes[2][j] + lanes[3][j])) + tail[j])
+    std::array::from_fn(|j| combine(std::array::from_fn(|l| lanes[l][j]), tail[j]))
 }
 
 /// `W` consecutive entries of a row-major block, `start` the first one's flat index.
@@ -230,7 +249,7 @@ pub fn dot_with(a: &[f64], b: &[f64], partials: &mut [f64]) -> f64 {
 
 /// Operands a [`pass`] splits on [`DOT_CHUNK`] boundaries: a slice by chunk, [`Slots`]
 /// by entry, a pair chunk by chunk.
-pub trait Chunks: Send + Sized {
+pub(crate) trait Chunks: Send + Sized {
     /// One chunk.
     type Chunk: Send;
 
@@ -266,7 +285,7 @@ impl<'a> Chunks for &'a mut [f64] {
 }
 
 /// One entry per chunk, such as a second partial a [`pass`] writes beside its own.
-pub struct Slots<'a>(pub &'a mut [f64]);
+pub(crate) struct Slots<'a>(pub &'a mut [f64]);
 
 impl<'a> Chunks for Slots<'a> {
     type Chunk = &'a mut f64;
@@ -294,7 +313,7 @@ impl<A: Chunks, B: Chunks> Chunks for (A, B) {
 
 /// A row-major block of `.1` columns split into [`DOT_CHUNK`]-row chunks, so chunk `c`
 /// of every block operand holds the same rows; `.1` must be positive.
-pub struct Block<T>(pub T, pub usize);
+pub(crate) struct Block<T>(pub T, pub usize);
 
 impl<'a> Chunks for Block<&'a [f64]> {
     type Chunk = &'a [f64];
@@ -324,7 +343,7 @@ impl<'a> Chunks for Block<&'a mut [f64]> {
 /// chunk c, partials of chunk c)` writes one dot partial per column, and `sums[j]` adds
 /// column `j`'s partials in chunk order. Column `j` is therefore bitwise the one-column
 /// [`pass`] on any pool size. `partials` holds `k` entries per chunk; `k` is positive.
-pub fn block_pass<C: Chunks>(
+pub(crate) fn block_pass<C: Chunks>(
     operands: C,
     k: usize,
     partials: &mut [f64],
@@ -336,7 +355,7 @@ pub fn block_pass<C: Chunks>(
 }
 
 /// [`block_pass`] that leaves the partials for a later [`column_sums`].
-pub fn block_partials<C: Chunks>(
+pub(crate) fn block_partials<C: Chunks>(
     operands: C,
     k: usize,
     partials: &mut [f64],
@@ -391,7 +410,7 @@ pub fn block_dot_chunk(a: &[f64], b: &[f64], k: usize, partials: &mut [f64]) {
 /// Runs `body(k, chunk k)` over the chunks of `operands`, writing the dot partial each
 /// returns to `partials[k]`, and adds the partials in chunk order: one fused pass of a
 /// reduction, bitwise the same on any pool size. A plain loop when [`serial`].
-pub fn pass<C: Chunks>(
+pub(crate) fn pass<C: Chunks>(
     operands: C,
     partials: &mut [f64],
     body: impl Fn(usize, C::Chunk) -> f64 + Sync,

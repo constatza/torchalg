@@ -16,6 +16,7 @@ from dataclasses import replace
 
 import torch
 
+from torchalg.models.execution import DesignatedReason, NativeDirectionSpec
 from torchalg.models.state import CGState
 from torchalg.strategies.orthogonalization import (
     OrthogonalizationReport,
@@ -31,6 +32,15 @@ class DirectionStrategy(ABC):
     @abstractmethod
     def required_history_size(self) -> int | None:
         """Return the direction-history window this strategy requires."""
+
+    def native_loop(self) -> NativeDirectionSpec | DesignatedReason:
+        """Whether the native PCG loop implements this direction.
+
+        Returns:
+            NativeDirectionSpec | DesignatedReason: The spec when it does; else
+                ``DIRECTION_STRATEGY``, which keeps torch as the designated loop.
+        """
+        return DesignatedReason.DIRECTION_STRATEGY
 
     @abstractmethod
     def compute_direction(
@@ -84,6 +94,17 @@ class TwoTermRecurrenceStrategy(DirectionStrategy):
         if beta_formula != "fletcher_reeves":
             raise ValueError(f"Unsupported beta formula: {beta_formula}")
         self.beta_formula = beta_formula
+
+    def native_loop(self) -> NativeDirectionSpec | DesignatedReason:
+        """The native loop implements exactly this recurrence, not a subclass's variant.
+
+        Returns:
+            NativeDirectionSpec | DesignatedReason: The spec for this exact type, else
+                ``DIRECTION_STRATEGY``.
+        """
+        if type(self) is not TwoTermRecurrenceStrategy:
+            return DesignatedReason.DIRECTION_STRATEGY
+        return NativeDirectionSpec()
 
     @property
     def required_history_size(self) -> int:

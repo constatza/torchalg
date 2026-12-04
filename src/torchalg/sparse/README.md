@@ -24,8 +24,10 @@ algorithm based on the matrix representation they already own.
   and forward/backward, one column or a block), the weighted-Jacobi levels inside a cycle, the
   transfers and the coarse apply are native on the contract (float64 CPU CSR); the Jacobi prepare,
   the coarse factorization and the LS greedy are torch. The smoother's own `smooth` outside a
-  cycle is native for any host float64 shape of symmetric Gauss-Seidel (a `k > 1` block is one
-  block sweep) and torch for forward/backward, the latter reached only by the torch cycle (off the contract, or the oracle).
+  cycle is native for any host float64 shape of symmetric and block Gauss-Seidel (a `k > 1`
+  block is one block sweep) and raises `NativeLoopUnavailable(OPERAND_OFF_PREPARED)` on an
+  operand off the prepared host float64 matrix; the forward/backward smoother called directly
+  runs the torch triangular solves, its native sweeps exist only inside a compiled cycle.
 - Every public sparse preconditioner, smoother and coarsening (and the
   `vcycle_amg`/`wcycle_amg` factories) documents its cost in a `Cost:` docstring
   section: work `W`, bytes moved `Q`, depth `D`, kernel launches `L` and, where
@@ -70,9 +72,8 @@ it. Both implementations expose `solve(target)` with results equal to rounding:
   the extension checks). A `solve` target off the host or float64 raises
   `NativeLoopUnavailable(OPERAND_OFF_PREPARED)`. Equal to MKL to rounding (rel <= 1e-12). Inside the native PCG
   loop at more than one thread, a triangle whose dependency levels average at least 4096
-  rows substitutes level by level, rows of a level in parallel, bitwise equal to faer. A target that is not
-  float64 takes the inherited path, so the level-scheduled torch solve and
-  `with_identity_rows` (which rebuilds the copy) are inherited. `.to()` rebuilds the
+  rows substitutes level by level, rows of a level in parallel, bitwise equal to faer.
+  `with_identity_rows` (which rebuilds the copy) is inherited. `.to()` rebuilds the
   copy for the moved triangle or drops it; `copy`/`deepcopy` of the handle share it.
   The copy does not pickle: pickling drops it and a load rebuilds it, as `.to()` does.
   `native_copy` exposes that handle; `export_copy()` is what the native PCG loop reads: the
@@ -282,7 +283,8 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   cases.
 - Every prepared smoother also implements `residual(rhs, x) = rhs - A x`, and the
   V- and W-cycles form level residuals through it, so the operator each level
-  multiplies by is the one `prepare` stored. Sparse prepared smoothers and
+  multiplies by is the one `prepare` stored (every prepared smoother of both trees
+  implements it through `multigrid.residual.level_residual`). Sparse prepared smoothers and
   `SparseTransferOperator` store their CSR operators with int32 indices
   (`utils.csr_index.compact_csr_indices`): PyTorch's CPU sparse BLAS narrows
   int64 indices on every product, so narrowing once at setup makes SpMV
@@ -295,7 +297,10 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   which never read each other, update at once. A different linear operator from
   `GaussSeidelSmoother` (red-black on a 5-point grid), so cycles and iteration counts
   differ. On the CPU a float64 matrix gets `NativeSymmetricGaussSeidel` with
-  `order="multicolor"`: the extension stores each row's entries by colour (a counting
+  `order=native.SweepOrder.MULTICOLOR` (a `StrEnum` whose values are the strings the
+  extension takes; `prepare_csr_gauss_seidel` accepts either the member or its string and
+  converts once, and `_prepare_torch` matches the order to its torch sweeps; the torch fallback sweeps with `multigrid.multicolor`'s `ColorClass` and
+  `multicolor_sweeps`, shared with the dense tree): the extension stores each row's entries by colour (a counting
   sort per row) and runs each class as one parallel level over `torch.get_num_threads()`
   threads when some class exceeds 512 rows (`levels::splits`), else row by row in the
   same order (classes that narrow were measured 8x slower with the atomic copies, on
@@ -340,9 +345,10 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   predicate the native PCG loops use (`utils.native.native_contract` on the finest matrix:
   float64 CPU CSR), and only then looks the device type up in
   `multigrid.cycle.CYCLE_EXPORT_BY_DEVICE`, whose entries only compile (`Compiled`) or
-  refuse (`Refused`); importing this package registers `_native_cycle.compile_native_cycle`
-  for `"cpu"` (every smoother it compiles lives here, so importing one registers it), and
-  no preset wires it separately. `prepare_hierarchy` returns `PreparedLevels`, and
+  refuse (`Refused`); the package `__init__` calls `register_cycle_export("cpu",
+  _native_cycle.compile_native_cycle)` (the registry is a read-only `MappingProxyType`; every
+  smoother it compiles lives here, so importing one registers it), and no preset wires it
+  separately. The compiler maps `VGamma.corrections` / `WGamma.corrections` to the native gamma. `prepare_hierarchy` returns `PreparedLevels`, and
   `PreparedLevels.exported(form)` is the only way to the `PreparedHierarchy` a cycle
   applies (it holds the `PreparedLevels` and the form; a direct construction raises), so
   no hierarchy reaches a solve without a form. The form is a closed sum:
@@ -355,13 +361,13 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   (`utils.native.csr_fits`) before it narrows an index or copies anything, so refusing
   costs one pass over the level kinds. On the contract it narrows each level CSR once and
   copies the whole prepared hierarchy into the extension
-  (`NativeCycle`, `utils.native.multigrid`) when every level exports: float64 CSR level
+  (`NativeCycle`, `utils.native._multigrid`) when every level exports: float64 CSR level
   matrices and transfers whose indices fit 32 bits (`utils.native.csr_operand`
   narrows int64) or a float64 dense basis transfer (`DenseTransferOperator`, POD2G), the
   native Gauss-Seidel, the forward/backward Gauss-Seidel
   (`PreparedForwardBackwardGaussSeidel`, TOMS 2018: forward sweeps pre-smoothing from zero,
   backward sweeps post-smoothing, the direction bound to the cycle's pre/post role as the
-  torch smoother binds it) or the weighted-Jacobi smoother (`PreparedJacobi`'s matrix and
+  torch smoother binds it) or the weighted-Jacobi smoother (`multigrid.jacobi.PreparedJacobi`, the class the dense tree uses too: its matrix and
   `omega / diag`) or block Gauss-Seidel (`PreparedBlockGaussSeidel` over native sweeps), and the dense LU or
   (pseudo-)inverse coarse solve. BootCMatch compiles each
   hierarchy of its composite, then the composite over them
@@ -373,21 +379,25 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   with no native form) makes the
   composite `Refused`, never half native; otherwise it is the hierarchies' `TorchCycle`.
   Its setup, which applies its own composite, runs a separate cycle built with
-  `keep_torch_cycle` (`_build_setup_cycle`; the solve cycle then `prepare`s the returned
+  `keep_torch_cycle` (`BootCMatchBackend.setup_export`; the solve cycle then `prepare`s the returned
   hierarchies), so the hierarchies are bitwise the torch path's for any number of them
   and only the solve-time composite is native. `apply` then runs one extension call per
   float64 `(n,)` column or `(n, k)` block; a block runs one k-wide
   cycle that reads every level matrix, sweep, transfer and coarse factor once for all
   columns (column groups of 8 on stack accumulators), with column `j` bitwise the
   one-column cycle of `rhs[:, j]` at any pool size (`Hierarchy::apply_block_into`).
-  Float32 operands keep the torch cycle; autograd: unsupported (raises
+  A float32 operand into a compiled float64 hierarchy raises
+  `NativeLoopUnavailable(OPERAND_OFF_PREPARED)`: a hierarchy prepared from a float32 matrix
+  runs the torch cycle; autograd: unsupported (raises
   `AutogradUnsupported` at setup and solve). A `Refused` hierarchy has no silent torch
   cycle on the contract: an apply to a float64 CPU right-hand side (a direct `apply`, FCG,
   a forced torch loop) raises `NativeLoopUnavailable(NO_EXPORT)`, as does a native PCG
-  plan; other right-hand sides run the torch cycle. `KCycle` compiles through the same
+  plan; other right-hand sides run the torch cycle. Each level piece's native exporter lives in `NATIVE_SMOOTHER_BY_TYPE`,
+  `NATIVE_TRANSFER_BY_TYPE` or `NATIVE_COARSE_BY_TYPE` (`amg/_native_cycle.py`, read-only maps
+  keyed on the exact prepared type, consulted at prepare time); a type outside them refuses the cycle. `KCycle` compiles through the same
   default export (`CycleShape` gamma `KCycleGamma(threshold)`, one of the closed `VGamma | WGamma |
   KCycleGamma` the compiler matches exhaustively; `Gamma::K` in
-  `multigrid.rs`): below every intermediate level the inner flexible-CG steps keep the
+  `multigrid/mod.rs`): below every intermediate level the inner flexible-CG steps keep the
   torch scalar expressions and early-stop test, so one apply equals the torch K-cycle to
   rounding; being nonlinear in its input, a block runs column by column (column `j`
   bitwise the one-column apply; the inner dots and norms reuse a partials buffer kept in
@@ -418,14 +428,14 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   native against torch at lap2d n = 50 176 and 99 856 and box3d n = 64 000, 4 threads:
   aggregation 0.98x, 1.17x and 0.99x (parity within the 5 % run-to-run scatter), POD
   two-grid 1.14-1.19x, BootCMatch V 1.21-1.81x and K 1.37-1.80x. A single-hierarchy preconditioner whose
-  cycle compiled also runs inside the native PCG and batched PCG loops: `AMGPreconditioner.cycle_form`
-  hands the `Compiled` form to `_native_pcg.preconditioner_export`, which matches the form
+  cycle compiled also runs inside the native PCG and batched PCG loops: `AMGPreconditioner.native_pcg_preconditioner`
+  hands its `cycle_form` to `multigrid.cycle.cycle_export`, which matches the form
   exhaustively and takes the `NativeCycle`'s
   `native_pcg_preconditioner()` (`utils.native.PcgMultigrid`), so a whole PCG solve is
   one extension call; BootCMatch's `cycle_form` hands its `Compiled(NativeCycle)` the
   same way (one apply within rel 1e-12 of the torch composite, identical PCG iterations,
   `tests/native/test_bootcmatch_composite_parity.py`). A move (`.to`) turns every form into
-  `Undecided` (`CycleForm.moved_to`), and so does pickling a `Compiled` one (it pickles as
+  `Undecided` (`PreparedHierarchy.moved_to`), and so does pickling a `Compiled` one (it pickles as
   `Undecided`); `apply`, `form` and the native loops reject `Undecided`
   (`HierarchyNotPreparedError`), and `AMGPreconditioner` (`_apply`, `__setstate__`) and
   BootCMatch (`_apply`, and `__setstate__` for the sparse class, which then compiles the
@@ -558,6 +568,8 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   path, missing diagonals read `0.0`); the torch path scatters masked values instead of
   boolean-indexing them, and its `repeat_interleave` row-index expansion passes
   `output_size`, so neither reads a count back from the device.
+- The compatible-relaxation loop (`hcr_operator`, `cr_rate`, `cr_loop`) is shared with the dense tree in
+  `torchalg.multigrid.compatible_relaxation`; the sparse tree supplies only the independent set.
 - The compatible-relaxation independent set (`_compatible_relaxation._independent_set_of`)
   weighs each candidate by its fine neighbours plus its CR measure and picks the heaviest
   first, updating weights like a classical AMG first pass ([AD11] Sec. 4.2, Brannick and

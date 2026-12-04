@@ -7,7 +7,8 @@ predictor ports, and concrete torch-native preconditioner implementations.
 depend on those abstractions; `factories.py` is the composition root that may
 instantiate concrete implementations such as `JacobiPreconditioner`. `Identity` is
 defined in `base.py` (the null object a solver defaults to) and re-exported by
-`implementations`, so the solver needs no concrete import.
+`implementations`, so the solver needs no concrete import. `Identity` exports itself to the
+native PCG loop (`native_pcg_preconditioner()`, exact type only).
 
 Every public dense preconditioner, smoother and coarsening (and the
 `vcycle_amg`/`wcycle_amg`/`pod2g_preconditioner` factories) documents its cost in
@@ -157,12 +158,12 @@ one packed host read per call, no `bincount` or `nonzero`), `_node_strength.py`
 (symmetric strength on the node graph; coarse levels carry `k` dofs per node,
 strength uses block Frobenius norms), `_prolongation.py` (Jacobi prolongator
 smoothing with `omega / rho(D^-1 A)` and the bridging prolongator),
-`_spectral.py` (restarted-Arnoldi estimate of `rho`, random start, ~1 %
+`utils.spectral` (restarted-Arnoldi estimate of `rho`, random start, ~1 %
 tolerance), and `_relaxation.py` (symmetric Gauss-Seidel as triangular solves;
 PyAMG's aSA `gauss_seidel` relaxes point by point on its BSR levels too, hence
 identical). Candidate construction
 applies the hierarchy with PyAMG's symmetric-GS V(1,1)-cycle and a
-pseudo-inverse coarse solve (`cycle.pseudo_inverse_solve`), so setup remains
+pseudo-inverse coarse solve (`multigrid.pseudo_inverse_coarse_solver`), so setup remains
 faithful to PyAMG. The public preconditioner's solve-time V(1,1)-cycle also
 defaults to symmetric Gauss-Seidel (`GaussSeidelSmoother`, PyAMG's
 `prepostsmoother`): against weighted Jacobi at `1 / rho` and `(4/3) / rho` and
@@ -270,8 +271,8 @@ the candidate count on each aggregation-coarsened level, as in PyAMG's BSR level
 the cycle's `CycleForm` (`Compiled | TorchCycle | Refused`) through its `export`, by
 default `multigrid.cycle.export_registered`: off the native contract
 (`utils.native.native_contract` on the finest matrix) `TorchCycle` (`TorchCycleCause.OFF_CONTRACT`; `keep_torch_cycle` gives `KEPT`), on it the compiler of
-the device registry `CYCLE_EXPORT_BY_DEVICE`, `Refused` for a device with none (see
-`sparse/README.md` for the CPU compiler). `PreparedLevels.exported(form)` gives the
+the read-only device registry `CYCLE_EXPORT_BY_DEVICE` (filled by `register_cycle_export`), `Refused` for a device with none (see
+`sparse/README.md` for the CPU compiler). `VCycle`, `WCycle` and `KCycle` share one private `_RecursiveCycle` (prepare, form, apply, level recursion) and each defines only its coarse correction; `VGamma.corrections` and `WGamma.corrections` name the V and W counts, and a `KCycle`'s threshold lives only in its `KCycleGamma`. `multigrid.cycle.cycle_export(form)` is the form's `utils.native.PcgExport` (a `Compiled` cycle's export, else the `RefusalReason` of its `TorchCycle` cause or `Refused`); `AMGPreconditioner.native_pcg_preconditioner()` returns it. `PreparedLevels.exported(form)` gives the
 `PreparedHierarchy` it applies, which holds the `PreparedLevels` and the form and cannot
 be built any other way. A cycle's `apply` takes a `PreparedHierarchy`, runs a `Compiled`
 form for the operands it takes, raises `NativeLoopUnavailable(NO_EXPORT)` for a `Refused`
@@ -392,10 +393,16 @@ configuration and exposes `prepare(A) -> PreparedSmoother`; `cycle.prepare(hiera
 (called by `AMGPreconditioner.setup()` and by the BootCMatch/bootstrap setup loops) binds
 one prepared smoother to every non-coarsest level, once and idempotently. A
 `PreparedSmoother` offers `smooth(rhs, x, steps)` and `smooth_from_zero(rhs, steps)`
-for a vector `(n,)` or a block of columns `(n, k)`. `PreparedJacobi` holds
+for a vector `(n,)` or a block of columns `(n, k)`. `PreparedJacobi` (`multigrid/jacobi.py`, shared with the sparse tree, which
+builds `diag_inv` in CSR) holds
 `diag_inv = omega / diag` (zero where `|diag|` is near zero) with `omega` resolved
 eagerly in `prepare`; sweeps are `x + diag_inv * (rhs - A @ x)` with no clone, and
-`smooth_from_zero` starts from `diag_inv * rhs`. `PreparedSymmetricGaussSeidel`
+`smooth_from_zero` starts from `diag_inv * rhs`. The multicolour sweep (`ColorClass`,
+`multicolor_sweeps`) is `multigrid/multicolor.py`'s, shared likewise; `amg/_multicolor.py` keeps
+only the dense colour split. One `ZERO_PIVOT_TOL` (`utils/numerics.py`, `1e-14`) is the
+zero-diagonal threshold of every smoother, strength and least-squares guard in both trees, and
+`resolve_jacobi_default` (`multigrid/jacobi.py`) takes a Jacobi factory, each tree wrapping it
+with its own `JacobiSmoother`. `PreparedSymmetricGaussSeidel`
 (`amg/_relaxation.py`) holds the forward and backward triangular systems:
 `solve_triangular` reads the triangle of `A` in place and a triangle is copied
 only when rows are frozen (zero diagonal, or outside `rows`); the freezing mask
@@ -437,6 +444,13 @@ AMG hierarchy depth is counted as total levels, including the finest matrix.
 plus one coarse level; `n_levels=1` is rejected because it would bypass
 coarsening and reduce to a direct dense solve on the original system.
 
+Both trees' `AggregationCoarsening` and `TargetDimensionCoarsening` subclass
+`multigrid.aggregation.AggregationCoarseningCore` and `TargetDimensionCoarseningCore`
+(level build, near-null-space handling, theta search); a tree supplies one frozen
+`AggregationKernels` record (its aggregation, tentative, prolongation, Galerkin and
+transfer kernels) and one `TargetDimensionBackend` (its probe, candidate class and
+memoized build), and keeps the public name and the Cost-documented `build_transfer`.
+
 `TargetDimensionCoarsening` wraps `AggregationCoarsening` from the outside to
 give it the same "set the coarse dimension directly" ergonomics
 `PODCoarseningStrategy`'s `rank` already has: realized coarse dimension vs.
@@ -471,7 +485,9 @@ Brandt/Brannick/Kahl/Livshits, SIAM J. Sci. Comput. 33(2), 2011): unlike
 strength-of-connection measure and the interpolation weights are all
 derived from test vectors instead of `A`'s raw entries or an M-matrix sign
 assumption. `_compatible_relaxation.py` (compatible relaxation, choosing
-`C`: each stage restarts from one fixed random vector and adds an independent set of the
+`C`; `hcr_operator`, `cr_rate` and the outer loop `cr_loop` live in
+`torchalg.multigrid.compatible_relaxation`, shared with the sparse tree, and this module
+supplies the dense `_independent_set_of` they are bound to: each stage restarts from one fixed random vector and adds an independent set of the
 slow-to-converge candidates, weighted by fine neighbours plus measure as in Brannick and
 Falgout's Algorithm 3.1, [AD11] Sec. 4.2), `_algebraic_distance.py` (the algebraic-distance strength graph
 `M_d`) and `_least_squares.py` (LS/LSR interpolation, greedy
@@ -634,7 +650,12 @@ The test vectors are drawn uniform on `[0, 1)` (the `draw` source), whereas
 [STATUS14] draws them from `N(0, 1)` (Sec. 3, before Table 1). This is a
 known deviation, kept as it is.
 
-`BootCMatchPreconditioner` (`amg/bootcmatch.py`, CSR sibling in `torchalg.sparse`) runs
+`BootCMatchPreconditioner` (`amg/bootcmatch.py`, CSR sibling in `torchalg.sparse`) is a thin
+subclass of `multigrid.bootcmatch_composite.BootCMatchComposite` (setup, apply, device moves,
+`hierarchies`), which each tree parameterizes with one frozen `BootCMatchBackend` record
+(coarsening class, Jacobi default, V-cycle builder, random source, and a `setup_export` for
+the bootstrap's own cycle); the dense tree has no native export, the sparse subclass adds the
+composite's `cycle_form` and `native_pcg_preconditioner`. It runs
 `multigrid.bootcmatch_setup.BootCMatchSetup`: hierarchies built by compatible weighted
 matching, composed multiplicatively until the measured rate meets `rho_desired`, and
 applied in symmetrized order (`B_0 .. B_{r-1} .. B_0`). Its

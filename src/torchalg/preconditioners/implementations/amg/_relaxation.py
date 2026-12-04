@@ -29,6 +29,8 @@ from dataclasses import dataclass
 
 import torch
 
+from torchalg.multigrid.residual import level_residual
+
 
 @dataclass(frozen=True, slots=True)
 class _PreparedSweep:
@@ -166,7 +168,7 @@ class PreparedSymmetricGaussSeidel:
         Returns:
             torch.Tensor: Residual, same shape as ``rhs``.
         """
-        return rhs - self.matrix @ x
+        return level_residual(self.matrix, rhs, x)
 
     def smooth(self, rhs: torch.Tensor, x: torch.Tensor, steps: int) -> torch.Tensor:
         """Apply ``steps`` symmetric iterations (forward then backward) from ``x``.

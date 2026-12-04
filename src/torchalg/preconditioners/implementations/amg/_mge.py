@@ -115,7 +115,7 @@ _NEAR_ZERO_NORM_TOL = 1e-14
 """Below this ``T``-norm, a relaxed eigenvector is treated as a degenerate
 collapse to (near) zero rather than divided by near-zero - the package-wide
 treat-as-degenerate convention, shared with ``_least_squares.py``'s
-``_NEAR_ZERO_DIAGONAL_TOL``/``_algebraic_distance.py``'s
+``ZERO_PIVOT_TOL``/``_algebraic_distance.py``'s
 ``_NEAR_ZERO_ENERGY_TOL``. Reachable when the shifted matrix happens to make
 relaxation converge exactly (e.g. a diagonal shifted matrix, where
 Gauss-Seidel solves the homogeneous system exactly in one sweep, to the

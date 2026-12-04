@@ -136,7 +136,6 @@ def flexible_cg(
         preconditioner=precond_strategy,
         convergence_criterion=CombinedToleranceCriterion(rtol=rtol, atol=atol, norm=norm),
         iteration_history=_iteration_history(trace_mode_enum, x_exact=x_exact),
-        trace_mode=trace_mode_enum,
     )
     return solver.solve(
         A,
@@ -258,7 +257,6 @@ def pcg(
         reorthogonalization=reorthogonalization,
         beta_formula=beta_formula,
         iteration_history=_iteration_history(trace_mode_enum, x_exact=x_exact),
-        trace_mode=trace_mode_enum,
     )
     return solver.solve(
         A,

@@ -179,11 +179,14 @@ class GaussSeidel:
     ) -> NDArray[np.float64]:
         """Return the iterate after ``steps`` symmetric iterations from ``x`` (``None``: zero).
 
-        Rows outside ``active`` keep their starting value. ``threads`` above one runs on the
-        shared pool of that size; the result does not depend on it.
+        Rows outside ``active`` keep their starting value. The call runs on the shared pool
+        of ``threads`` threads; the result does not depend on it.
         """
     def __deepcopy__(self, memo: object) -> Self: ...
     def __copy__(self) -> Self: ...
+
+type SweepOrderName = Literal["natural", "multicolor"]
+"""The row orders of ``gauss_seidel``: the values of ``utils.native.SweepOrder``."""
 
 def gauss_seidel(
     crow: IndexArray,
@@ -191,7 +194,7 @@ def gauss_seidel(
     values: NDArray[np.float64],
     n: int,
     zero_pivot_tol: float,
-    order: Literal["natural", "multicolor"] = "natural",
+    order: SweepOrderName = "natural",
 ) -> GaussSeidel:
     """Return symmetric Gauss-Seidel on a square CSR matrix swept in ``order``; small pivots freeze their row."""
 
@@ -205,7 +208,7 @@ the stored count does not fit."""
 
 type MultigridSmoother = (
     tuple[Literal["jacobi"], CsrArg, NDArray[np.float64]]
-    | tuple[Literal["gauss_seidel"], CsrArg, float, Literal["natural", "multicolor"]]
+    | tuple[Literal["gauss_seidel"], CsrArg, float, str]
     | tuple[Literal["forward_backward_gauss_seidel"], CsrArg, float]
     | tuple[
         Literal["block_gauss_seidel"],
@@ -214,7 +217,7 @@ type MultigridSmoother = (
         int,
         CsrArg,
         float,
-        Literal["natural", "multicolor"],
+        str,
     ]
 )
 """Weighted Jacobi ``("jacobi", A, omega / diag(A))``, symmetric Gauss-Seidel

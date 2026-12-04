@@ -16,16 +16,16 @@ from torchalg.models.execution import (
     LoopReport,
     NativeApply,
     NativeLoop,
-    NativeLoopUnavailable,
     PlacementDecision,
     PlacementSource,
     RefusalReason,
     TorchLoop,
+    resolve_attempt,
 )
 from torchalg.models.protocols import HasEnergyDecrement, HasVectors
 from torchalg.models.result import SolverResult
 from torchalg.models.state import SolverState
-from torchalg.monitoring import IterationHistory, TraceMode
+from torchalg.monitoring import ErrorSource, FromVectors, IterationHistory, TraceMode
 from torchalg.placement import choose_device, placement_problem
 from torchalg.preconditioners.base import Preconditioner, PreconditionerContext
 from torchalg.strategies.convergence import IConvergenceCriterion
@@ -38,6 +38,29 @@ DEFAULT_RTOL = 1e-6
 DEFAULT_ATOL = 1e-14
 
 type LinearSystemOperator = Callable[[torch.Tensor], torch.Tensor] | torch.Tensor
+
+
+def matvec_operator(A: LinearSystemOperator) -> Callable[[torch.Tensor], torch.Tensor]:
+    """Wrap dense tensors and callables behind a matvec callable.
+
+    Cost:
+        A CSR system matrix is applied through int32 indices when they
+        address it (``compact_csr_indices``): the CPU sparse BLAS works on
+        32-bit indices, so with int64 ones every ``A @ v`` first copies and
+        narrows both index arrays, about 8% of one iteration at lap2d
+        ``n = 10 000``. The narrowing costs ``O(n + nnz)`` once per solve and
+        reuses the values tensor; the caller's matrix is not modified. Dense, COO and
+        callable operators are untouched.
+    """
+    if not isinstance(A, torch.Tensor):
+        return A
+
+    matrix = compact_csr_indices(A)
+
+    def _matvec(vector: torch.Tensor) -> torch.Tensor:
+        return matrix @ vector
+
+    return _matvec
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,7 +90,6 @@ class IterativeSolverBase[S: SolverState](ABC):
         self,
         *,
         iteration_history: IterationHistory | None = None,
-        trace_mode: TraceMode = TraceMode.MINIMAL,
         loop: LoopPolicy = LoopPolicy.AUTO,
     ) -> None:
         """Initialize common solver monitoring configuration.
@@ -83,8 +105,12 @@ class IterativeSolverBase[S: SolverState](ABC):
             if iteration_history is not None
             else IterationHistory(mode=TraceMode.DISABLED)
         )
-        self.trace_mode = trace_mode
         self.loop = loop
+
+    @property
+    @abstractmethod
+    def preconditioner(self) -> Preconditioner:
+        """The preconditioner ``solve`` moves onto the solve's device and places by."""
 
     def solve(
         self,
@@ -149,7 +175,7 @@ class IterativeSolverBase[S: SolverState](ABC):
         with torch.inference_mode():
             self._validate_system(A, b, x0)
             placement = self._decide_placement(A, b, device)
-            A, b, x0 = self._place_on_device(A, b, x0, device=placement.device)
+            A, b, x0 = self._place_on_device(A, b, x0, placement=placement)
 
             rtol_eff = DEFAULT_RTOL if rtol is None else rtol
             atol_eff = DEFAULT_ATOL if atol is None else atol
@@ -249,12 +275,12 @@ class IterativeSolverBase[S: SolverState](ABC):
         b: torch.Tensor,
         x0: torch.Tensor | None,
         *,
-        device: torch.device | None = None,
+        placement: PlacementDecision,
     ) -> tuple[LinearSystemOperator, torch.Tensor, torch.Tensor | None]:
-        """Move the system and preconditioner onto the given or autodetected device.
+        """Move the system and preconditioner onto the device ``placement`` chose.
 
-        Callers who pass no ``device`` keep a system matrix that already lives
-        on an accelerator where it is; a CPU-resident one gets the cost-based
+        ``placement`` comes from ``_decide_placement``: callers who pass no ``device`` keep a
+        system matrix that already lives on an accelerator where it is; a CPU-resident one gets the cost-based
         choice of :func:`torchalg.placement.choose_device`: CUDA only where
         the GPU is expected to beat the CPU for this matrix size and
         preconditioner (a sequential-sweep preconditioner such as IC(0) stays
@@ -277,16 +303,15 @@ class IterativeSolverBase[S: SolverState](ABC):
             A (LinearSystemOperator): System matrix or matvec callable.
             b (torch.Tensor): RHS vector.
             x0 (torch.Tensor | None): Optional initial guess.
-            device (torch.device | None): Explicit target device; ``None``
-                keeps an accelerator-resident matrix in place and otherwise
-                chooses by cost via :func:`torchalg.placement.choose_device`.
+            placement (PlacementDecision): The solve's device decision, computed
+                once by ``solve``.
 
         Returns:
             tuple[LinearSystemOperator, torch.Tensor, torch.Tensor | None]:
                 ``A``, ``b``, ``x0`` moved onto the resolved device.
         """
-        preconditioner = getattr(self, "preconditioner", None)
-        device = self._decide_placement(A, b, device).device
+        preconditioner = self.preconditioner
+        device = placement.device
         if isinstance(A, torch.Tensor):
             # Narrowed before the move, so a host-to-device copy carries half the index bytes.
             A = compact_csr_indices(A).to(device)
@@ -303,7 +328,7 @@ class IterativeSolverBase[S: SolverState](ABC):
         """The device of a solve and who chose it: the caller's ``device`` or the policy."""
         if device is not None:
             return PlacementDecision(device, PlacementSource.CALLER)
-        return self._resolve_device(A, b, getattr(self, "preconditioner", None))
+        return self._resolve_device(A, b, self.preconditioner)
 
     @staticmethod
     def _resolve_device(
@@ -323,26 +348,8 @@ class IterativeSolverBase[S: SolverState](ABC):
         return PlacementDecision(device, PlacementSource.POLICY)
 
     def _prepare_operator(self, A: LinearSystemOperator) -> Callable[[torch.Tensor], torch.Tensor]:
-        """Wrap dense tensors and callables behind a matvec callable.
-
-        Cost:
-            A CSR system matrix is applied through int32 indices when they
-            address it (``compact_csr_indices``): the CPU sparse BLAS works on
-            32-bit indices, so with int64 ones every ``A @ v`` first copies and
-            narrows both index arrays, about 8% of one iteration at lap2d
-            ``n = 10 000``. The narrowing costs ``O(n + nnz)`` once per solve and
-            reuses the values tensor; the caller's matrix is not modified. Dense, COO and callable operators are
-            untouched.
-        """
-        if callable(A):
-            return cast(Callable[[torch.Tensor], torch.Tensor], A)
-
-        matrix = compact_csr_indices(A)
-
-        def _matvec(vector: torch.Tensor) -> torch.Tensor:
-            return matrix @ vector
-
-        return _matvec
+        """Wrap dense tensors and callables behind a matvec callable; see ``matvec_operator``."""
+        return matvec_operator(A)
 
     def _torch_final_state(
         self,
@@ -355,10 +362,11 @@ class IterativeSolverBase[S: SolverState](ABC):
     ) -> S:
         """Run the iteration loop in torch, logging every state, and return the last."""
         state = self._initialize_state(linear_op, b, x0, maxiter=maxiter)
-        self._log_state(state)
+        log_state = self._state_logger(state)
+        log_state(state)
         while not self._check_stopping(state, rtol, atol, maxiter):
             state = self._iterate_step(linear_op, state)
-            self._log_state(state)
+            log_state(state)
         return state
 
     def _attempt_native(
@@ -378,11 +386,9 @@ class IterativeSolverBase[S: SolverState](ABC):
         if policy is LoopPolicy.TORCH:
             return TorchLoop(DesignatedReason.FORCED)
         attempt = self._native_final_state(A, b, x0, maxiter)
-        if isinstance(attempt, NativeRefusal):
-            raise NativeLoopUnavailable(attempt.reason)
-        if policy is LoopPolicy.NATIVE and isinstance(attempt, TorchLoop):
-            raise NativeLoopUnavailable(attempt.reason)
-        return attempt
+        if isinstance(attempt, NativeFinal):
+            return attempt
+        return TorchLoop(resolve_attempt(policy, attempt.reason))
 
     def _native_final_state(
         self,
@@ -439,33 +445,38 @@ class IterativeSolverBase[S: SolverState](ABC):
     ) -> SolverResult:
         """Build the final solver result."""
 
-    def _log_state(self, state: S) -> None:
-        """Log continuous iteration telemetry if enabled.
+    def _state_logger(self, initial: S) -> Callable[[S], None]:
+        """The per-iteration telemetry logger for states of ``initial``'s type.
 
-        ``self.iteration_history`` is always a real object (never None);
-        its own ``log_iteration()`` method has the guard that makes
+        The state type is fixed for a solve, so which optional state
+        capabilities (``HasVectors`` for the A-norm error, ``HasEnergyDecrement``)
+        the loop reads is resolved here once instead of by an ``isinstance``
+        per iteration. ``self.iteration_history`` is always a real object (never
+        None); its own ``log_iteration()`` has the guard that makes
         ``TraceMode.DISABLED`` a no-op.
         """
-        residual = None
-        solution = None
-        if isinstance(state, HasVectors) and self.iteration_history.x_exact is not None:
-            residual = state.r
-            solution = state.u
-
-        energy_decrement = None
-        if isinstance(state, HasEnergyDecrement):
-            energy_decrement = state.energy_decrement
+        history = self.iteration_history
+        reads_vectors = isinstance(initial, HasVectors) and history.x_exact is not None
+        reads_energy = isinstance(initial, HasEnergyDecrement)
 
         # residual_norm/energy_decrement may be 0-d tensors here; passed through
         # unconverted since ScalarHistory.add() already casts to float internally
         # (monitoring/storage.py) — converting here too would be a second,
         # redundant device sync for the same value.
-        self.iteration_history.log_iteration(
-            residual_norm=state.residual_norm,
-            residual=residual,
-            solution=solution,
-            energy_decrement=energy_decrement,
-        )
+        def log_state(state: S) -> None:
+            error: ErrorSource | None = None
+            if reads_vectors:
+                vectors = cast(HasVectors, state)
+                error = FromVectors(residual=vectors.r, solution=vectors.u)
+            history.log_iteration(
+                residual_norm=state.residual_norm,
+                energy_decrement=(
+                    cast(HasEnergyDecrement, state).energy_decrement if reads_energy else None
+                ),
+                error=error,
+            )
+
+        return log_state
 
     def _apply_preconditioner(
         self,

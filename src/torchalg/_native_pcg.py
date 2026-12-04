@@ -11,8 +11,7 @@ strategy with no native loop: FCG, reorthogonalized PCG) for the torch loop; or 
 ``CombinedToleranceCriterion`` on the Euclidean norm, no loop registered in
 ``NATIVE_PCG_BY_DEVICE``, indices that do not fit 32 bits, or a preconditioner that does
 not export a ``native.PcgPreconditioner`` (the identity directly; others through
-``ExportsPcgPreconditioner``, multigrid through the ``Compiled`` form that
-``HasCycleForm`` hands over).
+``ExportsPcgPreconditioner``, multigrid through the ``Compiled`` form of its cycle).
 
 The operator may be a ``DeflatedOperator`` (``deflated_pcg``): ``P A`` for a float64 CSR
 ``A`` and a ``Deflation`` whose ``A Z``, ``Z`` and Cholesky factor are float64 on the CPU.
@@ -50,91 +49,29 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Protocol, assert_never, runtime_checkable
+from typing import assert_never
 
 import torch
 
 from torchalg.deflation import DeflatedOperator, Deflation
 from torchalg.models.execution import DesignatedReason, NativeApply, RefusalReason
-from torchalg.multigrid.hierarchy import Compiled, Refused, TorchCycle, TorchCycleCause
-from torchalg.preconditioners.base import Identity, Preconditioner
-from torchalg.strategies.convergence import CombinedToleranceCriterion, IConvergenceCriterion
-from torchalg.strategies.direction import DirectionStrategy, TwoTermRecurrenceStrategy
-from torchalg.strategies.norms import euclidean_norm
+from torchalg.preconditioners.base import Preconditioner
+from torchalg.strategies.convergence import IConvergenceCriterion
+from torchalg.strategies.direction import DirectionStrategy
 from torchalg.utils import native
 
-if TYPE_CHECKING:
-    from torchalg.multigrid.hierarchy import DecidedForm
 
-
-@runtime_checkable
-class ExportsPcgPreconditioner(Protocol):
-    """A preconditioner the native PCG loop can apply itself."""
-
-    def native_pcg_preconditioner(self) -> native.PcgPreconditioner | None:
-        """The loop's copy of this preconditioner, or ``None`` when it does not qualify."""
-        ...
-
-
-@runtime_checkable
-class HasCycleForm(Protocol):
-    """A preconditioner whose apply is one multigrid cycle (``AMGPreconditioner``)."""
-
-    def cycle_form(self) -> DecidedForm:
-        """How its cycle runs: ``Compiled``, ``TorchCycle`` or ``Refused``."""
-        ...
-
-
-type Export = native.PcgPreconditioner | RefusalReason
-"""The native loop's form of a preconditioner, or why the loop does not apply it."""
-
-
-def _cycle_export(form: DecidedForm) -> Export:
-    """The native loop's form of a cycle, or why it has none.
-
-    The shared cycle decides the contract on the hierarchy's own finest matrix and again
-    after every move and load, so a ``TorchCycle`` meets an on-contract solve only when the
-    preconditioner was set up off the contract (another dtype or device):
-    ``PRECONDITIONER_OFF_CONTRACT``. ``Refused`` is ``NO_EXPORT``.
-    """
-    match form:
-        case Compiled(cycle=compiled):
-            if not isinstance(compiled, ExportsPcgPreconditioner):
-                return RefusalReason.NO_EXPORT
-            export = compiled.native_pcg_preconditioner()
-            return RefusalReason.NO_EXPORT if export is None else export
-        case TorchCycle(cause=cause):
-            match cause:
-                case TorchCycleCause.OFF_CONTRACT:
-                    return RefusalReason.PRECONDITIONER_OFF_CONTRACT
-                case TorchCycleCause.KEPT:
-                    return RefusalReason.TORCH_CYCLE_KEPT
-                case unreachable:
-                    assert_never(unreachable)
-        case Refused():
-            return RefusalReason.NO_EXPORT
-        case unreachable:
-            assert_never(unreachable)
-
-
-def preconditioner_export(preconditioner: Preconditioner) -> Export:
+def preconditioner_export(preconditioner: Preconditioner) -> native.PcgExport:
     """The native loop's form of ``preconditioner``, or why the loop cannot apply it.
 
     Args:
         preconditioner (Preconditioner): The solver's preconditioner.
 
     Returns:
-        Export: Its export, else ``NO_EXPORT``; for a multigrid cycle set up off the
-            contract ``PRECONDITIONER_OFF_CONTRACT``.
+        native.PcgExport: Its export, else ``NO_EXPORT``; for a multigrid cycle set up off
+            the contract ``PRECONDITIONER_OFF_CONTRACT``.
     """
-    if type(preconditioner) is Identity:
-        return native.PcgIdentity()
-    if isinstance(preconditioner, ExportsPcgPreconditioner):
-        export = preconditioner.native_pcg_preconditioner()
-        return RefusalReason.NO_EXPORT if export is None else export
-    if isinstance(preconditioner, HasCycleForm):
-        return _cycle_export(preconditioner.cycle_form())
-    return RefusalReason.NO_EXPORT
+    return native.pcg_export(preconditioner)
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,7 +152,7 @@ def _native_vector(tensor: torch.Tensor | None, b: torch.Tensor) -> bool:
     """``tensor`` absent, or shaped as ``b`` and native on its device."""
     if tensor is None:
         return True
-    return tensor.shape == b.shape and native.contract_operand(tensor)
+    return tensor.shape == b.shape and native.host_operand(tensor)
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,10 +193,10 @@ def parse_contract(
         return DesignatedReason.CALLABLE_OPERATOR
     if operator.device.type != "cpu":
         return DesignatedReason.DEVICE
-    if not (native.contract_operand(b) and all(_native_vector(v, b) for v in vectors)):
+    if not (native.host_operand(b) and all(_native_vector(v, b) for v in vectors)):
         return DesignatedReason.OPERANDS
     if deflation is not None and not all(
-        native.contract_operand(t)
+        native.host_operand(t)
         for t in (deflation.operator_basis, deflation.basis, deflation.coarse_factor)
     ):
         return DesignatedReason.DEFLATION
@@ -281,6 +218,34 @@ def native_apply(export: native.PcgPreconditioner) -> NativeApply:
             return NativeApply.CYCLE
         case unreachable:
             assert_never(unreachable)
+
+
+def _native_operands(
+    contract: OnContract,
+    registry: Mapping[str, object],
+    preconditioner: Preconditioner,
+) -> tuple[torch.Tensor, native.PcgPreconditioner] | RefusalReason:
+    """The matrix with 32-bit indices and the preconditioner's export, or the refusal.
+
+    Args:
+        contract (OnContract): The solve's parsed operands.
+        registry (Mapping[str, object]): The native loops by device type; the matrix's
+            device must be a key.
+        preconditioner (Preconditioner): The solver's preconditioner.
+
+    Returns:
+        tuple[torch.Tensor, native.PcgPreconditioner] | RefusalReason: The operands the
+            plan carries, else ``NO_DEVICE_LOOP``, ``INDEX_WIDTH`` or the export's refusal.
+    """
+    if contract.matrix.device.type not in registry:
+        return RefusalReason.NO_DEVICE_LOOP
+    narrowed = native.csr_operand(contract.matrix)
+    if narrowed is None:
+        return RefusalReason.INDEX_WIDTH
+    export = preconditioner_export(preconditioner)
+    if isinstance(export, RefusalReason):
+        return export
+    return narrowed, export
 
 
 def pcg_plan(
@@ -319,23 +284,26 @@ def pcg_plan(
     contract = parse_contract(matrix, b, x0, x_exact)
     if isinstance(contract, DesignatedReason):
         return contract
-    if type(direction_strategy) is not TwoTermRecurrenceStrategy:
-        return DesignatedReason.DIRECTION_STRATEGY
-    if not isinstance(criterion, CombinedToleranceCriterion):
-        return RefusalReason.CRITERION_NOT_COMBINED
-    if criterion.norm is not euclidean_norm:
-        return RefusalReason.CRITERION_NORM
-    if contract.matrix.device.type not in NATIVE_PCG_BY_DEVICE:
-        return RefusalReason.NO_DEVICE_LOOP
-    narrowed = native.csr_operand(contract.matrix)
-    if narrowed is None:
-        return RefusalReason.INDEX_WIDTH
-    export = preconditioner_export(preconditioner)
-    if isinstance(export, RefusalReason):
-        return export
-    return PcgPlan(
-        narrowed, b, x0, export, criterion.rtol, criterion.atol, x_exact, contract.deflation
-    )
+    direction = direction_strategy.native_loop()
+    if isinstance(direction, DesignatedReason):
+        return direction
+    stopping = criterion.native_loop()
+    if isinstance(stopping, RefusalReason):
+        return stopping
+    match _native_operands(contract, NATIVE_PCG_BY_DEVICE, preconditioner):
+        case RefusalReason() as refusal:
+            return refusal
+        case (narrowed, export):
+            return PcgPlan(
+                narrowed,
+                b,
+                x0,
+                export,
+                stopping.rtol,
+                stopping.atol,
+                x_exact,
+                contract.deflation,
+            )
 
 
 def batched_pcg_plan(
@@ -355,15 +323,11 @@ def batched_pcg_plan(
     contract = parse_contract(matrix, b)
     if isinstance(contract, DesignatedReason):
         return contract
-    if contract.matrix.device.type not in NATIVE_BATCHED_PCG_BY_DEVICE:
-        return RefusalReason.NO_DEVICE_LOOP
-    narrowed = native.csr_operand(contract.matrix)
-    if narrowed is None:
-        return RefusalReason.INDEX_WIDTH
-    export = preconditioner_export(preconditioner)
-    if isinstance(export, RefusalReason):
-        return export
-    return BatchedPcgPlan(narrowed, export)
+    match _native_operands(contract, NATIVE_BATCHED_PCG_BY_DEVICE, preconditioner):
+        case RefusalReason() as refusal:
+            return refusal
+        case (narrowed, export):
+            return BatchedPcgPlan(narrowed, export)
 
 
 def solve_batched_plan(

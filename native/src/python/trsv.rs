@@ -1,6 +1,6 @@
 //! Bindings for the prepared triangular solve.
 
-use super::{Handle, Indices, frozen_self_copy, prepare, slice, with_handle};
+use super::{Handle, Indices, frozen_self_copy, prepare, shaped2, slice, with_handle};
 use crate::pcg::Substitution;
 use crate::trsv::{Triangle, Triangular};
 use faer::{Mat, MatMut};
@@ -50,8 +50,7 @@ impl TriangularSolver {
                 with_handle!(&self.handle, |t| t
                     .solve_in_place(MatMut::from_column_major_slice_mut(&mut x, n, 1)))
             })?;
-            let x = Array2::from_shape_vec((n, 1), x).expect("n x 1 holds n entries");
-            return Ok(x.into_pyarray(py));
+            return Ok(shaped2(py, (n, 1), x)?);
         }
         let mut x = Mat::from_fn(n, k, |i, j| view[[i, j]]);
         py.detach(|| with_handle!(&self.handle, |t| t.solve_in_place(x.as_mut())))?;

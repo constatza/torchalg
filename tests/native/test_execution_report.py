@@ -405,7 +405,6 @@ def test_moving_a_native_cycle_drops_it(grid_csr: torch.Tensor) -> None:
     form = amg.cycle_form()
     assert isinstance(form, Compiled)
 
-    assert isinstance(form.moved_to(torch.device("cpu"), torch.float64), Undecided)
     assert isinstance(pickle.loads(pickle.dumps(form)), Undecided)
 
 

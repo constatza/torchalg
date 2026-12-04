@@ -28,6 +28,7 @@ from collections.abc import Callable
 
 import torch
 
+from torchalg.multigrid import CycleExport, export_registered
 from torchalg.multigrid.coarse_solve import CoarseSolverFactory, pseudo_inverse_coarse_solver
 
 from .cycle import VCycle
@@ -54,6 +55,7 @@ def prebuilt_cycle(
     n_pre: int = 1,
     n_post: int = 1,
     coarse_solver_factory: CoarseSolverFactory = pseudo_inverse_coarse_solver,
+    export: CycleExport = export_registered,
 ) -> VCycle:
     """Build the solve-time cycle for a prebuilt hierarchy preset, V(1,1) by default.
 
@@ -68,6 +70,7 @@ def prebuilt_cycle(
         n_pre (int): Pre-smoothing steps.
         n_post (int): Post-smoothing steps.
         coarse_solver_factory (CoarseSolverFactory): Coarsest-level solve.
+        export (CycleExport): Decides the cycle's form at ``prepare``.
 
     Returns:
         VCycle: Symmetric-step cycle with a pseudo-inverse coarse solve.
@@ -77,6 +80,7 @@ def prebuilt_cycle(
         n_pre=n_pre,
         n_post=n_post,
         coarse_solver_factory=coarse_solver_factory,
+        export=export,
     )
 
 

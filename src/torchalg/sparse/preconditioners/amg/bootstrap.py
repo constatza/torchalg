@@ -135,7 +135,6 @@ from torchalg.sparse.kernels.depth_neighborhood import (
 )
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.sparse.kernels.galerkin import form_sparse_sparse
-from torchalg.sparse.kernels.lsr_correction import _NEAR_ZERO_DIAGONAL_TOL
 from torchalg.sparse.kernels.prolongation import sparse_interpolation_prolongation
 from torchalg.sparse.kernels.strength import sparse_strength_graph
 from torchalg.sparse.preconditioners.amg.transfer import (
@@ -147,6 +146,7 @@ from torchalg.utils.ls_interpolation import (
     batched_select_interpolatory_set,
     padded_candidate_sets,
 )
+from torchalg.utils.numerics import ZERO_PIVOT_TOL
 from torchalg.utils.test_vector_weights import test_vector_weights
 from torchalg.utils.weak_cache import weak_memo
 
@@ -496,7 +496,7 @@ class BAMGCoarsening:
         diagonal = sparse_diagonal(A)
         diagonal_at_targets = diagonal[target_rows]
         diagonal_safe = torch.where(
-            diagonal_at_targets.abs() > _NEAR_ZERO_DIAGONAL_TOL,
+            diagonal_at_targets.abs() > ZERO_PIVOT_TOL,
             diagonal_at_targets,
             torch.ones_like(diagonal_at_targets),
         )

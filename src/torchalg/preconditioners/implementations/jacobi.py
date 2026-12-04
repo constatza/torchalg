@@ -7,11 +7,9 @@ from typing import Self
 import torch
 from torch import nn
 
-from ..base import LinearPreconditioner, PreconditionerContext
+from torchalg.utils.numerics import ZERO_PIVOT_TOL
 
-_NEAR_ZERO_DIAGONAL_TOL = 1e-14
-"""Diagonal entries with magnitude below this are treated as 1.0 (protects
-against division by near-zero)."""
+from ..base import LinearPreconditioner, PreconditionerContext
 
 
 class JacobiPreconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
@@ -109,7 +107,7 @@ class JacobiPreconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
         """
         diag = torch.diagonal(matrix)
         safe_diag = torch.where(
-            diag.abs() < _NEAR_ZERO_DIAGONAL_TOL,
+            diag.abs() < ZERO_PIVOT_TOL,
             torch.ones_like(diag),
             diag,
         )

@@ -70,7 +70,8 @@ class RefusalReason(StrEnum):
     NO_DEVICE_LOOP = "no_device_loop"
     """No native loop is registered for the CPU; only an emptied registry does this."""
     NO_EXPORT = "no_export"
-    """The preconditioner has no native form."""
+    """The preconditioner has no native form: another type or subclass, no ``setup`` yet, or an
+    operand the extension cannot take (not a CPU tensor, another implementation)."""
     PRECONDITIONER_OFF_CONTRACT = "preconditioner_off_contract"
     """The preconditioner was set up off the native contract (another dtype or device), so a
     solve on the contract finds its multigrid cycle uncompiled. Set it up, or move it, onto
@@ -89,6 +90,19 @@ class RefusalReason(StrEnum):
 
 type TorchReason = DesignatedReason | RefusalReason
 """Any reason the native loop did not run; ``LoopPolicy.NATIVE`` raises with either kind."""
+
+
+@dataclass(frozen=True, slots=True)
+class NativeDirectionSpec:
+    """A direction strategy the native loop implements: the Fletcher-Reeves two-term recurrence."""
+
+
+@dataclass(frozen=True, slots=True)
+class NativeStoppingSpec:
+    """A stopping test the native loop implements: Euclidean ``||r|| <= max(rtol * ||b||, atol)``."""
+
+    rtol: float
+    atol: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +156,35 @@ class NativeLoopUnavailable(RuntimeError):
             )
         super().__init__(message)
         self.reason = reason
+
+
+def resolve_attempt[T](
+    policy: LoopPolicy, outcome: T | DesignatedReason | RefusalReason
+) -> T | DesignatedReason:
+    """Apply the loop policy to a native attempt's outcome.
+
+    A refusal always raises. A designated torch path raises under ``LoopPolicy.NATIVE``
+    and is handed back otherwise. Callers return before attempting under
+    ``LoopPolicy.TORCH``, so the attempt is not computed for nothing.
+
+    Args:
+        policy (LoopPolicy): The solve's loop policy.
+        outcome (T | DesignatedReason | RefusalReason): A plan or final state, or why none.
+
+    Returns:
+        T | DesignatedReason: The plan or final state, or the designated reason torch runs.
+
+    Raises:
+        NativeLoopUnavailable: ``outcome`` is a refusal, or a designated reason under
+            ``LoopPolicy.NATIVE``.
+    """
+    match outcome:
+        case RefusalReason():
+            raise NativeLoopUnavailable(outcome)
+        case DesignatedReason() if policy is LoopPolicy.NATIVE:
+            raise NativeLoopUnavailable(outcome)
+        case _:
+            return outcome
 
 
 class PlacementSource(StrEnum):

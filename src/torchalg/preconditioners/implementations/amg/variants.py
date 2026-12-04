@@ -28,9 +28,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from torchalg.multigrid.aggregation import IMPROVE_CANDIDATE_SWEEPS
+
 from ._jacobi_omega import SMOOTHING_NOMINAL
 from .amg import AMGPreconditioner
-from .coarsening import IMPROVE_CANDIDATE_SWEEPS, AggregationCoarsening
+from .coarsening import AggregationCoarsening
 from .cycle import VCycle, WCycle
 from .smoothers import resolve_jacobi_default
 

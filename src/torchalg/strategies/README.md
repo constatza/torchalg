@@ -35,6 +35,11 @@ orchestration:
   through to the orthogonalization.
   The two-term recurrence is `utils.cg_kernels.two_term_direction`, the kernel
   the batched solver (`batched_cg.py`) also uses.
+- `native_loop()` on a direction strategy and on a convergence criterion says whether the
+  native PCG loop implements it: `NativeDirectionSpec` / `NativeStoppingSpec` (`rtol`,
+  `atol`), else `DesignatedReason.DIRECTION_STRATEGY` / `RefusalReason.CRITERION_NOT_COMBINED`
+  or `CRITERION_NORM`. The defaults refuse; only the exact `TwoTermRecurrenceStrategy` and a
+  `CombinedToleranceCriterion` on `euclidean_norm` accept.
 
 Strategies may depend on solver models and low-level utilities, but
 they do not import preconditioners or solver factories.

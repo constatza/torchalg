@@ -16,13 +16,17 @@ The solver layer is split into explicit dependency boundaries:
   validated, immutable native copies built once and applied many times:
   `TriangularSolver`, `GaussSeidel` and `Multigrid`. Solve kernels run on a
   pool of `torch.get_num_threads()` threads; setup kernels run on one.
-- `utils.native` is the only module that imports `_rust`: tensor in, tensor
+- `utils.native` is the only package that imports `_rust`: tensor in, tensor
   out. CPU tensors cross as zero-copy numpy views and come back through
-  `torch.from_numpy`; it validates operands (`eligible`, `csr_operand`
-  narrows CSR indices to int32) and holds the `PcgPreconditioner` exports
-  (`PcgIdentity`, `PcgJacobi`, `PcgTriangularPair`, `PcgMultigrid`). Native
-  paths run from the `"cpu"` entry of a per-operation device registry, so
-  every other device keeps the torch path.
+  `torch.from_numpy`. `__init__` re-exports the whole public surface, so callers
+  use `native.X`; the code lives in `predicates` (operand gates: `eligible`,
+  `host_operand`, `native_contract`, `csr_operand` narrowing CSR indices to
+  int32), `kernels` (factorization, strength, aggregation, smoothing and Krylov
+  wrappers, the `unless_eligible` decorator), `multigrid` (hierarchy and cycle
+  bindings, Galerkin and prolongation kernels), `pcg` (the PCG loop bindings,
+  `PcgPreconditioner` plans, `PcgRun`, `PcgStatus`) and `_arrays` (the shared
+  tensor-to-array crossing). Native paths run from the `"cpu"` entry of a
+  per-operation device registry, so every other device keeps the torch path.
 - `utils`, `analysis`, `models`, `monitoring`, and `strategies` provide
   low-level tensor primitives, optional numerical diagnostics, immutable
   records, telemetry, and algorithm policies.
@@ -103,6 +107,10 @@ matrix `A`), and
 sides or probes the data come from is the caller's choice; the benchmark recipes (CG
 errors, Jacobi probes, converged solutions, sparse CSR only) live in
 `benchmarks/algorithms/snapshots.py`.
+
+`utils/pod_basis.py` converts its public arguments once into closed types: `rank` into
+`FixedRank | EnergyFraction`, and `inner_product` plus `route` into
+`BasisRoute | WeightedInnerProduct`. The internals match both exhaustively.
 
 `BatchedPCGSolver` (`batched_cg.py`) runs PCG on the `k` columns of a
 right-hand-side block `B` of shape `(n, k)` against one matrix: one
@@ -244,22 +252,27 @@ Native PCG loop (`_native_pcg.py`): after placement, `IterativeSolverBase.solve`
 asks `_native_final_state` for a `NativeFinal` (final state and `NativeApply`) before
 running the torch loop; the other answer is a `TorchLoop(reason)`.
 `ConjugateGradientSolver` answers with a native run when the pure capability check
-`pcg_plan` returns a plan (else a `DesignatedReason` or a `RefusalReason` for the first condition that fails): Fletcher-Reeves PCG without reorthogonalization, `CombinedToleranceCriterion`
-on the Euclidean norm, an `x_exact` (if any) shaped
+`pcg_plan` returns a plan (else a `DesignatedReason` or a `RefusalReason` for the first condition that fails): Fletcher-Reeves PCG without reorthogonalization (`DirectionStrategy.native_loop()`:
+`NativeDirectionSpec`, else `DIRECTION_STRATEGY`), `CombinedToleranceCriterion`
+on the Euclidean norm (`IConvergenceCriterion.native_loop()`: `NativeStoppingSpec`, else
+`CRITERION_NOT_COMBINED` or `CRITERION_NORM`), an `x_exact` (if any) shaped
 as `b` in float64 on its device, a float64 CSR matrix whose indices
 fit 32 bits on a device in `NATIVE_PCG_BY_DEVICE` (`"cpu"`), and a preconditioner that
-exports a `utils.native.PcgPreconditioner` (`Identity`; sparse Jacobi, IC(0), ILU(0)
-and incomplete Cholesky through `native_pcg_preconditioner()`; an `AMGPreconditioner`
-or a `BootCMatchPreconditioner` whose `cycle_form()` is `Compiled(NativeCycle)` (a hierarchy's
-handle or BootCMatch's composite handle), the `HasCycleForm` hop, matched
-exhaustively: a `Refused` form is `NO_EXPORT`, a `TorchCycle` one, by its `TorchCycleCause`: `OFF_CONTRACT` (set up off the
+exports a `utils.native.PcgPreconditioner` through the one protocol
+`utils.native.ExportsPcgPreconditioner` (`native_pcg_preconditioner()`, read by
+`utils.native.pcg_export`): `Identity` (exact type only); sparse Jacobi, IC(0), ILU(0)
+and incomplete Cholesky; an `AMGPreconditioner`
+or a `BootCMatchPreconditioner`, whose `cycle_form()` is passed to
+`multigrid.cycle.cycle_export`, matched
+exhaustively: `Compiled(NativeCycle)` (a hierarchy's
+handle or BootCMatch's composite handle) exports itself, a `Refused` form is `NO_EXPORT`, a `TorchCycle` one, by its `TorchCycleCause`: `OFF_CONTRACT` (set up off the
 contract) is `PRECONDITIONER_OFF_CONTRACT`, `KEPT` (`keep_torch_cycle`) is `TORCH_CYCLE_KEPT`). The extension runs
 the whole loop in one call with the same recurrence, stopping threshold and
 preconditioner cores, and returns `x, r, w, d, q`, every residual norm and energy
 decrement, given `x_exact` every `||u_k - x_exact||_A` (formed as the torch history
 forms it, `sqrt(max((x_exact - u_k, r_k), 0))`, without changing any other output
 bit), the iteration count and a status. The histories are logged as the torch loop
-logs them (the errors through `log_iteration(error_norm=...)`) and the final
+logs them (the errors through `log_iteration(error=GivenNorm(...))`) and the final
 `CGState` goes through the same `_build_result`. The plan holds int32 indices:
 `pcg_plan` narrows an int64 matrix once with `compact_csr_indices` (a no-op after
 placement narrowed it) and a matrix whose indices do not fit is refused like any other refusal on the native
@@ -298,8 +311,8 @@ once at their load boundary.
 System-matrix index width: `_place_on_device` narrows a CSR system matrix to
 int32 indices (`utils.csr_index.compact_csr_indices`, a shared leaf so
 `torchalg.base` need not import `torchalg.sparse`) before moving it, so a
-host-to-device copy carries half the index bytes, and `_prepare_operator`
-applies it through those indices (its own narrowing is then a no-op): the CPU
+host-to-device copy carries half the index bytes, and `_prepare_operator` (module function
+`matvec_operator`, shared with `BatchedPCGSolver`) applies it through those indices (its own narrowing is then a no-op): the CPU
 sparse BLAS works on 32-bit indices and otherwise narrows them on every
 product. The narrowed
 tensor shares the values and is local to the solve; the caller's matrix is

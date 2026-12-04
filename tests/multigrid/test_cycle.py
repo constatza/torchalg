@@ -20,8 +20,8 @@ from torchalg.multigrid.coarse_solve import (
     lu_coarse_solver,
     pseudo_inverse_coarse_solver,
 )
-from torchalg.multigrid.cycle import WCycle
-from torchalg.multigrid.hierarchy import build_hierarchy
+from torchalg.multigrid.cycle import CYCLE_EXPORT_BY_DEVICE, KCycle, WCycle, keep_torch_cycle
+from torchalg.multigrid.hierarchy import KCycleGamma, VGamma, WGamma, build_hierarchy
 from torchalg.preconditioners.implementations.amg import AggregationCoarsening, JacobiSmoother
 
 
@@ -77,3 +77,20 @@ class TestWCycleCoarseSolver:
         result = cycle.apply(cycle.prepare(hierarchy), rhs)
 
         assert result.shape == rhs.shape
+
+
+class TestCycleRegistryAndGamma:
+    def test_export_registry_is_read_only(self) -> None:
+        """Compilers are added through ``register_cycle_export``, never by item assignment."""
+        with pytest.raises(TypeError):
+            CYCLE_EXPORT_BY_DEVICE["cpu"] = keep_torch_cycle  # type: ignore[index]  # ty: ignore[invalid-assignment]
+
+    def test_k_cycle_threshold_reads_through_its_gamma(self) -> None:
+        """The threshold lives only on ``KCycleGamma``; ``KCycle.threshold`` delegates to it."""
+        cycle = KCycle(smoother=JacobiSmoother(), threshold=0.5)
+        assert cycle.threshold == 0.5
+        assert cycle._shape.gamma == KCycleGamma(0.5)
+
+    def test_gamma_corrections_name_the_cycle_counts(self) -> None:
+        """V runs one coarse correction per visit and W two."""
+        assert (VGamma.corrections, WGamma.corrections) == (1, 2)

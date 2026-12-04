@@ -9,7 +9,8 @@ the same values.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import sys
+from dataclasses import dataclass, replace
 from enum import Enum, auto
 
 import torch
@@ -19,6 +20,7 @@ __all__ = [
     "SLOW_COARSENING_RATIO",
     "TOMS2018_KRYLOV",
     "TOMS_MAX_LEVELS",
+    "UNBOUNDED",
     "CoarseBound",
     "CoarseSizeRule",
     "CompositeOrder",
@@ -92,9 +94,12 @@ class CoarseSizeRule(Enum):
     SLOW_COARSENING = auto()
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class CoarseBound:
-    """Coarse-size bound of one hierarchy under build; one instance per hierarchy.
+    """Coarse-size bound of one hierarchy under build.
+
+    Immutable: ``sweep_done`` returns the bound the next sweep sees, and the coarsening
+    that reports its sweeps holds the current one.
 
     Attributes:
         max_coarse (int): The base bound, ``40 n^(1/3)`` by default.
@@ -115,7 +120,7 @@ class CoarseBound:
         """
         return self.factor * self.max_coarse
 
-    def sweep_done(self, n_fine: int, n_coarse: int) -> bool:
+    def sweep_done(self, n_fine: int, n_coarse: int) -> tuple[CoarseBound, bool]:
         """Record one pairwise sweep from ``n_fine`` to ``n_coarse`` rows.
 
         Args:
@@ -123,15 +128,23 @@ class CoarseBound:
             n_coarse (int): Rows after the sweep.
 
         Returns:
-            bool: Whether the level stops its remaining sweeps.
+            tuple[CoarseBound, bool]: The bound after the sweep, and whether the level
+                stops its remaining sweeps.
         """
         match self.rule:
             case CoarseSizeRule.FIXED:
-                return False
+                return self, False
             case CoarseSizeRule.SLOW_COARSENING:
-                if n_fine <= SLOW_COARSENING_RATIO * n_coarse:
-                    self.factor = SLOW_COARSENING_FACTOR
-                return n_coarse <= self.limit
+                slowed = (
+                    replace(self, factor=SLOW_COARSENING_FACTOR)
+                    if n_fine <= SLOW_COARSENING_RATIO * n_coarse
+                    else self
+                )
+                return slowed, n_coarse <= slowed.limit
+
+
+UNBOUNDED = CoarseBound(max_coarse=sys.maxsize, rule=CoarseSizeRule.FIXED)
+"""The bound of a coarsening built without one: never stops a level's sweeps."""
 
 
 class SolveCycle(Enum):

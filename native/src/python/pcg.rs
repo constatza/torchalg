@@ -2,15 +2,15 @@
 
 use super::multigrid::{Multigrid, MultigridComposite};
 use super::trsv::TriangularSolver;
-use super::{CsrArg, slice};
+use super::{CsrArg, block, shaped2, slice};
 use crate::csr::check;
 use crate::error::NativeError;
 use crate::par::install;
 use crate::pcg::{
-    BlockScratch, Deflation, Preconditioner, Run, Status, Tolerance, pcg as run_pcg,
+    BlockScratch, Deflation, PcgOptions, Preconditioner, Run, Status, Tolerance, pcg as run_pcg,
     pcg_block as run_block,
 };
-use ndarray::{Array2, Array3};
+use ndarray::Array3;
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2,
     PyUntypedArrayMethods,
@@ -140,7 +140,18 @@ fn pcg<'py>(
     let run = matrix.with_view(|a| {
         Ok(py.detach(|| {
             install(threads, || {
-                run_pcg(a, b, x0, &m, stop, maxiter, x_exact, deflation)
+                run_pcg(
+                    a,
+                    b,
+                    x0,
+                    &m,
+                    PcgOptions {
+                        stop,
+                        maxiter,
+                        x_exact,
+                        deflation,
+                    },
+                )
             })
         })?)
     })?;
@@ -165,15 +176,6 @@ fn preconditioner_of<'a>(arg: Option<&'a PreconditionerArg<'_>>) -> PyResult<Pre
             Preconditioner::Composite(handle.get().composite())
         }
     })
-}
-
-/// The row-major `(n, k)` entries of a C-contiguous block.
-fn block<'a>(what: &'static str, b: &'a PyReadonlyArray2<'_, f64>) -> PyResult<&'a [f64]> {
-    // `as_slice` also accepts Fortran order, which is not the row-major block.
-    if !b.is_c_contiguous() {
-        return Err(NativeError::NotContiguous { what }.into());
-    }
-    Ok(slice(what, b)?)
 }
 
 /// The working blocks of [`pcg_block`], kept between calls so they are not refaulted. One
@@ -227,9 +229,7 @@ fn pcg_block<'py>(
             })
         })?)
     })?;
-    Ok(Array2::from_shape_vec((rows, columns), x)
-        .expect("the loop keeps n * k entries")
-        .into_pyarray(py))
+    Ok(shaped2(py, (rows, columns), x)?)
 }
 
 /// The residual and iterate histories of a block trace.
@@ -282,12 +282,17 @@ fn pcg_block_trace<'py>(
             })
         })?)
     })?;
-    let shaped = |v: Vec<f64>| {
-        Array3::from_shape_vec((steps, rows, columns), v)
-            .expect("one (n, k) block per step")
-            .into_pyarray(py)
+    let shaped = |v: Vec<f64>| -> Result<_, NativeError> {
+        let got = v.len();
+        let array =
+            Array3::from_shape_vec((steps, rows, columns), v).map_err(|_| NativeError::Length {
+                what: "trace block",
+                expected: steps.saturating_mul(rows).saturating_mul(columns),
+                got,
+            })?;
+        Ok(array.into_pyarray(py))
     };
-    Ok((shaped(residuals), shaped(iterates)))
+    Ok((shaped(residuals)?, shaped(iterates)?))
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

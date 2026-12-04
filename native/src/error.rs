@@ -18,6 +18,12 @@ pub enum NativeError {
         /// Actual length.
         got: usize,
     },
+    /// A collection that must hold at least one element is empty.
+    #[error("{what} is empty")]
+    Empty {
+        /// Collection name.
+        what: &'static str,
+    },
     /// An index array holds a negative entry.
     #[error("{what} holds a negative index at {position}")]
     NegativeIndex {

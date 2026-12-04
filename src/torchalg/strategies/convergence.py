@@ -44,6 +44,8 @@ from dataclasses import dataclass, field
 
 import torch
 
+from torchalg.models.execution import NativeStoppingSpec, RefusalReason
+
 from .norms import Norm, euclidean_norm
 
 
@@ -70,6 +72,15 @@ class IConvergenceCriterion(ABC):
     """
 
     norm: Norm
+
+    def native_loop(self) -> NativeStoppingSpec | RefusalReason:
+        """Whether the native PCG loop implements this stopping test.
+
+        Returns:
+            NativeStoppingSpec | RefusalReason: The spec when it does; else
+                ``CRITERION_NOT_COMBINED``, which raises on the native contract.
+        """
+        return RefusalReason.CRITERION_NOT_COMBINED
 
     @abstractmethod
     def threshold(self, rhs_norm: torch.Tensor | float) -> torch.Tensor | float:
@@ -212,6 +223,17 @@ class CombinedToleranceCriterion(IConvergenceCriterion):
         for name, value in (("rtol", self.rtol), ("atol", self.atol)):
             if not (math.isfinite(value) and value >= 0.0):
                 raise ValueError(f"{name} must be finite and non-negative, got {value}")
+
+    def native_loop(self) -> NativeStoppingSpec | RefusalReason:
+        """The native loop implements this test on the Euclidean norm only.
+
+        Returns:
+            NativeStoppingSpec | RefusalReason: The tolerances, or ``CRITERION_NORM`` for
+                any other norm.
+        """
+        if self.norm is not euclidean_norm:
+            return RefusalReason.CRITERION_NORM
+        return NativeStoppingSpec(self.rtol, self.atol)
 
     def threshold(self, rhs_norm: torch.Tensor | float) -> torch.Tensor | float:
         """Compute threshold: ``max(rtol * ||b||, atol)`` or tensor equivalent.

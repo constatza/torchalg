@@ -29,9 +29,7 @@ from torchalg.execution import dispatch
 from torchalg.models.execution import NativeLoopUnavailable, RefusalReason
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.utils import native
-
-ZERO_PIVOT_TOL = 1e-14
-"""Diagonal magnitude at or below which a triangular row counts as a zero pivot (frozen)."""
+from torchalg.utils.numerics import ZERO_PIVOT_TOL
 
 
 @dataclass(frozen=True, slots=True)
@@ -622,9 +620,9 @@ class NativeTriangularSolve(LibraryTriangularSolve):
     substitution, equal to the MKL solve to rounding. Everything else is inherited: the
     off-contract level-scheduled solve, ``with_identity_rows`` (which rebuilds the copy for its new values)
     and the contract that every pivot is nonzero. The copy exists only for a float64
-    triangle; otherwise, for a target that is not float64 or requires
-    grad, and for a grad-tracked triangle while grad is enabled (a same-dtype ``.to()``
-    under ``no_grad`` keeps one), ``solve`` takes the inherited path. ``.to()`` rebuilds the copy for
+    triangle on the host; without one, ``solve`` takes the inherited path. With one, a
+    target off the host or not float64 raises ``NativeLoopUnavailable(OPERAND_OFF_PREPARED)``
+    instead of running torch. ``.to()`` rebuilds the copy for
     the moved triangle, or drops it when the triangle no longer qualifies. The copy does not
     pickle: pickling drops it and a load rebuilds it, as ``.to()`` does.
 

@@ -2,11 +2,9 @@
 
 Sparse-CSR counterpart of
 ``preconditioners.implementations.amg.bootcmatch.BootCMatchPreconditioner``
-(dense; kept unmodified for comparison) - see that module's docstring for
-the full design rationale (composite-of-hierarchies construction, why this
-does not subclass ``torchalg.multigrid.AMGPreconditioner``, and the
-device-move handling). Every change from the dense class follows directly
-from storage format, not a different algorithm: this tree's own
+(dense) - both are ``torchalg.multigrid.bootcmatch_composite.BootCMatchComposite``
+(see that module for the design rationale). Every change from the dense class follows
+directly from storage format, not a different algorithm: this tree's own
 ``BootCMatchCoarsening`` (sparse CSR, ``bootcmatch_coarsening.py``) and
 ``_presets.prebuilt_cycle``/``smoothers.resolve_jacobi_default`` (sparse
 Jacobi default, ``dense_lu_coarse_solver`` coarse solver) in place of
@@ -22,15 +20,15 @@ composite runs.
 
 from __future__ import annotations
 
-from functools import partial
 from typing import TYPE_CHECKING, assert_never
 
-import torch
-from torch import nn
-
-from torchalg.multigrid import KCycle, PreparedHierarchy, keep_torch_cycle
-from torchalg.multigrid.bootcmatch_setup import BootCMatchSetup
-from torchalg.multigrid.cycle import compiled_for
+from torchalg.multigrid import PreparedHierarchy, keep_torch_cycle
+from torchalg.multigrid.bootcmatch_composite import (
+    BootCMatchBackend,
+    BootCMatchComposite,
+    application_order,
+)
+from torchalg.multigrid.cycle import compiled_for, cycle_export
 from torchalg.multigrid.hierarchy import (
     Compiled,
     CycleForm,
@@ -40,11 +38,8 @@ from torchalg.multigrid.hierarchy import (
     Undecided,
 )
 from torchalg.multigrid.protocols import CompilesCycle
-from torchalg.preconditioners.base import (
-    MatrixSetupPreconditioner,
-    PreconditionerContext,
-    PreconditionerNotReadyError,
-)
+from torchalg.preconditioners.base import PreconditionerContext, PreconditionerNotReadyError
+from torchalg.utils import native
 from torchalg.utils.bootcmatch_options import (
     TOMS_MAX_LEVELS,
     CoarseSizeRule,
@@ -52,8 +47,6 @@ from torchalg.utils.bootcmatch_options import (
     MatchingWeights,
     SolveCycle,
 )
-from torchalg.utils.device import moved_to
-from torchalg.utils.grad_mode import reject_autograd_outside_inference
 
 from ._native_cycle import compile_native_composite
 from ._presets import prebuilt_cycle, seeded_draw
@@ -63,15 +56,24 @@ from .smoothers import ForwardBackwardGaussSeidelSmoother, resolve_jacobi_defaul
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from typing import Self
+
+    import torch
 
     from torchalg.multigrid.coarse_solve import CoarseSolverFactory
-    from torchalg.multigrid.protocols import CompiledCycle, MultigridCycle, MultigridSmoother
+    from torchalg.multigrid.protocols import CompiledCycle, MultigridSmoother
 
 __all__ = ["BootCMatchPreconditioner", "toms2018_preconditioner"]
 
+_SPARSE_BACKEND = BootCMatchBackend(
+    coarsening_cls=BootCMatchCoarsening,
+    prebuilt_cycle=prebuilt_cycle,
+    resolve_smoother=resolve_jacobi_default,
+    seeded_draw=seeded_draw,
+    setup_export=keep_torch_cycle,
+)
 
-class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
+
+class BootCMatchPreconditioner(BootCMatchComposite):
     """BootCMatch preconditioner (TOMS Sections 4-5), sparse-CSR sibling.
 
     Runs ``BootCMatchSetup.run`` in ``setup()`` to build a composite of
@@ -145,6 +147,8 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
           ACM TOMS 44(4). Sections 4-5.
     """
 
+    _BACKEND = _SPARSE_BACKEND
+
     def __init__(
         self,
         seed: int = 0,
@@ -167,88 +171,38 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
     ) -> None:
         """Store setup hyperparameters; ``setup()`` runs the BootCMatch bootstrap loop.
 
-        Args:
-            seed (int): Seed of the default random-vector source.
-            draw (Callable[[int], torch.Tensor] | None): Explicit uniform
-                ``[0, 1)`` source overriding ``seed``.
-            max_levels (int): Maximum number of levels per hierarchy.
-            max_coarse (int | None): Stop coarsening at this many coarse nodes,
-                or ``None`` for ``40 n^(1/3)``.
-            matching_sweeps (int): Pairwise matchings composed into one level.
-            k_max (int): Power-iteration sweeps per outer-loop round.
-            rho_desired (float): Target asymptotic convergence rate.
-            max_hierarchies (int): Hard cap on the number of hierarchies in
-                the composite.
-            smoother (MultigridSmoother | None): Explicit solve-time
-                smoother, or ``None`` for weighted Jacobi.
-            smoother_omega (float | None): Damping for the default
-                weighted-Jacobi solve smoother.
-            n_pre (int): Solve-time pre-smoothing sweeps.
-            n_post (int): Solve-time post-smoothing sweeps.
-            matching_weights (MatchingWeights): Transform of the edge weights.
-            coarse_size_rule (CoarseSizeRule): How the coarse-size bound evolves.
-            coarse_solver (CoarseSolverFactory): Coarsest-level solve.
-            solve_cycle (SolveCycle): V-cycle or K-cycle.
-            composite_order (CompositeOrder): Order of the composite's hierarchies.
+        Args: as the class.
         """
-        nn.Module.__init__(self)
-        self._solve_cycle = solve_cycle
-        self._composite_order = composite_order
-        self._cycle: MultigridCycle = _build_cycle(
-            solve_cycle,
-            resolve_jacobi_default(smoother, smoother_omega),
+        super().__init__(
+            seed,
+            draw,
+            max_levels,
+            max_coarse,
+            matching_sweeps,
+            k_max,
+            rho_desired,
+            max_hierarchies,
+            smoother,
+            smoother_omega,
             n_pre,
             n_post,
+            matching_weights,
+            coarse_size_rule,
             coarse_solver,
-        )
-        self.placement = self._cycle.placement
-        # The bootstrap's power iteration applies cycles whose rounding picks the later
-        # hierarchies, so it runs the torch cycle and only the solve-time composite is native.
-        setup_cycle = _build_setup_cycle(
             solve_cycle,
-            resolve_jacobi_default(smoother, smoother_omega),
-            n_pre,
-            n_post,
-            coarse_solver,
+            composite_order,
         )
-        self._bootcmatch_setup = BootCMatchSetup(
-            coarsening_factory=partial(
-                BootCMatchCoarsening, matching_sweeps=matching_sweeps, weights=matching_weights
-            ),
-            cycle=setup_cycle,
-            draw=draw if draw is not None else seeded_draw(seed),
-            max_levels=max_levels,
-            max_coarse=max_coarse,
-            k_max=k_max,
-            rho_desired=rho_desired,
-            max_hierarchies=max_hierarchies,
-            coarse_size_rule=coarse_size_rule,
-        )
-        self._hierarchies: tuple[PreparedHierarchy, ...] = ()
         self._form: CycleForm = Undecided()
-        self._matrix: torch.Tensor
-        self.register_buffer("_matrix", None)
 
-    def setup(
-        self,
-        matrix: torch.Tensor,
-        context: PreconditionerContext | None = None,
-    ) -> Self:
-        """Run the BootCMatch bootstrap loop and store its composite hierarchies.
+    def _adopt(self, hierarchies: tuple[PreparedHierarchy, ...]) -> None:
+        """Store the hierarchies and decide the composite's form over them.
 
         Args:
-            matrix (torch.Tensor): SPD sparse CSR system matrix A (n x n).
-            context (PreconditionerContext | None): Ignored.
-
-        Returns:
-            Self: This preconditioner, now ready for ``apply()``.
+            hierarchies (tuple[PreparedHierarchy, ...]): ``B_0, ..., B_{r-1}``, prepared
+                by the solve-time cycle.
         """
-        self._hierarchies = tuple(
-            self._cycle.prepare(hierarchy) for hierarchy in self._bootcmatch_setup.run(matrix)
-        )
-        self._matrix = matrix
+        super()._adopt(hierarchies)
         self._form = self._composite_form()
-        return self
 
     def _composite_form(self) -> DecidedForm:
         """The composite's form, decided from its hierarchies' forms.
@@ -277,40 +231,8 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
                     assert_never(unreachable)
         if torch_form is not None:
             return torch_form
-        order = _application_order(tuple(range(len(forms))), self._composite_order)
+        order = application_order(tuple(range(len(forms))), self._composite_order)
         return compile_native_composite(self._matrix, compiled, order)
-
-    @property
-    def is_ready(self) -> bool:
-        """Whether ``setup()`` has bound a matrix and built its hierarchies.
-
-        Returns:
-            bool: ``True`` once the ``_matrix`` buffer is set.
-        """
-        return self._matrix is not None
-
-    def _apply(self, fn: Callable, recurse: bool = True) -> Self:
-        """Re-bind the prepared hierarchies when the matrix buffer changes device/dtype.
-
-        ``nn.Module.to()`` moves the ``_matrix`` buffer but not the hierarchies built from
-        it, so a real move moves every prepared hierarchy (level matrices, transfers,
-        smoothers, coarse factorization) with ``utils.device.moved_to``, once, here, and the
-        cycle decides each one's form again (``cycle.prepare``, levels reused).
-
-        Args:
-            fn (Callable): Conversion applied to each parameter/buffer.
-            recurse (bool): Whether to recurse into submodules.
-
-        Returns:
-            Self: This module.
-        """
-        before = None if self._matrix is None else (self._matrix.device, self._matrix.dtype)
-        result = super()._apply(fn, recurse=recurse)
-        if before is not None and (self._matrix.device, self._matrix.dtype) != before:
-            moved = moved_to(self._hierarchies, self._matrix.device, self._matrix.dtype)
-            self._hierarchies = tuple(self._cycle.prepare(hierarchy) for hierarchy in moved)
-            self._form = self._composite_form()
-        return result
 
     def __setstate__(self, state: dict[str, object]) -> None:
         """Restore a pickled preconditioner and let its cycle decide each loaded form again.
@@ -324,15 +246,6 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
         super().__setstate__(state)
         self._hierarchies = tuple(self._cycle.prepare(hierarchy) for hierarchy in self._hierarchies)
         self._form = self._composite_form() if self.is_ready else Undecided()
-
-    @property
-    def hierarchies(self) -> tuple[PreparedHierarchy, ...]:
-        """The composite's hierarchies, in application order.
-
-        Returns:
-            tuple[PreparedHierarchy, ...]: ``B_0, B_1, ..., B_{r-1}``.
-        """
-        return self._hierarchies
 
     def cycle_form(self) -> DecidedForm:
         """How ``apply`` runs, for a solver loop to apply the compiled composite directly.
@@ -351,22 +264,23 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
             case Compiled() | TorchCycle() | Refused() as form:
                 return form
 
-    @property
-    def requires_flexible_cg(self) -> bool:
-        """Whether Flexible CG is required.
+    def native_pcg_preconditioner(self) -> native.PcgExport:
+        """The native PCG loop's form of the composite, or why it has none.
 
         Returns:
-            bool: ``True`` for the K-cycle, which is nonlinear; ``False`` for the
-                V-cycle, a fixed linear composite of fixed linear cycles.
+            native.PcgExport: The compiled composite's export, else the refusal.
+
+        Raises:
+            PreconditionerNotReadyError: If ``setup()`` has not been called.
         """
-        return self._solve_cycle is SolveCycle.K_CYCLE
+        return cycle_export(self.cycle_form())
 
     def apply(
         self,
         residual: torch.Tensor,
         context: PreconditionerContext | None = None,
     ) -> torch.Tensor:
-        """Apply the composite correction, hierarchies in ``composite_order``.
+        """Apply the compiled composite, else the torch loop of the shared composite.
 
         Args:
             residual (torch.Tensor): Current residual vector r_k.
@@ -381,103 +295,10 @@ class BootCMatchPreconditioner(MatrixSetupPreconditioner, nn.Module):
             NativeLoopUnavailable: ``NO_EXPORT`` when the composite is ``Refused`` and
                 ``residual`` is float64 on the CPU.
         """
-        reject_autograd_outside_inference(residual)
         compiled = compiled_for(self.cycle_form(), residual)
         if compiled is not None:
             return compiled(residual)
-        x = torch.zeros_like(residual)
-        for hierarchy in _application_order(self._hierarchies, self._composite_order):
-            x = x + self._cycle.apply(hierarchy, residual - self._matrix @ x)
-        return x
-
-    def __str__(self) -> str:
-        """Human-readable structural summary.
-
-        Returns:
-            str: e.g. ``"BootCMatch(n_hierarchies=2)"``.
-        """
-        return f"BootCMatch(n_hierarchies={len(self._hierarchies)})"
-
-
-def _build_cycle(
-    solve_cycle: SolveCycle,
-    smoother: MultigridSmoother,
-    n_pre: int,
-    n_post: int,
-    coarse_solver: CoarseSolverFactory,
-) -> MultigridCycle:
-    """The solve-time cycle ``solve_cycle`` names, around ``smoother`` and ``coarse_solver``.
-
-    Args:
-        solve_cycle (SolveCycle): Cycle kind.
-        smoother (MultigridSmoother): Smoother of every non-coarsest level.
-        n_pre (int): Pre-smoothing steps.
-        n_post (int): Post-smoothing steps.
-        coarse_solver (CoarseSolverFactory): Coarsest-level solve.
-
-    Returns:
-        MultigridCycle: The cycle.
-    """
-    match solve_cycle:
-        case SolveCycle.V_CYCLE:
-            return prebuilt_cycle(smoother, n_pre, n_post, coarse_solver_factory=coarse_solver)
-        case SolveCycle.K_CYCLE:
-            return KCycle(smoother, n_pre, n_post, coarse_solver_factory=coarse_solver)
-
-
-def _build_setup_cycle(
-    solve_cycle: SolveCycle,
-    smoother: MultigridSmoother,
-    n_pre: int,
-    n_post: int,
-    coarse_solver: CoarseSolverFactory,
-) -> MultigridCycle:
-    """The cycle of the same kind as ``_build_cycle``'s that always runs the torch recursion.
-
-    Args:
-        solve_cycle (SolveCycle): Cycle kind.
-        smoother (MultigridSmoother): Smoother of every non-coarsest level.
-        n_pre (int): Pre-smoothing steps.
-        n_post (int): Post-smoothing steps.
-        coarse_solver (CoarseSolverFactory): Coarsest-level solve.
-
-    Returns:
-        MultigridCycle: The cycle, built with ``keep_torch_cycle``.
-    """
-    match solve_cycle:
-        case SolveCycle.V_CYCLE:
-            return prebuilt_cycle(
-                smoother,
-                n_pre,
-                n_post,
-                coarse_solver_factory=coarse_solver,
-                export=keep_torch_cycle,
-            )
-        case SolveCycle.K_CYCLE:
-            return KCycle(
-                smoother,
-                n_pre,
-                n_post,
-                coarse_solver_factory=coarse_solver,
-                export=keep_torch_cycle,
-            )
-
-
-def _application_order[T](hierarchies: tuple[T, ...], order: CompositeOrder) -> tuple[T, ...]:
-    """The hierarchies (or their indices) in the order one composite application visits them.
-
-    Args:
-        hierarchies (tuple[T, ...]): ``B_0, ..., B_{r-1}``.
-        order (CompositeOrder): Composite order.
-
-    Returns:
-        tuple[T, ...]: ``B_0 .. B_{r-1}``, or ``B_0 .. B_{r-1} .. B_0``.
-    """
-    match order:
-        case CompositeOrder.MULTIPLICATIVE:
-            return hierarchies
-        case CompositeOrder.SYMMETRIZED:
-            return hierarchies + hierarchies[-2::-1]
+        return super().apply(residual, context)
 
 
 def toms2018_preconditioner(seed: int = 0) -> BootCMatchPreconditioner:

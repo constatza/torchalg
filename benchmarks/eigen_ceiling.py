@@ -26,9 +26,9 @@ import argparse
 import json
 import os
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
-from typing import Any, Literal
+from typing import Literal, Protocol, cast
 
 import torch
 
@@ -50,6 +50,14 @@ LOBPCG_SEED = 0
 """Seed of the random initial block, so a rerun reproduces the basis."""
 
 type Method = Literal["eigh", "lobpcg"]
+
+
+class _LobpcgWorker(Protocol):
+    """The fields of torch's LOBPCG worker that the convergence tracker reads."""
+
+    ivars: Mapping[str, int]
+    tvars: Mapping[str, torch.Tensor]
+
 
 CASE_BUILDERS: dict[str, Callable[[int], MatrixCase]] = {"lap2d": lap2d_case, "box3d": box3d_case}
 
@@ -149,7 +157,7 @@ def exact_eigenvector_basis(
             # can land an ulp above ``tol`` on a run that converged just below it.
             final: dict[str, float] = {}
 
-            def track(worker: Any) -> None:
+            def track(worker: _LobpcgWorker) -> None:
                 final["converged"] = worker.ivars["converged_count"]
                 final["residual"] = float(worker.tvars["rerr"].max())
 
@@ -160,7 +168,7 @@ def exact_eigenvector_basis(
                 largest=False,
                 tol=LOBPCG_TOLERANCE,
                 niter=max_iterations,
-                tracker=track,  # ty: ignore[invalid-argument-type]
+                tracker=cast(None, track),
             )
             if final["converged"] < count:
                 raise RuntimeError(

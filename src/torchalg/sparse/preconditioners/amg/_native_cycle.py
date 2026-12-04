@@ -1,9 +1,9 @@
 """Whole multigrid cycles compiled into one extension call on the CPU.
 
-Importing this module registers ``compile_native_cycle`` as the ``"cpu"`` compiler of
-``multigrid.cycle.CYCLE_EXPORT_BY_DEVICE``, which every ``VCycle``, ``WCycle`` and ``KCycle``'s default
+The sparse AMG package ``__init__`` registers ``compile_native_cycle`` as the ``"cpu"`` compiler
+of ``multigrid.cycle.CYCLE_EXPORT_BY_DEVICE``, which every ``VCycle``, ``WCycle`` and ``KCycle``'s default
 export (``export_registered``) calls once it has decided that the finest matrix is on the
-native contract; the sparse AMG package imports it, and so does importing any smoother it
+native contract; importing this module imports the package, and so does importing any smoother it
 compiles (``NativeSymmetricGaussSeidel``, ``PreparedForwardBackwardGaussSeidel``,
 ``PreparedJacobi``), since all live in the package. It copies the hierarchy into the
 extension when every level exports: float64 CSR matrices and transfers whose indices fit
@@ -14,7 +14,10 @@ zero before the coarse correction, backward sweeps after it, the direction bound
 cycle's pre/post role as the torch smoother binds it) or weighted Jacobi
 (``PreparedJacobi``), or block Gauss-Seidel (``PreparedBlockGaussSeidel`` over native
 sweeps on ``M``: the right-hand side scaled by the node blocks' pseudo-inverses in the
-extension, the residual on the level matrix), and the dense LU or (pseudo-)inverse coarse solve (``Compiled``). One
+extension, the residual on the level matrix), and the dense LU or (pseudo-)inverse coarse solve (``Compiled``).
+Each piece's exporter sits in a read-only registry keyed on its exact prepared type
+(``NATIVE_SMOOTHER_BY_TYPE``, ``NATIVE_TRANSFER_BY_TYPE``, ``NATIVE_COARSE_BY_TYPE``); a type
+outside one has no native form. One
 level that does not export makes the whole hierarchy ``Refused``, checked before anything
 is narrowed or copied: a solve on the native contract refuses the native loop and an apply
 on a float64 CPU right-hand side raises. BootCMatch compiles each hierarchy of its
@@ -39,20 +42,20 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, assert_never
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Concatenate, assert_never
 
 import torch
 
 from torchalg.multigrid.block_relaxation import PreparedBlockGaussSeidel
 from torchalg.multigrid.coarse_solve import LUCoarseSolve, PseudoInverseCoarseSolve
-from torchalg.multigrid.cycle import register_cycle_export
 from torchalg.multigrid.hierarchy import Compiled, KCycleGamma, Refused, VGamma, WGamma
-from torchalg.sparse.kernels.triangular import ZERO_PIVOT_TOL
+from torchalg.multigrid.jacobi import PreparedJacobi
 from torchalg.utils import native
 from torchalg.utils.dense_transfer import DenseTransferOperator
+from torchalg.utils.numerics import ZERO_PIVOT_TOL
 
 from ._gauss_seidel import NativeSymmetricGaussSeidel, PreparedForwardBackwardGaussSeidel
-from .smoothers import PreparedJacobi
 from .transfer import SparseTransferOperator
 
 if TYPE_CHECKING:
@@ -147,66 +150,143 @@ def _fits(matrix: torch.Tensor) -> torch.Tensor | None:
     return matrix if native.csr_fits(matrix) else None
 
 
-def _native_smoother(
-    smoother: object, narrow: _Narrow
-) -> (
+type _NativeSmoother = (
     native.LevelGaussSeidel
     | native.LevelForwardBackwardGaussSeidel
     | native.LevelJacobi
     | native.LevelBlockGaussSeidel
-    | None
-):
-    match smoother:
-        case NativeSymmetricGaussSeidel():
-            matrix = narrow(smoother.matrix)
-            # The tolerance ``_prepare_native`` gave the standalone sweeps.
-            return (
-                None
-                if matrix is None
-                else native.LevelGaussSeidel(matrix, ZERO_PIVOT_TOL, smoother.order)
-            )
-        case PreparedForwardBackwardGaussSeidel(matrix=matrix):
-            exported = narrow(matrix)
-            # The tolerance ``prepare_triangular_solve`` froze the torch sweeps' rows at.
-            return (
-                None
-                if exported is None
-                else native.LevelForwardBackwardGaussSeidel(exported, ZERO_PIVOT_TOL)
-            )
-        case PreparedBlockGaussSeidel(
-            matrix=matrix,
-            inverse_blocks=inverse_blocks,
-            sweeps=NativeSymmetricGaussSeidel() as sweeps,
-        ) if native.eligible(inverse_blocks):
-            exported, scaled = narrow(matrix), narrow(sweeps.matrix)
-            # The tolerance ``_prepare_native`` gave the sweeps on ``M``.
-            return (
-                None
-                if exported is None or scaled is None
-                else native.LevelBlockGaussSeidel(
-                    exported, inverse_blocks, scaled, ZERO_PIVOT_TOL, sweeps.order
-                )
-            )
-        case PreparedJacobi(matrix=matrix, diag_inv=scale) if native.eligible(scale):
-            exported = narrow(matrix)
-            return None if exported is None else native.LevelJacobi(exported, scale)
-        case _:
-            return None
+)
+type _NativeTransfer = native.LevelSparseTransfer | native.LevelDenseTransfer
+type _NativeCoarse = native.CoarseLu | native.CoarseInverse
 
 
-def _native_transfer(
-    transfer: object, narrow: _Narrow
-) -> native.LevelSparseTransfer | native.LevelDenseTransfer | None:
-    match transfer:
-        case SparseTransferOperator(prolongation=prolongation, restriction=restriction):
-            p, r = narrow(prolongation), narrow(restriction)
-            return None if p is None or r is None else native.LevelSparseTransfer(p, r)
-        case DenseTransferOperator(prolongation=basis) if (
-            basis.layout == torch.strided and native.eligible(basis)
-        ):
-            return native.LevelDenseTransfer(basis)
-        case _:
-            return None
+def _export_symmetric_gauss_seidel(
+    smoother: NativeSymmetricGaussSeidel, narrow: _Narrow
+) -> native.LevelGaussSeidel | None:
+    matrix = narrow(smoother.matrix)
+    # The tolerance ``_prepare_native`` gave the standalone sweeps.
+    return (
+        None if matrix is None else native.LevelGaussSeidel(matrix, ZERO_PIVOT_TOL, smoother.order)
+    )
+
+
+def _export_forward_backward_gauss_seidel(
+    smoother: PreparedForwardBackwardGaussSeidel, narrow: _Narrow
+) -> native.LevelForwardBackwardGaussSeidel | None:
+    exported = narrow(smoother.matrix)
+    # The tolerance ``prepare_triangular_solve`` froze the torch sweeps' rows at.
+    return (
+        None
+        if exported is None
+        else native.LevelForwardBackwardGaussSeidel(exported, ZERO_PIVOT_TOL)
+    )
+
+
+def _export_block_gauss_seidel(
+    smoother: PreparedBlockGaussSeidel, narrow: _Narrow
+) -> native.LevelBlockGaussSeidel | None:
+    sweeps = smoother.sweeps
+    if not isinstance(sweeps, NativeSymmetricGaussSeidel) or not native.eligible(
+        smoother.inverse_blocks
+    ):
+        return None
+    exported, scaled = narrow(smoother.matrix), narrow(sweeps.matrix)
+    # The tolerance ``_prepare_native`` gave the sweeps on ``M``.
+    return (
+        None
+        if exported is None or scaled is None
+        else native.LevelBlockGaussSeidel(
+            exported, smoother.inverse_blocks, scaled, ZERO_PIVOT_TOL, sweeps.order
+        )
+    )
+
+
+def _export_jacobi(smoother: PreparedJacobi, narrow: _Narrow) -> native.LevelJacobi | None:
+    if not native.eligible(smoother.diag_inv):
+        return None
+    exported = narrow(smoother.matrix)
+    return None if exported is None else native.LevelJacobi(exported, smoother.diag_inv)
+
+
+def _export_sparse_transfer(
+    transfer: SparseTransferOperator, narrow: _Narrow
+) -> native.LevelSparseTransfer | None:
+    p, r = narrow(transfer.prolongation), narrow(transfer.restriction)
+    return None if p is None or r is None else native.LevelSparseTransfer(p, r)
+
+
+def _export_dense_transfer(
+    transfer: DenseTransferOperator, narrow: _Narrow
+) -> native.LevelDenseTransfer | None:
+    basis = transfer.prolongation
+    if basis.layout != torch.strided or not native.eligible(basis):
+        return None
+    return native.LevelDenseTransfer(basis)
+
+
+def _export_lu_coarse(coarse: LUCoarseSolve) -> native.CoarseLu | None:
+    if coarse.pivots.dtype != torch.int32 or not native.eligible(coarse.lu):
+        return None
+    return native.CoarseLu(coarse.lu, coarse.pivots)
+
+
+def _export_inverse_coarse(coarse: PseudoInverseCoarseSolve) -> native.CoarseInverse | None:
+    return native.CoarseInverse(coarse.inverse) if native.eligible(coarse.inverse) else None
+
+
+# Keyed on the exact prepared type, read at prepare time only: a type outside a registry has
+# no native form and refuses the cycle, as an unknown level piece always has. No prepared
+# type is subclassed, so the exact-type lookup accepts what the class patterns did.
+def _entry[T, **P, X](
+    key: type[T], exporter: Callable[Concatenate[T, P], X]
+) -> tuple[type, Callable[Concatenate[object, P], X]]:
+    """A registry row whose exporter is checked against its key type.
+
+    The lookup holds an ``object`` whose exact type is the key, so the row's callable takes
+    ``object`` and narrows by ``isinstance`` before calling the typed exporter.
+    """
+
+    def run(obj: object, /, *args: P.args, **kwargs: P.kwargs) -> X:
+        if not isinstance(obj, key):
+            raise TypeError(f"{type(obj).__name__} is not a {key.__name__}")
+        return exporter(obj, *args, **kwargs)
+
+    return key, run
+
+
+_SMOOTHER_EXPORTERS: dict[type, Callable[[object, _Narrow], _NativeSmoother | None]] = dict(
+    (
+        _entry(NativeSymmetricGaussSeidel, _export_symmetric_gauss_seidel),
+        _entry(PreparedForwardBackwardGaussSeidel, _export_forward_backward_gauss_seidel),
+        _entry(PreparedBlockGaussSeidel, _export_block_gauss_seidel),
+        _entry(PreparedJacobi, _export_jacobi),
+    )
+)
+_TRANSFER_EXPORTERS: dict[type, Callable[[object, _Narrow], _NativeTransfer | None]] = dict(
+    (
+        _entry(SparseTransferOperator, _export_sparse_transfer),
+        _entry(DenseTransferOperator, _export_dense_transfer),
+    )
+)
+_COARSE_EXPORTERS: dict[type, Callable[[object], _NativeCoarse | None]] = dict(
+    (
+        _entry(LUCoarseSolve, _export_lu_coarse),
+        _entry(PseudoInverseCoarseSolve, _export_inverse_coarse),
+    )
+)
+NATIVE_SMOOTHER_BY_TYPE = MappingProxyType(_SMOOTHER_EXPORTERS)
+NATIVE_TRANSFER_BY_TYPE = MappingProxyType(_TRANSFER_EXPORTERS)
+NATIVE_COARSE_BY_TYPE = MappingProxyType(_COARSE_EXPORTERS)
+
+
+def _native_smoother(smoother: object, narrow: _Narrow) -> _NativeSmoother | None:
+    exporter = NATIVE_SMOOTHER_BY_TYPE.get(type(smoother))
+    return None if exporter is None else exporter(smoother, narrow)
+
+
+def _native_transfer(transfer: object, narrow: _Narrow) -> _NativeTransfer | None:
+    exporter = NATIVE_TRANSFER_BY_TYPE.get(type(transfer))
+    return None if exporter is None else exporter(transfer, narrow)
 
 
 def _native_levels(levels: PreparedLevels, narrow: _Narrow) -> list[native.MultigridLevel] | None:
@@ -221,16 +301,9 @@ def _native_levels(levels: PreparedLevels, narrow: _Narrow) -> list[native.Multi
     return exported
 
 
-def _native_coarse(coarse: object) -> native.CoarseLu | native.CoarseInverse | None:
-    match coarse:
-        case LUCoarseSolve(lu=lu, pivots=pivots) if pivots.dtype == torch.int32 and native.eligible(
-            lu
-        ):
-            return native.CoarseLu(lu, pivots)
-        case PseudoInverseCoarseSolve(inverse=inverse) if native.eligible(inverse):
-            return native.CoarseInverse(inverse)
-        case _:
-            return None
+def _native_coarse(coarse: object) -> _NativeCoarse | None:
+    exporter = NATIVE_COARSE_BY_TYPE.get(type(coarse))
+    return None if exporter is None else exporter(coarse)
 
 
 def compile_native_cycle(levels: PreparedLevels, shape: CycleShape) -> Compiled | Refused:
@@ -260,9 +333,13 @@ def compile_native_cycle(levels: PreparedLevels, shape: CycleShape) -> Compiled 
                 exported, coarse, threshold, shape.n_pre, shape.n_post
             )
         case VGamma():
-            handle = native.multigrid(exported, coarse, 1, shape.n_pre, shape.n_post)
+            handle = native.multigrid(
+                exported, coarse, VGamma.corrections, shape.n_pre, shape.n_post
+            )
         case WGamma():
-            handle = native.multigrid(exported, coarse, 2, shape.n_pre, shape.n_post)
+            handle = native.multigrid(
+                exported, coarse, WGamma.corrections, shape.n_pre, shape.n_post
+            )
         case unreachable:
             assert_never(unreachable)
     return Compiled(NativeCycle(shape, handle))
@@ -294,6 +371,3 @@ def compile_native_composite(
         return Refused()
     handle = native.multigrid_composite(exported, handles, order)
     return Compiled(NativeCycle(natives[0].shape, handle))
-
-
-register_cycle_export("cpu", compile_native_cycle)

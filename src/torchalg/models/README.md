@@ -25,7 +25,12 @@ native loop refuses a solve that must run it. The reasons are two closed types:
 carries, and `RefusalReason` (a native component cannot take an on-contract solve),
 the only kind the solvers' refusal raises; `TorchReason` is their union, carried by
 `NativeLoopUnavailable` because `LoopPolicy.NATIVE` raises for either. Their values are
-distinct, since `StrEnum` members compare by value. The partition is the operation tree's (`torchalg/README.md`, "Native and torch paths"): a designated reason names a node whose path is torch (the FCG loop, an operand off the contract, an explicit `LoopPolicy.TORCH`), a refusal names a native node that could not take an operand on the contract. Autograd: unsupported (raises
+distinct, since `StrEnum` members compare by value. `resolve_attempt(policy, outcome)` is the one
+loop-policy resolution of a native attempt (a plan or final state, or its reason): a refusal
+raises `NativeLoopUnavailable`, a designated reason raises under `NATIVE` and is handed back
+otherwise. `NativeDirectionSpec` and `NativeStoppingSpec` are what
+`DirectionStrategy.native_loop()` and `IConvergenceCriterion.native_loop()` return when the
+native loop implements them (the stopping spec carries `rtol` and `atol`). The partition is the operation tree's (`torchalg/README.md`, "Native and torch paths"): a designated reason names a node whose path is torch (the FCG loop, an operand off the contract, an explicit `LoopPolicy.TORCH`), a refusal names a native node that could not take an operand on the contract. Autograd: unsupported (raises
 `AutogradUnsupported`, `utils/grad_mode.py`, at every public boundary).
 `OPERAND_OFF_PREPARED` names an apply-time operand (dtype, device or shape) off what a
 native-prepared component was prepared for: the component never runs torch in its place, so

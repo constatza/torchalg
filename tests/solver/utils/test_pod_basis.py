@@ -21,6 +21,7 @@ from torchalg.utils.pod_basis import (
     _GRAM_MIN_SIGMA_RATIO,
     DEFAULT_BASIS_ROUTE,
     BasisRoute,
+    FixedRank,
     _svd_basis,
     compute_pod_basis,
     compute_ritz_basis,
@@ -105,6 +106,12 @@ class TestComputePodBasis:
         """A zero or negative mode count must raise, not return an empty basis."""
         with pytest.raises(ValueError, match="at least 1"):
             compute_pod_basis(poisson_snapshots, rank=0)
+
+    @pytest.mark.parametrize("count", [0, -3])
+    def test_fixed_rank_below_one_raises_at_construction(self, count: int) -> None:
+        """A ``FixedRank`` below 1 is refused when built, not when resolved."""
+        with pytest.raises(ValueError, match="at least 1"):
+            FixedRank(count)
 
     def test_dtype_preserved_float32(self, poisson_snapshots: torch.Tensor) -> None:
         """float32 input must produce a float32 basis (no silent upcast)."""

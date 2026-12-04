@@ -12,7 +12,7 @@
 use crate::error::NativeError;
 #[cfg(doc)]
 use crate::par::dense_dot;
-use crate::par::{LANES, ROW_MIN, entries, groups, with_width};
+use crate::par::{LANES, ROW_MIN, combine, entries, groups, min_len, with_width};
 use faer::Index;
 use faer::sparse::{SparseRowMatRef, SymbolicSparseRowMatRef};
 use rayon::prelude::*;
@@ -43,7 +43,7 @@ pub enum Order {
 ///
 /// # Errors
 /// [`NativeError::Length`] on a mismatch.
-pub fn check(what: &'static str, expected: usize, got: usize) -> Result<(), NativeError> {
+pub(crate) fn check(what: &'static str, expected: usize, got: usize) -> Result<(), NativeError> {
     if expected == got {
         Ok(())
     } else {
@@ -272,19 +272,11 @@ impl<'a, I: Index> CsrRef<'a, I> {
                 .zip(&self.values[range])
                 .fold(0.0, |s, (&c, v)| s + v * x[c.zx()]);
         }
-        let (columns, tail_columns) = self.structure.col[range.clone()].as_chunks::<LANES>();
-        let (values, tail_values) = self.values[range].as_chunks::<LANES>();
-        let mut lanes = [0.0; LANES];
-        for (c, v) in columns.iter().zip(values) {
-            for l in 0..LANES {
-                lanes[l] += v[l] * x[c[l].zx()];
-            }
-        }
-        let tail = tail_columns
-            .iter()
-            .zip(tail_values)
-            .fold(0.0, |s, (&c, v)| s + v * x[c.zx()]);
-        ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3])) + tail
+        gather_dot(
+            &self.structure.col[range.clone()],
+            &self.values[range],
+            |c| x[c],
+        )
     }
 
     /// `A x`, rows split over the current pool.
@@ -369,9 +361,7 @@ impl<'a, I: Index> CsrRef<'a, I> {
                 tail[j] += v * xr[j];
             }
         }
-        std::array::from_fn(|j| {
-            ((lanes[0][j] + lanes[1][j]) + (lanes[2][j] + lanes[3][j])) + tail[j]
-        })
+        std::array::from_fn(|j| combine(std::array::from_fn(|l| lanes[l][j]), tail[j]))
     }
 
     /// Rows `first..` of `A X` for the row-major `(n_cols, k)` block `x`, one row of `y`
@@ -390,7 +380,7 @@ impl<'a, I: Index> CsrRef<'a, I> {
         }
         y.par_chunks_mut(k)
             .enumerate()
-            .with_min_len((self.row_min() / k).max(1))
+            .with_min_len(min_len(self.row_min(), k))
             .for_each(|(i, out)| {
                 for (s, w) in groups(k) {
                     with_width!(w, W => {
@@ -406,18 +396,44 @@ impl<'a, I: Index> CsrRef<'a, I> {
     /// `y = (A X)[first..]` for row-major `k`-column blocks: [`Self::mul_rows_into`] per
     /// column, bitwise, with each stored entry read once for all columns.
     pub fn mul_rows_block_into(&self, first: usize, x: &[f64], k: usize, y: &mut [f64]) {
+        if k == 1 {
+            return self.mul_rows_into(first, x, y);
+        }
         self.rows_block(first, x, k, y, |out, sum, _| *out = sum);
     }
 
     /// `Y += A X` for row-major `k`-column blocks: [`Self::mul_add_into`] per column.
     pub fn mul_add_block_into(&self, x: &[f64], k: usize, y: &mut [f64]) {
+        if k == 1 {
+            return self.mul_add_into(x, y);
+        }
         self.rows_block(0, x, k, y, |out, sum, _| *out += sum);
     }
 
     /// `RHS - A X` for row-major `k`-column blocks: [`Self::residual_into`] per column.
     pub fn residual_block_into(&self, rhs: &[f64], x: &[f64], k: usize, out: &mut [f64]) {
+        if k == 1 {
+            return self.residual_into(rhs, x, out);
+        }
         self.rows_block(0, x, k, out, |out, sum, flat| *out = rhs[flat] - sum);
     }
+}
+
+/// `sum_j values_j x(col_j)` over [`LANES`] interleaved partial sums combined as
+/// [`dense_dot`] combines them, the tail summed in order: the lane kernel of a CSR product
+/// row and of a Gauss-Seidel row dot, gathering `x` through `col`.
+#[inline]
+pub(crate) fn gather_dot<I: Index>(col: &[I], values: &[f64], x: impl Fn(usize) -> f64) -> f64 {
+    let mut lanes = [0.0; LANES];
+    let (cc, ct) = col.as_chunks::<LANES>();
+    let (vc, vt) = values.as_chunks::<LANES>();
+    for (c, v) in cc.iter().zip(vc) {
+        for l in 0..LANES {
+            lanes[l] += v[l] * x(c[l].zx());
+        }
+    }
+    let tail = ct.iter().zip(vt).fold(0.0, |s, (j, a)| s + a * x(j.zx()));
+    combine(lanes, tail)
 }
 
 /// An owned, validated CSR matrix: the copy a prepared operator keeps, so later mutation

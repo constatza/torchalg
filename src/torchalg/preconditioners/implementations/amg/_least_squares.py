@@ -65,6 +65,7 @@ from torchalg.utils.ls_interpolation import (
     padded_candidate_sets,
     select_interpolatory_set,
 )
+from torchalg.utils.numerics import ZERO_PIVOT_TOL
 
 __all__ = [
     "batched_ls_interpolation_rows",
@@ -74,12 +75,6 @@ __all__ = [
     "padded_candidate_sets",
     "select_interpolatory_set",
 ]
-
-_NEAR_ZERO_DIAGONAL_TOL = 1e-14
-"""Diagonal entries with magnitude below this are treated as 1.0 in the
-residual-correction step, protecting against division by near-zero (the
-package-wide treat-as-1.0 diagonal-guard convention, shared with
-``_aggregation.py``)."""
 
 
 def lsr_correction(
@@ -110,7 +105,7 @@ def lsr_correction(
     """
     diagonal = torch.diagonal(matrix)[target_rows]
     diagonal_safe = torch.where(
-        diagonal.abs() > _NEAR_ZERO_DIAGONAL_TOL, diagonal, torch.ones_like(diagonal)
+        diagonal.abs() > ZERO_PIVOT_TOL, diagonal, torch.ones_like(diagonal)
     )
     # The full product rather than `matrix[target_rows] @ test_vectors`: the only caller
     # corrects every row, where the row gather is an O(n^2) copy of the whole matrix.
