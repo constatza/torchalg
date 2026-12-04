@@ -96,6 +96,11 @@ def solve_calls(
         "deflated-matrix": lambda: deflated_pcg(
             tracked_matrix, rhs, deflation=Deflation.build(matrix, compute_pod_basis(rhs[None], 1))
         ),
+        "deflated-rhs": lambda: deflated_pcg(
+            matrix,
+            tracked_rhs,
+            deflation=Deflation.build(matrix, compute_pod_basis(rhs[None], 1)),
+        ),
         "deflated-x0": lambda: deflated_pcg(
             matrix,
             rhs,
@@ -120,6 +125,7 @@ def solve_calls(
         "fcg",
         "deflated-basis",
         "deflated-matrix",
+        "deflated-rhs",
         "deflated-x0",
         "batched-solve",
         "batched-trace",
