@@ -58,10 +58,10 @@
 #![forbid(unsafe_code)]
 
 use crate::coloring;
-use crate::csr::{Csr, CsrRef, LANED_ROW, Order, accumulate, check};
+use crate::csr::{Csr, CsrRef, LANED_ROW, Order, accumulate, check, gather_dot};
 use crate::error::NativeError;
 use crate::levels::{self, Schedule};
-use crate::par::{LANES, ROW_MIN, block_row_min, dot_group, entries, groups, with_width};
+use crate::par::{ROW_MIN, block_row_min, dot_group, entries, groups, with_width};
 use crate::trsv::Triangle;
 use faer::Index;
 use rayon::prelude::*;
@@ -183,22 +183,6 @@ enum Sequence {
     Natural(OnceLock<Option<Levels>>),
     /// The colour classes, ascending (`forward`) and descending (`backward`); always kept.
     Colors(Levels),
-}
-
-/// `sum_j values_j x(col_j)` over [`LANES`] interleaved partial sums: the lane split and
-/// combine of [`crate::par::dense_dot`], kept a separate kernel because it gathers `x`
-/// through `col`.
-fn dot<I: Index>(col: &[I], values: &[f64], x: impl Fn(usize) -> f64) -> f64 {
-    let mut lanes = [0.0; LANES];
-    let (cc, ct) = col.as_chunks::<LANES>();
-    let (vc, vt) = values.as_chunks::<LANES>();
-    for (c, v) in cc.iter().zip(vc) {
-        for l in 0..LANES {
-            lanes[l] += v[l] * x(c[l].zx());
-        }
-    }
-    let tail = ct.iter().zip(vt).fold(0.0, |s, (j, a)| s + a * x(j.zx()));
-    ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3])) + tail
 }
 
 /// Whether `row` is outside the `active` mask, so a sweep leaves it alone.
@@ -625,13 +609,13 @@ impl<I: Index> GaussSeidel<I> {
     /// `sum_j a_ij x_j` over row `row`'s entries on `side`. A half shorter than
     /// [`LANED_ROW`] keeps one running sum toward the diagonal, the lower half ascending and
     /// the upper half descending, so the neighbour a sweep updated last enters the last add
-    /// and the row recurrence waits on one add, not on [`dot`]'s lane combine (lap2d n =
+    /// and the row recurrence waits on one add, not on [`gather_dot`]'s lane combine (lap2d n =
     /// 50 176, 4 threads: 285 against 420 us per sweep, MKL's substitution 250). That
     /// nearest entry reads its value from `last` when its column is the row updated last,
     /// a register rather than the store just issued to `x`: the store-to-load forward was
     /// a third of the recurrence (a standalone lap2d n = 50 176 forward sweep 230 -> 144
     /// us, bitwise the same sum). A
-    /// longer half sums over [`LANES`] partial sums in storage order ([`dot`]).
+    /// longer half sums over [`LANES`] partial sums in storage order ([`gather_dot`]).
     fn near_part(
         &self,
         side: Side,
@@ -643,7 +627,7 @@ impl<I: Index> GaussSeidel<I> {
         let range = self.range(side, row);
         let (col, values) = (&a.structure().col()[range.clone()], &a.values()[range]);
         if col.len() >= LANED_ROW {
-            return dot(col, values, x);
+            return gather_dot(col, values, x);
         }
         let len = col.len();
         let (far, near) = match (side, len) {
@@ -1342,6 +1326,7 @@ impl Iteration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::par::LANES;
     use crate::testing::{bits, each_pool, grid, seeded};
 
     const TOL: f64 = 1e-14;

@@ -53,7 +53,7 @@ use workspace::{CycleScratch, Descent, Inner, KrylovWork, LevelWork, Step};
 use crate::csr::{CsrRef, check};
 use crate::error::NativeError;
 use crate::gauss_seidel::{AtomicScratch, Start};
-use crate::par::{DOT_CHUNK, ROW_MIN, chunks, dense_dot, dot_with};
+use crate::par::{ROW_MIN, chunks, dot_with};
 use rayon::prelude::*;
 
 /// How each visit of a level corrects from the next one.
@@ -107,14 +107,6 @@ impl FineLevel {
     pub(super) fn n(&self) -> usize {
         self.a().n_rows()
     }
-}
-
-/// [`dot`] with its chunk partials in `partials` (one per [`DOT_CHUNK`] chunk of `a`).
-fn dot_in(a: &[f64], b: &[f64], partials: &mut [f64]) -> f64 {
-    if a.len() <= DOT_CHUNK {
-        return dense_dot(a, b);
-    }
-    dot_with(a, b, partials)
 }
 
 /// A prepared hierarchy and the cycle that applies it.
@@ -415,11 +407,7 @@ impl Hierarchy {
             mut inner,
         }) = descent.split_first()
         else {
-            if k == 1 {
-                self.coarsest.solve_into(rhs, x);
-            } else {
-                self.coarsest.solve_block_into(rhs, x, k);
-            }
+            self.coarsest.solve_block_into(rhs, x, k);
             return;
         };
         level.smooth(
@@ -433,11 +421,7 @@ impl Hierarchy {
             &mut here.residual,
         );
         for _ in 0..self.gamma.corrections() {
-            if k == 1 {
-                level.a().residual_into(rhs, x, &mut here.residual);
-            } else {
-                level.a().residual_block_into(rhs, x, k, &mut here.residual);
-            }
+            level.a().residual_block_into(rhs, x, k, &mut here.residual);
             level
                 .transfer
                 .restrict(&here.residual, &mut here.coarse_rhs, k);
@@ -494,8 +478,8 @@ impl Hierarchy {
         // `c` lives in `out` until the final combination overwrites it in place.
         self.cycle(descent.reborrow(), rhs, out, 1);
         a.mul_into(out, v);
-        let rho1 = dot_in(out, v, partials);
-        let alpha1 = dot_in(out, rhs, partials);
+        let rho1 = dot_with(out, v, partials);
+        let alpha1 = dot_with(out, rhs, partials);
         let step = alpha1 / rho1;
         tilde
             .par_iter_mut()
@@ -503,7 +487,9 @@ impl Hierarchy {
             .zip(&*v)
             .with_min_len(ROW_MIN)
             .for_each(|((t, b), v)| *t = b - step * v);
-        if dot_in(tilde, tilde, partials).sqrt() <= threshold * dot_in(rhs, rhs, partials).sqrt() {
+        if dot_with(tilde, tilde, partials).sqrt()
+            <= threshold * dot_with(rhs, rhs, partials).sqrt()
+        {
             out.par_iter_mut()
                 .with_min_len(ROW_MIN)
                 .for_each(|c| *c *= step);
@@ -511,9 +497,9 @@ impl Hierarchy {
         }
         self.cycle(descent, tilde, d, 1);
         a.mul_into(d, w);
-        let gamma = dot_in(d, v, partials);
-        let beta = dot_in(d, w, partials);
-        let alpha2 = dot_in(d, tilde, partials);
+        let gamma = dot_with(d, v, partials);
+        let beta = dot_with(d, w, partials);
+        let alpha2 = dot_with(d, tilde, partials);
         let rho2 = beta - gamma * gamma / rho1;
         let along_c = alpha1 / rho1 - gamma * alpha2 / (rho1 * rho2);
         let along_d = alpha2 / rho2;

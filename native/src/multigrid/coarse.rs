@@ -1,7 +1,7 @@
 use super::transfer::RowMajor;
 use crate::csr::check;
 use crate::error::NativeError;
-use crate::par::{DOT_CHUNK, dense_dot, dot_group, entries, groups, with_width};
+use crate::par::{DOT_CHUNK, dense_dot, dot_group, entries, groups, min_len, with_width};
 use rayon::prelude::*;
 
 /// Pivoted dense LU factors of the coarsest matrix, as LAPACK `getrf` returns them, cut
@@ -99,7 +99,7 @@ impl Lu {
         if k == 0 {
             return;
         }
-        let min_len = (DOT_CHUNK / (SUBSTITUTION_BLOCK * k)).max(1);
+        let min_len = min_len(DOT_CHUNK, SUBSTITUTION_BLOCK * k);
         for block in &self.blocks {
             let (j0, w) = (block.start, block.width);
             for r in 0..w {
@@ -209,6 +209,9 @@ impl Coarse {
     }
 
     pub(super) fn solve_block_into(&self, rhs: &[f64], out: &mut [f64], k: usize) {
+        if k == 1 {
+            return self.solve_into(rhs, out);
+        }
         match self {
             Coarse::Lu(lu) => lu.solve_block_into(rhs, out, k),
             Coarse::Inverse(inverse) => inverse.solve_block_into(rhs, out, k),

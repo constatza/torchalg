@@ -128,11 +128,7 @@ impl Composite {
         self.components[self.first].apply_block_into(&mut parts[self.first], rhs, out, k)?;
         let a = self.a.as_ref();
         for &j in &self.rest {
-            if k == 1 {
-                a.residual_into(rhs, out, residual);
-            } else {
-                a.residual_block_into(rhs, out, k, residual);
-            }
+            a.residual_block_into(rhs, out, k, residual);
             self.components[j].apply_block_into(&mut parts[j], residual, correction, k)?;
             out.par_iter_mut()
                 .zip(&*correction)

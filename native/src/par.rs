@@ -79,6 +79,18 @@ pub fn install<T: Send>(
 /// `(0 + 1) + (2 + 3)`, so the combine is written for four.
 pub const LANES: usize = 4;
 
+/// The [`LANES`] partial sums and the tail added pairwise as `(0 + 1) + (2 + 3)`, then
+/// the tail: the one combine every lane kernel shares, so they round alike.
+#[inline(always)]
+#[allow(
+    clippy::inline_always,
+    reason = "a five-instruction combine that must fold into every lane kernel"
+)]
+#[must_use]
+pub(crate) fn combine(lanes: [f64; LANES], tail: f64) -> f64 {
+    ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3])) + tail
+}
+
 /// `a . b` over [`LANES`] interleaved partial sums, so the loop vectorizes; `a` and `b`
 /// have the same length.
 #[must_use]
@@ -93,7 +105,7 @@ pub fn dense_dot(a: &[f64], b: &[f64]) -> f64 {
         }
     }
     let tail = at.iter().zip(bt).fold(0.0, |s, (x, y)| s + x * y);
-    ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3])) + tail
+    combine(lanes, tail)
 }
 
 /// Columns a block kernel carries at once. A row-major `(n, k)` block is worked in
@@ -112,7 +124,14 @@ pub fn groups(k: usize) -> impl Iterator<Item = (usize, usize)> + Clone {
 /// `k`-column block.
 #[must_use]
 pub fn block_row_min(k: usize) -> usize {
-    (ROW_MIN / k.max(1)).max(1)
+    min_len(ROW_MIN, k)
+}
+
+/// Fewest items a task takes when each costs `per_item` of a `budget` of work, at least
+/// one; a zero `per_item` counts as one.
+#[must_use]
+pub fn min_len(budget: usize, per_item: usize) -> usize {
+    (budget / per_item.max(1)).max(1)
 }
 
 /// Runs `$body` with the const `$width` bound to the runtime column-group width `$w`
@@ -191,7 +210,7 @@ pub fn dot_pairs<const W: usize>(
             tail[j] += x[j] * y[j];
         }
     }
-    std::array::from_fn(|j| ((lanes[0][j] + lanes[1][j]) + (lanes[2][j] + lanes[3][j])) + tail[j])
+    std::array::from_fn(|j| combine(std::array::from_fn(|l| lanes[l][j]), tail[j]))
 }
 
 /// `W` consecutive entries of a row-major block, `start` the first one's flat index.

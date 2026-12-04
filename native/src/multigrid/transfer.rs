@@ -1,6 +1,6 @@
 use crate::csr::{Csr, check};
 use crate::error::NativeError;
-use crate::par::{DOT_CHUNK, dense_dot, dot_group, entries, groups, with_width};
+use crate::par::{DOT_CHUNK, dense_dot, dot_group, entries, groups, min_len, with_width};
 use rayon::prelude::*;
 
 /// A row-major dense matrix whose product rows are each one [`dense_dot`].
@@ -35,7 +35,7 @@ impl RowMajor {
     ) {
         out.par_iter_mut()
             .enumerate()
-            .with_min_len((DOT_CHUNK / self.cols.max(1)).max(1))
+            .with_min_len(min_len(DOT_CHUNK, self.cols))
             .for_each(|(i, o)| combine(o, dense_dot(self.row(i), x)));
     }
 
@@ -50,7 +50,7 @@ impl RowMajor {
     ) {
         out.par_chunks_mut(k)
             .enumerate()
-            .with_min_len((DOT_CHUNK / self.cols.saturating_mul(k).max(1)).max(1))
+            .with_min_len(min_len(DOT_CHUNK, self.cols.saturating_mul(k)))
             .for_each(|(i, o)| {
                 let row = self.row(i);
                 for (s, w) in groups(k) {
@@ -150,7 +150,6 @@ impl Transfer {
     /// `out = R residual` on a row-major `k`-column block.
     pub(super) fn restrict(&self, residual: &[f64], out: &mut [f64], k: usize) {
         match (self, k) {
-            (Transfer::Sparse { r, .. }, 1) => r.as_ref().mul_into(residual, out),
             (Transfer::Sparse { r, .. }, _) => r.as_ref().mul_rows_block_into(0, residual, k, out),
             (Transfer::Dense(dense), 1) => dense.phi_t.product(residual, out, |o, v| *o = v),
             (Transfer::Dense(dense), _) => {
@@ -163,7 +162,6 @@ impl Transfer {
     /// it is summed.
     pub(super) fn prolongate_add(&self, e: &[f64], x: &mut [f64], k: usize) {
         match (self, k) {
-            (Transfer::Sparse { p, .. }, 1) => p.as_ref().mul_add_into(e, x),
             (Transfer::Sparse { p, .. }, _) => p.as_ref().mul_add_block_into(e, k, x),
             (Transfer::Dense(dense), 1) => dense.phi.product(e, x, |o, v| *o += v),
             (Transfer::Dense(dense), _) => dense.phi.product_block(e, x, k, |o, v| *o += v),

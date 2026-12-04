@@ -4,7 +4,7 @@ use super::coarse::SUBSTITUTION_BLOCK;
 use super::*;
 use crate::csr::{Csr, Order};
 use crate::gauss_seidel::{AtomicScratch, GaussSeidel, Sweep};
-use crate::par::{dot, norm};
+use crate::par::{DOT_CHUNK, dense_dot, dot, norm};
 use crate::testing::{bits, on_pool};
 use std::sync::Arc;
 use testing::Dense;

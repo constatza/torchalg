@@ -53,11 +53,7 @@ impl Jacobi {
         };
         let a = self.a.as_ref();
         for _ in 0..sweeps {
-            if k == 1 {
-                a.residual_into(rhs, x, residual);
-            } else {
-                a.residual_block_into(rhs, x, k, residual);
-            }
+            a.residual_block_into(rhs, x, k, residual);
             self.update(x, residual, k, |x, s, r| x + s * r);
         }
     }
