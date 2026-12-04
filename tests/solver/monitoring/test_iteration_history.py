@@ -10,7 +10,7 @@ from torchalg.monitoring import FromVectors, GivenNorm, IterationHistory, TraceM
 
 
 def test_minimal_mode_logs_residual_norms_only(
-    minimal_trace_mode: TraceMode | str,
+    minimal_trace_mode: TraceMode,
     residual_vector: torch.Tensor,
     solution_vector: torch.Tensor,
 ) -> None:
@@ -29,7 +29,7 @@ def test_minimal_mode_logs_residual_norms_only(
 
 
 def test_x_exact_populates_error_norms_in_minimal_mode(
-    minimal_trace_mode: TraceMode | str,
+    minimal_trace_mode: TraceMode,
     residual_vector: torch.Tensor,
     solution_vector: torch.Tensor,
     x_exact_vector: torch.Tensor,
@@ -49,7 +49,7 @@ def test_x_exact_populates_error_norms_in_minimal_mode(
 
 
 def test_without_x_exact_error_norms_stays_empty(
-    minimal_trace_mode: TraceMode | str,
+    minimal_trace_mode: TraceMode,
     residual_vector: torch.Tensor,
     solution_vector: torch.Tensor,
 ) -> None:
@@ -63,7 +63,7 @@ def test_without_x_exact_error_norms_stays_empty(
     assert history.error_norms.to_list() == []
 
 
-def test_energy_decrement_recorded_regardless_of_mode(minimal_trace_mode: TraceMode | str) -> None:
+def test_energy_decrement_recorded_regardless_of_mode(minimal_trace_mode: TraceMode) -> None:
     """``energy_decrement`` is recorded even under MINIMAL - no vectors involved."""
     history = IterationHistory(mode=minimal_trace_mode)
 
