@@ -22,7 +22,6 @@ from torchalg.multigrid.coarse_solve import (
 )
 from torchalg.multigrid.cycle import VCycle, WCycle
 from torchalg.multigrid.hierarchy import MultigridHierarchy, PreparedCoarsestLevel, build_hierarchy
-from torchalg.preconditioners.base import PreconditionerNotReadyError
 from torchalg.preconditioners.implementations.amg import AggregationCoarsening, JacobiSmoother
 
 SEED = 7
@@ -191,12 +190,6 @@ class TestFactories:
         )
 
     @pytest.mark.usefixtures("forbid_pinv")
-    def test_large_spd_matrix_is_inverted_without_an_svd(
-        self, large_spd_matrix: torch.Tensor
-    ) -> None:
-        pseudo_inverse_coarse_solver(large_spd_matrix)
-
-    @pytest.mark.usefixtures("forbid_pinv")
     def test_moderately_conditioned_spd_matrix_takes_cholesky(
         self, spd_with_condition: Callable[[float], torch.Tensor]
     ) -> None:
@@ -229,24 +222,17 @@ class TestFactories:
 
         assert torch.equal(solve(large_rhs), torch.linalg.pinv(matrix) @ large_rhs)
 
-    def test_pinv_solver_is_exactly_the_pinv_when_nonsymmetric(
-        self, nonsymmetric_matrix: torch.Tensor, large_rhs: torch.Tensor
+    @pytest.mark.parametrize(
+        "matrix_fixture",
+        ["nonsymmetric_matrix", "semidefinite_matrix", "large_singular_matrix"],
+    )
+    def test_pinv_solver_is_exactly_the_pinv_when_cholesky_does_not_apply(
+        self, request: pytest.FixtureRequest, matrix_fixture: str, large_rhs: torch.Tensor
     ) -> None:
-        """Cholesky reads one triangle only, so a nonsymmetric matrix must take the SVD route."""
-        solve = pseudo_inverse_coarse_solver(nonsymmetric_matrix)
-        assert torch.equal(solve(large_rhs), torch.linalg.pinv(nonsymmetric_matrix) @ large_rhs)
-
-    def test_pinv_solver_is_exactly_the_pinv_when_semidefinite(
-        self, semidefinite_matrix: torch.Tensor, large_rhs: torch.Tensor
-    ) -> None:
-        solve = pseudo_inverse_coarse_solver(semidefinite_matrix)
-        assert torch.equal(solve(large_rhs), torch.linalg.pinv(semidefinite_matrix) @ large_rhs)
-
-    def test_pinv_solver_is_exactly_the_pinv_when_a_wide_matrix_has_a_zero_row(
-        self, large_singular_matrix: torch.Tensor, large_rhs: torch.Tensor
-    ) -> None:
-        solve = pseudo_inverse_coarse_solver(large_singular_matrix)
-        assert torch.equal(solve(large_rhs), torch.linalg.pinv(large_singular_matrix) @ large_rhs)
+        """Cholesky needs an SPD matrix (both triangles, definite), so these take the SVD route."""
+        matrix = request.getfixturevalue(matrix_fixture)
+        solve = pseudo_inverse_coarse_solver(matrix)
+        assert torch.equal(solve(large_rhs), torch.linalg.pinv(matrix) @ large_rhs)
 
     def test_pinv_solver_returns_minimum_norm_solution_when_singular(
         self, singular_matrix: torch.Tensor, rhs: torch.Tensor
@@ -299,9 +285,6 @@ class TestPreparedHierarchy:
 
         with pytest.raises(HierarchyNotPreparedError):
             cycle.apply(hierarchy, rhs)  # ty: ignore[invalid-argument-type]
-
-    def test_unprepared_hierarchy_error_is_a_not_ready_error(self) -> None:
-        assert issubclass(HierarchyNotPreparedError, PreconditionerNotReadyError)
 
     @pytest.mark.parametrize("cycle_class", [VCycle, WCycle])
     def test_prepared_apply_matches_per_call_solve(

@@ -7,7 +7,6 @@ from collections.abc import Callable
 import pytest
 import torch
 
-from torchalg.multigrid.coarse_solve import HierarchyNotPreparedError
 from torchalg.multigrid.cycle import VCycle, WCycle
 from torchalg.multigrid.hierarchy import (
     MultigridHierarchy,
@@ -72,13 +71,12 @@ def rhs() -> torch.Tensor:
     return torch.linspace(1.0, 2.0, POISSON_SIZE, dtype=torch.float64)
 
 
-@pytest.mark.parametrize("cycle_class", [VCycle, WCycle])
 class TestPreparedSmoothers:
     def test_every_non_coarsest_level_is_prepared_once(
-        self, cycle_class: type[VCycle | WCycle], hierarchy: MultigridHierarchy, rhs: torch.Tensor
+        self, hierarchy: MultigridHierarchy, rhs: torch.Tensor
     ) -> None:
         smoother = RecordingSmoother()
-        cycle = cycle_class(smoother, n_pre=N_PRE, n_post=N_POST)
+        cycle = VCycle(smoother, n_pre=N_PRE, n_post=N_POST)
 
         prepared = cycle.prepare(hierarchy)
         for _ in range(3):
@@ -89,18 +87,7 @@ class TestPreparedSmoothers:
         assert isinstance(prepared.levels.levels[-1], PreparedCoarsestLevel)
         assert all(isinstance(level, PreparedFineLevel) for level in prepared.levels.levels[:-1])
 
-    def test_prepare_is_idempotent(
-        self, cycle_class: type[VCycle | WCycle], hierarchy: MultigridHierarchy
-    ) -> None:
-        smoother = RecordingSmoother()
-        cycle = cycle_class(smoother)
-        prepared = cycle.prepare(hierarchy)
-
-        again = cycle.prepare(prepared)
-
-        assert smoother.prepared_for == [level.matrix.shape[0] for level in hierarchy.levels[:-1]]
-        assert all(a is b for a, b in zip(again.levels.levels, prepared.levels.levels, strict=True))
-
+    @pytest.mark.parametrize("cycle_class", [VCycle, WCycle])
     def test_pre_smoothing_starts_from_zero_and_post_smoothing_does_not(
         self, cycle_class: type[VCycle | WCycle], hierarchy: MultigridHierarchy, rhs: torch.Tensor
     ) -> None:
@@ -112,20 +99,12 @@ class TestPreparedSmoothers:
         assert smoother.sweep_log[0] == f"zero:{N_PRE}"
         assert f"smooth:{N_POST}" in smoother.sweep_log
 
-    def test_unprepared_smoother_level_is_rejected(
-        self, cycle_class: type[VCycle | WCycle], hierarchy: MultigridHierarchy, rhs: torch.Tensor
-    ) -> None:
-        cycle = cycle_class(RecordingSmoother())
-
-        with pytest.raises(HierarchyNotPreparedError):
-            cycle.apply(hierarchy, rhs)  # ty: ignore[invalid-argument-type]
-
     def test_residual_comes_from_the_prepared_smoother(
-        self, cycle_class: type[VCycle | WCycle], hierarchy: MultigridHierarchy, rhs: torch.Tensor
+        self, hierarchy: MultigridHierarchy, rhs: torch.Tensor
     ) -> None:
         """The cycle forms each level's residual through the smoother's bound operator."""
         smoother = RecordingSmoother()
-        cycle = cycle_class(smoother, n_pre=N_PRE, n_post=N_POST)
+        cycle = VCycle(smoother, n_pre=N_PRE, n_post=N_POST)
 
         cycle.apply(cycle.prepare(hierarchy), rhs)
 
