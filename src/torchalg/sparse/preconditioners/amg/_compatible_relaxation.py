@@ -6,25 +6,10 @@ unmodified for comparison).
 Same algorithm, separate implementation, tested against the dense result: the
 sparse tree never imports the dense tree (enforced by ``tach.toml``).
 
-``hcr_operator``/``cr_rate``/``compatible_relaxation_coarsening``'s *outer*
-logic is format-agnostic in the dense module (confirmed by reading: it only
-ever indexes a dense ``(n,)`` error/priority vector by boolean mask, calls
-the injected ``relaxation`` callable, and computes vector norms - never
-touches ``matrix``'s own storage format directly). They are duplicated here
-rather than imported, because the one genuinely format-specific piece,
-``_independent_set_of``'s adjacency-row access, is called from *inside*
-``compatible_relaxation_coarsening``'s own body with no existing injection
-seam - and ``torchalg.sparse`` may never import from
-``torchalg.preconditioners.implementations`` regardless of how small the
-format-agnostic surface is (the enforced ``tach.toml`` boundary). Splitting
-``_independent_set_of`` out via a new injectable parameter on the dense
-``compatible_relaxation_coarsening`` was considered and rejected: it would
-add a new seam to already-shipped, well-tested dense code for a single
-caller (this module), where duplicating ~250 lines of logic - small,
-self-contained, with its own direct parity tests below - carries zero risk
-to the dense side. This mirrors this project's own precedent of duplicating
-small, entangled boilerplate (e.g. ``resolve_jacobi_default``) rather than
-promoting it when promotion would need a new seam for one consumer.
+``hcr_operator``, ``cr_rate`` and the outer loop (``cr_loop``) are shared with the dense
+tree in ``torchalg.multigrid.compatible_relaxation``; this module supplies the one
+format-specific kernel, ``_independent_set_of``, and the cost-documented
+``compatible_relaxation_coarsening`` wrapper that binds it.
 
 ``_independent_set_of``'s only real change from the dense version: a sparse
 CSR ``guidance_graph``/``matrix`` graph can't be row-indexed with
@@ -34,12 +19,9 @@ neighbor list is read directly from CSR's own ``crow_indices()``/
 row-AND it replaces, not more complex. The default adjacency (when no
 ``guidance_graph`` is given) uses ``kernels.depth_neighborhood
 .sparse_depth_neighborhood(matrix, 1)`` instead of dense ``depth_neighborhood``.
-``hcr_operator``/``cr_rate`` are otherwise textually identical to the dense
-module - still inherently CPU-sequential in ``_independent_set_of``'s greedy
-MIS loop (dense or sparse), since each pick invalidates neighbors for every
-later pick; the sparse version's value is avoiding an ``O(n^2)`` dense
-adjacency, not a GPU-parallel win (there isn't one available here, sparse or
-dense).
+The greedy MIS loop is inherently host-sequential (each pick invalidates neighbors for
+every later pick); the sparse version's value is avoiding an ``O(n^2)`` dense adjacency,
+not a parallel win.
 
 References:
     - Brandt, A., Brannick, J., Kahl, K., & Livshits, I. (2011). An algebraic
@@ -64,11 +46,14 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from torchalg.multigrid.compatible_relaxation import cr_loop, cr_rate, hcr_operator
 from torchalg.sparse.kernels.depth_neighborhood import sparse_depth_neighborhood
 from torchalg.utils import native
 
 if TYPE_CHECKING:
-    from torchalg.multigrid.protocols import MultigridSmoother, PreparedSmoother
+    from torchalg.multigrid.protocols import MultigridSmoother
+
+__all__ = ["compatible_relaxation_coarsening", "cr_rate", "hcr_operator"]
 
 # TODO(parallel-algorithm): Evaluate a separate heavy-edge-matching coarsening
 # strategy for a tensor-parallel Bootstrap-AMG setup path. It must not be
@@ -77,90 +62,6 @@ if TYPE_CHECKING:
 # convergence benchmarks. Ganesan and Shah, "SParSH-AMG: A library for hybrid
 # CPU-GPU algebraic multigrid and preconditioned iterative methods,"
 # arXiv:2007.00056, https://arxiv.org/abs/2007.00056.
-
-
-def hcr_operator(
-    matrix: torch.Tensor,
-    coarse_mask: torch.Tensor,
-    relaxation: PreparedSmoother,
-    sweeps: int,
-    start: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """F-relaxation form of compatible relaxation on ``A x = 0`` ([AD11] eq. 3.3).
-
-    Args:
-        matrix (torch.Tensor): Sparse CSR system matrix ``A``, shape
-            ``(n, n)``.
-        coarse_mask (torch.Tensor): Boolean mask, shape ``(n,)``, ``True`` at
-            ``C``-points.
-        relaxation (PreparedSmoother): Smoother prepared for ``matrix`` (e.g.
-            ``GaussSeidelSmoother().prepare(matrix)``).
-        sweeps (int): Number of relaxation sweeps.
-        start (torch.Tensor | None): Initial iterate, shape ``(n,)``; a
-            uniform ``[0, 1)`` random vector on ``matrix``'s dtype/device if
-            ``None``.
-
-    Returns:
-        torch.Tensor: The relaxed error vector ``e``, shape ``(n,)``, exactly
-        zero at every coarse-marked entry.
-    """
-    n = matrix.shape[0]
-    zero_rhs = torch.zeros(n, dtype=matrix.dtype, device=matrix.device)
-    x = start if start is not None else torch.rand(n, dtype=matrix.dtype, device=matrix.device)
-    x = x.masked_fill(coarse_mask, 0.0)
-    for _ in range(sweeps):
-        x = relaxation.smooth(zero_rhs, x, 1).masked_fill(coarse_mask, 0.0)
-    return x
-
-
-def cr_rate(
-    matrix: torch.Tensor,
-    coarse_mask: torch.Tensor,
-    relaxation: PreparedSmoother,
-    sweeps: int,
-    draw: Callable[[int], torch.Tensor],
-) -> tuple[float, torch.Tensor]:
-    """Estimate the HCR asymptotic convergence rate rho_f ([BF10] eq. 3.3).
-
-    Runs ``hcr_operator`` for ``sweeps`` sweeps from a random start drawn via
-    ``draw`` and returns ``rho_f = ||e^sweeps|| / ||e^(sweeps-1)||``, the ratio
-    of the last two iterates ([BF10] eq. 3.3). Both this ratio and the [AD11]
-    eq. 3.4 root form ``(||e^sweeps|| / ||e^0||)^(1/sweeps)`` tend to the
-    spectral radius ``rho(E_f)``, but the root form averages in the transient
-    of the first sweeps from the random start. On a symmetrically scaled
-    ``D A D`` with ``D`` spread over 1e-2..1e2 that first Euclidean step grows
-    the error (the start is uniform in the scaled unknowns, the smoothed error
-    is not), the root form exceeds one, and every point becomes coarse; the
-    last-step ratio stays below one there.
-    An all-coarse mask (zero ``e^(sweeps-1)``) returns ``rho_f = 0.0``.
-
-    Args:
-        matrix (torch.Tensor): Sparse CSR system matrix ``A``, shape
-            ``(n, n)``.
-        coarse_mask (torch.Tensor): Boolean mask, shape ``(n,)``, ``True`` at
-            ``C``-points.
-        relaxation (PreparedSmoother): Smoother prepared for ``matrix``.
-        sweeps (int): Number of CR sweeps ``nu``.
-        draw (Callable[[int], torch.Tensor]): Uniform ``[0, 1)`` random-vector
-            source, ``n -> tensor of length n``.
-
-    Returns:
-        tuple[float, torch.Tensor]: ``(rho_f, e)``, the estimated asymptotic
-        rate and the final relaxed error vector (coarse entries exactly
-        zero).
-    """
-    start = (
-        draw(matrix.shape[0])
-        .to(dtype=matrix.dtype, device=matrix.device)
-        .masked_fill(coarse_mask, 0.0)
-    )
-    previous = hcr_operator(matrix, coarse_mask, relaxation, sweeps - 1, start=start)
-    previous_norm = torch.linalg.norm(previous)
-    e = hcr_operator(matrix, coarse_mask, relaxation, 1, start=previous)
-    if previous_norm == 0.0:
-        return 0.0, e
-    rho_f = (torch.linalg.norm(e) / previous_norm).item()
-    return rho_f, e
 
 
 def _independent_set_of(
@@ -289,31 +190,14 @@ def compatible_relaxation_coarsening(
         RuntimeError: If ``rho_f`` has not reached ``delta`` after
             ``max_iterations`` stages.
     """
-    n = matrix.shape[0]
-    coarse_mask = (
-        initial_coarse.clone()
-        if initial_coarse is not None
-        else torch.zeros(n, dtype=torch.bool, device=matrix.device)
+    return cr_loop(
+        matrix,
+        relaxation,
+        independent_set=_independent_set_of,
+        nu=nu,
+        delta=delta,
+        initial_coarse=initial_coarse,
+        draw=draw,
+        max_iterations=max_iterations,
+        guidance_graph=guidance_graph,
     )
-    prepared = relaxation.prepare(matrix)
-    # [AD11] Algorithm 1 runs every CR pass "with constant u0": one draw, reused per stage.
-    start = draw(n)
-    fixed_start: Callable[[int], torch.Tensor] = lambda _: start
-    rho_f, e = cr_rate(matrix, coarse_mask, prepared, nu, fixed_start)
-    iterations = 0
-    while rho_f > delta:
-        if iterations >= max_iterations:
-            raise RuntimeError(
-                f"compatible_relaxation_coarsening did not converge: "
-                f"rho_f={rho_f!r} still above delta={delta!r} after "
-                f"max_iterations={max_iterations!r} stages"
-            )
-        sigma = e.abs() / e.abs().max()
-        tol = 1.0 - rho_f
-        candidates = ~coarse_mask & (sigma > tol)
-        coarse_mask = coarse_mask | _independent_set_of(
-            candidates, matrix, sigma, ~coarse_mask, guidance_graph=guidance_graph
-        )
-        rho_f, e = cr_rate(matrix, coarse_mask, prepared, nu, fixed_start)
-        iterations += 1
-    return coarse_mask

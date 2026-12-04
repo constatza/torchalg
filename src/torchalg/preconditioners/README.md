@@ -485,7 +485,9 @@ Brandt/Brannick/Kahl/Livshits, SIAM J. Sci. Comput. 33(2), 2011): unlike
 strength-of-connection measure and the interpolation weights are all
 derived from test vectors instead of `A`'s raw entries or an M-matrix sign
 assumption. `_compatible_relaxation.py` (compatible relaxation, choosing
-`C`: each stage restarts from one fixed random vector and adds an independent set of the
+`C`; `hcr_operator`, `cr_rate` and the outer loop `cr_loop` live in
+`torchalg.multigrid.compatible_relaxation`, shared with the sparse tree, and this module
+supplies the dense `_independent_set_of` they are bound to: each stage restarts from one fixed random vector and adds an independent set of the
 slow-to-converge candidates, weighted by fine neighbours plus measure as in Brannick and
 Falgout's Algorithm 3.1, [AD11] Sec. 4.2), `_algebraic_distance.py` (the algebraic-distance strength graph
 `M_d`) and `_least_squares.py` (LS/LSR interpolation, greedy

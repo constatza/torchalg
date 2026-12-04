@@ -1,9 +1,8 @@
 """Compatible-relaxation (CR) coarsening kernels for Bootstrap AMG.
 
-Pure functions with no coarsening-strategy state, following the module
-style of ``_aggregation.py``: the HCR relaxation operator, its
-convergence-rate estimate, and the CR coarsening outer loop, each a
-transcription of one piece of [AD11]'s compatible-relaxation coarsening.
+The HCR relaxation operator, its convergence-rate estimate and the CR outer loop live in
+``torchalg.multigrid.compatible_relaxation``, shared with the sparse tree; this module
+supplies the dense independent-set kernel and the cost-documented wrapper that binds it.
 
 Transcribed directly from the primary papers below, not a secondary summary;
 every equation number cited refers to the paper it is listed under.
@@ -32,118 +31,14 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from torchalg.multigrid.compatible_relaxation import cr_loop, cr_rate, hcr_operator
+
 from ._graph import depth_neighborhood
 
 if TYPE_CHECKING:
-    from .protocols import MultigridSmoother, PreparedSmoother
+    from torchalg.multigrid.protocols import MultigridSmoother
 
-
-def hcr_operator(
-    matrix: torch.Tensor,
-    coarse_mask: torch.Tensor,
-    relaxation: PreparedSmoother,
-    sweeps: int,
-    start: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """F-relaxation form of compatible relaxation on ``A x = 0`` ([AD11] eq. 3.3).
-
-    Applies ``relaxation`` (already bound to ``matrix``) one sweep at a time,
-    projecting the coarse-marked entries to zero after every sweep.
-
-    This is a **deliberate approximation of** ``E_ff = I - M_ff^{-1} B_ff``,
-    not an exact reproduction of it, and it is the form the reference
-    implementation uses. With a sequential relaxation such as
-    ``GaussSeidelSmoother`` (symmetric Gauss-Seidel updates rows one at a
-    time within a sweep), later F-rows consume C-row values that were
-    nonzero *during* the sweep; the zeroing only takes effect afterwards, so
-    the coarse variables are not truly held fixed throughout. The true
-    ``E_ff`` would require an F-only relaxation -
-    ``_relaxation.prepare_symmetric_gauss_seidel(matrix, rows=fine_indices)``, as
-    ``adaptive.py`` uses. ``tests/.../test_compatible_relaxation.py``
-    quantifies the gap (its N=16 1D-Poisson worked example measures
-    ``rho ~= 0.516`` where a true F-relaxation would give the brief's
-    ``rho < 0.5``); the resulting rate is still a usable CR diagnostic,
-    which is all ``cr_rate``/``compatible_relaxation_coarsening`` need.
-
-    Args:
-        matrix (torch.Tensor): System matrix ``A``, shape ``(n, n)``.
-        coarse_mask (torch.Tensor): Boolean mask, shape ``(n,)``, ``True`` at
-            ``C``-points.
-        relaxation (PreparedSmoother): Smoother prepared for ``matrix``
-            (e.g. ``GaussSeidelSmoother().prepare(matrix)``).
-        sweeps (int): Number of relaxation sweeps.
-        start (torch.Tensor | None): Initial iterate, shape ``(n,)``; a
-            uniform ``[0, 1)`` random vector on ``matrix``'s dtype/device if
-            ``None``.
-
-    Returns:
-        torch.Tensor: The relaxed error vector ``e``, shape ``(n,)``, exactly
-        zero at every coarse-marked entry.
-    """
-    n = matrix.shape[0]
-    zero_rhs = torch.zeros(n, dtype=matrix.dtype, device=matrix.device)
-    x = start if start is not None else torch.rand(n, dtype=matrix.dtype, device=matrix.device)
-    x = x.masked_fill(coarse_mask, 0.0)
-    for _ in range(sweeps):
-        x = relaxation.smooth(zero_rhs, x, 1).masked_fill(coarse_mask, 0.0)
-    return x
-
-
-def cr_rate(
-    matrix: torch.Tensor,
-    coarse_mask: torch.Tensor,
-    relaxation: PreparedSmoother,
-    sweeps: int,
-    draw: Callable[[int], torch.Tensor],
-) -> tuple[float, torch.Tensor]:
-    """Estimate the HCR asymptotic convergence rate rho_f ([BF10] eq. 3.3).
-
-    Runs ``hcr_operator`` for ``sweeps`` sweeps from a random start drawn via
-    ``draw`` and returns ``rho_f = ||e^sweeps|| / ||e^(sweeps-1)||``, the ratio
-    of the last two iterates ([BF10] eq. 3.3). Both this ratio and the [AD11]
-    eq. 3.4 root form ``(||e^sweeps|| / ||e^0||)^(1/sweeps)`` tend to the
-    spectral radius ``rho(E_f)``, but the root form averages in the transient
-    of the first sweeps from the random start. On a symmetrically scaled
-    ``D A D`` with ``D`` spread over 1e-2..1e2 that first Euclidean step grows
-    the error (the start is uniform in the scaled unknowns, the smoothed error
-    is not), the root form exceeds one, and every point becomes coarse; the
-    last-step ratio stays below one there.
-
-    An all-coarse mask leaves no F-variables at all, so ``e^(sweeps-1)`` is
-    exactly zero and the ratio is ``0/0``. That case returns ``rho_f = 0.0``
-    explicitly - CR has nothing left to converge, which is perfect
-    convergence, not an undefined quantity. (It is stated rather than left
-    to floating point: ``0/0`` is ``NaN``, and callers such as
-    ``compatible_relaxation_coarsening``'s ``while rho_f > delta`` would
-    only terminate because ``NaN > delta`` happens to be ``False``.)
-
-    Args:
-        matrix (torch.Tensor): System matrix ``A``, shape ``(n, n)``.
-        coarse_mask (torch.Tensor): Boolean mask, shape ``(n,)``, ``True`` at
-            ``C``-points.
-        relaxation (PreparedSmoother): Smoother prepared for ``matrix``.
-        sweeps (int): Number of CR sweeps ``nu``.
-        draw (Callable[[int], torch.Tensor]): Uniform ``[0, 1)`` random-vector
-            source, ``n -> tensor of length n`` (``adaptive.py``'s
-            ``_Params.draw`` convention).
-
-    Returns:
-        tuple[float, torch.Tensor]: ``(rho_f, e)``, the estimated asymptotic
-        rate and the final relaxed error vector (coarse entries exactly
-        zero).
-    """
-    start = (
-        draw(matrix.shape[0])
-        .to(dtype=matrix.dtype, device=matrix.device)
-        .masked_fill(coarse_mask, 0.0)
-    )
-    previous = hcr_operator(matrix, coarse_mask, relaxation, sweeps - 1, start=start)
-    previous_norm = torch.linalg.norm(previous)
-    e = hcr_operator(matrix, coarse_mask, relaxation, 1, start=previous)
-    if previous_norm == 0.0:
-        return 0.0, e
-    rho_f = (torch.linalg.norm(e) / previous_norm).item()
-    return rho_f, e
+__all__ = ["compatible_relaxation_coarsening", "cr_rate", "hcr_operator"]
 
 
 def _independent_set_of(
@@ -309,31 +204,14 @@ def compatible_relaxation_coarsening(
         RuntimeError: If ``rho_f`` has not reached ``delta`` after
             ``max_iterations`` stages.
     """
-    n = matrix.shape[0]
-    coarse_mask = (
-        initial_coarse.clone()
-        if initial_coarse is not None
-        else torch.zeros(n, dtype=torch.bool, device=matrix.device)
+    return cr_loop(
+        matrix,
+        relaxation,
+        independent_set=_independent_set_of,
+        nu=nu,
+        delta=delta,
+        initial_coarse=initial_coarse,
+        draw=draw,
+        max_iterations=max_iterations,
+        guidance_graph=guidance_graph,
     )
-    prepared = relaxation.prepare(matrix)
-    # [AD11] Algorithm 1 runs every CR pass "with constant u0": one draw, reused per stage.
-    start = draw(n)
-    fixed_start: Callable[[int], torch.Tensor] = lambda _: start
-    rho_f, e = cr_rate(matrix, coarse_mask, prepared, nu, fixed_start)
-    iterations = 0
-    while rho_f > delta:
-        if iterations >= max_iterations:
-            raise RuntimeError(
-                f"compatible_relaxation_coarsening did not converge: "
-                f"rho_f={rho_f!r} still above delta={delta!r} after "
-                f"max_iterations={max_iterations!r} stages"
-            )
-        sigma = e.abs() / e.abs().max()
-        tol = 1.0 - rho_f
-        candidates = ~coarse_mask & (sigma > tol)
-        coarse_mask = coarse_mask | _independent_set_of(
-            candidates, matrix, sigma, ~coarse_mask, guidance_graph=guidance_graph
-        )
-        rho_f, e = cr_rate(matrix, coarse_mask, prepared, nu, fixed_start)
-        iterations += 1
-    return coarse_mask

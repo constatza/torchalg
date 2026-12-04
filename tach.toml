@@ -173,7 +173,7 @@ path = "torchalg.sparse.preconditioners.amg._node_strength"
 depends_on = ["torchalg.execution", "torchalg.sparse.kernels.triangular", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg._compatible_relaxation"
-depends_on = ["torchalg.sparse.kernels.depth_neighborhood", "torchalg.utils.native"]
+depends_on = ["torchalg.multigrid", "torchalg.sparse.kernels.depth_neighborhood", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg._prolongation"
 depends_on = ["torchalg.sparse.kernels.triangular"]
@@ -275,7 +275,7 @@ path = "torchalg.preconditioners.implementations.amg.bootcmatch"
 depends_on = ["torchalg.multigrid", "torchalg.preconditioners.base", "torchalg.preconditioners.implementations.amg", "torchalg.preconditioners.implementations.amg.bootcmatch_coarsening", "torchalg.preconditioners.implementations.amg.smoothers", "torchalg.utils.bootcmatch_options", "torchalg.utils.device"]
 [[modules]]
 path = "torchalg.preconditioners.implementations.amg._compatible_relaxation"
-depends_on = ["torchalg.preconditioners.implementations.amg._graph"]
+depends_on = ["torchalg.multigrid", "torchalg.preconditioners.implementations.amg._graph"]
 [[modules]]
 path = "torchalg.preconditioners.implementations.amg.hierarchy"
 depends_on = ["torchalg.multigrid"]

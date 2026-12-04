@@ -567,6 +567,8 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   path, missing diagonals read `0.0`); the torch path scatters masked values instead of
   boolean-indexing them, and its `repeat_interleave` row-index expansion passes
   `output_size`, so neither reads a count back from the device.
+- The compatible-relaxation loop (`hcr_operator`, `cr_rate`, `cr_loop`) is shared with the dense tree in
+  `torchalg.multigrid.compatible_relaxation`; the sparse tree supplies only the independent set.
 - The compatible-relaxation independent set (`_compatible_relaxation._independent_set_of`)
   weighs each candidate by its fine neighbours plus its CR measure and picks the heaviest
   first, updating weights like a classical AMG first pass ([AD11] Sec. 4.2, Brannick and
