@@ -136,15 +136,15 @@ STATIC_SHAPES: dict[str, MaskedOp] = {
 
 COMPOSITE_SHAPES = frozenset(
     {
-        "boolean_mask_index",
-        "boolean_mask_index_put",
-        "boolean_mask_assign_scalar",
-        "unique_with_inverse_and_counts",
         "repeat_interleave_by_tensor",
         "repeat_interleave_sized",
+        "repeat_interleave_by_int",
+        "where_select",
     }
 )
-"""Ops that decompose outside inference mode, so every grad mode is worth checking."""
+"""Ops whose recorded op counts differ between grad modes (they decompose differently outside
+inference mode), so every grad mode is worth checking. Measured on CPU: every other op records
+identical counts under all three modes."""
 
 _OTHER_MODES = [contextlib.nullcontext, torch.no_grad]
 
