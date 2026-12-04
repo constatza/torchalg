@@ -380,14 +380,16 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   cycle that reads every level matrix, sweep, transfer and coarse factor once for all
   columns (column groups of 8 on stack accumulators), with column `j` bitwise the
   one-column cycle of `rhs[:, j]` at any pool size (`Hierarchy::apply_block_into`).
-  Float32 operands keep the torch cycle; autograd: unsupported (raises
+  A float32 operand into a compiled float64 hierarchy raises
+  `NativeLoopUnavailable(OPERAND_OFF_PREPARED)`: a hierarchy prepared from a float32 matrix
+  runs the torch cycle; autograd: unsupported (raises
   `AutogradUnsupported` at setup and solve). A `Refused` hierarchy has no silent torch
   cycle on the contract: an apply to a float64 CPU right-hand side (a direct `apply`, FCG,
   a forced torch loop) raises `NativeLoopUnavailable(NO_EXPORT)`, as does a native PCG
   plan; other right-hand sides run the torch cycle. `KCycle` compiles through the same
   default export (`CycleShape` gamma `KCycleGamma(threshold)`, one of the closed `VGamma | WGamma |
   KCycleGamma` the compiler matches exhaustively; `Gamma::K` in
-  `multigrid.rs`): below every intermediate level the inner flexible-CG steps keep the
+  `multigrid/mod.rs`): below every intermediate level the inner flexible-CG steps keep the
   torch scalar expressions and early-stop test, so one apply equals the torch K-cycle to
   rounding; being nonlinear in its input, a block runs column by column (column `j`
   bitwise the one-column apply; the inner dots and norms reuse a partials buffer kept in
