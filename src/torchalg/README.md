@@ -272,7 +272,7 @@ preconditioner cores, and returns `x, r, w, d, q`, every residual norm and energ
 decrement, given `x_exact` every `||u_k - x_exact||_A` (formed as the torch history
 forms it, `sqrt(max((x_exact - u_k, r_k), 0))`, without changing any other output
 bit), the iteration count and a status. The histories are logged as the torch loop
-logs them (the errors through `log_iteration(error_norm=...)`) and the final
+logs them (the errors through `log_iteration(error=GivenNorm(...))`) and the final
 `CGState` goes through the same `_build_result`. The plan holds int32 indices:
 `pcg_plan` narrows an int64 matrix once with `compact_csr_indices` (a no-op after
 placement narrowed it) and a matrix whose indices do not fit is refused like any other refusal on the native

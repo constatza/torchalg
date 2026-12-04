@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from enum import IntEnum, StrEnum
 from typing import assert_never
 
 import torch
@@ -48,7 +49,7 @@ from torchalg.models.execution import (
 from torchalg.models.history import DirectionHistory
 from torchalg.models.result import SolverResult
 from torchalg.models.state import CGState, SolverState
-from torchalg.monitoring import IterationHistory, TraceMode
+from torchalg.monitoring import GivenNorm, IterationHistory
 from torchalg.preconditioners.base import (
     Identity,
     Preconditioner,
@@ -73,6 +74,29 @@ from torchalg.utils import native
 from torchalg.utils.cg_kernels import cg_update, inner
 from torchalg.utils.numerics import is_finite, pair_is_finite, read_flags, stable_dot_product
 from torchalg.utils.validation import check_solution_validity, describe_breakdown_reason
+
+ZERO_RHS_NORM = 1e-14
+"""A right-hand-side norm at or below this counts as zero: the residual is then not normalised."""
+
+
+class StoppingCriterion(StrEnum):
+    """Why a CG solve stopped; the string value is what ``SolverResult.stopping_criterion`` holds."""
+
+    CONVERGED = "converged"
+    BREAKDOWN = "breakdown"
+    MAX_ITER = "max_iter"
+    STOPPED = "stopped"
+
+
+class InfoCode(IntEnum):
+    """SciPy-style status codes of a solve that did not hit the iteration limit.
+
+    Hitting the limit reports ``maxiter`` itself, so it has no member.
+    """
+
+    BREAKDOWN = -1
+    CONVERGED = 0
+    NOT_CONVERGED = 1
 
 
 def _record_first_breakdown(
@@ -131,6 +155,19 @@ class _StateUpdate:
     residual_norm: torch.Tensor
 
 
+@dataclass(frozen=True, slots=True)
+class _SafeStep:
+    """One CG step recomputed with overflow-safe dot products."""
+
+    rw: torch.Tensor
+    d: torch.Tensor
+    ortho_report: OrthogonalizationReport | None
+    q: torch.Tensor
+    curvature: torch.Tensor
+    update: _StateUpdate
+    converged: bool
+
+
 class ConjugateGradientSolver(IterativeSolverBase[CGState]):
     """Common CG iteration engine parameterized by a direction strategy."""
 
@@ -140,17 +177,21 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
         preconditioner: Preconditioner | None = None,
         convergence_criterion: IConvergenceCriterion | None = None,
         iteration_history: IterationHistory | None = None,
-        trace_mode: TraceMode = TraceMode.MINIMAL,
         loop: LoopPolicy = LoopPolicy.AUTO,
     ) -> None:
         """Initialize CG solver."""
         self.direction_strategy = direction_strategy
-        self.preconditioner = preconditioner or Identity()
+        self._preconditioner = preconditioner or Identity()
         self.convergence_criterion = convergence_criterion or CombinedToleranceCriterion(
             rtol=DEFAULT_RTOL,
             atol=DEFAULT_ATOL,
         )
-        super().__init__(iteration_history=iteration_history, trace_mode=trace_mode, loop=loop)
+        super().__init__(iteration_history=iteration_history, loop=loop)
+
+    @property
+    def preconditioner(self) -> Preconditioner:
+        """The ``M^{-1}`` applied to every residual (``Identity`` when none was given)."""
+        return self._preconditioner
 
     def _initialize_state(
         self,
@@ -245,14 +286,14 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
             return NativeRefusal(RefusalReason.NATIVE_NON_FINITE)
         norms = run.residual_norms.tolist()
         energies: list[float | None] = [None, *run.energy_decrements.tolist()]
-        errors: list[float | None] = run.error_norms.tolist() or [None] * len(norms)
-        for residual_norm, energy_decrement, error_norm in zip(
-            norms, energies, errors, strict=True
-        ):
+        errors: list[GivenNorm | None] = [GivenNorm(e) for e in run.error_norms.tolist()] or [
+            None
+        ] * len(norms)
+        for residual_norm, energy_decrement, error in zip(norms, energies, errors, strict=True):
             self.iteration_history.log_iteration(
                 residual_norm=residual_norm,
                 energy_decrement=energy_decrement,
-                error_norm=error_norm,
+                error=error,
             )
         state = CGState(
             iteration=run.iterations,
@@ -339,18 +380,11 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
         if ortho_report is not None:
             finite = finite & ortho_report.projections_finite
         update = self._advance(state, rw_curr, d, q, curvature)
-        converged = self._converged_flag(update.residual_norm, state)
-        if converged is None:
-            dots_finite, converged_now = bool(finite), False
-        else:
-            dots_finite, converged_now = read_flags(finite, converged)
+        dots_finite, converged_now = self._speculative_flags(state, update, finite)
         if not dots_finite:
-            rw_curr, d, ortho_report, q, curvature = self._recompute_overflow_safe(
-                linear_op, state, w, rw_curr, d, ortho_report, q
-            )
-            update = self._advance(state, rw_curr, d, q, curvature)
-            converged = self._converged_flag(update.residual_norm, state)
-            converged_now = converged is not None and bool(converged)
+            safe = self._retry_if_nonfinite(linear_op, state, w, rw_curr, d, ortho_report, q)
+            rw_curr, d, ortho_report, q = safe.rw, safe.d, safe.ortho_report, safe.q
+            curvature, update, converged_now = safe.curvature, safe.update, safe.converged
         direction_history = self._updated_direction_history(state, d, q, curvature)
         new_iteration = state.iteration + 1
 
@@ -372,6 +406,46 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
                 new_iteration,
             ),
             energy_decrement=update.energy_decrement,
+        )
+
+    def _speculative_flags(
+        self, state: CGState, update: _StateUpdate, finite: torch.Tensor
+    ) -> tuple[bool, bool]:
+        """``(dots_finite, converged)`` of the speculative step, in one host read.
+
+        The stopping flag exists only for the Euclidean norm; with another norm
+        only the finiteness flag is read and ``converged`` is ``False`` here
+        (``_check_stopping`` evaluates it).
+        """
+        converged = self._converged_flag(update.residual_norm, state)
+        if converged is None:
+            return bool(finite), False
+        return read_flags(finite, converged)
+
+    def _retry_if_nonfinite(
+        self,
+        linear_op: Callable[[torch.Tensor], torch.Tensor],
+        state: CGState,
+        w: torch.Tensor,
+        rw_curr: torch.Tensor,
+        d: torch.Tensor,
+        ortho_report: OrthogonalizationReport | None,
+        q: torch.Tensor,
+    ) -> _SafeStep:
+        """Redo the step through ``_recompute_overflow_safe`` and its own stopping read."""
+        rw_curr, d, ortho_report, q, curvature = self._recompute_overflow_safe(
+            linear_op, state, w, rw_curr, d, ortho_report, q
+        )
+        update = self._advance(state, rw_curr, d, q, curvature)
+        converged = self._converged_flag(update.residual_norm, state)
+        return _SafeStep(
+            rw=rw_curr,
+            d=d,
+            ortho_report=ortho_report,
+            q=q,
+            curvature=curvature,
+            update=update,
+            converged=converged is not None and bool(converged),
         )
 
     def _advance(
@@ -531,22 +605,9 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
         state.direction_history.append(direction, matrix_product, curvature)
         return state.direction_history
 
-    def _compute_relative_residual[T: (float, torch.Tensor)](
-        self, abs_residual: T, rhs_norm: float
-    ) -> T:
-        """Compute relative residual with zero-RHS fallback.
-
-        Generic over the type of abs_residual (float or 0-d tensor).
-        Preserves the input type in the output.
-
-        Args:
-            abs_residual: The absolute residual (float or 0-d tensor).
-            rhs_norm: The RHS norm (float).
-
-        Returns:
-            The relative residual, same type as abs_residual.
-        """
-        return abs_residual / rhs_norm if rhs_norm > 1e-14 else abs_residual  # type: ignore[return-value]
+    def _compute_relative_residual(self, abs_residual: float, rhs_norm: float) -> float:
+        """Relative residual, or the absolute one when the right-hand side is zero."""
+        return abs_residual / rhs_norm if rhs_norm > ZERO_RHS_NORM else abs_residual
 
     def _diagnostics(
         self,
@@ -572,15 +633,15 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
         converged: bool,
         breakdown: bool,
         maxiter: int | None,
-    ) -> str:
+    ) -> StoppingCriterion:
         """Classify the stopping condition."""
         if converged:
-            return "converged"
+            return StoppingCriterion.CONVERGED
         if breakdown:
-            return "breakdown"
+            return StoppingCriterion.BREAKDOWN
         if maxiter is not None and state.iteration >= maxiter:
-            return "max_iter"
-        return "stopped"
+            return StoppingCriterion.MAX_ITER
+        return StoppingCriterion.STOPPED
 
     def _info_code(
         self,
@@ -589,14 +650,14 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
         state: CGState,
         maxiter: int | None,
     ) -> int:
-        """Return SciPy-style status code."""
+        """Return SciPy-style status code: an ``InfoCode``, or ``maxiter`` at the limit."""
         if converged:
-            return 0
+            return InfoCode.CONVERGED
         if breakdown:
-            return -1
+            return InfoCode.BREAKDOWN
         if maxiter is not None and state.iteration >= maxiter:
             return maxiter
-        return 1
+        return InfoCode.NOT_CONVERGED
 
 
 class PCGSolver(ConjugateGradientSolver):
@@ -631,7 +692,6 @@ class PCGSolver(ConjugateGradientSolver):
         reorthogonalization: OrthogonalizationStrategy | None = None,
         beta_formula: str = "fletcher_reeves",
         iteration_history: IterationHistory | None = None,
-        trace_mode: TraceMode = TraceMode.MINIMAL,
         loop: LoopPolicy = LoopPolicy.AUTO,
     ) -> None:
         """Initialize PCG solver.
@@ -653,7 +713,6 @@ class PCGSolver(ConjugateGradientSolver):
             preconditioner=preconditioner,
             convergence_criterion=convergence_criterion,
             iteration_history=iteration_history,
-            trace_mode=trace_mode,
             loop=loop,
         )
 
@@ -677,7 +736,6 @@ class FCGSolver(ConjugateGradientSolver):
         preconditioner: Preconditioner | None = None,
         convergence_criterion: IConvergenceCriterion | None = None,
         iteration_history: IterationHistory | None = None,
-        trace_mode: TraceMode = TraceMode.MINIMAL,
         loop: LoopPolicy = LoopPolicy.AUTO,
     ) -> None:
         """Initialize FCG solver."""
@@ -687,6 +745,5 @@ class FCGSolver(ConjugateGradientSolver):
             preconditioner=preconditioner,
             convergence_criterion=convergence_criterion,
             iteration_history=iteration_history,
-            trace_mode=trace_mode,
             loop=loop,
         )

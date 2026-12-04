@@ -344,7 +344,7 @@ def test_iteration_history_never_none(
     rhs = to_torch(rhs_ones_small)
 
     # Direct construction with no IterationHistory should auto-create one with DISABLED mode
-    solver = PCGSolver(iteration_history=None, trace_mode=TraceMode.DISABLED)
+    solver = PCGSolver(iteration_history=None)
     assert solver.iteration_history is not None
     assert solver.iteration_history.mode == TraceMode.DISABLED
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
 
 from torchalg.monitoring.storage import ScalarHistory, as_scalar_value
@@ -32,6 +34,28 @@ def _a_norm_error(
     return torch.sqrt(torch.clamp_min(quadratic_form, 0.0))
 
 
+@dataclass(frozen=True, slots=True)
+class GivenNorm:
+    """``||u_k - x_exact||_A`` already computed by the caller (the native PCG loop)."""
+
+    value: torch.Tensor | float
+
+
+@dataclass(frozen=True, slots=True)
+class FromVectors:
+    """Residual and iterate vectors from which the A-norm error is computed.
+
+    Used only when the history holds an ``x_exact``; the vectors are not stored.
+    """
+
+    residual: torch.Tensor
+    solution: torch.Tensor
+
+
+type ErrorSource = GivenNorm | FromVectors
+"""Where one iteration's A-norm error comes from; ``None`` records no error."""
+
+
 class IterationHistory:
     """Track continuous solver diagnostics at each iteration.
 
@@ -52,7 +76,7 @@ class IterationHistory:
         """Initialize iteration history.
 
         Args:
-            mode: Trace mode controlling which vector data is collected.
+            mode: ``DISABLED`` makes ``log_iteration`` a no-op; ``MINIMAL`` records scalars.
             x_exact: Known exact solution, if available (e.g. a synthetic
                 benchmark system). When given, ``error_norms`` is populated
                 every iteration regardless of ``mode``, via the identity
@@ -85,10 +109,8 @@ class IterationHistory:
     def log_iteration(
         self,
         residual_norm: torch.Tensor | float,
-        residual: torch.Tensor | None = None,
-        solution: torch.Tensor | None = None,
         energy_decrement: torch.Tensor | float | None = None,
-        error_norm: torch.Tensor | float | None = None,
+        error: ErrorSource | None = None,
     ) -> None:
         """Log data for one iteration.
 
@@ -97,17 +119,13 @@ class IterationHistory:
                 a 0-d tensor; ``ScalarHistory.add()`` casts to float itself,
                 so callers should not pre-convert (that would be a second,
                 redundant device sync for the same value).
-            residual: Residual vector, used to compute ``error_norms`` when
-                ``x_exact`` is set; not stored.
-            solution: Solution vector, used to compute ``error_norms`` when
-                ``x_exact`` is set; not stored.
             energy_decrement: This iteration's ``alpha_k * rho_k`` (the exact
                 CG decrement of ``||e_k||_A^2``), recorded regardless of
                 ``mode`` — see ``torchalg.monitoring.analysis.golub_meurant_error_bound``.
-            error_norm: ``||u_k - x_exact||_A`` already computed by the caller
-                (the native PCG loop, which keeps its vectors to itself);
-                recorded in place of the value ``residual`` and ``solution``
-                would give.
+            error: ``GivenNorm`` records a norm the caller already computed (the
+                native PCG loop, which keeps its vectors to itself);
+                ``FromVectors`` computes it from the vectors when ``x_exact``
+                is set; ``None`` records no error.
         """
         if self.mode == TraceMode.DISABLED:
             return
@@ -117,11 +135,14 @@ class IterationHistory:
         if energy_decrement is not None:
             self._energy_decrements.append(as_scalar_value(energy_decrement))
 
-        if error_norm is not None:
-            self._error_norms.append(as_scalar_value(error_norm))
-        elif self.x_exact is not None and residual is not None and solution is not None:
-            error_norm = _a_norm_error(x_exact=self.x_exact, residual=residual, solution=solution)
-            self._error_norms.append(as_scalar_value(error_norm))
+        match error:
+            case GivenNorm(value=value):
+                self._error_norms.append(as_scalar_value(value))
+            case FromVectors(residual=residual, solution=solution) if self.x_exact is not None:
+                norm = _a_norm_error(x_exact=self.x_exact, residual=residual, solution=solution)
+                self._error_norms.append(as_scalar_value(norm))
+            case FromVectors() | None:
+                pass
 
     def iteration_count(self) -> int:
         """Return the number of residual norms recorded."""

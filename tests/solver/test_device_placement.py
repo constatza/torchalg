@@ -185,7 +185,7 @@ def test_operands_already_on_an_accelerator_stay_there(
     solver = PCGSolver()
 
     placed_matrix, placed_rhs, placed_guess = solver._place_on_device(
-        matrix, rhs, torch.zeros_like(rhs)
+        matrix, rhs, torch.zeros_like(rhs), placement=solver._decide_placement(matrix, rhs, None)
     )
 
     assert isinstance(placed_matrix, torch.Tensor)
@@ -212,7 +212,10 @@ def test_csr_indices_are_narrowed_before_the_move(
     """A CPU int64 CSR matrix leaves placement with int32 indices (half the H2D index bytes)."""
     matrix, rhs = csr_system
 
-    placed, _, _ = PCGSolver()._place_on_device(matrix, rhs, None)
+    solver = PCGSolver()
+    placed, _, _ = solver._place_on_device(
+        matrix, rhs, None, placement=solver._decide_placement(matrix, rhs, None)
+    )
 
     assert isinstance(placed, torch.Tensor)
     assert placed.crow_indices().dtype == placed.col_indices().dtype == torch.int32
