@@ -36,6 +36,11 @@ import math
 
 import torch
 
+ZERO_PIVOT_TOL = 1e-14
+"""A diagonal entry at most this in magnitude counts as zero: Jacobi and
+Gauss-Seidel freeze or skip its row, and strength, least-squares and aggregation
+ratios treat it as 1.0 instead of dividing by it."""
+
 
 def _overflow_scale_threshold(dtype: torch.dtype) -> float:
     """Compute the magnitude past which ``stable_dot_product`` rescales.

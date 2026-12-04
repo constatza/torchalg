@@ -25,10 +25,9 @@ from __future__ import annotations
 
 import torch
 
-from .diagonal import sparse_diagonal
+from torchalg.utils.numerics import ZERO_PIVOT_TOL
 
-_NEAR_ZERO_DIAGONAL_TOL = 1e-14
-"""Matches the dense sibling's tolerance - see its docstring."""
+from .diagonal import sparse_diagonal
 
 
 def sparse_lsr_correction(
@@ -60,7 +59,7 @@ def sparse_lsr_correction(
     """
     diagonal = sparse_diagonal(matrix)[target_rows]
     diagonal_safe = torch.where(
-        diagonal.abs() > _NEAR_ZERO_DIAGONAL_TOL, diagonal, torch.ones_like(diagonal)
+        diagonal.abs() > ZERO_PIVOT_TOL, diagonal, torch.ones_like(diagonal)
     )
     if product is None:
         product = matrix @ test_vectors

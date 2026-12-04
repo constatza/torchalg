@@ -12,15 +12,17 @@ Only sparse CSR input is ever prepared - no ``is_sparse_csr`` branch anywhere.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
 
 from torchalg.multigrid.block_relaxation import PreparedBlockGaussSeidel, block_pseudo_inverses
+from torchalg.multigrid.jacobi import PreparedJacobi
+from torchalg.multigrid.jacobi import resolve_jacobi_default as shared_resolve_jacobi_default
 from torchalg.preconditioners.base import Placement
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.utils.csr_index import compact_csr_indices
+from torchalg.utils.numerics import ZERO_PIVOT_TOL
 
 from ._gauss_seidel import (
     PreparedForwardBackwardGaussSeidel,
@@ -33,94 +35,6 @@ from ._jacobi_omega import RELAXATION_NOMINAL, jacobi_omega
 
 if TYPE_CHECKING:
     from torchalg.multigrid.protocols import MultigridSmoother
-
-_NEAR_ZERO_DIAGONAL_TOL = 1e-14
-"""Diagonal entries with magnitude below this are excluded from the Jacobi
-update (treated as a zero step for that component)."""
-
-
-@dataclass(frozen=True, slots=True)
-class PreparedJacobi:
-    """Weighted Jacobi bound to one sparse CSR matrix.
-
-    Cost:
-        Setup: construction only binds two tensors, ``W = 0``, ``D = 0``, ``L = 0``,
-        ``S = 0``; the matrix-dependent work is ``JacobiSmoother.prepare``'s.
-        Apply, one sweep ``x + D^-1 omega (rhs - A x)``, ``k`` columns, ``z = nnz``,
-        ``m`` the largest row count, ``w`` the index width, ``V = 8`` bytes per
-        ``float64``: ``W = (2z + 3n)k`` (SpMV, subtract, scale, add),
-        ``Q = z(V + w) + (n + 1)w + 11Vnk`` (the SpMV reads ``A`` and ``x`` and writes
-        ``A x``; the three vector kernels read two operands and write one),
-        ``D = ceil(log2 m) + 4``, ``L = 4`` and ``S = 0``. ``smooth_from_zero``'s first
-        sweep is one scaling (``W = nk``, ``L = 1``); ``residual`` is the SpMV and the
-        subtraction (``W = (2z + n)k``, ``L = 2``).
-        Roofline: ``W/Q`` is about 0.15 flop per byte with 4-byte indices
-        (memory-bound).
-        Work-depth: ``W/D`` is about ``2zk / log2 m``, fully parallel across rows,
-        which is why Jacobi-smoothed cycles are ``SPMV_BOUND`` and may run on a GPU.
-
-    Attributes:
-        matrix (torch.Tensor): Sparse CSR matrix ``A``, shape ``(n, n)``, with int32
-            indices where it fits (``utils.csr_index``), since every sweep and
-            residual multiplies by it.
-        diag_inv (torch.Tensor): ``omega / diag(A)`` with ``0`` where the
-            diagonal is (near) zero, shape ``(n,)``.
-    """
-
-    matrix: torch.Tensor
-    diag_inv: torch.Tensor
-
-    def residual(self, rhs: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-        """Return ``rhs - A x`` with the bound level matrix.
-
-        Args:
-            rhs (torch.Tensor): Right-hand side, shape ``(n,)`` or ``(n, k)``.
-            x (torch.Tensor): Current iterate, same shape as ``rhs``.
-
-        Returns:
-            torch.Tensor: Residual, same shape as ``rhs``.
-        """
-        return rhs - self.matrix @ x
-
-    def _scale(self, residual: torch.Tensor) -> torch.Tensor:
-        """``diag_inv * residual`` for a vector ``(n,)`` or a block ``(n, k)``."""
-        if residual.ndim == 1:
-            return self.diag_inv * residual
-        return self.diag_inv.unsqueeze(-1) * residual
-
-    def smooth(self, rhs: torch.Tensor, x: torch.Tensor, steps: int) -> torch.Tensor:
-        """Apply ``steps`` sweeps ``x <- x + omega D^-1 (rhs - A x)`` from ``x``.
-
-        Args:
-            rhs (torch.Tensor): Right-hand side, shape ``(n,)`` or ``(n, k)``.
-            x (torch.Tensor): Current iterate, same shape; not modified.
-            steps (int): Number of sweeps.
-
-        Returns:
-            torch.Tensor: Updated iterate, same shape as ``x``.
-        """
-        if steps == 0:
-            return x.clone()
-        for _ in range(steps):
-            x = x + self._scale(rhs - self.matrix @ x)
-        return x
-
-    def smooth_from_zero(self, rhs: torch.Tensor, steps: int) -> torch.Tensor:
-        """Apply ``steps`` sweeps from the zero guess, skipping the first ``A @ 0``.
-
-        Args:
-            rhs (torch.Tensor): Right-hand side, shape ``(n,)`` or ``(n, k)``.
-            steps (int): Number of sweeps.
-
-        Returns:
-            torch.Tensor: Iterate after ``steps`` sweeps, same shape as ``rhs``.
-        """
-        if steps == 0:
-            return torch.zeros_like(rhs)
-        x = self._scale(rhs)
-        for _ in range(steps - 1):
-            x = x + self._scale(rhs - self.matrix @ x)
-        return x
 
 
 class JacobiSmoother:
@@ -182,7 +96,7 @@ class JacobiSmoother:
         diag = sparse_diagonal(A)
         omega = jacobi_omega(A, self._nominal, self._omega)
         diag_inv = torch.where(
-            diag.abs() > _NEAR_ZERO_DIAGONAL_TOL,
+            diag.abs() > ZERO_PIVOT_TOL,
             omega / diag,
             torch.zeros_like(diag),
         )
@@ -504,11 +418,6 @@ def resolve_jacobi_default(
 ) -> MultigridSmoother:
     """Select an injected smoother or construct the preset's sparse Jacobi default.
 
-    Sparse-CSR sibling of
-    ``preconditioners.implementations.amg.smoothers.resolve_jacobi_default``
-    - same name and logic, own copy, since the sparse tree never imports
-    the dense tree (enforced by ``tach.toml``).
-
     Args:
         smoother (MultigridSmoother | None): Explicit smoother strategy.
         smoother_omega (float | None): Damping for the sparse Jacobi default.
@@ -522,8 +431,6 @@ def resolve_jacobi_default(
     Raises:
         ValueError: If both an explicit smoother and Jacobi damping are supplied.
     """
-    if smoother is not None and smoother_omega is not None:
-        raise ValueError("smoother_omega only applies when smoother is not provided")
-    if smoother is not None:
-        return smoother
-    return JacobiSmoother(omega=smoother_omega, nominal=nominal)
+    return shared_resolve_jacobi_default(
+        smoother, smoother_omega, lambda omega: JacobiSmoother(omega=omega, nominal=nominal)
+    )

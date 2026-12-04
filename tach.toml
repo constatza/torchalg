@@ -116,7 +116,7 @@ path = "torchalg.sparse.kernels.galerkin"
 depends_on = ["torchalg.execution", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.kernels.triangular"
-depends_on = ["torchalg.execution", "torchalg.models.execution", "torchalg.sparse.kernels.diagonal", "torchalg.utils.native"]
+depends_on = ["torchalg.execution", "torchalg.models.execution", "torchalg.sparse.kernels.diagonal", "torchalg.utils.native", "torchalg.utils.numerics"]
 [[modules]]
 path = "torchalg.sparse.kernels.row_max"
 depends_on = ["torchalg.sparse.kernels.triangular"]
@@ -125,7 +125,7 @@ path = "torchalg.sparse.kernels.bootcmatch_matching"
 depends_on = ["torchalg.execution", "torchalg.sparse.kernels.triangular", "torchalg.utils.matching_rounds", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.kernels.strength"
-depends_on = ["torchalg.execution", "torchalg.sparse.kernels.diagonal", "torchalg.sparse.kernels.row_max", "torchalg.sparse.kernels.triangular", "torchalg.utils.native"]
+depends_on = ["torchalg.execution", "torchalg.sparse.kernels.diagonal", "torchalg.sparse.kernels.row_max", "torchalg.sparse.kernels.triangular", "torchalg.utils.native", "torchalg.utils.numerics"]
 [[modules]]
 path = "torchalg.sparse.kernels.prolongation"
 depends_on = []
@@ -134,7 +134,7 @@ path = "torchalg.sparse.kernels.depth_neighborhood"
 depends_on = ["torchalg.execution", "torchalg.sparse.kernels.triangular", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.kernels.lsr_correction"
-depends_on = ["torchalg.sparse.kernels.diagonal"]
+depends_on = ["torchalg.sparse.kernels.diagonal", "torchalg.utils.numerics"]
 [[modules]]
 path = "torchalg.sparse.kernels.algebraic_distance"
 depends_on = ["torchalg.sparse.kernels.depth_neighborhood", "torchalg.sparse.kernels.lsr_correction", "torchalg.sparse.kernels.triangular", "torchalg.utils.test_vector_weights"]
@@ -149,19 +149,19 @@ depends_on = ["torchalg.sparse.kernels.algebraic_distance", "torchalg.sparse.ker
 # function to the dense tree - never imported by it.
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg._gauss_seidel"
-depends_on = ["torchalg.execution", "torchalg.models.execution", "torchalg.sparse.kernels.diagonal", "torchalg.sparse.kernels.triangular", "torchalg.utils.csr_index", "torchalg.utils.device", "torchalg.utils.native"]
+depends_on = ["torchalg.execution", "torchalg.models.execution", "torchalg.sparse.kernels.diagonal", "torchalg.sparse.kernels.triangular", "torchalg.utils.csr_index", "torchalg.utils.device", "torchalg.utils.native", "torchalg.multigrid", "torchalg.utils.numerics"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg._jacobi_omega"
 depends_on = ["torchalg.sparse.kernels.diagonal", "torchalg.sparse.kernels.rowscale", "torchalg.utils.spectral"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg.smoothers"
-depends_on = ["torchalg.multigrid", "torchalg.preconditioners.base", "torchalg.sparse.kernels.diagonal", "torchalg.utils.csr_index", "torchalg.sparse.preconditioners.amg._gauss_seidel", "torchalg.sparse.preconditioners.amg._jacobi_omega"]
+depends_on = ["torchalg.multigrid", "torchalg.preconditioners.base", "torchalg.sparse.kernels.diagonal", "torchalg.utils.csr_index", "torchalg.sparse.preconditioners.amg._gauss_seidel", "torchalg.sparse.preconditioners.amg._jacobi_omega", "torchalg.utils.numerics"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg.transfer"
 depends_on = ["torchalg.utils.csr_index", "torchalg.utils.device"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg.aggregation"
-depends_on = ["torchalg.execution", "torchalg.sparse.kernels.diagonal", "torchalg.sparse.kernels.rowscale", "torchalg.sparse.kernels.strength", "torchalg.utils.native"]
+depends_on = ["torchalg.execution", "torchalg.sparse.kernels.diagonal", "torchalg.sparse.kernels.rowscale", "torchalg.sparse.kernels.strength", "torchalg.utils.native", "torchalg.utils.numerics"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg.coarsening"
 depends_on = ["torchalg.multigrid", "torchalg.sparse.kernels.galerkin", "torchalg.sparse.kernels.prolongation", "torchalg.sparse.preconditioners.amg.aggregation", "torchalg.sparse.preconditioners.amg._jacobi_omega", "torchalg.sparse.preconditioners.amg._node_strength", "torchalg.sparse.preconditioners.amg.smoothers", "torchalg.sparse.preconditioners.amg.transfer", "torchalg.utils.tentative", "torchalg.utils.theta_search"]
@@ -182,7 +182,7 @@ path = "torchalg.sparse.preconditioners.amg._presets"
 depends_on = ["torchalg.multigrid", "torchalg.sparse.preconditioners.amg.coarse_solve", "torchalg.sparse.preconditioners.amg.smoothers", "torchalg.sparse.preconditioners.amg.transfer"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg._native_cycle"
-depends_on = ["torchalg.multigrid", "torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners.amg._gauss_seidel", "torchalg.sparse.preconditioners.amg.smoothers", "torchalg.sparse.preconditioners.amg.transfer", "torchalg.utils.dense_transfer", "torchalg.utils.native"]
+depends_on = ["torchalg.multigrid", "torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners.amg._gauss_seidel", "torchalg.sparse.preconditioners.amg.smoothers", "torchalg.sparse.preconditioners.amg.transfer", "torchalg.utils.dense_transfer", "torchalg.utils.native", "torchalg.utils.numerics"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg.variants"
 depends_on = ["torchalg.multigrid", "torchalg.sparse.preconditioners.amg._jacobi_omega", "torchalg.sparse.preconditioners.amg.coarse_solve", "torchalg.sparse.preconditioners.amg.coarsening", "torchalg.sparse.preconditioners.amg.smoothers"]
@@ -194,7 +194,7 @@ path = "torchalg.sparse.preconditioners.amg.bootcmatch"
 depends_on = ["torchalg.multigrid", "torchalg.preconditioners.base", "torchalg.sparse.preconditioners.amg._native_cycle", "torchalg.sparse.preconditioners.amg._presets", "torchalg.sparse.preconditioners.amg.bootcmatch_coarsening", "torchalg.sparse.preconditioners.amg.coarse_solve", "torchalg.sparse.preconditioners.amg.smoothers", "torchalg.utils.bootcmatch_options", "torchalg.utils.device", "torchalg.utils.grad_mode", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg.bootstrap"
-depends_on = ["torchalg.multigrid", "torchalg.preconditioners.base", "torchalg.sparse.kernels.algebraic_distance", "torchalg.sparse.kernels.depth_neighborhood", "torchalg.sparse.kernels.diagonal", "torchalg.sparse.kernels.galerkin", "torchalg.sparse.kernels.lsr_correction", "torchalg.sparse.kernels.prolongation", "torchalg.sparse.kernels.strength", "torchalg.sparse.preconditioners.amg._compatible_relaxation", "torchalg.sparse.preconditioners.amg._presets", "torchalg.sparse.preconditioners.amg.smoothers", "torchalg.sparse.preconditioners.amg.transfer", "torchalg.utils.ls_interpolation", "torchalg.utils.test_vector_weights"]
+depends_on = ["torchalg.multigrid", "torchalg.preconditioners.base", "torchalg.sparse.kernels.algebraic_distance", "torchalg.sparse.kernels.depth_neighborhood", "torchalg.sparse.kernels.diagonal", "torchalg.sparse.kernels.galerkin", "torchalg.sparse.kernels.lsr_correction", "torchalg.sparse.kernels.prolongation", "torchalg.sparse.kernels.strength", "torchalg.sparse.preconditioners.amg._compatible_relaxation", "torchalg.sparse.preconditioners.amg._presets", "torchalg.sparse.preconditioners.amg.smoothers", "torchalg.sparse.preconditioners.amg.transfer", "torchalg.utils.ls_interpolation", "torchalg.utils.test_vector_weights", "torchalg.utils.numerics"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg.adaptive"
 depends_on = ["torchalg.multigrid", "torchalg.preconditioners.base", "torchalg.sparse.kernels.galerkin", "torchalg.sparse.preconditioners.amg._gauss_seidel", "torchalg.sparse.preconditioners.amg._jacobi_omega", "torchalg.sparse.preconditioners.amg._node_strength", "torchalg.sparse.preconditioners.amg._presets", "torchalg.sparse.preconditioners.amg._prolongation", "torchalg.sparse.preconditioners.amg.aggregation", "torchalg.sparse.preconditioners.amg.coarse_solve", "torchalg.sparse.preconditioners.amg.smoothers", "torchalg.sparse.preconditioners.amg.transfer", "torchalg.utils.spectral", "torchalg.utils.tentative"]
@@ -227,7 +227,7 @@ path = "torchalg.sparse.preconditioners.ilu"
 depends_on = ["torchalg.execution", "torchalg.preconditioners.base", "torchalg.sparse.kernels.triangular", "torchalg.sparse.preconditioners._ilu0_pattern", "torchalg.sparse.preconditioners._pattern_index", "torchalg.sparse.preconditioners._triangular", "torchalg.utils.native"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.jacobi"
-depends_on = ["torchalg.preconditioners.base", "torchalg.sparse.kernels.diagonal", "torchalg.utils.native"]
+depends_on = ["torchalg.preconditioners.base", "torchalg.sparse.kernels.diagonal", "torchalg.utils.native", "torchalg.utils.numerics"]
 [[modules]]
 path = "torchalg.sparse.preconditioners"
 depends_on = ["torchalg.sparse.preconditioners.amg", "torchalg.sparse.preconditioners.ic0", "torchalg.sparse.preconditioners.icholesky", "torchalg.sparse.preconditioners.ilu", "torchalg.sparse.preconditioners.jacobi"]
@@ -257,7 +257,7 @@ path = "torchalg.preconditioners.implementations.amg._graph"
 depends_on = []
 [[modules]]
 path = "torchalg.preconditioners.implementations.amg._least_squares"
-depends_on = ["torchalg.utils.ls_interpolation"]
+depends_on = ["torchalg.utils.ls_interpolation", "torchalg.utils.numerics"]
 [[modules]]
 path = "torchalg.preconditioners.implementations.amg._algebraic_distance"
 depends_on = ["torchalg.preconditioners.implementations.amg._graph", "torchalg.preconditioners.implementations.amg._least_squares", "torchalg.utils.test_vector_weights"]
@@ -284,7 +284,7 @@ path = "torchalg.preconditioners.implementations.amg._relaxation"
 depends_on = []
 [[modules]]
 path = "torchalg.preconditioners.implementations.amg._multicolor"
-depends_on = ["torchalg.utils.native"]
+depends_on = ["torchalg.utils.native", "torchalg.multigrid", "torchalg.utils.numerics"]
 [[modules]]
 path = "torchalg.preconditioners.implementations.amg._jacobi_omega"
 depends_on = ["torchalg.utils.spectral"]
@@ -296,7 +296,7 @@ path = "torchalg.preconditioners.implementations.amg.cycle"
 depends_on = ["torchalg.multigrid", "torchalg.preconditioners.implementations.amg.hierarchy"]
 [[modules]]
 path = "torchalg.preconditioners.implementations.amg.smoothers"
-depends_on = ["torchalg.multigrid", "torchalg.preconditioners.base", "torchalg.preconditioners.implementations.amg._jacobi_omega", "torchalg.preconditioners.implementations.amg._multicolor", "torchalg.preconditioners.implementations.amg._relaxation"]
+depends_on = ["torchalg.multigrid", "torchalg.preconditioners.base", "torchalg.preconditioners.implementations.amg._jacobi_omega", "torchalg.preconditioners.implementations.amg._multicolor", "torchalg.preconditioners.implementations.amg._relaxation", "torchalg.utils.numerics"]
 [[modules]]
 path = "torchalg.preconditioners.implementations.amg._test_vectors"
 depends_on = ["torchalg.preconditioners.implementations.amg.smoothers"]
@@ -305,7 +305,7 @@ path = "torchalg.preconditioners.implementations.amg.amg"
 depends_on = ["torchalg.multigrid", "torchalg.preconditioners.base", "torchalg.preconditioners.implementations.amg.hierarchy"]
 [[modules]]
 path = "torchalg.preconditioners.implementations.amg"
-depends_on = ["torchalg.multigrid", "torchalg.preconditioners.base", "torchalg.preconditioners.implementations.amg._algebraic_distance", "torchalg.preconditioners.implementations.amg._bootcmatch_matching", "torchalg.preconditioners.implementations.amg._bootcmatch_weights", "torchalg.preconditioners.implementations.amg._compatible_relaxation", "torchalg.preconditioners.implementations.amg._jacobi_omega", "torchalg.preconditioners.implementations.amg._least_squares", "torchalg.preconditioners.implementations.amg._relaxation", "torchalg.preconditioners.implementations.amg.amg", "torchalg.preconditioners.implementations.amg.cycle", "torchalg.preconditioners.implementations.amg.hierarchy", "torchalg.preconditioners.implementations.amg.smoothers", "torchalg.preconditioners.implementations.amg.transfer", "torchalg.utils.spectral", "torchalg.utils.tentative", "torchalg.utils.theta_search"]
+depends_on = ["torchalg.multigrid", "torchalg.preconditioners.base", "torchalg.preconditioners.implementations.amg._algebraic_distance", "torchalg.preconditioners.implementations.amg._bootcmatch_matching", "torchalg.preconditioners.implementations.amg._bootcmatch_weights", "torchalg.preconditioners.implementations.amg._compatible_relaxation", "torchalg.preconditioners.implementations.amg._jacobi_omega", "torchalg.preconditioners.implementations.amg._least_squares", "torchalg.preconditioners.implementations.amg._relaxation", "torchalg.preconditioners.implementations.amg.amg", "torchalg.preconditioners.implementations.amg.cycle", "torchalg.preconditioners.implementations.amg.hierarchy", "torchalg.preconditioners.implementations.amg.smoothers", "torchalg.preconditioners.implementations.amg.transfer", "torchalg.utils.spectral", "torchalg.utils.tentative", "torchalg.utils.theta_search", "torchalg.utils.numerics"]
 
 # POD is an AMG client; AMG may never depend on POD.
 [[modules]]
@@ -325,7 +325,7 @@ depends_on = ["torchalg.preconditioners.implementations.pod.coarsening", "torcha
 # AMG/POD rules above override this umbrella where dependency direction matters.
 [[modules]]
 path = "torchalg.preconditioners.implementations"
-depends_on = ["torchalg.execution", "torchalg.preconditioners.base", "torchalg.preconditioners.implementations.amg", "torchalg.preconditioners.implementations.pod", "torchalg.preconditioners.ports", "torchalg.utils.native"]
+depends_on = ["torchalg.execution", "torchalg.preconditioners.base", "torchalg.preconditioners.implementations.amg", "torchalg.preconditioners.implementations.pod", "torchalg.preconditioners.ports", "torchalg.utils.native", "torchalg.utils.numerics"]
 
 # Solver orchestration depends on abstractions; factories alone compose concretes.
 [[modules]]

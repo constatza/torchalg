@@ -26,61 +26,9 @@ from dataclasses import dataclass
 
 import torch
 
+from torchalg.multigrid.multicolor import ColorClass, multicolor_sweeps
 from torchalg.utils import native
-
-_ZERO_PIVOT_TOL = 1e-14
-"""A diagonal at most this in magnitude freezes its row, as the sparse tree's
-``ZERO_PIVOT_TOL``."""
-
-
-@dataclass(frozen=True, slots=True)
-class _ColorClass:
-    """The rows of one colour class and their split of ``A``.
-
-    Attributes:
-        rows (torch.Tensor): int64 rows of the class, ascending, shape ``(m,)``.
-        before (torch.Tensor): Dense ``(m, n)``: the rows' entries in columns of an
-            earlier colour, zero elsewhere.
-        after (torch.Tensor): Dense ``(m, n)``: their entries in columns of a later colour.
-        pivot (torch.Tensor): The rows' diagonal, ``1`` on frozen rows, shape ``(m,)``.
-        frozen (torch.Tensor): Boolean mask of the zero-pivot rows, shape ``(m,)``.
-    """
-
-    rows: torch.Tensor
-    before: torch.Tensor
-    after: torch.Tensor
-    pivot: torch.Tensor
-    frozen: torch.Tensor
-
-
-def _as_column(values: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
-    return values.unsqueeze(-1) if like.ndim == 2 else values
-
-
-def _update_class(
-    color: _ColorClass,
-    first: torch.Tensor,
-    fresh: torch.Tensor,
-    rhs: torch.Tensor,
-    x: torch.Tensor,
-) -> torch.Tensor:
-    """``x`` with the rows of ``color`` updated, the ``first`` product subtracted first.
-
-    Args:
-        color (_ColorClass): The class to update.
-        first (torch.Tensor): The class's product carried from the previous sweep.
-        fresh (torch.Tensor): The class's product over the rows this sweep has updated.
-        rhs (torch.Tensor): Right-hand side, shape ``(n,)`` or ``(n, k)``.
-        x (torch.Tensor): Current iterate, same shape.
-
-    Returns:
-        torch.Tensor: A new iterate; ``x`` is not modified.
-    """
-    target = rhs[color.rows] - first @ x
-    value = torch.where(
-        _as_column(color.frozen, x), target, (target - fresh @ x) / _as_column(color.pivot, x)
-    )
-    return x.index_copy(0, color.rows, value)
+from torchalg.utils.numerics import ZERO_PIVOT_TOL
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,11 +43,11 @@ class PreparedMulticolorGaussSeidel:
 
     Attributes:
         matrix (torch.Tensor): The dense matrix ``A`` (for cycle residuals).
-        classes (tuple[_ColorClass, ...]): The colour classes, ascending.
+        classes (tuple[ColorClass, ...]): The colour classes, ascending.
     """
 
     matrix: torch.Tensor
-    classes: tuple[_ColorClass, ...]
+    classes: tuple[ColorClass, ...]
 
     def residual(self, rhs: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         """Return ``rhs - A x`` with the bound level matrix.
@@ -124,14 +72,7 @@ class PreparedMulticolorGaussSeidel:
         Returns:
             torch.Tensor: Updated iterate, same shape as ``x``.
         """
-        if steps == 0:
-            return x.clone()
-        for _ in range(steps):
-            for color in self.classes:
-                x = _update_class(color, color.after, color.before, rhs, x)
-            for color in reversed(self.classes):
-                x = _update_class(color, color.before, color.after, rhs, x)
-        return x
+        return multicolor_sweeps(self.classes, rhs, x, steps)
 
     def smooth_from_zero(self, rhs: torch.Tensor, steps: int) -> torch.Tensor:
         """Apply ``steps`` symmetric multicolour iterations from the zero guess.
@@ -163,15 +104,15 @@ def prepare_multicolor_gauss_seidel(A: torch.Tensor) -> PreparedMulticolorGaussS
     """
     color = native.greedy_coloring((A != 0).to_sparse_csr()).to(A.device)
     diagonal = torch.diagonal(A)
-    frozen = diagonal.abs() <= _ZERO_PIVOT_TOL
+    frozen = diagonal.abs() <= ZERO_PIVOT_TOL
     pivot = torch.where(frozen, torch.ones_like(diagonal), diagonal)
     zero = torch.zeros((), dtype=A.dtype, device=A.device)
-    classes: list[_ColorClass] = []
+    classes: list[ColorClass] = []
     for c in range(int(color.max()) + 1 if color.numel() else 0):
         rows = torch.nonzero(color == c).squeeze(-1)
         block = A[rows]
         classes.append(
-            _ColorClass(
+            ColorClass(
                 rows=rows,
                 before=torch.where(color < c, block, zero),
                 after=torch.where(color > c, block, zero),

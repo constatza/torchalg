@@ -15,6 +15,7 @@ from torchalg.sparse.kernels import galerkin
 from torchalg.sparse.kernels.prolongation import sparse_piecewise_constant_prolongation
 from torchalg.sparse.preconditioners.amg import aggregation
 from torchalg.utils import native
+from torchalg.utils.numerics import ZERO_PIVOT_TOL
 
 _THETA = 0.02
 _OMEGA = 0.6
@@ -75,9 +76,7 @@ def test_smoothed_prolongation_matches_torch(
     narrowed = native.csr_operand(spd_csr)
     assert narrowed is not None
 
-    got = native.smoothed_prolongation(
-        narrowed, tentative, _OMEGA, aggregation._NEAR_ZERO_DIAGONAL_TOL
-    )
+    got = native.smoothed_prolongation(narrowed, tentative, _OMEGA, ZERO_PIVOT_TOL)
 
     _assert_csr_matches(got, prolongation)
     _assert_rows_ascend(got)
@@ -89,9 +88,7 @@ def test_torch_prolongation_stores_each_column_once(
     """MKL's ``A @ P0`` leaves box3d rows unsorted; ``P`` must still hold each column once."""
     narrowed = native.csr_operand(spd_csr)
     assert narrowed is not None
-    expected = native.smoothed_prolongation(
-        narrowed, tentative, _OMEGA, aggregation._NEAR_ZERO_DIAGONAL_TOL
-    )
+    expected = native.smoothed_prolongation(narrowed, tentative, _OMEGA, ZERO_PIVOT_TOL)
 
     _assert_rows_ascend(prolongation)
     assert prolongation._nnz() == expected._nnz()
@@ -119,9 +116,7 @@ def test_smoothed_prolongation_zero_diagonal_row_matches_torch(
     narrowed = native.csr_operand(isolated_csr)
     assert narrowed is not None
 
-    got = native.smoothed_prolongation(
-        narrowed, tentative, _OMEGA, aggregation._NEAR_ZERO_DIAGONAL_TOL
-    )
+    got = native.smoothed_prolongation(narrowed, tentative, _OMEGA, ZERO_PIVOT_TOL)
 
     _assert_csr_matches(
         got, aggregation._torch_smoothed_prolongation(isolated_csr, tentative, _OMEGA)

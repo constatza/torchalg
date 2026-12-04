@@ -14,13 +14,15 @@ No ``nn.Module`` inheritance is needed for the same reason ``CoarseningStrategy`
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
 
 from torchalg.multigrid.block_relaxation import PreparedBlockGaussSeidel, block_pseudo_inverses
+from torchalg.multigrid.jacobi import PreparedJacobi
+from torchalg.multigrid.jacobi import resolve_jacobi_default as shared_resolve_jacobi_default
 from torchalg.preconditioners.base import Placement
+from torchalg.utils.numerics import ZERO_PIVOT_TOL
 
 from ._jacobi_omega import RELAXATION_NOMINAL, jacobi_omega
 from ._multicolor import PreparedMulticolorGaussSeidel, prepare_multicolor_gauss_seidel
@@ -32,10 +34,6 @@ from ._relaxation import (
 
 if TYPE_CHECKING:
     from .protocols import MultigridSmoother, PreparedSmoother
-
-_NEAR_ZERO_DIAGONAL_TOL = 1e-14
-"""Diagonal entries with magnitude below this are excluded from the Jacobi
-update (treated as a zero step for that component)."""
 
 
 class SmootherBase(ABC):
@@ -69,87 +67,6 @@ class SmootherBase(ABC):
         Returns:
             PreparedSmoother: Smoother whose sweeps reuse the prepared state.
         """
-
-
-@dataclass(frozen=True, slots=True)
-class PreparedJacobi:
-    """Weighted Jacobi bound to one matrix: ``x <- x + diag_inv * (rhs - A x)``.
-
-    Cost:
-        Setup: none of its own (``W = 0``, ``D = 0``, ``L = 0``, ``S = 0``); it is
-        constructed with a ready ``diag_inv`` by ``JacobiSmoother.prepare``, which
-        carries the work.
-        Apply, one sweep of ``smooth``, dense ``(n, n)`` level matrix, ``k`` columns,
-        ``V = 8`` bytes per ``float64``: ``W = 2n^2 k + 3nk`` (the dense matvec, then
-        subtract, scale and add), ``Q = V(n^2 + 11nk)`` (the matrix read once, the
-        ``n x k`` operands of four kernels), ``D = ceil(log2 n) + 4`` (the matvec's row
-        reduction, then three dependent elementwise kernels), ``L = 4`` and ``S = 0``.
-        ``smooth_from_zero`` with ``s`` sweeps skips the first matvec:
-        ``W = nk + (s - 1)(2n^2 k + 3nk)``, ``L = 1 + 4(s - 1)``. ``residual`` is one
-        matvec and a subtraction: ``W = 2n^2 k + nk``, ``L = 2``.
-        Roofline: a sweep's ``W/Q`` is about 0.25 flop per byte for ``k = 1``
-        (memory-bound on the matrix read).
-        Work-depth: ``W/D = 2n^2 k / log2 n``, ample parallelism (``SPMV_BOUND``).
-
-    Attributes:
-        matrix (torch.Tensor): The level matrix ``A``, shape ``(n, n)``.
-        diag_inv (torch.Tensor): ``omega / diag(A)``, zero where the diagonal is
-            near zero, shape ``(n,)``. The damping is already folded in.
-    """
-
-    matrix: torch.Tensor
-    diag_inv: torch.Tensor
-
-    def residual(self, rhs: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-        """Return ``rhs - A x`` with the bound level matrix.
-
-        Args:
-            rhs (torch.Tensor): Right-hand side, shape ``(n,)`` or ``(n, k)``.
-            x (torch.Tensor): Current iterate, same shape as ``rhs``.
-
-        Returns:
-            torch.Tensor: Residual, same shape as ``rhs``.
-        """
-        return rhs - self.matrix @ x
-
-    def _scale_for(self, rhs: torch.Tensor) -> torch.Tensor:
-        return self.diag_inv.unsqueeze(-1) if rhs.ndim == 2 else self.diag_inv
-
-    def smooth(self, rhs: torch.Tensor, x: torch.Tensor, steps: int) -> torch.Tensor:
-        """Apply ``steps`` weighted Jacobi iterations from ``x``.
-
-        Args:
-            rhs (torch.Tensor): Right-hand side, shape ``(n,)`` or ``(n, k)``.
-            x (torch.Tensor): Current iterate (not modified), same shape as ``rhs``.
-            steps (int): Number of sweeps.
-
-        Returns:
-            torch.Tensor: Updated iterate after ``steps`` sweeps.
-        """
-        scale = self._scale_for(rhs)
-        for _ in range(steps):
-            x = x + scale * (rhs - self.matrix @ x)
-        return x
-
-    def smooth_from_zero(self, rhs: torch.Tensor, steps: int) -> torch.Tensor:
-        """Apply ``steps`` weighted Jacobi iterations from the zero iterate.
-
-        The first sweep is ``diag_inv * rhs`` (no ``A @ 0`` matvec).
-
-        Args:
-            rhs (torch.Tensor): Right-hand side, shape ``(n,)`` or ``(n, k)``.
-            steps (int): Number of sweeps.
-
-        Returns:
-            torch.Tensor: Iterate after smoothing, same shape as ``rhs``.
-        """
-        if steps == 0:
-            return torch.zeros_like(rhs)
-        scale = self._scale_for(rhs)
-        x = scale * rhs
-        for _ in range(steps - 1):
-            x = x + scale * (rhs - self.matrix @ x)
-        return x
 
 
 class JacobiSmoother(SmootherBase):
@@ -231,7 +148,7 @@ class JacobiSmoother(SmootherBase):
         diag = torch.diagonal(A)
         omega = jacobi_omega(A, self._nominal, self._omega)
         diag_inv = torch.where(
-            diag.abs() > _NEAR_ZERO_DIAGONAL_TOL,
+            diag.abs() > ZERO_PIVOT_TOL,
             omega / diag,
             torch.zeros_like(diag),
         )
@@ -411,11 +328,7 @@ def resolve_jacobi_default(
     smoother_omega: float | None,
     nominal: float = RELAXATION_NOMINAL,
 ) -> MultigridSmoother:
-    """Select an injected smoother or construct the preset's Jacobi default.
-
-    ``smoother_omega`` belongs specifically to the default Jacobi strategy;
-    accepting it alongside an injected smoother would silently ignore user
-    configuration.
+    """Select an injected smoother or construct the preset's dense Jacobi default.
 
     Args:
         smoother (MultigridSmoother | None): Explicit smoother strategy.
@@ -429,8 +342,6 @@ def resolve_jacobi_default(
     Raises:
         ValueError: If both an explicit smoother and Jacobi damping are supplied.
     """
-    if smoother is not None and smoother_omega is not None:
-        raise ValueError("smoother_omega only applies when smoother is not provided")
-    if smoother is not None:
-        return smoother
-    return JacobiSmoother(omega=smoother_omega, nominal=nominal)
+    return shared_resolve_jacobi_default(
+        smoother, smoother_omega, lambda omega: JacobiSmoother(omega=omega, nominal=nominal)
+    )

@@ -30,15 +30,11 @@ import torch
 
 from torchalg.execution import dispatch
 from torchalg.utils import native
+from torchalg.utils.numerics import ZERO_PIVOT_TOL
 
 from .diagonal import sparse_diagonal
 from .row_max import sparse_row_max
 from .triangular import _expand_row_index, _require_csr
-
-_NEAR_ZERO_DIAGONAL_TOL = 1e-14
-"""Diagonal entries with magnitude below this are treated as 1.0 when
-normalizing strength-of-connection ratios (protects against division by
-near-zero) - matches the dense ``_aggregation.py`` constant."""
 
 
 def _torch_strength_of_connection(matrix: torch.Tensor, theta: float) -> torch.Tensor:
@@ -63,7 +59,7 @@ def _torch_strength_of_connection(matrix: torch.Tensor, theta: float) -> torch.T
     values = matrix.values()
 
     diag = sparse_diagonal(matrix).abs()
-    diag_safe = torch.where(diag > _NEAR_ZERO_DIAGONAL_TOL, diag, torch.ones_like(diag))
+    diag_safe = torch.where(diag > ZERO_PIVOT_TOL, diag, torch.ones_like(diag))
 
     row_nnz = crow[1:] - crow[:-1]
     row_index = torch.repeat_interleave(torch.arange(n, device=matrix.device), row_nnz)

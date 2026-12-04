@@ -50,12 +50,12 @@ import torch
 from torchalg.multigrid.block_relaxation import PreparedBlockGaussSeidel
 from torchalg.multigrid.coarse_solve import LUCoarseSolve, PseudoInverseCoarseSolve
 from torchalg.multigrid.hierarchy import Compiled, KCycleGamma, Refused, VGamma, WGamma
-from torchalg.sparse.kernels.triangular import ZERO_PIVOT_TOL
+from torchalg.multigrid.jacobi import PreparedJacobi
 from torchalg.utils import native
 from torchalg.utils.dense_transfer import DenseTransferOperator
+from torchalg.utils.numerics import ZERO_PIVOT_TOL
 
 from ._gauss_seidel import NativeSymmetricGaussSeidel, PreparedForwardBackwardGaussSeidel
-from .smoothers import PreparedJacobi
 from .transfer import SparseTransferOperator
 
 if TYPE_CHECKING:

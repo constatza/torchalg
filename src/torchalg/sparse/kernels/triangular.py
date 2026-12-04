@@ -29,9 +29,7 @@ from torchalg.execution import dispatch
 from torchalg.models.execution import NativeLoopUnavailable, RefusalReason
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.utils import native
-
-ZERO_PIVOT_TOL = 1e-14
-"""Diagonal magnitude at or below which a triangular row counts as a zero pivot (frozen)."""
+from torchalg.utils.numerics import ZERO_PIVOT_TOL
 
 
 @dataclass(frozen=True, slots=True)

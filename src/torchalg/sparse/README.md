@@ -295,7 +295,8 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   which never read each other, update at once. A different linear operator from
   `GaussSeidelSmoother` (red-black on a 5-point grid), so cycles and iteration counts
   differ. On the CPU a float64 matrix gets `NativeSymmetricGaussSeidel` with
-  `order="multicolor"`: the extension stores each row's entries by colour (a counting
+  `order="multicolor"` (the torch fallback sweeps with `multigrid.multicolor`'s `ColorClass` and
+  `multicolor_sweeps`, shared with the dense tree): the extension stores each row's entries by colour (a counting
   sort per row) and runs each class as one parallel level over `torch.get_num_threads()`
   threads when some class exceeds 512 rows (`levels::splits`), else row by row in the
   same order (classes that narrow were measured 8x slower with the atomic copies, on
@@ -362,7 +363,7 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   native Gauss-Seidel, the forward/backward Gauss-Seidel
   (`PreparedForwardBackwardGaussSeidel`, TOMS 2018: forward sweeps pre-smoothing from zero,
   backward sweeps post-smoothing, the direction bound to the cycle's pre/post role as the
-  torch smoother binds it) or the weighted-Jacobi smoother (`PreparedJacobi`'s matrix and
+  torch smoother binds it) or the weighted-Jacobi smoother (`multigrid.jacobi.PreparedJacobi`, the class the dense tree uses too: its matrix and
   `omega / diag`) or block Gauss-Seidel (`PreparedBlockGaussSeidel` over native sweeps), and the dense LU or
   (pseudo-)inverse coarse solve. BootCMatch compiles each
   hierarchy of its composite, then the composite over them

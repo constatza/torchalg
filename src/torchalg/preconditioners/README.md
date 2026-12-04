@@ -393,10 +393,16 @@ configuration and exposes `prepare(A) -> PreparedSmoother`; `cycle.prepare(hiera
 (called by `AMGPreconditioner.setup()` and by the BootCMatch/bootstrap setup loops) binds
 one prepared smoother to every non-coarsest level, once and idempotently. A
 `PreparedSmoother` offers `smooth(rhs, x, steps)` and `smooth_from_zero(rhs, steps)`
-for a vector `(n,)` or a block of columns `(n, k)`. `PreparedJacobi` holds
+for a vector `(n,)` or a block of columns `(n, k)`. `PreparedJacobi` (`multigrid/jacobi.py`, shared with the sparse tree, which
+builds `diag_inv` in CSR) holds
 `diag_inv = omega / diag` (zero where `|diag|` is near zero) with `omega` resolved
 eagerly in `prepare`; sweeps are `x + diag_inv * (rhs - A @ x)` with no clone, and
-`smooth_from_zero` starts from `diag_inv * rhs`. `PreparedSymmetricGaussSeidel`
+`smooth_from_zero` starts from `diag_inv * rhs`. The multicolour sweep (`ColorClass`,
+`multicolor_sweeps`) is `multigrid/multicolor.py`'s, shared likewise; `amg/_multicolor.py` keeps
+only the dense colour split. One `ZERO_PIVOT_TOL` (`utils/numerics.py`, `1e-14`) is the
+zero-diagonal threshold of every smoother, strength and least-squares guard in both trees, and
+`resolve_jacobi_default` (`multigrid/jacobi.py`) takes a Jacobi factory, each tree wrapping it
+with its own `JacobiSmoother`. `PreparedSymmetricGaussSeidel`
 (`amg/_relaxation.py`) holds the forward and backward triangular systems:
 `solve_triangular` reads the triangle of `A` in place and a triangle is copied
 only when rows are frozen (zero diagonal, or outside `rows`); the freezing mask

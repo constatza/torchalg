@@ -220,6 +220,7 @@ import torch
 
 from torchalg.multigrid.bootstrap_setup import BootstrapAMGResult, BootstrapSetup
 from torchalg.preconditioners.base import PreconditionerContext, PreconditionerNotReadyError
+from torchalg.utils.numerics import ZERO_PIVOT_TOL
 
 from ._algebraic_distance import (
     NeighborhoodMemo,
@@ -231,7 +232,6 @@ from ._algebraic_distance import (
 )
 from ._compatible_relaxation import compatible_relaxation_coarsening
 from ._least_squares import (
-    _NEAR_ZERO_DIAGONAL_TOL,
     batched_ls_interpolation_rows,
     batched_select_interpolatory_set,
     ls_interpolation_row,
@@ -556,7 +556,7 @@ class BAMGCoarsening:
         diagonal = torch.diagonal(A)
         diagonal_at_targets = diagonal[target_rows]
         diagonal_safe = torch.where(
-            diagonal_at_targets.abs() > _NEAR_ZERO_DIAGONAL_TOL,
+            diagonal_at_targets.abs() > ZERO_PIVOT_TOL,
             diagonal_at_targets,
             torch.ones_like(diagonal_at_targets),
         )

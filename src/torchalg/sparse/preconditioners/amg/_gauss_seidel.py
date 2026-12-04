@@ -54,9 +54,9 @@ import torch
 
 from torchalg.execution import dispatch
 from torchalg.models.execution import NativeLoopUnavailable, RefusalReason
+from torchalg.multigrid.multicolor import ColorClass, as_column, multicolor_sweeps
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.sparse.kernels.triangular import (
-    ZERO_PIVOT_TOL,
     TriangularSolver,
     _expand_row_index,
     _require_csr,
@@ -65,6 +65,7 @@ from torchalg.sparse.kernels.triangular import (
 from torchalg.utils import native
 from torchalg.utils.csr_index import compact_csr_indices
 from torchalg.utils.device import moved_tensor
+from torchalg.utils.numerics import ZERO_PIVOT_TOL
 
 
 def _strict_triangle(
@@ -127,10 +128,6 @@ class _ExplicitProducts:
     """
 
     frozen: torch.Tensor
-
-
-def _as_column(diagonal: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
-    return diagonal.unsqueeze(-1) if like.ndim == 2 else diagonal
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,7 +269,7 @@ class PreparedSymmetricGaussSeidel:
         Returns:
             torch.Tensor: Iterate after ``steps`` iterations.
         """
-        d = _as_column(diagonal, rhs)
+        d = as_column(diagonal, rhs)
         x = rhs
         for _ in range(steps):
             if upper_x is None:
@@ -329,7 +326,7 @@ class PreparedSymmetricGaussSeidel:
             frozen = frozen | self.products.frozen
         forward = self.forward.with_identity_rows(frozen)
         backward = self.backward.with_identity_rows(frozen)
-        keep = _as_column(inactive, x)
+        keep = as_column(inactive, x)
         for _ in range(steps):
             x_forward = forward.solve(torch.where(keep, x, rhs - self.upper @ x))
             x = backward.solve(torch.where(keep, x_forward, rhs - self.lower @ x_forward))
@@ -354,28 +351,6 @@ class PreparedSymmetricGaussSeidel:
 
 
 @dataclass(frozen=True, slots=True)
-class _ColorClass:
-    """The rows of one colour class and their split of ``A``, for the multicolour sweeps.
-
-    Attributes:
-        rows (torch.Tensor): int64 rows of the class, ascending, shape ``(m,)``.
-        before (torch.Tensor): Sparse CSR ``(m, n)``: the rows' entries in columns of an
-            earlier colour.
-        after (torch.Tensor): Sparse CSR ``(m, n)``: their entries in columns of a later
-            colour.
-        pivot (torch.Tensor): The rows' diagonal, ``1`` on frozen rows, shape ``(m,)``.
-        frozen (torch.Tensor): Boolean mask of the zero-pivot rows, which take their
-            target unscaled, shape ``(m,)``.
-    """
-
-    rows: torch.Tensor
-    before: torch.Tensor
-    after: torch.Tensor
-    pivot: torch.Tensor
-    frozen: torch.Tensor
-
-
-@dataclass(frozen=True, slots=True)
 class PreparedMulticolorGaussSeidel:
     """Multicolour symmetric Gauss-Seidel on torch kernels, for any device and dtype.
 
@@ -392,11 +367,11 @@ class PreparedMulticolorGaussSeidel:
 
     Attributes:
         matrix (torch.Tensor): The sparse CSR matrix ``A``, int32 indices where they fit.
-        classes (tuple[_ColorClass, ...]): The colour classes, ascending.
+        classes (tuple[ColorClass, ...]): The colour classes, ascending.
     """
 
     matrix: torch.Tensor
-    classes: tuple[_ColorClass, ...]
+    classes: tuple[ColorClass, ...]
 
     def residual(self, rhs: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         """Return ``rhs - A x`` with the bound level matrix.
@@ -430,18 +405,11 @@ class PreparedMulticolorGaussSeidel:
         Returns:
             torch.Tensor: Updated iterate, same shape as ``x``.
         """
-        if steps == 0:
-            return x.clone()
         active = None
-        if rows is not None:
+        if rows is not None and steps != 0:
             active = torch.zeros(self.matrix.shape[0], dtype=torch.bool, device=x.device)
             active[rows] = True
-        for _ in range(steps):
-            for color in self.classes:
-                x = _update_class(color, color.after, color.before, rhs, x, active)
-            for color in reversed(self.classes):
-                x = _update_class(color, color.before, color.after, rhs, x, active)
-        return x
+        return multicolor_sweeps(self.classes, rhs, x, steps, active)
 
     def smooth_from_zero(self, rhs: torch.Tensor, steps: int) -> torch.Tensor:
         """Apply ``steps`` symmetric multicolour iterations from the zero guess.
@@ -466,36 +434,6 @@ class PreparedMulticolorGaussSeidel:
             SymmetricGaussSeidel: The sweeps registered for the target.
         """
         return _reprepared(self.matrix, SweepProducts.EXPLICIT, device, dtype, "multicolor")
-
-
-def _update_class(
-    color: _ColorClass,
-    first: torch.Tensor,
-    fresh: torch.Tensor,
-    rhs: torch.Tensor,
-    x: torch.Tensor,
-    active: torch.Tensor | None,
-) -> torch.Tensor:
-    """``x`` with the rows of ``color`` updated, the ``first`` product subtracted first.
-
-    Args:
-        color (_ColorClass): The class to update.
-        first (torch.Tensor): The class's product carried from the previous sweep.
-        fresh (torch.Tensor): The class's product over the rows this sweep has updated.
-        rhs (torch.Tensor): Right-hand side, shape ``(n,)`` or ``(n, k)``.
-        x (torch.Tensor): Current iterate, same shape.
-        active (torch.Tensor | None): Boolean ``(n,)`` mask of the updatable rows.
-
-    Returns:
-        torch.Tensor: A new iterate; ``x`` is not modified.
-    """
-    target = rhs[color.rows] - first @ x
-    value = torch.where(
-        _as_column(color.frozen, x), target, (target - fresh @ x) / _as_column(color.pivot, x)
-    )
-    if active is not None:
-        value = torch.where(_as_column(active[color.rows], x), value, x[color.rows])
-    return x.index_copy(0, color.rows, value)
 
 
 def _class_rows(
@@ -541,14 +479,14 @@ def _prepare_torch_multicolor(matrix: torch.Tensor) -> PreparedMulticolorGaussSe
     frozen = diagonal.abs() <= ZERO_PIVOT_TOL
     pivot = torch.where(frozen, torch.ones_like(diagonal), diagonal)
     position = torch.zeros_like(color)
-    classes: list[_ColorClass] = []
+    classes: list[ColorClass] = []
     for c in range(int(color.max()) + 1 if color.numel() else 0):
         rows = torch.nonzero(color == c).squeeze(-1)
         position[rows] = torch.arange(rows.numel(), device=matrix.device)
         local_row = position[row_index]
         in_class = row_color == c
         classes.append(
-            _ColorClass(
+            ColorClass(
                 rows=rows,
                 before=_class_rows(matrix, in_class & (col_color < c), local_row, rows.numel()),
                 after=_class_rows(matrix, in_class & (col_color > c), local_row, rows.numel()),

@@ -22,9 +22,7 @@ from torch import nn
 from torchalg.preconditioners.base import LinearPreconditioner, PreconditionerContext
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.utils import native
-
-_NEAR_ZERO_DIAGONAL_TOL = 1e-14
-"""Matches the dense sibling's tolerance - see its docstring."""
+from torchalg.utils.numerics import ZERO_PIVOT_TOL
 
 
 class JacobiPreconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
@@ -114,7 +112,7 @@ class JacobiPreconditioner(LinearPreconditioner[torch.Tensor], nn.Module):
         """
         diag = sparse_diagonal(matrix)
         safe_diag = torch.where(
-            diag.abs() < _NEAR_ZERO_DIAGONAL_TOL,
+            diag.abs() < ZERO_PIVOT_TOL,
             torch.ones_like(diag),
             diag,
         )
