@@ -12,7 +12,9 @@
 //! order, natural (a sequential recurrence on either path) or multicolour (each colour class
 //! one parallel step, see `gauss_seidel`), with forward Gauss-Seidel sweeps before the
 //! coarse correction and backward ones after it ([`Smoother::ForwardBackwardGaussSeidel`]),
-//! or with weighted Jacobi ([`Smoother::Jacobi`]).
+//! with weighted Jacobi ([`Smoother::Jacobi`]), or with block Gauss-Seidel
+//! ([`Smoother::BlockGaussSeidel`]): the right-hand side scaled by the node blocks'
+//! pseudo-inverses, then symmetric Gauss-Seidel on the scaled matrix.
 //! It transfers through CSR `P` and `R` ([`Transfer::Sparse`]) or one dense basis `Phi`
 //! ([`Transfer::Dense`], POD2G).
 //!
@@ -130,6 +132,86 @@ impl Jacobi {
     }
 }
 
+/// Block Gauss-Seidel on one level, a literal port of `PreparedBlockGaussSeidel`: node-major
+/// blocks of `block` dofs relax as symmetric Gauss-Seidel on `M = D^+ A` (identity diagonal
+/// blocks) with right-hand side `D^+ rhs`. The residual of a cycle stays on the level
+/// matrix `A`, not `M`.
+pub struct BlockGaussSeidel {
+    a: Csr,
+    /// `D_I^+` per node, row-major `block x block` blocks in node order.
+    inverse: Vec<f64>,
+    block: usize,
+    sweeps: GaussSeidel<u32>,
+}
+
+impl BlockGaussSeidel {
+    /// Validates that `a` is square, `block` divides its rows, `inverse` holds one
+    /// `block x block` block per node and `sweeps` is on a matrix of `a`'s size.
+    ///
+    /// # Errors
+    /// [`NativeError::Length`] on any mismatch.
+    pub fn new(
+        a: Csr,
+        inverse: &[f64],
+        block: usize,
+        sweeps: GaussSeidel<u32>,
+    ) -> Result<Self, NativeError> {
+        let (n, n_cols) = (a.as_ref().n_rows(), a.as_ref().n_cols());
+        check("block matrix columns", n, n_cols)?;
+        check("block size", 1, block.min(1))?;
+        check("block rows", 0, n % block)?;
+        check("block sweeps", n, sweeps.n())?;
+        check("block inverses", n * block, inverse.len())?;
+        Ok(Self {
+            a,
+            inverse: inverse.to_vec(),
+            block,
+            sweeps,
+        })
+    }
+
+    /// `out = D^+ rhs` on row-major `k`-column blocks: node `I`'s rows are `D_I^+` times
+    /// its `block` rows of `rhs`, one node per task.
+    fn scale(&self, rhs: &[f64], k: usize, out: &mut [f64]) {
+        let (b, span) = (self.block, self.block * k);
+        out.par_chunks_mut(span)
+            .zip(rhs.par_chunks(span))
+            .zip(self.inverse.par_chunks(b * b))
+            .with_min_len(block_row_min(span))
+            .for_each(|((out, rhs), inverse)| {
+                for (row, out) in inverse.chunks(b).zip(out.chunks_mut(k)) {
+                    for (j, o) in out.iter_mut().enumerate() {
+                        *o = row.iter().zip(rhs.chunks(k)).map(|(&d, r)| d * r[j]).sum();
+                    }
+                }
+            });
+    }
+
+    /// `steps` symmetric block iterations in place on the `k`-column block `x` from
+    /// `start`; `scaled` is scratch of `n * k` entries for `D^+ rhs`, `carried` the sweeps'.
+    #[allow(clippy::too_many_arguments)]
+    fn smooth(
+        &self,
+        rhs: &[f64],
+        x: &mut [f64],
+        k: usize,
+        start: Start,
+        steps: usize,
+        scaled: &mut [f64],
+        carried: &mut [f64],
+    ) -> Result<(), NativeError> {
+        let scaled = &mut scaled[..rhs.len()];
+        self.scale(rhs, k, scaled);
+        if k == 1 {
+            self.sweeps
+                .smooth_into(scaled, x, start, steps, None, carried)
+        } else {
+            self.sweeps
+                .smooth_block_into(scaled, x, k, start, steps, carried)
+        }
+    }
+}
+
 /// How a non-coarsest level smooths. The smoother owns the level matrix, so the residual
 /// products read the very copy the sweeps do.
 pub enum Smoother {
@@ -144,6 +226,8 @@ pub enum Smoother {
     ForwardBackwardGaussSeidel(NaturalGaussSeidel<u32>),
     /// Weighted Jacobi.
     Jacobi(Jacobi),
+    /// Block Gauss-Seidel: the torch `PreparedBlockGaussSeidel`.
+    BlockGaussSeidel(BlockGaussSeidel),
 }
 
 /// A row-major dense matrix whose product rows are each one [`dense_dot`].
@@ -337,6 +421,7 @@ impl FineLevel {
             Smoother::GaussSeidel(gs) => gs.matrix(),
             Smoother::ForwardBackwardGaussSeidel(gs) => gs.matrix(),
             Smoother::Jacobi(jacobi) => jacobi.a.as_ref(),
+            Smoother::BlockGaussSeidel(block) => block.a.as_ref(),
         }
     }
 
@@ -345,7 +430,10 @@ impl FineLevel {
     }
 
     /// `steps` iterations in place on the row-major `k`-column block `x` from `start`;
-    /// `carried` is the smoother's scratch of `n * k` entries.
+    /// `carried` is the smoother's scratch of `n * k` entries; `scratch` is another one a
+    /// smoother may overwrite (the cycle's residual vector, which is dead until the next
+    /// residual product).
+    #[allow(clippy::too_many_arguments)]
     fn smooth(
         &self,
         rhs: &[f64],
@@ -354,6 +442,7 @@ impl FineLevel {
         start: Start,
         steps: usize,
         carried: &mut [f64],
+        scratch: &mut [f64],
     ) {
         // `Hierarchy::new` chains the level sizes and `apply_into` checks `rhs`, `out` and
         // the workspace against them, so every length matches here.
@@ -371,6 +460,9 @@ impl FineLevel {
             (Smoother::Jacobi(jacobi), _) => {
                 jacobi.smooth(rhs, x, k, start, steps, carried);
                 Ok(())
+            }
+            (Smoother::BlockGaussSeidel(block), _) => {
+                block.smooth(rhs, x, k, start, steps, scratch, carried)
             }
         };
         done.expect("level and workspace lengths are checked before a cycle");
@@ -917,7 +1009,15 @@ impl Hierarchy {
             }
             return;
         };
-        level.smooth(rhs, x, k, Start::Zero, self.n_pre, &mut here.carried);
+        level.smooth(
+            rhs,
+            x,
+            k,
+            Start::Zero,
+            self.n_pre,
+            &mut here.carried,
+            &mut here.residual,
+        );
         for _ in 0..self.gamma.corrections() {
             if k == 1 {
                 level.a().residual_into(rhs, x, &mut here.residual);
@@ -949,7 +1049,15 @@ impl Hierarchy {
             }
             level.transfer.prolongate_add(&here.coarse_x, x, k);
         }
-        level.smooth(rhs, x, k, Start::Current, self.n_post, &mut here.carried);
+        level.smooth(
+            rhs,
+            x,
+            k,
+            Start::Current,
+            self.n_post,
+            &mut here.carried,
+            &mut here.residual,
+        );
     }
 
     /// At most two flexible-CG steps from zero on `levels[0]` into `out`, each
@@ -1530,6 +1638,82 @@ mod tests {
         }
     }
 
+    /// Two nodes of two dofs: `D_I^+` row-major per node.
+    const BLOCK_INVERSE: [f64; 8] = [0.5, 0.25, -0.125, 0.75, 1.5, -0.5, 0.25, 0.125];
+
+    fn block_level() -> BlockGaussSeidel {
+        BlockGaussSeidel::new(
+            csr((4, 4), &CROW, &COL, &VALUES),
+            &BLOCK_INVERSE,
+            2,
+            gauss_seidel(),
+        )
+        .unwrap()
+    }
+
+    /// `D^+ rhs` by node, one column of the block at a time, then the plain sweeps.
+    fn scale_then_sweep(level: &BlockGaussSeidel, rhs: &[f64], k: usize, steps: usize) -> Vec<f64> {
+        let mut scaled = vec![0.0; rhs.len()];
+        for (node, inverse) in BLOCK_INVERSE.chunks(4).enumerate() {
+            for i in 0..2 {
+                for j in 0..k {
+                    scaled[(2 * node + i) * k + j] = (0..2)
+                        .map(|c| inverse[2 * i + c] * rhs[(2 * node + c) * k + j])
+                        .sum();
+                }
+            }
+        }
+        let mut x = vec![0.0; rhs.len()];
+        let mut carried = vec![0.0; rhs.len()];
+        level
+            .sweeps
+            .smooth_block_into(&scaled, &mut x, k, Start::Zero, steps, &mut carried)
+            .unwrap();
+        x
+    }
+
+    #[test]
+    fn block_smoothing_is_the_scaled_right_hand_side_swept() {
+        let level = block_level();
+        for k in [1, 3] {
+            let rhs = crate::testing::seeded(4 * k, 5);
+            for steps in 1..4 {
+                let mut x = vec![f64::NAN; 4 * k];
+                let (mut scaled, mut carried) = (vec![f64::NAN; 4 * k], vec![f64::NAN; 4 * k]);
+                level
+                    .smooth(
+                        &rhs,
+                        &mut x,
+                        k,
+                        Start::Zero,
+                        steps,
+                        &mut scaled,
+                        &mut carried,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    bits(&x),
+                    bits(&scale_then_sweep(&level, &rhs, k, steps)),
+                    "k = {k}, {steps} steps"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn block_level_residual_is_on_the_level_matrix() {
+        let (p, r) = transfers();
+        let level = FineLevel::new(
+            Smoother::BlockGaussSeidel(block_level()),
+            Transfer::Sparse { p, r },
+        );
+        assert_eq!(level.n(), 4);
+        let x = [1.0, 2.0, 3.0, 4.0];
+        let mut residual = [0.0; 4];
+        level.a().residual_into(&[0.0; 4], &x, &mut residual);
+        assert_eq!(residual.to_vec(), vec![0.0, 0.0, 0.0, -5.0]);
+    }
+
     #[test]
     fn dense_transfer_applies_the_basis_and_its_transpose() {
         let (n, k) = (19, 1);
@@ -1727,6 +1911,11 @@ mod tests {
                 out
             }
             Smoother::Jacobi(jacobi) => torch_jacobi(jacobi, rhs, x, steps),
+            Smoother::BlockGaussSeidel(block) => {
+                let mut scaled = vec![0.0; rhs.len()];
+                block.scale(rhs, 1, &mut scaled);
+                block.sweeps.smooth(&scaled, x, steps, None).unwrap()
+            }
         };
         let mut x = smooth(None, h.n_pre);
         let coarse_solve = |rhs: &[f64]| match h.gamma {

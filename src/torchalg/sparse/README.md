@@ -316,15 +316,17 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   `GaussSeidelSmoother`'s sweeps on it (native on the CPU); `residual` multiplies by
   `A`. `prepare_hierarchy` passes each level's `block_size` (1 on a scalar fine level,
   the candidate count on SA and aSA coarse levels); `b = 1` and `prepare(A)` are
-  `GaussSeidelSmoother`'s sweeps. A block level does not export into the native cycle.
-  It is no preset's default. Measured at 4 threads on lap2d n = 10k-100k, box3d
-  n = 27k-97k, a rotated anisotropy and a coefficient jump (n = 40k/100k), SA with
-  candidates `[1, x, y(, z)]` took as many PCG steps as pointwise Gauss-Seidel except
-  one fewer on the jump (7 against 8, 8 against 9), its solve matched the pointwise
-  torch cycle but never the native one, and `prepare_blocks` added 5-35 % to setup, so
-  setup plus solve lost on every case (jump n = 100k: 0.531 against 0.425 s). The
-  saved step could at most bring a natively exported block solve 12 ms under the
-  pointwise one there, against 100 ms more setup, so block levels are not exported.
+  `GaussSeidelSmoother`'s sweeps. A float64 CPU block level exports into the native cycle
+  (`native.LevelBlockGaussSeidel`: `A` for the residual, the flat `D^+` blocks and the CSR
+  `M` with the sweeps' order and pivot tolerance): the extension scales the level's
+  right-hand side per node into the level residual vector, which is dead until the next
+  residual product, then runs the same sweeps as `NativeSymmetricGaussSeidel`; the
+  hierarchy is `Compiled`, not `Refused`. It is no preset's default. Measured at 4
+  threads on lap2d n = 10k-100k, box3d n = 27k-97k, a rotated anisotropy and a coefficient
+  jump (n = 40k/100k), SA with candidates `[1, x, y(, z)]` took as many PCG steps as
+  pointwise Gauss-Seidel except one fewer on the jump (7 against 8, 8 against 9), and
+  `prepare_blocks` added 5-35 % to setup, so setup plus solve lost on every case under the
+  torch cycle (jump n = 100k: 0.531 against 0.425 s).
   As aSA's solve smoother (three candidates) it took the same steps everywhere and
   solved 10-45 % slower.
 - Every `VCycle` and `WCycle` decides its `CycleForm` once, at `prepare`, however it was
@@ -357,7 +359,8 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   (`PreparedForwardBackwardGaussSeidel`, TOMS 2018: forward sweeps pre-smoothing from zero,
   backward sweeps post-smoothing, the direction bound to the cycle's pre/post role as the
   torch smoother binds it) or the weighted-Jacobi smoother (`PreparedJacobi`'s matrix and
-  `omega / diag`), and the dense LU or (pseudo-)inverse coarse solve. BootCMatch compiles each
+  `omega / diag`) or block Gauss-Seidel (`PreparedBlockGaussSeidel` over native sweeps), and the dense LU or
+  (pseudo-)inverse coarse solve. BootCMatch compiles each
   hierarchy of its composite, then the composite over them
   (`_native_cycle.compile_native_composite`, a `NativeCycle` over the `MultigridComposite` handle, `utils.native.multigrid_composite`):
   one extension call sweeps the cycles in `composite_order`, each on `r - A x` with its

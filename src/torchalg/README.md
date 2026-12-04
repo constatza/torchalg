@@ -51,7 +51,7 @@ Autograd is unsupported on both.
 | L0 loop | FCG, reorthogonalized PCG | torch (`DIRECTION_STRATEGY`); its applies call native L1 leaves |
 | L1 apply | Identity, Jacobi | fused into the native loop; torch inside the FCG loop |
 | L1 apply | IC(0), ILU(0), incomplete Cholesky, AMG cycle (every hierarchy kind), BootCMatch composite | native, also from the FCG loop |
-| L2 cycle | Gauss-Seidel sweeps (symmetric, forward/backward; one column or `k` wide), weighted Jacobi, transfers, coarse apply | native inside the cycle |
+| L2 cycle | Gauss-Seidel sweeps (symmetric, forward/backward; one column or `k` wide), weighted Jacobi, block Gauss-Seidel, transfers, coarse apply | native inside the cycle |
 | L2 smoother | `smooth` outside the cycle | native for one column of symmetric Gauss-Seidel; torch for a `k > 1` block and for forward/backward (reached only by the torch cycle) |
 | L3 setup | sequential kernels (factorizations, aggregation, matching, Arnoldi), large-n parallel kernels with a fused form (strength, smoothed P, Galerkin) | native |
 | L3 setup | Jacobi prepare, coarse factorization, POD basis, `m x m` eig, LS greedy | torch |

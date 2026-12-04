@@ -12,7 +12,9 @@ POD2G), the native symmetric Gauss-Seidel smoother (``NativeSymmetricGaussSeidel
 forward/backward Gauss-Seidel (``PreparedForwardBackwardGaussSeidel``: forward sweeps from
 zero before the coarse correction, backward sweeps after it, the direction bound to the
 cycle's pre/post role as the torch smoother binds it) or weighted Jacobi
-(``PreparedJacobi``), and the dense LU or (pseudo-)inverse coarse solve (``Compiled``). One
+(``PreparedJacobi``), or block Gauss-Seidel (``PreparedBlockGaussSeidel`` over native
+sweeps on ``M``: the right-hand side scaled by the node blocks' pseudo-inverses in the
+extension, the residual on the level matrix), and the dense LU or (pseudo-)inverse coarse solve (``Compiled``). One
 level that does not export makes the whole hierarchy ``Refused``, checked before anything
 is narrowed or copied: a solve on the native contract refuses the native loop and an apply
 on a float64 CPU right-hand side raises. BootCMatch compiles each hierarchy of its
@@ -41,6 +43,7 @@ from typing import TYPE_CHECKING, assert_never
 
 import torch
 
+from torchalg.multigrid.block_relaxation import PreparedBlockGaussSeidel
 from torchalg.multigrid.coarse_solve import LUCoarseSolve, PseudoInverseCoarseSolve
 from torchalg.multigrid.cycle import register_cycle_export
 from torchalg.multigrid.hierarchy import Compiled, KCycleGamma, Refused, VGamma, WGamma
@@ -146,7 +149,13 @@ def _fits(matrix: torch.Tensor) -> torch.Tensor | None:
 
 def _native_smoother(
     smoother: object, narrow: _Narrow
-) -> native.LevelGaussSeidel | native.LevelForwardBackwardGaussSeidel | native.LevelJacobi | None:
+) -> (
+    native.LevelGaussSeidel
+    | native.LevelForwardBackwardGaussSeidel
+    | native.LevelJacobi
+    | native.LevelBlockGaussSeidel
+    | None
+):
     match smoother:
         case NativeSymmetricGaussSeidel():
             matrix = narrow(smoother.matrix)
@@ -163,6 +172,20 @@ def _native_smoother(
                 None
                 if exported is None
                 else native.LevelForwardBackwardGaussSeidel(exported, ZERO_PIVOT_TOL)
+            )
+        case PreparedBlockGaussSeidel(
+            matrix=matrix,
+            inverse_blocks=inverse_blocks,
+            sweeps=NativeSymmetricGaussSeidel() as sweeps,
+        ) if native.eligible(inverse_blocks):
+            exported, scaled = narrow(matrix), narrow(sweeps.matrix)
+            # The tolerance ``_prepare_native`` gave the sweeps on ``M``.
+            return (
+                None
+                if exported is None or scaled is None
+                else native.LevelBlockGaussSeidel(
+                    exported, inverse_blocks, scaled, ZERO_PIVOT_TOL, sweeps.order
+                )
             )
         case PreparedJacobi(matrix=matrix, diag_inv=scale) if native.eligible(scale):
             exported = narrow(matrix)

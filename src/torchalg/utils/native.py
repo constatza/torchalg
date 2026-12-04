@@ -107,6 +107,24 @@ class LevelDenseTransfer:
 
 
 @dataclass(frozen=True, slots=True)
+class LevelBlockGaussSeidel:
+    """Block Gauss-Seidel: symmetric Gauss-Seidel on ``scaled`` after scaling the right-hand side.
+
+    ``matrix`` is the float64 CSR level matrix ``A``, the residual's; ``scaled`` the float64
+    CSR ``M = D^+ A`` (columns ascending per row) the sweeps run on, in ``order``, with
+    ``zero_pivot_tol`` freezing the rows whose diagonal is at most it in magnitude;
+    ``inverse_blocks`` the float64 ``(n / block, block, block)`` pseudo-inverses ``D_I^+``
+    that scale the right-hand side per node.
+    """
+
+    matrix: torch.Tensor
+    inverse_blocks: torch.Tensor
+    scaled: torch.Tensor
+    zero_pivot_tol: float
+    order: SweepOrder
+
+
+@dataclass(frozen=True, slots=True)
 class MultigridLevel:
     """One non-coarsest level of a native hierarchy: its smoother and transfers.
 
@@ -115,7 +133,9 @@ class MultigridLevel:
     does not fit.
     """
 
-    smoother: LevelGaussSeidel | LevelForwardBackwardGaussSeidel | LevelJacobi
+    smoother: (
+        LevelGaussSeidel | LevelForwardBackwardGaussSeidel | LevelJacobi | LevelBlockGaussSeidel
+    )
     transfer: LevelSparseTransfer | LevelDenseTransfer
 
 
@@ -854,7 +874,10 @@ def _coarse_arg(
 
 
 def _smoother_arg(
-    smoother: LevelGaussSeidel | LevelForwardBackwardGaussSeidel | LevelJacobi,
+    smoother: LevelGaussSeidel
+    | LevelForwardBackwardGaussSeidel
+    | LevelJacobi
+    | LevelBlockGaussSeidel,
 ) -> _rust.MultigridSmoother:
     # The extension tells the smoothers apart by the leading kind, one per ``Level*`` class.
     match smoother:
@@ -864,6 +887,22 @@ def _smoother_arg(
             return "gauss_seidel", _csr(matrix), zero_pivot_tol, order
         case LevelForwardBackwardGaussSeidel(matrix=matrix, zero_pivot_tol=zero_pivot_tol):
             return "forward_backward_gauss_seidel", _csr(matrix), zero_pivot_tol
+        case LevelBlockGaussSeidel(
+            matrix=matrix,
+            inverse_blocks=inverse_blocks,
+            scaled=scaled,
+            zero_pivot_tol=zero_pivot_tol,
+            order=order,
+        ):
+            return (
+                "block_gauss_seidel",
+                _csr(matrix),
+                _view(inverse_blocks.reshape(-1)),
+                inverse_blocks.shape[1],
+                _csr(scaled),
+                zero_pivot_tol,
+                order,
+            )
 
 
 def _transfer_arg(

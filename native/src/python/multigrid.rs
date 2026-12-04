@@ -5,8 +5,8 @@ use crate::csr::check;
 use crate::error::NativeError;
 use crate::gauss_seidel::{GaussSeidel, NaturalGaussSeidel};
 use crate::multigrid::{
-    Coarse, Composite, CompositeWorkspace, DenseTransfer, FineLevel, Gamma, Hierarchy, Inverse,
-    Jacobi, Lu, Smoother, Transfer, Workspace,
+    BlockGaussSeidel, Coarse, Composite, CompositeWorkspace, DenseTransfer, FineLevel, Gamma,
+    Hierarchy, Inverse, Jacobi, Lu, Smoother, Transfer, Workspace,
 };
 use ndarray::Array2;
 use numpy::{IntoPyArray, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
@@ -26,7 +26,22 @@ enum SmootherArg<'py> {
     /// `("forward_backward_gauss_seidel", A, zero_pivot_tol)`: forward Gauss-Seidel
     /// pre-smoothing, backward post-smoothing, in the natural order; `A`'s rows ascend.
     ForwardBackwardGaussSeidel(CsrArg<'py>, f64),
+    /// `("block_gauss_seidel", A, inverse_blocks, block, M, zero_pivot_tol, order)`: the
+    /// node blocks' pseudo-inverses (flat, row-major per node) scale the right-hand side,
+    /// symmetric Gauss-Seidel on `M` relaxes, and the residual is on `A`.
+    BlockGaussSeidel(BlockGaussSeidelArg<'py>),
 }
+
+/// The arguments of [`SmootherArg::BlockGaussSeidel`].
+#[derive(FromPyObject)]
+struct BlockGaussSeidelArg<'py>(
+    CsrArg<'py>,
+    PyReadonlyArray1<'py, f64>,
+    usize,
+    CsrArg<'py>,
+    f64,
+    String,
+);
 
 impl<'py> FromPyObject<'_, 'py> for SmootherArg<'py> {
     type Error = PyErr;
@@ -48,6 +63,7 @@ impl<'py> FromPyObject<'_, 'py> for SmootherArg<'py> {
                 let (matrix, zero_pivot_tol) = arguments.extract()?;
                 SmootherArg::ForwardBackwardGaussSeidel(matrix, zero_pivot_tol)
             }
+            "block_gauss_seidel" => SmootherArg::BlockGaussSeidel(arguments.extract()?),
             other => return Err(PyValueError::new_err(format!("unknown smoother {other:?}"))),
         })
     }
@@ -79,6 +95,29 @@ impl SmootherArg<'_> {
                 } = square(matrix)?;
                 let gs = NaturalGaussSeidel::new(n, crow, col, values, *zero_pivot_tol)?;
                 Smoother::ForwardBackwardGaussSeidel(gs)
+            }
+            SmootherArg::BlockGaussSeidel(BlockGaussSeidelArg(
+                matrix,
+                inverse,
+                block,
+                scaled,
+                zero_pivot_tol,
+                order,
+            )) => {
+                let order = super::gauss_seidel::sweep_order(order)?;
+                let NarrowParts {
+                    crow,
+                    col,
+                    values,
+                    shape: (n, _),
+                } = square(scaled)?;
+                let sweeps = GaussSeidel::with_order(n, crow, col, values, *zero_pivot_tol, order)?;
+                Smoother::BlockGaussSeidel(BlockGaussSeidel::new(
+                    matrix.owned()?,
+                    slice("inverse blocks", inverse)?,
+                    *block,
+                    sweeps,
+                )?)
             }
         })
     }
