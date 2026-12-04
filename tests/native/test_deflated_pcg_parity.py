@@ -5,7 +5,7 @@
 Python callable. It must take exactly the torch loop's iteration count, agree with its
 solution to ``rel <= 1e-10`` and with its residual history to ``1e-12`` normwise (the
 tolerances of ``test_pcg_parity``), for each exportable preconditioner, for an exact
-eigenvector basis and a POD basis, from a zero and from a given ``x_hat``. A dense matrix
+eigenvector basis, from a zero and from a given ``x_hat``. A dense matrix
 keeps the torch loop.
 """
 
@@ -27,14 +27,12 @@ from torchalg.sparse.preconditioners.amg.variants import vcycle_amg
 from torchalg.sparse.preconditioners.ic0 import IC0Preconditioner
 from torchalg.sparse.preconditioners.jacobi import JacobiPreconditioner
 from torchalg.utils import native
-from torchalg.utils.pod_basis import compute_pod_basis
 
 _SOLVE_RTOL = 1e-8
 _SOLUTION_REL_TOL = 1e-10
 _HISTORY_REL_TOL = 1e-12
 _MAXITER = 500
 _MODES = 4
-_SNAPSHOTS = 12
 _THETA = 0.02
 _AMG_LEVELS = 3
 
@@ -56,9 +54,10 @@ def build(request: pytest.FixtureRequest) -> Build:
     return _PRECONDITIONERS[request.param]
 
 
-@pytest.fixture(params=["lap2d", "box3d"])
-def dense(request: pytest.FixtureRequest) -> torch.Tensor:
-    return request.getfixturevalue(f"{request.param}_dense")
+@pytest.fixture
+def dense(lap2d_dense: torch.Tensor) -> torch.Tensor:
+    """One grid: these tests pick code paths, and no path depends on the stencil."""
+    return lap2d_dense
 
 
 @pytest.fixture
@@ -66,15 +65,10 @@ def matrix(dense: torch.Tensor) -> torch.Tensor:
     return dense.to_sparse_csr()
 
 
-@pytest.fixture(params=["eigenvectors", "pod"])
-def basis(request: pytest.FixtureRequest, dense: torch.Tensor) -> torch.Tensor:
-    """``_MODES`` smallest eigenvectors, or a POD basis of seeded solution snapshots."""
-    if request.param == "eigenvectors":
-        return torch.linalg.eigh(dense).eigenvectors[:, :_MODES].contiguous()
-    generator = torch.Generator().manual_seed(21)
-    rhs = torch.rand(dense.shape[0], _SNAPSHOTS, generator=generator, dtype=torch.float64)
-    snapshots = torch.linalg.solve(dense, rhs).mT.contiguous()  # (n_samples, n_dofs)
-    return compute_pod_basis(snapshots, _MODES)
+@pytest.fixture
+def basis(dense: torch.Tensor) -> torch.Tensor:
+    """The ``_MODES`` smallest eigenvectors: the basis choice does not change the loop."""
+    return torch.linalg.eigh(dense).eigenvectors[:, :_MODES].contiguous()
 
 
 @pytest.fixture

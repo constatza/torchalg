@@ -21,8 +21,11 @@ def _assert_same_factor(native: torch.Tensor, oracle: torch.Tensor) -> None:
     assert ((native.values() - oracle.values()).abs() / scale).max() <= REL_TOL
 
 
-def test_factor_matches_torch_path(spd_csr: torch.Tensor, request: pytest.FixtureRequest) -> None:
+def test_factor_matches_torch_path(
+    spd_csr: torch.Tensor, native_calls: list[torch.Tensor], request: pytest.FixtureRequest
+) -> None:
     native = sparse_ic0(spd_csr)
+    assert len(native_calls) == 1
     request.getfixturevalue("force_torch_ic0")
 
     _assert_same_factor(native, sparse_ic0(spd_csr))

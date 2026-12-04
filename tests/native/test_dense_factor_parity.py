@@ -59,15 +59,21 @@ def _assert_close(native_out: torch.Tensor, oracle: torch.Tensor) -> None:
     assert torch.equal(native_out == 0, oracle == 0)
 
 
-def test_ic0_matches_torch_path(spd_dense: torch.Tensor, request: pytest.FixtureRequest) -> None:
+def test_ic0_matches_torch_path(
+    spd_dense: torch.Tensor, native_calls: list[str], request: pytest.FixtureRequest
+) -> None:
     result = masked.dense_ic0(spd_dense)
+    assert native_calls == ["dense_ic0_factor"]
     request.getfixturevalue("force_torch")
 
     _assert_close(result, masked.dense_ic0(spd_dense))
 
 
-def test_ilu0_matches_torch_path(spd_dense: torch.Tensor, request: pytest.FixtureRequest) -> None:
+def test_ilu0_matches_torch_path(
+    spd_dense: torch.Tensor, native_calls: list[str], request: pytest.FixtureRequest
+) -> None:
     result = masked.dense_ilu0(spd_dense)
+    assert native_calls == ["dense_ilu0_factor"]
     request.getfixturevalue("force_torch")
 
     _assert_close(result, masked.dense_ilu0(spd_dense))
@@ -112,18 +118,6 @@ def test_ic0_missing_diagonal_matches_torch_path(request: pytest.FixtureRequest)
         masked.dense_ic0(zero_diagonal)
 
     assert str(native_error.value) == str(oracle.value)
-
-
-def test_cpu_registry_entries_exist() -> None:
-    assert "cpu" in masked.DENSE_IC0_BY_DEVICE
-    assert "cpu" in masked.DENSE_ILU0_BY_DEVICE
-
-
-def test_float64_goes_native(spd_dense: torch.Tensor, native_calls: list[str]) -> None:
-    masked.dense_ic0(spd_dense)
-    masked.dense_ilu0(spd_dense)
-
-    assert native_calls == ["dense_ic0_factor", "dense_ilu0_factor"]
 
 
 def test_float32_stays_torch(lap2d_dense: torch.Tensor, native_calls: list[str]) -> None:

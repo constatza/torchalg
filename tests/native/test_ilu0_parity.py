@@ -6,11 +6,7 @@ import pytest
 import torch
 
 from torchalg import factories
-from torchalg.sparse.preconditioners.ilu import (
-    ILU0_FACTORS_BY_DEVICE,
-    ILUPreconditioner,
-    sparse_ilu0,
-)
+from torchalg.sparse.preconditioners.ilu import ILUPreconditioner, sparse_ilu0
 from torchalg.utils import native
 
 REL_TOL = 1e-12
@@ -26,8 +22,11 @@ def _assert_same_csr(native_csr: torch.Tensor, oracle: torch.Tensor) -> None:
     assert ((native_csr.values() - oracle.values()).abs() / scale).max() <= REL_TOL
 
 
-def test_factor_matches_torch_path(ilu_csr: torch.Tensor, request: pytest.FixtureRequest) -> None:
+def test_factor_matches_torch_path(
+    ilu_csr: torch.Tensor, native_calls: list[torch.Tensor], request: pytest.FixtureRequest
+) -> None:
     native_factor = sparse_ilu0(ilu_csr)
+    assert len(native_calls) == 1
     request.getfixturevalue("force_torch_ilu0")
 
     _assert_same_csr(native_factor, sparse_ilu0(ilu_csr))
@@ -114,16 +113,6 @@ def _with_values(matrix: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
     return torch.sparse_csr_tensor(
         matrix.crow_indices(), matrix.col_indices(), values, matrix.shape, check_invariants=False
     )
-
-
-def test_cpu_registry_entry_exists() -> None:
-    assert "cpu" in ILU0_FACTORS_BY_DEVICE
-
-
-def test_plain_float64_goes_native(ilu_csr: torch.Tensor, native_calls: list[torch.Tensor]) -> None:
-    sparse_ilu0(ilu_csr)
-
-    assert len(native_calls) == 1
 
 
 def test_float32_stays_torch(ilu_csr: torch.Tensor, native_calls: list[torch.Tensor]) -> None:

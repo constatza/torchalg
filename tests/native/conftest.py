@@ -104,6 +104,22 @@ def force_torch_ic0(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
+def native_calls(monkeypatch: pytest.MonkeyPatch) -> list[torch.Tensor]:
+    """Value tensors handed to the native IC(0) factorization."""
+    from torchalg.utils import native
+
+    calls: list[torch.Tensor] = []
+    real = native.ic0_factor
+
+    def spy(crow: torch.Tensor, col: torch.Tensor, values: torch.Tensor, n: int):
+        calls.append(values)
+        return real(crow, col, values, n)
+
+    monkeypatch.setattr(native, "ic0_factor", spy)
+    return calls
+
+
+@pytest.fixture
 def explicit_zero_csr(spd_csr: torch.Tensor) -> torch.Tensor:
     """``spd_csr`` with every seventh off-diagonal value zeroed but still stored."""
     row = torch.repeat_interleave(
