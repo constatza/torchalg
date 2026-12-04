@@ -36,8 +36,7 @@ class DirectionWindow:
     product ``q_j = A d_j``. ``curvature[j] = (d_j, q_j)`` is the A-norm
     squared of that direction, computed once when the pair was stored.
     The tensors are views into the history's buffers (valid until the next
-    ``DirectionHistory.append``), except when autograd is tracking the
-    stored pairs, where they are detached copies of the buffers.
+    ``DirectionHistory.append``).
 
     Attributes:
         d: Search directions, shape ``(k, n)``.
@@ -127,7 +126,6 @@ class DirectionHistory:
         "_end",
         "_q",
         "_start",
-        "_tracks_grad",
         "max_size",
         "total_updates",
     )
@@ -141,7 +139,6 @@ class DirectionHistory:
         self._curvature: torch.Tensor | None = None
         self._start = 0
         self._end = 0
-        self._tracks_grad = False
 
     @classmethod
     def empty(cls, max_size: int = 10) -> DirectionHistory:
@@ -175,10 +172,6 @@ class DirectionHistory:
         self._d[row].copy_(d)
         self._q[row].copy_(q)
         self._curvature[row].copy_(curvature)
-        self._tracks_grad = self._tracks_grad or (
-            torch.is_grad_enabled()
-            and (d.requires_grad or q.requires_grad or curvature.requires_grad)
-        )
         self._end += 1
         self.total_updates += 1
         self._start = max(self._start, self._end - self.max_size)
@@ -189,24 +182,14 @@ class DirectionHistory:
         ``like`` supplies the dtype/device/width of an empty window when
         nothing has been stored yet.
 
-        When autograd tracks the stored pairs the views are cloned: a later
-        in-place ``append`` into the same buffer would otherwise invalidate
-        tensors saved for backward.
         """
         if self._d is None or self._q is None or self._curvature is None:
             return DirectionWindow.empty(like)
         live = slice(self._start, self._end)
-        window = DirectionWindow(
+        return DirectionWindow(
             d=self._d[live],
             q=self._q[live],
             curvature=self._curvature[live],
-        )
-        if not self._tracks_grad:
-            return window
-        return DirectionWindow(
-            d=window.d.clone(),
-            q=window.q.clone(),
-            curvature=window.curvature.clone(),
         )
 
     def __len__(self) -> int:

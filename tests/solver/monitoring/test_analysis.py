@@ -5,10 +5,8 @@ from __future__ import annotations
 import math
 
 import pytest
-import torch
 
-from torchalg.monitoring.analysis import energy_norm_history, golub_meurant_error_bound
-from torchalg.utils.energy import energy_dot
+from torchalg.monitoring.analysis import golub_meurant_error_bound
 
 
 class TestGolubMeurantErrorBound:
@@ -39,34 +37,3 @@ class TestGolubMeurantErrorBound:
     def test_empty_decrements_returns_empty_tuple(self) -> None:
         """No recorded decrements means no bound values."""
         assert golub_meurant_error_bound([], delay=5) == ()
-
-
-class TestEnergyNormHistory:
-    """Tests for ``energy_norm_history``."""
-
-    def test_matches_direct_energy_dot_computation(self, torch_dtype: torch.dtype) -> None:
-        """Chunked streaming gives the same answer as one direct ``energy_dot`` call."""
-        A = torch.diag(torch.tensor([2.0, 8.0], dtype=torch_dtype))
-        x_exact = torch.zeros(2, dtype=torch_dtype)
-        solution_vectors = torch.tensor(
-            [[1.0, 1.0], [0.5, 0.5], [0.0, 0.0], [0.25, -0.25]], dtype=torch_dtype
-        )
-
-        result = energy_norm_history(A, x_exact, solution_vectors, chunk_size=2)
-
-        error = solution_vectors - x_exact
-        reference = energy_dot(error, error, A).clamp_min(0.0).sqrt()
-        assert torch.allclose(result, reference)
-        assert result.device.type == "cpu"
-
-    def test_chunk_size_larger_than_history_matches_single_chunk(
-        self, torch_dtype: torch.dtype
-    ) -> None:
-        """A chunk size covering the whole history still matches the direct computation."""
-        A = torch.eye(3, dtype=torch_dtype)
-        x_exact = torch.ones(3, dtype=torch_dtype)
-        solution_vectors = torch.zeros((5, 3), dtype=torch_dtype)
-
-        result = energy_norm_history(A, x_exact, solution_vectors, chunk_size=1000)
-
-        assert torch.allclose(result, torch.full((5,), math.sqrt(3.0), dtype=torch_dtype))

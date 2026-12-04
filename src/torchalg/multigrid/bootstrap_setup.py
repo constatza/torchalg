@@ -70,7 +70,13 @@ from typing import Protocol
 
 import torch
 
-from .hierarchy import MultigridHierarchy, PreparedHierarchy, assemble_hierarchy
+from .hierarchy import (
+    MultigridHierarchy,
+    PreparedHierarchy,
+    PreparedLevels,
+    TorchCycle,
+    assemble_hierarchy,
+)
 from .protocols import MultigridCycle, MultigridSmoother, TransferOperator
 
 
@@ -396,7 +402,7 @@ class BootstrapSetup:
             levels[index].shape[0]: _improve_test_vectors(
                 levels[index],
                 level_vectors[levels[index].shape[0]],
-                PreparedHierarchy(prepared.fine[index:], prepared.coarsest),
+                PreparedLevels(prepared.fine[index:], prepared.coarsest).exported(TorchCycle()),
                 self.eta,
                 self.setup_cycle,
             )

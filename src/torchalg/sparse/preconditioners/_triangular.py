@@ -20,7 +20,7 @@ from torch import nn
 
 from torchalg.preconditioners.base import PreconditionerNotReadyError
 from torchalg.sparse.kernels.triangular import (
-    NativeTriangularSolve,
+    LibraryTriangularSolve,
     TriangularSolver,
     prepare_triangular_solve,
 )
@@ -84,11 +84,11 @@ class PreparedTriangularPair(nn.Module):
         """
         forward, backward = self.forward_solve, self.backward_solve
         if not (
-            isinstance(forward, NativeTriangularSolve)
-            and isinstance(backward, NativeTriangularSolve)
+            isinstance(forward, LibraryTriangularSolve)
+            and isinstance(backward, LibraryTriangularSolve)
         ):
             return None
-        forward_copy, backward_copy = forward.native_copy, backward.native_copy
+        forward_copy, backward_copy = forward.export_copy(), backward.export_copy()
         if forward_copy is None or backward_copy is None:
             return None
         return native.PcgTriangularPair(forward_copy, backward_copy)
@@ -235,29 +235,3 @@ def build_sparse_lu_solve_cache(
         check_invariants=False,
     )
     return PreparedTriangularPair(lower, upper)
-
-
-def write_positions(
-    values: torch.Tensor, positions: torch.Tensor, new_values: torch.Tensor, *, in_place: bool
-) -> torch.Tensor:
-    """Write ``new_values`` at ``positions`` of ``values``, in place or into a copy.
-
-    Cost:
-        W: ``len(positions)`` in place; ``len(values)`` out of place (the whole
-        array is copied). Out of place is needed only when autograd tracks
-        ``values``.
-
-    Args:
-        values (torch.Tensor): Factor value buffer.
-        positions (torch.Tensor): Distinct flat indices into ``values``.
-        new_values (torch.Tensor): Values to store, one per position.
-        in_place (bool): ``True`` mutates and returns ``values``; ``False``
-            returns a fresh tensor and leaves ``values`` untouched.
-
-    Returns:
-        torch.Tensor: Buffer holding the written values.
-    """
-    if in_place:
-        values[positions] = new_values
-        return values
-    return values.scatter(0, positions, new_values)

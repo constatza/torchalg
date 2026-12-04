@@ -1,60 +1,93 @@
-"""Whole multigrid cycles compiled into one extension call, resolved per device.
+"""Whole multigrid cycles compiled into one extension call on the CPU.
 
-``export_cycle`` is the ``CycleExport`` the sparse presets give their ``VCycle`` or
-``WCycle`` (``vcycle_amg``, ``wcycle_amg``, and the adaptive SA, bootstrap AMG and
-BootCMatch presets through ``_presets.prebuilt_cycle``). It looks the finest matrix's
-device type up in ``CYCLE_EXPORT_BY_DEVICE``; on the CPU, ``export_native_cycle`` copies
-a hierarchy into the extension when every level exports: float64 CSR matrices and
-transfers whose indices fit 32 bits (``native.csr_operand``) outside autograd, the native symmetric Gauss-Seidel
-smoother (``NativeSymmetricGaussSeidel``), and the dense LU or (pseudo-)inverse coarse
-solve. One level that does not export keeps the torch cycle for the whole hierarchy.
-BootCMatch exports each hierarchy of its composite; the products between them stay torch.
+Importing this module registers ``compile_native_cycle`` as the ``"cpu"`` compiler of
+``multigrid.cycle.CYCLE_EXPORT_BY_DEVICE``, which every ``VCycle``, ``WCycle`` and ``KCycle``'s default
+export (``export_registered``) calls once it has decided that the finest matrix is on the
+native contract; the sparse AMG package imports it, and so does importing any smoother it
+compiles (``NativeSymmetricGaussSeidel``, ``PreparedForwardBackwardGaussSeidel``,
+``PreparedJacobi``), since all live in the package. It copies the hierarchy into the
+extension when every level exports: float64 CSR matrices and transfers whose indices fit
+32 bits (``native.csr_operand``) or a float64 dense basis (``DenseTransferOperator``,
+POD2G), the native symmetric Gauss-Seidel smoother (``NativeSymmetricGaussSeidel``), the
+forward/backward Gauss-Seidel (``PreparedForwardBackwardGaussSeidel``: forward sweeps from
+zero before the coarse correction, backward sweeps after it, the direction bound to the
+cycle's pre/post role as the torch smoother binds it) or weighted Jacobi
+(``PreparedJacobi``), or block Gauss-Seidel (``PreparedBlockGaussSeidel`` over native
+sweeps on ``M``: the right-hand side scaled by the node blocks' pseudo-inverses in the
+extension, the residual on the level matrix), and the dense LU or (pseudo-)inverse coarse solve (``Compiled``). One
+level that does not export makes the whole hierarchy ``Refused``, checked before anything
+is narrowed or copied: a solve on the native contract refuses the native loop and an apply
+on a float64 CPU right-hand side raises. BootCMatch compiles each hierarchy of its
+composite, then the composite itself over them (``compile_native_composite``,
+a ``NativeCycle`` over the composite handle): its residual products and corrections run in the
+same call.
 
-Weighted-Jacobi levels do not export. Their sweeps are products, which torch runs in
-MKL, whose single-threaded CSR product is about 1.5x faster than the extension's (2-d
-Laplacian n = 40 000: 100 against 150 us); compiling the cycle saves only launches. Even
-with the products row-parallel at torch's thread count, measured in-process against the
-torch cycle over 1-4 threads, every preset loses from n = 10 000 on (0.57-0.90x at the
-27-point box n = 27 000 and the 2-d Laplacian n = 40 000; BootCMatch 0.72-0.79x at
-n = 10 000) and wins only at the box n = 2744 on one or two threads. The Gauss-Seidel levels, a sequential recurrence on either
-path, gain the launches the torch cycle spends around them: 1.09-1.19x aggregation,
-1.22-1.28x adaptive SA and bootstrap AMG, 1.07-1.25x BootCMatch.
+Weighted-Jacobi levels export so that every AMG runs inside the native PCG loop like
+IC(0). Their sweeps are products, and MKL's single-threaded CSR product is about 1.5x
+faster than the extension's, so the gain is the torch cycle's launches and the torch PCG
+loop's 45-60 us per iteration. The 3-D 7-point Laplacian at 4 threads (contended
+machine): ms per PCG iteration 1.8-3.1x faster at n = 900 for aggregation, POD2G,
+adaptive SA and bootstrap AMG, 0.96-1.8x at n = 2940; at n = 10 648 POD2G 1.7-2.0x,
+adaptive SA and bootstrap AMG 0.83-1.16x, two-level aggregation 0.64-0.80x (its 1309-row
+coarse LU substitution is slower natively, 349 against 242 us). No size threshold: no
+method lost by more than 1.3x on the median. The Gauss-Seidel levels, a sequential
+recurrence on either path, gain the launches the torch cycle spends around them:
+1.09-1.19x aggregation, 1.22-1.28x adaptive SA and bootstrap AMG, 1.07-1.25x BootCMatch.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, assert_never
 
 import torch
 
+from torchalg.multigrid.block_relaxation import PreparedBlockGaussSeidel
 from torchalg.multigrid.coarse_solve import LUCoarseSolve, PseudoInverseCoarseSolve
+from torchalg.multigrid.cycle import register_cycle_export
+from torchalg.multigrid.hierarchy import Compiled, KCycleGamma, Refused, VGamma, WGamma
 from torchalg.sparse.kernels.triangular import ZERO_PIVOT_TOL
 from torchalg.utils import native
+from torchalg.utils.dense_transfer import DenseTransferOperator
 
-from ._gauss_seidel import NativeSymmetricGaussSeidel
+from ._gauss_seidel import NativeSymmetricGaussSeidel, PreparedForwardBackwardGaussSeidel
+from .smoothers import PreparedJacobi
 from .transfer import SparseTransferOperator
 
 if TYPE_CHECKING:
-    from torchalg.multigrid import CompiledCycle, CycleExport, CycleShape, PreparedHierarchy
-    from torchalg.multigrid.hierarchy import PreparedFineLevel
+    from torchalg.multigrid import CycleShape
+    from torchalg.multigrid.hierarchy import PreparedLevels
+    from torchalg.multigrid.protocols import CompiledCycle
 
 
 @dataclass(frozen=True, slots=True)
 class NativeCycle:
-    """A V- or W-cycle whose every level runs in the extension, one call per apply.
+    """A V-, W- or K-cycle, or BootCMatch's composite of them, run in the extension, one call per apply.
+
+    ``handle`` is a ``Multigrid`` (every level of one hierarchy) or the ``MultigridComposite``
+    over several hierarchies' handles: from ``x = 0`` each cycle of the application order adds
+    its cycle of ``rhs - A x`` (the first visit's product is on the zero iterate, so it
+    cycles ``rhs`` itself: the same values), the residuals and corrections in the same call.
 
     Equal to the torch cycle to rounding: the same sweeps in each level's order
     (``NativeSymmetricGaussSeidel.order``, natural or multicolour; the very core
-    ``NativeSymmetricGaussSeidel`` calls, bitwise), then residuals, transfers and the
+    ``NativeSymmetricGaussSeidel`` calls, bitwise; ``PreparedForwardBackwardGaussSeidel``'s
+    triangular solves row by row; ``PreparedJacobi``'s expressions), then
+    residuals, transfers and the
     coarse LU substitutions or inverse product in the same order, with the products
     summed in another order. An ``(n, k)`` block runs one k-wide cycle: every level
     matrix, sweep, transfer and coarse factor is read once for all ``k`` columns, and
-    column ``j`` is bitwise the one-column cycle of ``rhs[:, j]``.
+    column ``j`` is bitwise the one-column cycle of ``rhs[:, j]``; a K-cycle, nonlinear in
+    its input, runs a block column by column. The K-cycle's inner flexible-CG steps keep
+    the torch ``KCycle``'s scalar expressions and early-stop test, with the dots and norms
+    summed in another order.
 
     Cost:
+        Composite handle: the ``s`` cycles' Cost below plus ``s - 1`` residuals ``rhs - A x``
+        (``2z`` each) and corrections (``n`` each), ``L = 1`` and ``S = 0`` per apply instead
+        of the torch composite's ``s`` products and launches per cycle.
+
         Apply, per column, in ``VCycle``'s notation with ``NativeSymmetricGaussSeidel``'s
         sweeps: ``W = sum_l [(a + b)(2z_l + 2n_l) + (z_l - n_l) + 2z_l + n_l + 4p_l + n_l]
         + 2c^2`` (sweeps, ``U x`` once for the post-smoothing, residual, both transfers,
@@ -67,14 +100,15 @@ class NativeCycle:
 
     Attributes:
         shape (CycleShape): The cycle compiled.
-        handle (native.Multigrid): The extension's copy of every level.
+        handle (native.Multigrid | native.MultigridComposite): The extension's copy of every
+            level, or the composite over the components' handles and its copy of ``A``.
     """
 
     shape: CycleShape
-    handle: native.Multigrid
+    handle: native.Multigrid | native.MultigridComposite
 
     def takes(self, rhs: torch.Tensor) -> bool:
-        """Whether ``rhs`` is a float64 CPU column ``(n,)`` or block ``(n, k)`` outside autograd.
+        """Whether ``rhs`` is a float64 CPU column ``(n,)`` or block ``(n, k)``.
 
         Args:
             rhs (torch.Tensor): Right-hand side about to be applied.
@@ -103,105 +137,163 @@ class NativeCycle:
         """
         return native.PcgMultigrid(self.handle)
 
-    def moved_to(self, device: torch.device, dtype: torch.dtype) -> None:
-        """Drop the copy on a move: the moved hierarchy applies the torch cycle.
 
-        Args:
-            device (torch.device): Target device.
-            dtype (torch.dtype): Target floating dtype.
-        """
-        del device, dtype
-
-    def __reduce__(self) -> tuple[type[None], tuple[()]]:
-        """Pickle as ``None``: the extension's copy does not pickle and cannot be rebuilt here.
-
-        A loaded hierarchy applies the torch cycle until the next ``setup`` compiles it
-        again, as after a move.
-
-        Returns:
-            tuple[type[None], tuple[()]]: A load calls ``NoneType()``, which is ``None``.
-        """
-        return (type(None), ())
+type _Narrow = Callable[[torch.Tensor], torch.Tensor | None]
+"""A level CSR as the extension takes it, or ``None`` when it does not export."""
 
 
-def _exportable_csr(matrix: torch.Tensor) -> torch.Tensor | None:
-    # The copy outlives this call, so a grad-tracked matrix stays torch even under no_grad.
-    return None if matrix.requires_grad else native.csr_operand(matrix)
+def _fits(matrix: torch.Tensor) -> torch.Tensor | None:
+    """The check pass's ``_Narrow``: ``matrix`` itself when it exports, nothing narrowed."""
+    return matrix if native.csr_fits(matrix) else None
 
 
-def _exportable_dense(values: torch.Tensor) -> bool:
-    return native.eligible(values) and not values.requires_grad
+def _native_smoother(
+    smoother: object, narrow: _Narrow
+) -> (
+    native.LevelGaussSeidel
+    | native.LevelForwardBackwardGaussSeidel
+    | native.LevelJacobi
+    | native.LevelBlockGaussSeidel
+    | None
+):
+    match smoother:
+        case NativeSymmetricGaussSeidel():
+            matrix = narrow(smoother.matrix)
+            # The tolerance ``_prepare_native`` gave the standalone sweeps.
+            return (
+                None
+                if matrix is None
+                else native.LevelGaussSeidel(matrix, ZERO_PIVOT_TOL, smoother.order)
+            )
+        case PreparedForwardBackwardGaussSeidel(matrix=matrix):
+            exported = narrow(matrix)
+            # The tolerance ``prepare_triangular_solve`` froze the torch sweeps' rows at.
+            return (
+                None
+                if exported is None
+                else native.LevelForwardBackwardGaussSeidel(exported, ZERO_PIVOT_TOL)
+            )
+        case PreparedBlockGaussSeidel(
+            matrix=matrix,
+            inverse_blocks=inverse_blocks,
+            sweeps=NativeSymmetricGaussSeidel() as sweeps,
+        ) if native.eligible(inverse_blocks):
+            exported, scaled = narrow(matrix), narrow(sweeps.matrix)
+            # The tolerance ``_prepare_native`` gave the sweeps on ``M``.
+            return (
+                None
+                if exported is None or scaled is None
+                else native.LevelBlockGaussSeidel(
+                    exported, inverse_blocks, scaled, ZERO_PIVOT_TOL, sweeps.order
+                )
+            )
+        case PreparedJacobi(matrix=matrix, diag_inv=scale) if native.eligible(scale):
+            exported = narrow(matrix)
+            return None if exported is None else native.LevelJacobi(exported, scale)
+        case _:
+            return None
 
 
-def _native_level(level: PreparedFineLevel) -> native.MultigridLevel | None:
-    transfer = level.transfer
-    if not isinstance(transfer, SparseTransferOperator):
-        return None
-    smoother = level.smoother
-    if not isinstance(smoother, NativeSymmetricGaussSeidel):
-        return None
-    matrix = _exportable_csr(smoother.matrix)
-    prolongation = _exportable_csr(transfer.prolongation)
-    restriction = _exportable_csr(transfer.restriction)
-    if matrix is None or prolongation is None or restriction is None:
-        return None
-    # The tolerance ``_prepare_native`` gave the standalone sweeps.
-    return native.MultigridLevel(matrix, ZERO_PIVOT_TOL, prolongation, restriction, smoother.order)
+def _native_transfer(
+    transfer: object, narrow: _Narrow
+) -> native.LevelSparseTransfer | native.LevelDenseTransfer | None:
+    match transfer:
+        case SparseTransferOperator(prolongation=prolongation, restriction=restriction):
+            p, r = narrow(prolongation), narrow(restriction)
+            return None if p is None or r is None else native.LevelSparseTransfer(p, r)
+        case DenseTransferOperator(prolongation=basis) if (
+            basis.layout == torch.strided and native.eligible(basis)
+        ):
+            return native.LevelDenseTransfer(basis)
+        case _:
+            return None
+
+
+def _native_levels(levels: PreparedLevels, narrow: _Narrow) -> list[native.MultigridLevel] | None:
+    """Every non-coarsest level's native form, or ``None`` at the first that has none."""
+    exported: list[native.MultigridLevel] = []
+    for level in levels.fine:
+        smoother = _native_smoother(level.smoother, narrow)
+        transfer = _native_transfer(level.transfer, narrow)
+        if smoother is None or transfer is None:
+            return None
+        exported.append(native.MultigridLevel(smoother, transfer))
+    return exported
 
 
 def _native_coarse(coarse: object) -> native.CoarseLu | native.CoarseInverse | None:
     match coarse:
-        case LUCoarseSolve(lu=lu, pivots=pivots) if (
-            pivots.dtype == torch.int32 and _exportable_dense(lu)
+        case LUCoarseSolve(lu=lu, pivots=pivots) if pivots.dtype == torch.int32 and native.eligible(
+            lu
         ):
             return native.CoarseLu(lu, pivots)
-        case PseudoInverseCoarseSolve(inverse=inverse) if _exportable_dense(inverse):
+        case PseudoInverseCoarseSolve(inverse=inverse) if native.eligible(inverse):
             return native.CoarseInverse(inverse)
         case _:
             return None
 
 
-def export_native_cycle(hierarchy: PreparedHierarchy, shape: CycleShape) -> NativeCycle | None:
-    """Copy ``hierarchy`` into the extension, or ``None`` when some level does not export.
+def compile_native_cycle(levels: PreparedLevels, shape: CycleShape) -> Compiled | Refused:
+    """Compile ``shape`` over on-contract ``levels`` into the extension, or refuse it.
+
+    Every level is checked before any index is narrowed or any extension copy is made, so
+    a refusal costs one pass over the level kinds.
 
     Args:
-        hierarchy (PreparedHierarchy): Prepared hierarchy on the CPU.
+        levels (PreparedLevels): Prepared levels whose finest matrix is on the native
+            contract (``multigrid.cycle.export_registered`` decided it).
         shape (CycleShape): Gamma and smoothing steps of the cycle to compile.
 
     Returns:
-        NativeCycle | None: The compiled cycle, or ``None`` to keep the torch cycle.
+        Compiled | Refused: ``Compiled`` with the ``NativeCycle``, or ``Refused`` when the
+            coarse solve or a level has no native form.
     """
-    coarse = _native_coarse(hierarchy.coarsest.coarse_solve)
-    if coarse is None:
-        return None
-    levels: list[native.MultigridLevel] = []
-    for level in hierarchy.fine:
-        exported = _native_level(level)
-        if exported is None:
-            return None
-        levels.append(exported)
-    handle = native.multigrid(levels, coarse, shape.gamma, shape.n_pre, shape.n_post)
-    return NativeCycle(shape, handle)
+    coarse = _native_coarse(levels.coarsest.coarse_solve)
+    if coarse is None or _native_levels(levels, _fits) is None:
+        return Refused()
+    exported = _native_levels(levels, native.csr_operand)
+    if exported is None:
+        return Refused()
+    match shape.gamma:
+        case KCycleGamma(threshold=threshold):
+            handle = native.k_cycle_multigrid(
+                exported, coarse, threshold, shape.n_pre, shape.n_post
+            )
+        case VGamma():
+            handle = native.multigrid(exported, coarse, 1, shape.n_pre, shape.n_post)
+        case WGamma():
+            handle = native.multigrid(exported, coarse, 2, shape.n_pre, shape.n_post)
+        case unreachable:
+            assert_never(unreachable)
+    return Compiled(NativeCycle(shape, handle))
 
 
-CYCLE_EXPORT_BY_DEVICE: Mapping[str, CycleExport] = MappingProxyType({"cpu": export_native_cycle})
-"""The one place that maps a device type to its whole-cycle export.
-
-Unlisted device types keep the torch cycle. ``"cpu"`` compiles a Gauss-Seidel smoothed
-hierarchy into ``NativeCycle``: one extension call per apply instead of the torch cycle's
-launches around every sweep. Callers never branch on the device; the sparse presets pass
-``export_cycle`` to their cycle."""
-
-
-def export_cycle(hierarchy: PreparedHierarchy, shape: CycleShape) -> CompiledCycle | None:
-    """The ``CycleExport`` registered for the device of ``hierarchy``'s finest matrix.
+def compile_native_composite(
+    matrix: torch.Tensor, cycles: Sequence[CompiledCycle], order: Sequence[int]
+) -> Compiled | Refused:
+    """Compile the composite of ``cycles`` over ``matrix`` in ``order``, or refuse it.
 
     Args:
-        hierarchy (PreparedHierarchy): Freshly prepared hierarchy.
-        shape (CycleShape): Gamma and smoothing steps of the cycle to compile.
+        matrix (torch.Tensor): The finest matrix every cycle was compiled over.
+        cycles (Sequence[CompiledCycle]): Each hierarchy's compiled cycle, ``B_0 .. B_{r-1}``.
+        order (Sequence[int]): Application order, indices into ``cycles``.
 
     Returns:
-        CompiledCycle | None: The compiled cycle, or ``None`` to keep the torch cycle.
+        Compiled | Refused: ``Compiled`` with the composite ``NativeCycle``; ``Refused`` when a
+            cycle is not a one-hierarchy ``NativeCycle`` (another backend compiled it) or ``matrix`` does
+            not export.
     """
-    export = CYCLE_EXPORT_BY_DEVICE.get(hierarchy.levels[0].matrix.device.type)
-    return None if export is None else export(hierarchy, shape)
+    natives: list[NativeCycle] = []
+    handles: list[native.Multigrid] = []
+    for cycle in cycles:
+        if isinstance(cycle, NativeCycle) and isinstance(cycle.handle, native.Multigrid):
+            natives.append(cycle)
+            handles.append(cycle.handle)
+    exported = native.csr_operand(matrix)
+    if not natives or len(natives) < len(cycles) or exported is None:
+        return Refused()
+    handle = native.multigrid_composite(exported, handles, order)
+    return Compiled(NativeCycle(natives[0].shape, handle))
+
+
+register_cycle_export("cpu", compile_native_cycle)

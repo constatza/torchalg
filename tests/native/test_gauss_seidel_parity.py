@@ -166,26 +166,6 @@ def test_zero_steps_return_the_start(
     assert torch.equal(native.smooth_from_zero(rhs, 0), torch.zeros_like(rhs))
 
 
-def test_grad_requiring_rhs_stays_torch_and_backprops(
-    spd_csr: torch.Tensor, vector: tuple[torch.Tensor, ...]
-) -> None:
-    rhs, _ = vector
-    rhs = rhs.clone().requires_grad_(True)
-    native = _native(spd_csr, SweepProducts.FROM_SOLVES)
-    native.smooth_from_zero(rhs, STEPS).sum().backward()
-    assert rhs.grad is not None
-    assert torch.isfinite(rhs.grad).all()
-
-
-def test_grad_requiring_values_stay_torch(spd_csr: torch.Tensor) -> None:
-    values = spd_csr.values().clone().requires_grad_(True)
-    matrix = torch.sparse_csr_tensor(
-        spd_csr.crow_indices(), spd_csr.col_indices(), values, spd_csr.shape, check_invariants=False
-    )
-    prepared = prepare_csr_gauss_seidel(matrix, SweepProducts.FROM_SOLVES)
-    assert isinstance(prepared, PreparedSymmetricGaussSeidel)
-
-
 def test_float32_stays_torch(spd_csr: torch.Tensor) -> None:
     prepared = prepare_csr_gauss_seidel(spd_csr.to(torch.float32), SweepProducts.FROM_SOLVES)
     assert isinstance(prepared, PreparedSymmetricGaussSeidel)
@@ -211,7 +191,7 @@ def native_sweeps(monkeypatch: pytest.MonkeyPatch) -> list[torch.Tensor]:
     return calls
 
 
-def test_single_columns_go_native_and_blocks_stay_torch(
+def test_host_float64_columns_and_blocks_go_native(
     spd_csr: torch.Tensor, native_sweeps: list[torch.Tensor]
 ) -> None:
     generator = torch.Generator().manual_seed(2)
@@ -219,9 +199,21 @@ def test_single_columns_go_native_and_blocks_stay_torch(
     native = _native(spd_csr, SweepProducts.FROM_SOLVES)
     native.smooth_from_zero(torch.randn(n, generator=generator, dtype=torch.float64), 1)
     native.smooth_from_zero(torch.randn(n, 1, generator=generator, dtype=torch.float64), 1)
-    assert len(native_sweeps) == 2
-    native.smooth_from_zero(torch.randn(n, 4, generator=generator, dtype=torch.float64), 1)
-    assert len(native_sweeps) == 2
+    block = torch.randn(n, 4, generator=generator, dtype=torch.float64)
+    native.smooth(torch.zeros_like(block), block, 1)
+    assert len(native_sweeps) == 3
+
+
+def test_block_is_its_one_column_sweeps_bitwise(
+    gs_csr: torch.Tensor, block: tuple[torch.Tensor, ...]
+) -> None:
+    rhs, x = block
+    native = _native(gs_csr, SweepProducts.EXPLICIT)
+    for got, columns in (
+        (native.smooth(rhs, x, STEPS), (native.smooth(r, s, STEPS) for r, s in zip(rhs.T, x.T))),
+        (native.smooth_from_zero(rhs, STEPS), (native.smooth_from_zero(r, STEPS) for r in rhs.T)),
+    ):
+        assert torch.equal(got, torch.stack(list(columns), dim=1))
 
 
 def test_float32_move_resolves_the_torch_sweeps(

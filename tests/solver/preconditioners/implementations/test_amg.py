@@ -32,7 +32,7 @@ from collections.abc import Callable
 import pytest
 import torch
 
-from torchalg.multigrid import PreparedCoarsestLevel, PreparedHierarchy
+from torchalg.multigrid import KCycle, PreparedCoarsestLevel, PreparedHierarchy
 from torchalg.preconditioners.base import PreconditionerContext, PreconditionerNotReadyError
 from torchalg.preconditioners.implementations import AMGPreconditioner, Identity
 from torchalg.preconditioners.implementations.amg import (
@@ -593,6 +593,43 @@ class TestVCycle:
 
 
 # ---------------------------------------------------------------------------
+# KCycle on blocks
+# ---------------------------------------------------------------------------
+
+_BLOCK_COLUMNS = 3
+
+
+@pytest.fixture
+def float32_k_cycle_amg(poisson_1d_factory: Callable[[int], torch.Tensor]) -> AMGPreconditioner:
+    """Three-level K-cycle AMG over a float32 matrix: off the native contract, so torch runs it."""
+    matrix = poisson_1d_factory(40).to(torch.float32)
+    return AMGPreconditioner(
+        coarsening=AggregationCoarsening(),
+        cycle=KCycle(smoother=JacobiSmoother()),
+        n_levels=3,
+    ).setup(matrix)
+
+
+@pytest.fixture
+def float32_block(float32_k_cycle_amg: AMGPreconditioner) -> torch.Tensor:
+    generator = torch.Generator().manual_seed(23)
+    return torch.rand(40, _BLOCK_COLUMNS, generator=generator, dtype=torch.float32)
+
+
+class TestKCycleBlock:
+    def test_torch_block_apply_matches_column_applies(
+        self, float32_k_cycle_amg: AMGPreconditioner, float32_block: torch.Tensor
+    ) -> None:
+        """Each column of an ``(n, k)`` torch K-cycle apply equals that column's ``(n,)`` apply."""
+        got = float32_k_cycle_amg.apply(float32_block)
+        assert got.shape == float32_block.shape
+        for j in range(_BLOCK_COLUMNS):
+            torch.testing.assert_close(
+                got[:, j], float32_k_cycle_amg.apply(float32_block[:, j].contiguous())
+            )
+
+
+# ---------------------------------------------------------------------------
 # AMGPreconditioner
 # ---------------------------------------------------------------------------
 
@@ -656,6 +693,14 @@ class TestAMGPreconditioner:
         )
         assert precond.requires_flexible_cg is True
 
+    def test_k_cycle_requires_flexible_cg_by_default(self) -> None:
+        """The K-cycle is nonlinear: the cycle alone makes the preconditioner flexible."""
+        precond = AMGPreconditioner(
+            coarsening=AggregationCoarsening(),
+            cycle=KCycle(smoother=JacobiSmoother()),
+        )
+        assert precond.requires_flexible_cg is True
+
     def test_extra_input_names_empty_for_classical(
         self, amg_preconditioner: AMGPreconditioner
     ) -> None:
@@ -696,7 +741,7 @@ class TestAMGPreconditioner:
         )
         precond.setup(poisson_1d)
         assert precond._hierarchy is not None
-        assert len(precond._hierarchy.levels) == 2
+        assert len(precond._hierarchy.levels.levels) == 2
 
     def test_rejects_single_level_hierarchy(self) -> None:
         """AMG must have at least one coarse level; n_levels=1 is a direct solve."""
@@ -715,7 +760,7 @@ class TestAMGPreconditioner:
         )
         precond.setup(poisson_1d)
         assert precond._hierarchy is not None
-        assert isinstance(precond._hierarchy.levels[-1], PreparedCoarsestLevel)
+        assert isinstance(precond._hierarchy.levels.levels[-1], PreparedCoarsestLevel)
 
     def test_move_keeps_the_prepared_hierarchy(self, poisson_1d: torch.Tensor) -> None:
         """``.to()`` moves the prepared hierarchy with the matrix instead of dropping it.
@@ -735,7 +780,7 @@ class TestAMGPreconditioner:
         z = moved.apply(residual.to(torch.float32))
 
         assert moved._hierarchy is not None
-        assert all(level.matrix.dtype == torch.float32 for level in moved._hierarchy.levels)
+        assert all(level.matrix.dtype == torch.float32 for level in moved._hierarchy.levels.levels)
         assert z.dtype == torch.float32
         torch.testing.assert_close(z, expected.to(torch.float32), rtol=1e-4, atol=1e-5)
 
@@ -1084,7 +1129,7 @@ def test_prepared_hierarchy_is_frozen(poisson_1d: torch.Tensor) -> None:
     hierarchy = precond._hierarchy
     assert isinstance(hierarchy, PreparedHierarchy)
     with pytest.raises(AttributeError):
-        hierarchy.fine = ()  # ty: ignore[invalid-assignment]
+        hierarchy.form = hierarchy.form  # ty: ignore[invalid-assignment]
 
 
 def test_cached_candidates_do_not_keep_the_matrix_alive(

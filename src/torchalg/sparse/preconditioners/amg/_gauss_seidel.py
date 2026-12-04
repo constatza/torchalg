@@ -9,7 +9,7 @@ sweep followed by one backward sweep.
 ``prepare_csr_gauss_seidel`` does every computation on the matrix once and returns a
 frozen prepared object; ``smooth``/``smooth_from_zero`` then only sweep. It resolves the
 implementation per device (``GAUSS_SEIDEL_BY_DEVICE``): on the CPU a float64 matrix
-outside autograd gets ``NativeSymmetricGaussSeidel``, whose sweeps run in the extension,
+gets ``NativeSymmetricGaussSeidel``, whose sweeps run in the extension,
 equal to the torch sweeps below to rounding for either ``SweepProducts``; its setups build
 the same hierarchies, but not bit-identical ones. Every other case gets the torch sweeps,
 ``PreparedSymmetricGaussSeidel``, described in the rest of this docstring.
@@ -48,11 +48,12 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum, auto
-from functools import cache, partial
 from types import MappingProxyType
 
 import torch
 
+from torchalg.execution import dispatch
+from torchalg.models.execution import NativeLoopUnavailable, RefusalReason
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.sparse.kernels.triangular import (
     ZERO_PIVOT_TOL,
@@ -486,8 +487,7 @@ def _update_class(
         active (torch.Tensor | None): Boolean ``(n,)`` mask of the updatable rows.
 
     Returns:
-        torch.Tensor: A new iterate; ``x`` is not modified, so autograd keeps every
-            iterate the products saved.
+        torch.Tensor: A new iterate; ``x`` is not modified.
     """
     target = rhs[color.rows] - first @ x
     value = torch.where(
@@ -566,19 +566,20 @@ class NativeSymmetricGaussSeidel:
     Same sweeps as ``PreparedSymmetricGaussSeidel``, equal to rounding: each row reads
     its strict-triangle products off the previous sweep, so one iteration streams every
     stored entry once, and a call is one extension call however many steps it takes.
-    ``products`` does not change the native sweep; it only selects the torch path that
-    ``fallback`` builds, on the first such call, for operands the extension does not
-    take: values autograd would record, and blocks of more than one column, which the
-    library's multi-column solves sweep faster (one load of each entry for all columns).
+    ``products`` does not change the native sweep; it is kept so a move prepares the same
+    sweeps on its target. An operand off the host or not float64 raises
+    ``NativeLoopUnavailable(OPERAND_OFF_PREPARED)``: move the smoother or the operand. A block of ``k > 1`` columns runs one native
+    block sweep that reads each row's entries once for all columns, column ``j`` bitwise
+    the one-column sweep; under a ``rows=`` mask it sweeps the columns one at a time.
 
     Cost:
-        Apply, one symmetric iteration of one column (blocks take the torch sweeps),
-        ``z = nnz``, ``V = 8`` bytes per ``float64``, ``w`` the index width:
-        ``W = 2(z - n) + 4n`` (each off-diagonal entry once, plus the row updates), plus
-        ``z - n`` once per ``smooth`` call for ``U x``; ``Q = z(V + w)`` per iteration
-        plus ``O(Vn)`` copies in and out, ``D = 2n`` (the rows are a sequential
-        recurrence), ``L = 1`` per call and ``S = 0``. Masking ``rows=`` adds one
-        ``O(n)`` boolean scatter.
+        Apply, one symmetric iteration of ``k`` columns, ``z = nnz``, ``V = 8`` bytes per
+        ``float64``, ``w`` the index width: ``W = k(2(z - n) + 4n)`` (each off-diagonal
+        entry once per column, plus the row updates), plus ``k(z - n)`` once per
+        ``smooth`` call for ``U x``; ``Q = zw + kzV`` per iteration (the structure once,
+        the values per column) plus ``O(Vnk)`` copies in and out, ``D = 2n`` (the rows are
+        a sequential recurrence), ``L = 1`` per call and ``S = 0``. Masking ``rows=`` adds
+        one ``O(n)`` boolean scatter and reads the matrix once per column.
         Roofline: ``W/Q`` is about 0.17 flop per byte (memory-bound).
         Work-depth: ``W/D = (z - n) / n``, one row's dot per step.
 
@@ -590,16 +591,13 @@ class NativeSymmetricGaussSeidel:
             move prepares the same sweeps on its target.
         order (native.SweepOrder): The row order of each iteration; ``"multicolor"``
             updates each colour class's rows in parallel on ``torch.get_num_threads()``
-            threads, and its torch fallback is ``PreparedMulticolorGaussSeidel``.
-        fallback (Callable[[], PreparedSymmetricGaussSeidel]): Builds, once, the torch
-            sweeps for operands the extension does not take.
+            threads, and its torch sweeps are ``PreparedMulticolorGaussSeidel``.
     """
 
     matrix: torch.Tensor
     handle: native.GaussSeidel
     products: SweepProducts
     order: native.SweepOrder
-    fallback: Callable[[], TorchGaussSeidel]
 
     def residual(self, rhs: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         """Return ``rhs - A x`` with the bound level matrix.
@@ -614,9 +612,13 @@ class NativeSymmetricGaussSeidel:
         return rhs - self.matrix @ x
 
     def _takes(self, *operands: torch.Tensor) -> bool:
-        # A block of several columns keeps the torch sweeps: the library's multi-column
-        # solve loads each entry once for all columns, which the row sweep here does not.
-        return all(native.host_column(t) for t in operands)
+        # Every host float64 shape goes native: a sequential leaf (ruling 0036). A block of
+        # several columns runs one block sweep, each entry read once for all columns.
+        return all(native.host_operand(t) for t in operands)
+
+    def _require(self, *operands: torch.Tensor) -> None:
+        if not self._takes(*operands):
+            raise NativeLoopUnavailable(RefusalReason.OPERAND_OFF_PREPARED)
 
     def _sweep(
         self,
@@ -657,8 +659,7 @@ class NativeSymmetricGaussSeidel:
         """
         if steps == 0:
             return x.clone()
-        if not self._takes(rhs, x):
-            return self.fallback().smooth(rhs, x, steps, rows=rows)
+        self._require(rhs, x)
         return self._sweep(rhs, x, steps, rows)
 
     def smooth_from_zero(self, rhs: torch.Tensor, steps: int) -> torch.Tensor:
@@ -673,8 +674,7 @@ class NativeSymmetricGaussSeidel:
         """
         if steps == 0:
             return torch.zeros_like(rhs)
-        if not self._takes(rhs):
-            return self.fallback().smooth_from_zero(rhs, steps)
+        self._require(rhs)
         return self._sweep(rhs, None, steps, None)
 
     def moved_to(self, device: torch.device, dtype: torch.dtype) -> SymmetricGaussSeidel:
@@ -752,7 +752,7 @@ def _prepare_torch(
     )
 
 
-# Float32 and autograd operands keep the torch sweeps: the extension is float64-only.
+# Float32 operands keep the torch sweeps: the extension is float64-only.
 @native.unless_eligible(_prepare_torch)
 def _prepare_native(
     matrix: torch.Tensor, products: SweepProducts, order: native.SweepOrder = "natural"
@@ -762,7 +762,6 @@ def _prepare_native(
         handle=native.gauss_seidel(matrix, ZERO_PIVOT_TOL, order),
         products=products,
         order=order,
-        fallback=cache(partial(_prepare_torch, matrix, products, order)),
     )
 
 
@@ -773,7 +772,7 @@ GAUSS_SEIDEL_BY_DEVICE: Mapping[str, GaussSeidelFactory] = MappingProxyType(
 
 Unlisted device types get the torch sweeps (``PreparedSymmetricGaussSeidel``) on the
 registered triangular solves. ``"cpu"`` runs ``NativeSymmetricGaussSeidel`` for a float64
-matrix outside autograd: one extension call per ``smooth`` instead of about five torch
+matrix: one extension call per ``smooth`` instead of about five torch
 kernels per iteration, and a prepare that copies ``A`` once instead of extracting four
 triangles. Callers never branch on the device; they call ``prepare_csr_gauss_seidel``."""
 
@@ -813,7 +812,7 @@ def prepare_csr_gauss_seidel(
 
     Cost:
         Once per matrix, ``z = nnz``, ``w`` the index width, ``V = 8`` bytes per
-        ``float64``. Native (``"cpu"``, float64 outside autograd): one validation and
+        ``float64``. Native (``"cpu"``, float64): one validation and
         copy of ``A`` in the extension plus the int32 compaction kept for ``residual``,
         ``W = 0``, ``Q = O(z(V + w))``, ``D = O(z)`` (one host pass), ``L = 3`` and ``S
         = 0``. Torch sweeps (other devices and operands): four triangle extractions
@@ -847,7 +846,7 @@ def prepare_csr_gauss_seidel(
         ValueError: If ``matrix`` is not sparse CSR.
     """
     _require_csr(matrix, "prepare_csr_gauss_seidel")
-    factory = GAUSS_SEIDEL_BY_DEVICE.get(matrix.device.type, _prepare_torch)
+    factory = dispatch(GAUSS_SEIDEL_BY_DEVICE, matrix.device, _prepare_torch)
     return factory(matrix, products, order)
 
 
@@ -860,8 +859,9 @@ class PreparedForwardBackwardGaussSeidel:
     equal step counts is symmetric at half the sweeps of symmetric Gauss-Seidel on both
     sides. A cycle pre-smooths from the zero iterate (``smooth_from_zero``) and
     post-smooths from the corrected one (``smooth``); this class binds the direction to
-    that role. The torch triangular solves run on every device (the extension's sweeps
-    are symmetric only).
+    that role. Called directly, the torch triangular solves run on every device; on the
+    native contract a cycle compiles the level into the extension's directional sweeps
+    (``_native_cycle``), equal to these solves to rounding.
 
     Cost:
         Apply, one sweep, ``k`` columns, ``z = nnz``, ``V = 8`` bytes per ``float64``,

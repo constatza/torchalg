@@ -203,8 +203,32 @@ type CsrArg = tuple[IndexArray, IndexArray, NDArray[np.float64], int, int]
 dtype. int64 indices are narrowed to 32 bits and raise ``ValueError`` when a dimension or
 the stored count does not fit."""
 
-type MultigridLevel = tuple[CsrArg, float, CsrArg, CsrArg, Literal["natural", "multicolor"]]
-"""``(A, zero_pivot_tol, P, R, order)`` of one symmetric Gauss-Seidel smoothed level."""
+type MultigridSmoother = (
+    tuple[Literal["jacobi"], CsrArg, NDArray[np.float64]]
+    | tuple[Literal["gauss_seidel"], CsrArg, float, Literal["natural", "multicolor"]]
+    | tuple[Literal["forward_backward_gauss_seidel"], CsrArg, float]
+    | tuple[
+        Literal["block_gauss_seidel"],
+        CsrArg,
+        NDArray[np.float64],
+        int,
+        CsrArg,
+        float,
+        Literal["natural", "multicolor"],
+    ]
+)
+"""Weighted Jacobi ``("jacobi", A, omega / diag(A))``, symmetric Gauss-Seidel
+``("gauss_seidel", A, zero_pivot_tol, order)``, or forward/backward Gauss-Seidel
+``("forward_backward_gauss_seidel", A, zero_pivot_tol)``, or block Gauss-Seidel
+``("block_gauss_seidel", A, inverse_blocks, block, M, zero_pivot_tol, order)`` (the flat
+node-major ``(nodes * block * block,)`` pseudo-inverses scale the right-hand side, the
+sweeps run on ``M``, the residual on ``A``); the leading kind tags each."""
+
+type MultigridTransfer = tuple[CsrArg, CsrArg] | NDArray[np.float64]
+"""CSR ``(P, R)`` or a dense ``(n, c)`` basis ``Phi`` with ``R = Phi^T``."""
+
+type MultigridLevel = tuple[MultigridSmoother, MultigridTransfer]
+"""``(smoother, transfer)`` of one non-coarsest level."""
 
 type CoarseArrays = tuple[NDArray[np.float64], NDArray[np.int32]] | NDArray[np.float64]
 """The coarsest solve: ``getrf``'s ``(lu, 1-based pivots)`` or a dense (pseudo-)inverse."""
@@ -224,13 +248,39 @@ def multigrid(
     n_pre: int,
     n_post: int,
 ) -> Multigrid:
-    """Return a Gauss-Seidel smoothed V- (``gamma`` 1) or W-cycle (``gamma`` 2), finest first."""
+    """Return a V- (``gamma`` 1) or W-cycle (``gamma`` 2) over ``levels``, finest first."""
+
+def k_cycle_multigrid(
+    levels: list[MultigridLevel],
+    coarse: CoarseArrays,
+    threshold: float,
+    n_pre: int,
+    n_post: int,
+) -> Multigrid:
+    """Return Notay's K-cycle over ``levels``, finest first; ``threshold`` ends an inner solve after one step."""
+
+class MultigridComposite:
+    """Validated, immutable composite of multigrid hierarchies over one matrix (BootCMatch)."""
+
+    def apply(self, rhs: NDArray[np.float64], threads: int) -> NDArray[np.float64]:
+        """Return one composite apply from the zero guess for a ``(n,)`` column or C-contiguous ``(n, k)`` block on ``threads`` threads."""
+    def __deepcopy__(self, memo: object) -> Self: ...
+    def __copy__(self) -> Self: ...
+
+def multigrid_composite(
+    matrix: CsrArg, components: list[Multigrid], order: list[int]
+) -> MultigridComposite:
+    """Return a composite applying ``components[j]`` for each ``j`` of ``order`` in turn, each on ``rhs - A x``."""
 
 type PcgPreconditionerArg = (
-    NDArray[np.float64] | tuple[TriangularSolver, TriangularSolver] | Multigrid | None
+    NDArray[np.float64]
+    | tuple[TriangularSolver, TriangularSolver]
+    | Multigrid
+    | MultigridComposite
+    | None
 )
 """Jacobi's inverse diagonal, a ``(forward, backward)`` substitution pair, a compiled
-multigrid cycle, or the identity."""
+multigrid cycle or composite, or the identity."""
 
 type F64 = NDArray[np.float64]
 
@@ -295,14 +345,20 @@ def pcg(
 ) -> PcgRun:
     """Run PCG from ``x0`` (zero for ``None``) on ``threads`` threads, on ``P A`` given a ``deflation``."""
 
+class PcgScratch:
+    """The working blocks of ``pcg_block``, kept across calls; one call at a time."""
+
+    def __init__(self) -> None: ...
+
 def pcg_block(
     matrix: CsrArg,
     b: F64,
     preconditioner: PcgPreconditionerArg,
     iterations: int,
+    scratch: PcgScratch,
     threads: int,
 ) -> F64:
-    """Return the ``(n, k)`` iterate after exactly ``iterations`` batched PCG steps from zero on the C-contiguous block ``b``."""
+    """Return the ``(n, k)`` iterate after exactly ``iterations`` batched PCG steps from zero on the C-contiguous block ``b``, reusing ``scratch``'s blocks. Raises ``RuntimeError`` if another call holds ``scratch``."""
 
 def pcg_block_trace(
     matrix: CsrArg,

@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 import torch
 
-from torchalg import _native_pcg
+from torchalg import LoopPolicy
 from torchalg.deflation import Deflation
 from torchalg.factories import deflated_pcg
 from torchalg.models.result import SolverResult
@@ -111,13 +111,13 @@ def native_calls(monkeypatch: pytest.MonkeyPatch) -> list[int]:
 
 
 @pytest.fixture
-def torch_loop(monkeypatch: pytest.MonkeyPatch) -> Solve:
-    """``deflated_pcg`` with the native loop unregistered: the torch reference."""
+def torch_loop() -> Solve:
+    """``deflated_pcg`` forced onto the torch loop: the reference."""
 
-    def solve(*args: Any, **kwargs: Any) -> tuple[torch.Tensor, SolverResult]:
-        with monkeypatch.context() as patch:
-            patch.setattr(_native_pcg, "NATIVE_PCG_BY_DEVICE", {})
-            return deflated_pcg(*args, **kwargs)
+    def solve(
+        *args: Any, loop: LoopPolicy = LoopPolicy.TORCH, **kwargs: Any
+    ) -> tuple[torch.Tensor, SolverResult]:
+        return deflated_pcg(*args, loop=loop, **kwargs)
 
     return solve
 

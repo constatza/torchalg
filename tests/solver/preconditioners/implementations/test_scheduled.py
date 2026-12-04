@@ -10,6 +10,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from torchalg.placement import placement_problem
 from torchalg.preconditioners.base import Placement, Preconditioner, PreconditionerContext
 from torchalg.preconditioners.implementations import (
     IC0Preconditioner,
@@ -282,3 +283,14 @@ def test_placement_follows_the_wrapped_branches(
     """A sequential branch pins the schedule to the CPU; otherwise the primary decides."""
     scheduled = ScheduledPreconditioner(primary=primary, fallback=fallback, limit_iters=3)
     assert scheduled.placement is expected
+
+
+def test_placement_problem_sees_a_sequential_primary(
+    diagonal_matrix: torch.Tensor,
+) -> None:
+    """``placement_problem`` reads ``ScheduledPreconditioner.placement``: IC(0) pins the CPU."""
+    scheduled = ScheduledPreconditioner(primary=IC0Preconditioner())
+
+    problem = placement_problem(diagonal_matrix, scheduled)
+
+    assert problem.kind is Placement.SEQUENTIAL_SWEEP

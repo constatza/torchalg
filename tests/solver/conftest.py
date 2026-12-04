@@ -46,6 +46,13 @@ from tests.support.scipy_reference.preconditioners import (
     Preconditioner,
 )
 from tests.support.scipy_reference.scipy_wrapper import SciPyCGSolver
+from torchalg.models.execution import (
+    DesignatedReason,
+    ExecutionReport,
+    PlacementDecision,
+    PlacementSource,
+    TorchLoop,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -69,6 +76,16 @@ CONVERGENCE_RTOL = 1e-12  # Convergence test relative tolerance
 CONVERGENCE_ATOL = 1e-14  # Convergence test absolute tolerance
 
 DEFAULT_MAX_ITER = 1000
+
+
+@pytest.fixture
+def execution_report() -> ExecutionReport:
+    """A CPU solve placed by the caller that ran the torch loop."""
+    device = torch.device("cpu")
+    return ExecutionReport(
+        placement=PlacementDecision(device, PlacementSource.CALLER),
+        loop=TorchLoop(DesignatedReason.FORCED),
+    )
 
 
 # =============================================================================
@@ -804,7 +821,7 @@ def _scipy_cg(
         rtol: Relative tolerance for convergence.
         atol: Absolute tolerance for convergence.
         maxiter: Maximum number of iterations.
-        trace_mode: Tracing granularity ("minimal" or "full").
+        trace_mode: Tracing granularity ("disabled" or "minimal").
 
     Returns:
         Tuple of (x, result): solution vector and ``SolverResult``.
@@ -950,6 +967,24 @@ def batched_preconditioner(
     preconditioner = JacobiPreconditioner()
     preconditioner.setup(batched_spd_matrix)
     return preconditioner
+
+
+@pytest.fixture(params=["dense", "csr"])
+def batched_layout_matrix(
+    request: pytest.FixtureRequest, batched_spd_matrix: torch.Tensor
+) -> torch.Tensor:
+    """The batched SPD matrix dense (the torch loop) or CSR (the native loop under AUTO).
+
+    Args:
+        request: Selects the layout.
+        batched_spd_matrix: The dense matrix.
+
+    Returns:
+        The matrix in the selected layout.
+    """
+    if request.param == "csr":
+        return batched_spd_matrix.to_sparse_csr()
+    return batched_spd_matrix
 
 
 @pytest.fixture(params=["vector", "row_mismatch", "non_finite"])

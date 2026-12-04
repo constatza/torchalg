@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from tests.pod.conftest import LOW_MODE_COUNT, TINY_SCALE, LowModeProblem, TangProblem
+from torchalg import LoopPolicy
 from torchalg.base import DEFAULT_ATOL
 from torchalg.deflation import Deflation
 from torchalg.factories import deflated_pcg, pcg
@@ -198,8 +199,14 @@ class TestDeflatedPCG:
         matrix = tang_matrix_any_layout
         deflation = Deflation.build(matrix, tang_problem.basis)
         preconditioner = RelaxationPreconditioner(_jacobi_for(matrix), sweeps).setup(matrix)
+        # A relaxation preconditioner has no native form; CSR cases run the torch loop.
         x, result = deflated_pcg(
-            matrix, tang_rhs, deflation=deflation, preconditioner=preconditioner, rtol=SOLVE_RTOL
+            matrix,
+            tang_rhs,
+            deflation=deflation,
+            preconditioner=preconditioner,
+            rtol=SOLVE_RTOL,
+            loop=LoopPolicy.TORCH,
         )
         residual = tang_rhs - tang_problem.matrix @ x
         assert result.converged
@@ -238,6 +245,8 @@ class TestDeflatedPCG:
                 deflation=deflation,
                 preconditioner=preconditioner,
                 rtol=SOLVE_RTOL,
+                # A relaxation preconditioner has no native form.
+                loop=LoopPolicy.TORCH,
             )
             solutions.append(x)
             iterations.append(result.iterations)
@@ -348,7 +357,7 @@ class TestDeflatedPCG:
             tang_rhs,
             deflation=deflation,
             rtol=SOLVE_RTOL,
-            trace_mode=TraceMode.FULL,
+            trace_mode=TraceMode.MINIMAL,
         )
         assert result.residual_history_rel is not None
         true_residual = float((tang_rhs - tang_problem.matrix @ x).norm() / tang_rhs.norm())

@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
     from torchalg.preconditioners.base import Placement
 
-    from .hierarchy import CycleShape, MultigridHierarchy, PreparedHierarchy
+    from .hierarchy import CycleShape, DecidedForm, MultigridHierarchy, PreparedHierarchy
 
 
 class TransferOperator(Protocol):
@@ -208,10 +208,11 @@ class BuildsHierarchy(Protocol):
 class CompiledCycle(Protocol):
     """A whole cycle over one prepared hierarchy, run as one call outside the torch cycle.
 
-    A cycle's ``export`` builds it at ``prepare`` time; the cycle applies it instead of
-    its own recursion for every right-hand side it ``takes``, with results equal to the
-    torch cycle to rounding. It stays bound to the values it copied, so a move to another
-    device or dtype drops it and the torch cycle takes over.
+    A cycle's ``export`` builds it at ``prepare`` time and the hierarchy holds it as its
+    ``Compiled`` form; the cycle applies it instead of its own recursion for every
+    right-hand side it ``takes``, with results equal to the torch cycle to rounding. It
+    stays bound to the values it copied, so ``Compiled`` drops it on a move or a pickle
+    (``Undecided``).
     """
 
     @property
@@ -220,27 +221,30 @@ class CompiledCycle(Protocol):
         ...
 
     def takes(self, rhs: torch.Tensor) -> bool:
-        """Whether ``__call__`` accepts ``rhs``; every other operand gets the torch cycle."""
+        """Whether this use runs ``__call__`` on ``rhs``; every other use gets the torch cycle.
+
+        The one predicate the cycle's ``apply`` and the native loops share: ``rhs`` on the
+        native contract.
+        """
         ...
 
     def __call__(self, rhs: torch.Tensor) -> torch.Tensor:
         """One cycle from the zero guess."""
         ...
 
-    def moved_to(self, device: torch.device, dtype: torch.dtype) -> None:
-        """Drop the compiled cycle on a move: it holds copies of the old values."""
-        ...
-
 
 @runtime_checkable
 class CompilesCycle(Protocol):
-    """A cycle that may run as a ``CompiledCycle``; ``AMGPreconditioner`` exposes it.
+    """A cycle that may run as a ``CompiledCycle``; ``AMGPreconditioner`` exposes its form.
 
     Kept apart from ``MultigridCycle`` so cycles that never compile need not implement it.
     """
 
-    def compiled(self, hierarchy: PreparedHierarchy) -> CompiledCycle | None:
-        """The compiled cycle ``apply`` runs for every operand it takes, if any."""
+    def form(self, hierarchy: PreparedHierarchy) -> DecidedForm:
+        """How ``apply`` runs over ``hierarchy``: ``Compiled``, ``TorchCycle`` or ``Refused``.
+
+        Raises ``HierarchyNotPreparedError`` for an ``Undecided`` form.
+        """
         ...
 
 

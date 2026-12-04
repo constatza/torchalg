@@ -15,9 +15,17 @@ from torchalg.utils.csr_index import compact_csr_indices
 from torchalg.utils.spectral import (
     ORTHOGONALIZER_BY_DEVICE,
     _classical_gram_schmidt,
+    _modified_gram_schmidt,
     approximate_spectral_radius,
 )
 from torchalg.utils.weak_cache import fresh_memos
+
+ESTIMATE_RTOL = 1e-13
+"""Relative tolerance of the estimate against the reference.
+
+Measured on the three arnoldi_matrix cases (nonsymmetric, poisson, breakdown), for both the
+modified and the block Gram-Schmidt variants: the largest relative deviation is 2.0e-15. The
+bound sits 50 times above it, so a 1e-12 bound (500 times above) was looser than the rounding."""
 
 SCALAR_CONVERSIONS = ("__bool__", "__float__", "__int__", "item")
 """Tensor methods that force a device-to-host sync when the tensor lives on a device."""
@@ -55,7 +63,7 @@ class TestArnoldiEquivalence:
         """The CPU keeps modified Gram-Schmidt; only the real-dtype restart changes rounding."""
         new = approximate_spectral_radius(arnoldi_matrix, _seeded_draw(test_seed))
         old = reference_spectral_radius(arnoldi_matrix, _seeded_draw(test_seed))
-        torch.testing.assert_close(new, old, rtol=1e-12, atol=0.0)
+        torch.testing.assert_close(new, old, rtol=ESTIMATE_RTOL, atol=0.0)
 
     def test_classical_variant_matches_reference(
         self, arnoldi_matrix: torch.Tensor, test_seed: int, monkeypatch: pytest.MonkeyPatch
@@ -66,11 +74,11 @@ class TestArnoldiEquivalence:
         )
         new = approximate_spectral_radius(arnoldi_matrix, _seeded_draw(test_seed))
         old = reference_spectral_radius(arnoldi_matrix, _seeded_draw(test_seed))
-        torch.testing.assert_close(new, old, rtol=1e-12, atol=0.0)
+        torch.testing.assert_close(new, old, rtol=ESTIMATE_RTOL, atol=0.0)
 
     def test_registry_maps_cuda_to_the_block_variant(self) -> None:
         assert ORTHOGONALIZER_BY_DEVICE["cuda"] is _classical_gram_schmidt
-        assert "cpu" not in ORTHOGONALIZER_BY_DEVICE
+        assert ORTHOGONALIZER_BY_DEVICE["cpu"] is _modified_gram_schmidt
 
 
 class TestArnoldiSyncBudget:

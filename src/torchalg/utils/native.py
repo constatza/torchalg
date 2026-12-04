@@ -24,8 +24,7 @@ import torch
 from numpy.typing import NDArray
 
 from torchalg import _rust
-from torchalg.utils.csr_index import compact_csr_indices
-from torchalg.utils.grad_mode import tracks_autograd
+from torchalg.utils.csr_index import INT32_INDEX_LIMIT, compact_csr_indices
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
@@ -52,23 +51,92 @@ each row's columns as stored (``"stored"``)."""
 Multigrid = _rust.Multigrid
 """A validated, immutable native multigrid hierarchy; ``deepcopy`` shares it."""
 
+MultigridComposite = _rust.MultigridComposite
+"""BootCMatch's composite over ``Multigrid`` handles and its own copy of ``A``; immutable."""
+
 
 @dataclass(frozen=True, slots=True)
-class MultigridLevel:
-    """One Gauss-Seidel smoothed level of a native hierarchy; float64 CSR.
+class LevelGaussSeidel:
+    """Symmetric Gauss-Seidel on a float64 CSR ``matrix`` whose columns ascend per row.
 
-    Each CSR has int32 or int64 indices (a mixed pair is widened to int64); int64 is
-    narrowed to 32 bits and raises ``ValueError`` when a dimension or the stored count
-    does not fit. ``matrix`` stores its columns ascending per row; the transfers may store theirs in any
-    order. ``zero_pivot_tol`` freezes the rows whose diagonal is at most it in magnitude;
+    ``zero_pivot_tol`` freezes the rows whose diagonal is at most it in magnitude;
     ``order`` is the sweep order of the level's smoother.
     """
 
     matrix: torch.Tensor
     zero_pivot_tol: float
+    order: SweepOrder
+
+
+@dataclass(frozen=True, slots=True)
+class LevelForwardBackwardGaussSeidel:
+    """Forward Gauss-Seidel pre-smoothing, backward post-smoothing, on a float64 CSR ``matrix``.
+
+    The natural row order, columns ascending per row; ``zero_pivot_tol`` freezes the rows
+    whose diagonal is at most it in magnitude.
+    """
+
+    matrix: torch.Tensor
+    zero_pivot_tol: float
+
+
+@dataclass(frozen=True, slots=True)
+class LevelJacobi:
+    """Weighted Jacobi on a float64 CSR ``matrix``: ``x + scale * (rhs - A x)``.
+
+    ``scale`` is the float64 ``(n,)`` ``omega / diag(A)``, 0 where the diagonal is near zero.
+    """
+
+    matrix: torch.Tensor
+    scale: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class LevelSparseTransfer:
+    """float64 CSR prolongation ``(n, c)`` and restriction ``(c, n)``, columns in any order."""
+
     prolongation: torch.Tensor
     restriction: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class LevelDenseTransfer:
+    """A strided float64 ``(n, c)`` basis ``Phi``: prolongation ``Phi e``, restriction ``Phi^T r``."""
+
+    basis: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class LevelBlockGaussSeidel:
+    """Block Gauss-Seidel: symmetric Gauss-Seidel on ``scaled`` after scaling the right-hand side.
+
+    ``matrix`` is the float64 CSR level matrix ``A``, the residual's; ``scaled`` the float64
+    CSR ``M = D^+ A`` (columns ascending per row) the sweeps run on, in ``order``, with
+    ``zero_pivot_tol`` freezing the rows whose diagonal is at most it in magnitude;
+    ``inverse_blocks`` the float64 ``(n / block, block, block)`` pseudo-inverses ``D_I^+``
+    that scale the right-hand side per node.
+    """
+
+    matrix: torch.Tensor
+    inverse_blocks: torch.Tensor
+    scaled: torch.Tensor
+    zero_pivot_tol: float
     order: SweepOrder
+
+
+@dataclass(frozen=True, slots=True)
+class MultigridLevel:
+    """One non-coarsest level of a native hierarchy: its smoother and transfers.
+
+    Each CSR has int32 or int64 indices (a mixed pair is widened to int64); int64 is
+    narrowed to 32 bits and raises ``ValueError`` when a dimension or the stored count
+    does not fit.
+    """
+
+    smoother: (
+        LevelGaussSeidel | LevelForwardBackwardGaussSeidel | LevelJacobi | LevelBlockGaussSeidel
+    )
+    transfer: LevelSparseTransfer | LevelDenseTransfer
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,20 +196,19 @@ def _indices(crow: torch.Tensor, col: torch.Tensor) -> tuple[NDArray[Any], NDArr
 
 
 def eligible(values: torch.Tensor) -> bool:
-    """Whether a native kernel may consume ``values``: float64 and outside autograd.
+    """Whether a native kernel may consume ``values``: float64.
 
     Args:
         values: The numeric array about to be factored or applied.
 
     Returns:
-        bool: ``False`` for float32 and for values autograd would record, which keep the
-            torch path so gradients still flow.
+        bool: ``False`` for float32, which keeps the torch path.
     """
-    return values.dtype == torch.float64 and not tracks_autograd(values)
+    return values.dtype == torch.float64
 
 
 def host_operand(tensor: torch.Tensor) -> bool:
-    """Whether a native kernel may read ``tensor`` now: on the CPU, float64, outside autograd.
+    """Whether a native kernel may read ``tensor`` now: on the CPU and float64.
 
     Args:
         tensor: The operand about to cross into the extension.
@@ -150,6 +217,18 @@ def host_operand(tensor: torch.Tensor) -> bool:
         bool: ``True`` when ``tensor`` is on the host and ``eligible``.
     """
     return tensor.device.type == "cpu" and eligible(tensor)
+
+
+def widenable(tensor: torch.Tensor) -> bool:
+    """Whether ``tensor`` is on the host, so a float64 copy may cross over.
+
+    Args:
+        tensor: A floating operand about to be exported at its float64 widening.
+
+    Returns:
+        bool: ``True`` for a CPU tensor in any floating dtype.
+    """
+    return tensor.device.type == "cpu"
 
 
 def host_column(tensor: torch.Tensor) -> bool:
@@ -165,6 +244,41 @@ def host_column(tensor: torch.Tensor) -> bool:
     return column and host_operand(tensor)
 
 
+def native_contract(matrix: torch.Tensor, *vectors: torch.Tensor | None) -> bool:
+    """Whether a solve is on the native contract: float64 CPU CSR throughout.
+
+    The contract is the set of solves the native kernels and loops must serve. The matrix
+    must be CSR; the matrix values and every given vector (``None`` is skipped) must be
+    float64 on the CPU (``contract_operand``). Autograd is not part of it: the public
+    boundaries raise ``AutogradUnsupported`` first. A refusal on the contract raises
+    ``NativeLoopUnavailable``; any other solve (dense, float32, another device) runs the
+    torch path, its designated implementation.
+
+    Args:
+        matrix: The operator.
+        *vectors: The solve's other tensor operands, such as ``b`` and ``x0``.
+
+    Returns:
+        bool: ``True`` when every operand is on the contract.
+    """
+    if matrix.layout != torch.sparse_csr:
+        return False
+    operands = (matrix.values(), *(v for v in vectors if v is not None))
+    return all(contract_operand(t) for t in operands)
+
+
+def contract_operand(tensor: torch.Tensor) -> bool:
+    """Whether ``tensor`` is a native-contract operand: float64 on the CPU.
+
+    Args:
+        tensor: A solve's operand (matrix values, a vector, a deflation tensor).
+
+    Returns:
+        bool: ``True`` for a float64 CPU tensor.
+    """
+    return tensor.device.type == "cpu" and tensor.dtype == torch.float64
+
+
 def csr_operand(matrix: torch.Tensor) -> torch.Tensor | None:
     """``matrix`` with int32 indices when a native kernel may consume it, else ``None``.
 
@@ -177,12 +291,24 @@ def csr_operand(matrix: torch.Tensor) -> torch.Tensor | None:
     Returns:
         torch.Tensor | None: The int32-indexed operator, or ``None`` to keep the torch path.
     """
+    return compact_csr_indices(matrix) if csr_fits(matrix) else None
+
+
+def csr_fits(matrix: torch.Tensor) -> bool:
+    """Whether ``csr_operand`` takes ``matrix``, decided without narrowing an index.
+
+    Args:
+        matrix: The operator a caller may later pass to ``csr_operand``.
+
+    Returns:
+        bool: ``True`` for sparse CSR with ``eligible`` values whose indices are int32 or
+            whose dimensions and stored count fit 32-bit indices.
+    """
     if matrix.layout != torch.sparse_csr or not eligible(matrix.values()):
-        return None
-    narrowed = compact_csr_indices(matrix)
-    if torch.int32 != narrowed.crow_indices().dtype or torch.int32 != narrowed.col_indices().dtype:
-        return None
-    return narrowed
+        return False
+    if matrix.crow_indices().dtype == torch.int32:
+        return matrix.col_indices().dtype == torch.int32
+    return max(*matrix.shape, matrix.values().numel()) <= INT32_INDEX_LIMIT
 
 
 class _Decorator[**P, R](Protocol):
@@ -192,16 +318,16 @@ class _Decorator[**P, R](Protocol):
 
 
 def unless_eligible[**P, R](
-    fallback: Callable[Concatenate[torch.Tensor, P], R],
+    torch_kernel: Callable[Concatenate[torch.Tensor, P], R],
 ) -> _Decorator[P, R]:
-    """Decorate a device registry's ``"cpu"`` kernel to run ``fallback`` on other operands.
+    """Decorate a device registry's ``"cpu"`` kernel to run ``torch_kernel`` on other operands.
 
     The kernel runs when its first argument is ``eligible`` (a sparse operand by its
-    ``values()``); otherwise ``fallback``, the torch path, gets the same arguments, so
-    float32 and autograd operands keep the path gradients flow through.
+    ``values()``); otherwise ``torch_kernel`` gets the same arguments, so
+    float32 operands keep the torch path.
 
     Args:
-        fallback: The torch implementation with the kernel's parameters.
+        torch_kernel: The torch implementation with the kernel's parameters.
 
     Returns:
         A decorator that wraps the native kernel.
@@ -215,7 +341,7 @@ def unless_eligible[**P, R](
             values = operand.values() if operand.layout == torch.sparse_csr else operand
             if eligible(values):
                 return kernel(operand, *args, **kwargs)
-            return fallback(operand, *args, **kwargs)
+            return torch_kernel(operand, *args, **kwargs)
 
         return dispatch
 
@@ -648,7 +774,11 @@ def gauss_seidel_smooth(
     return torch.from_numpy(handle.smooth(_view(rhs), start, steps, mask, torch.get_num_threads()))
 
 
-def _csr(matrix: torch.Tensor) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], int, int]:
+type _CsrArg = tuple[NDArray[Any], NDArray[Any], NDArray[Any], int, int]
+"""``(crow, col, values, n_rows, n_cols)`` as the extension takes a CSR matrix."""
+
+
+def _csr(matrix: torch.Tensor) -> _CsrArg:
     rows, cols = matrix.shape
     return (
         *_indices(matrix.crow_indices(), matrix.col_indices()),
@@ -743,6 +873,49 @@ def _coarse_arg(
             return inverse.detach().numpy()
 
 
+def _smoother_arg(
+    smoother: LevelGaussSeidel
+    | LevelForwardBackwardGaussSeidel
+    | LevelJacobi
+    | LevelBlockGaussSeidel,
+) -> _rust.MultigridSmoother:
+    # The extension tells the smoothers apart by the leading kind, one per ``Level*`` class.
+    match smoother:
+        case LevelJacobi(matrix=matrix, scale=scale):
+            return "jacobi", _csr(matrix), _view(scale)
+        case LevelGaussSeidel(matrix=matrix, zero_pivot_tol=zero_pivot_tol, order=order):
+            return "gauss_seidel", _csr(matrix), zero_pivot_tol, order
+        case LevelForwardBackwardGaussSeidel(matrix=matrix, zero_pivot_tol=zero_pivot_tol):
+            return "forward_backward_gauss_seidel", _csr(matrix), zero_pivot_tol
+        case LevelBlockGaussSeidel(
+            matrix=matrix,
+            inverse_blocks=inverse_blocks,
+            scaled=scaled,
+            zero_pivot_tol=zero_pivot_tol,
+            order=order,
+        ):
+            return (
+                "block_gauss_seidel",
+                _csr(matrix),
+                _view(inverse_blocks.reshape(-1)),
+                inverse_blocks.shape[1],
+                _csr(scaled),
+                zero_pivot_tol,
+                order,
+            )
+
+
+def _transfer_arg(
+    transfer: LevelSparseTransfer | LevelDenseTransfer,
+) -> tuple[_CsrArg, _CsrArg] | NDArray[Any]:
+    match transfer:
+        case LevelSparseTransfer(prolongation=prolongation, restriction=restriction):
+            return _csr(prolongation), _csr(restriction)
+        case LevelDenseTransfer(basis=basis):
+            # Strided as it is: the extension reads the basis in logical order.
+            return basis.detach().numpy()
+
+
 def multigrid(
     levels: Sequence[MultigridLevel],
     coarse: CoarseLu | CoarseInverse,
@@ -750,7 +923,7 @@ def multigrid(
     n_pre: int,
     n_post: int,
 ) -> Multigrid:
-    """Native copy of a Gauss-Seidel smoothed hierarchy and the cycle that applies it.
+    """Native copy of a hierarchy and the cycle that applies it.
 
     Args:
         levels: Non-coarsest levels, finest first.
@@ -766,16 +939,7 @@ def multigrid(
         ValueError: If a CSR is invalid or the level dimensions do not chain.
     """
     return _rust.multigrid(
-        [
-            (
-                _csr(level.matrix),
-                level.zero_pivot_tol,
-                _csr(level.prolongation),
-                _csr(level.restriction),
-                level.order,
-            )
-            for level in levels
-        ],
+        [(_smoother_arg(level.smoother), _transfer_arg(level.transfer)) for level in levels],
         _coarse_arg(coarse),
         gamma,
         n_pre,
@@ -783,11 +947,66 @@ def multigrid(
     )
 
 
-def multigrid_apply(handle: Multigrid, rhs: torch.Tensor) -> torch.Tensor:
+def k_cycle_multigrid(
+    levels: Sequence[MultigridLevel],
+    coarse: CoarseLu | CoarseInverse,
+    threshold: float,
+    n_pre: int,
+    n_post: int,
+) -> Multigrid:
+    """Native copy of a hierarchy and the K-cycle (``multigrid.KCycle``) that applies it.
+
+    Args:
+        levels: Non-coarsest levels, finest first.
+        coarse: The coarsest solve.
+        threshold: Residual-reduction fraction that ends an inner flexible-CG solve after
+            one step.
+        n_pre: Pre-smoothing steps, from the zero guess.
+        n_post: Post-smoothing steps.
+
+    Returns:
+        Multigrid: A handle owning its own copy of every level.
+
+    Raises:
+        ValueError: If a CSR is invalid or the level dimensions do not chain.
+    """
+    return _rust.k_cycle_multigrid(
+        [(_smoother_arg(level.smoother), _transfer_arg(level.transfer)) for level in levels],
+        _coarse_arg(coarse),
+        threshold,
+        n_pre,
+        n_post,
+    )
+
+
+def multigrid_composite(
+    matrix: torch.Tensor, components: Sequence[Multigrid], order: Sequence[int]
+) -> MultigridComposite:
+    """Native composite that applies ``components[j]`` for each ``j`` of ``order`` in turn.
+
+    From ``x = 0`` each visit adds its cycle of the current residual,
+    ``x = x + cycle_j(rhs - A x)``, as ``BootCMatchPreconditioner.apply`` does.
+
+    Args:
+        matrix: Square float64 CSR ``A``, the finest matrix of every component.
+        components: Compiled hierarchies over ``A``, shared with the composite.
+        order: Application order, indices into ``components``, at least one.
+
+    Returns:
+        MultigridComposite: A handle over its own copy of ``A`` and the components.
+
+    Raises:
+        ValueError: If the CSR is invalid, a component has another size, or ``order`` is
+            empty or names no component.
+    """
+    return _rust.multigrid_composite(_csr(matrix), list(components), list(order))
+
+
+def multigrid_apply(handle: Multigrid | MultigridComposite, rhs: torch.Tensor) -> torch.Tensor:
     """One cycle of ``handle`` from the zero guess, on ``torch.get_num_threads()`` threads.
 
     Args:
-        handle: Handle from ``multigrid``.
+        handle: Handle from ``multigrid`` or ``multigrid_composite``.
         rhs: float64 right-hand side, shape ``(n,)``, or a block of ``k`` columns,
             shape ``(n, k)``, each column bitwise its own one-column cycle.
 
@@ -819,9 +1038,9 @@ class PcgTriangularPair:
 
 @dataclass(frozen=True, slots=True)
 class PcgMultigrid:
-    """``w = cycle(r)``: one cycle of a compiled hierarchy from the zero guess."""
+    """``w = cycle(r)``: one cycle of a compiled hierarchy or composite from the zero guess."""
 
-    handle: Multigrid
+    handle: Multigrid | MultigridComposite
 
 
 type PcgPreconditioner = PcgIdentity | PcgJacobi | PcgTriangularPair | PcgMultigrid
@@ -872,7 +1091,9 @@ class PcgRun:
 
 def _pcg_preconditioner_arg(
     preconditioner: PcgPreconditioner,
-) -> NDArray[Any] | tuple[TriangularSolver, TriangularSolver] | Multigrid | None:
+) -> (
+    NDArray[Any] | tuple[TriangularSolver, TriangularSolver] | Multigrid | MultigridComposite | None
+):
     match preconditioner:
         case PcgIdentity():
             return None
@@ -959,8 +1180,16 @@ def pcg(
     )
 
 
+PcgScratch = _rust.PcgScratch
+"""The working blocks of ``pcg_block``: one per solver, reused across its solves."""
+
+
 def pcg_block(
-    matrix: torch.Tensor, b: torch.Tensor, preconditioner: PcgPreconditioner, iterations: int
+    matrix: torch.Tensor,
+    b: torch.Tensor,
+    preconditioner: PcgPreconditioner,
+    iterations: int,
+    scratch: PcgScratch,
 ) -> torch.Tensor:
     """Batched PCG on the columns of ``b``: exactly ``iterations`` steps from zero, whole.
 
@@ -975,12 +1204,16 @@ def pcg_block(
         b: float64 right-hand sides, shape ``(n, k)``.
         preconditioner: The preconditioner the loop applies.
         iterations: Exact number of iterations, ``>= 0``.
+        scratch: Working blocks to reuse and refill; held for the call, so it is not
+            shared between threads.
 
     Returns:
         torch.Tensor: The iterate after ``iterations`` steps, shape ``(n, k)``.
 
     Raises:
-        ValueError: If the CSR is invalid or an operand has the wrong length.
+        ValueError: If the CSR is invalid, an operand has the wrong length or ``b`` is
+            not finite.
+        RuntimeError: If another call is using ``scratch``.
     """
     return torch.from_numpy(
         _rust.pcg_block(
@@ -988,6 +1221,7 @@ def pcg_block(
             _view(b),
             _pcg_preconditioner_arg(preconditioner),
             iterations,
+            scratch,
             torch.get_num_threads(),
         )
     )
@@ -1009,7 +1243,8 @@ def pcg_block_trace(
             ``(iterations + 1, n, k)``; row 0 is ``b`` and zero.
 
     Raises:
-        ValueError: If the CSR is invalid or an operand has the wrong length.
+        ValueError: If the CSR is invalid, an operand has the wrong length or ``b`` is
+            not finite.
         MemoryError: If the histories cannot be allocated.
     """
     residuals, iterates = _rust.pcg_block_trace(

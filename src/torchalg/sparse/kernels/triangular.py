@@ -25,6 +25,8 @@ from typing import Literal, Self
 import torch
 from torch import nn
 
+from torchalg.execution import dispatch
+from torchalg.models.execution import NativeLoopUnavailable, RefusalReason
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.utils import native
 
@@ -210,7 +212,7 @@ def level_schedule(
 
     dep_row = row_index[is_strict_dependency]
     dep_col = col[is_strict_dependency]
-    scheduler = LEVEL_SCHEDULER_BY_DEVICE.get(matrix.device.type, _wavefront_schedule)
+    scheduler = dispatch(LEVEL_SCHEDULER_BY_DEVICE, matrix.device, _wavefront_schedule)
     return scheduler(dep_row, dep_col, n, direction)
 
 
@@ -264,8 +266,7 @@ class PreparedTriangularSolve(nn.Module):
     (upper, incl. diagonal). Rows with a structurally-zero diagonal freeze to ``target``.
 
     The derived tensors are non-persistent buffers, so ``.to()`` moves them with the module.
-    The values are captured at construction: gradients flow through that construction to
-    ``matrix.values()``, so for differentiable use build and solve inside one forward pass.
+    The values are captured at construction.
 
     Cost:
         One ``solve``, ``k`` right-hand-side columns, ``t`` strict entries of the
@@ -478,12 +479,12 @@ class LibraryTriangularSolve(nn.Module):
     of ``matrix`` incl. the diagonal) with one library call per solve instead of a
     level-scheduled loop. It has no zero-pivot freeze and no ``active`` masking, so build
     it through ``prepare_triangular_solve``, which only picks it when every pivot is
-    nonzero. Gradients are not supported by the library call: a target that requires
-    grad is solved by a ``PreparedTriangularSolve`` on the same triangle instead. That
-    fallback is built on the first such call and reused, because its level schedule is an
+    nonzero. The library call does not accept a tracked operand: a target or triangle that
+    requires grad (off the supported contract, where autograd is unsupported) is solved by
+    a level-scheduled ``PreparedTriangularSolve`` on the same triangle instead. That torch
+    solve is built on the first such call and reused, because its level schedule is an
     ``O(n + nnz)`` host recurrence. A triangle that itself requires grad is the exception:
-    the fallback captures its values, and so its graph, at construction, so it is rebuilt
-    on every call.
+    the solve captures its values at construction, so it is rebuilt on every call.
 
     Cost:
         One ``solve``, ``k`` columns, ``T`` the stored triangle with
@@ -518,7 +519,36 @@ class LibraryTriangularSolve(nn.Module):
         self.register_buffer("triangle", triangle, persistent=False)
         self._direction: Literal["forward", "backward"] = direction
         # A submodule once built, so ``.to()`` moves it with the triangle.
-        self._autograd_fallback: PreparedTriangularSolve | None = None
+        self._level_scheduled_copy: PreparedTriangularSolve | None = None
+        self._widened: native.TriangularSolver | None = None
+
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> Self:
+        super()._apply(fn, recurse)
+        self._widened = None
+        return self
+
+    def __getstate__(self) -> dict[str, object]:
+        """Pickle state without the extension's widened copy, which does not pickle."""
+        return {**self.__dict__, "_widened": None}
+
+    def export_copy(self) -> native.TriangularSolver | None:
+        """The extension's float64 copy of the triangle for the native PCG loop, or ``None``.
+
+        A triangle on the host is validated and widened to float64 once and
+        cached until the next move, so a float64 solve can run a float32 factorization
+        natively. The widened values are the stored ones exactly; only the arithmetic differs
+        from the float32 torch substitution, by rounding.
+
+        Returns:
+            native.TriangularSolver | None: The extension's copy, or ``None`` for a triangle
+                on another device or recorded by autograd.
+        """
+        triangle = self.triangle
+        if not native.widenable(triangle.values()):
+            return None
+        if self._widened is None:
+            self._widened = native.triangular_solver(triangle.to(torch.float64), self._direction)
+        return self._widened
 
     def with_identity_rows(self, frozen: torch.Tensor) -> Self:
         """This substitution with the ``frozen`` rows replaced by identity rows.
@@ -556,13 +586,13 @@ class LibraryTriangularSolve(nn.Module):
         )
         return masked
 
-    def _fallback(self) -> PreparedTriangularSolve:
-        """The level-scheduled solve on ``triangle`` that carries gradients."""
+    def _level_scheduled(self) -> PreparedTriangularSolve:
+        """The off-contract level-scheduled torch solve on ``triangle``, built on first use."""
         if self.triangle.requires_grad:
             return PreparedTriangularSolve(self.triangle, self._direction)
-        if self._autograd_fallback is None:
-            self._autograd_fallback = PreparedTriangularSolve(self.triangle, self._direction)
-        return self._autograd_fallback
+        if self._level_scheduled_copy is None:
+            self._level_scheduled_copy = PreparedTriangularSolve(self.triangle, self._direction)
+        return self._level_scheduled_copy
 
     def solve(self, target: torch.Tensor) -> torch.Tensor:
         """Solve the triangular system for ``target`` (``(n,)`` or ``(n, k)``).
@@ -574,7 +604,7 @@ class LibraryTriangularSolve(nn.Module):
             torch.Tensor: Solution, same shape as ``target``.
         """
         if target.requires_grad or self.triangle.requires_grad:
-            return self._fallback().solve(target)
+            return self._level_scheduled().solve(target)
         # The library call misreads a strided target (a column view of a block): copy it.
         column = target if target.ndim == 2 else target.unsqueeze(-1)
         column = column.contiguous()
@@ -590,9 +620,9 @@ class NativeTriangularSolve(LibraryTriangularSolve):
     Only the call differs: it holds a validated copy of the triangle in the extension
     (``u32`` indices when they fit) and solves ``k`` columns with one sequential sparse
     substitution, equal to the MKL solve to rounding. Everything else is inherited: the
-    autograd fallback, ``with_identity_rows`` (which rebuilds the copy for its new values)
+    off-contract level-scheduled solve, ``with_identity_rows`` (which rebuilds the copy for its new values)
     and the contract that every pivot is nonzero. The copy exists only for a float64
-    triangle outside autograd; otherwise, for a target that is not float64 or requires
+    triangle; otherwise, for a target that is not float64 or requires
     grad, and for a grad-tracked triangle while grad is enabled (a same-dtype ``.to()``
     under ``no_grad`` keeps one), ``solve`` takes the inherited path. ``.to()`` rebuilds the copy for
     the moved triangle, or drops it when the triangle no longer qualifies. The copy does not
@@ -634,7 +664,7 @@ class NativeTriangularSolve(LibraryTriangularSolve):
 
     def __getstate__(self) -> dict[str, object]:
         """Pickle state without the extension's copy, which does not pickle."""
-        return {**self.__dict__, "_handle": None}
+        return {**super().__getstate__(), "_handle": None}
 
     def __setstate__(self, state: dict[str, object]) -> None:
         """Restore the pickled state and rebuild the extension's copy, as ``.to()`` does."""
@@ -646,15 +676,13 @@ class NativeTriangularSolve(LibraryTriangularSolve):
         """The extension's copy of ``triangle``, or ``None`` when it does not qualify."""
         return self._handle
 
-    def _native_takes(self, target: torch.Tensor) -> bool:
-        """Whether the native copy may solve ``target`` with no gradient lost.
+    def export_copy(self) -> native.TriangularSolver | None:
+        """``native_copy`` when it exists, else the widened copy of the base class."""
+        handle = self._handle
+        return handle if handle is not None else super().export_copy()
 
-        The triangle is checked again here, not only when the copy is built: a same-dtype
-        ``.to()`` under ``no_grad`` keeps a grad-tracked triangle and builds a copy, and a
-        later solve with grad enabled must still reach the inherited autograd fallback.
-        """
-        if torch.is_grad_enabled() and self.triangle.requires_grad:
-            return False
+    def _native_takes(self, target: torch.Tensor) -> bool:
+        """Whether the native copy may solve ``target``: right row count, on the host."""
         if target.shape[0] != self.triangle.shape[0]:
             return False
         return native.host_operand(target)
@@ -669,8 +697,10 @@ class NativeTriangularSolve(LibraryTriangularSolve):
             torch.Tensor: Solution, same shape as ``target``.
         """
         handle = self._handle
-        if handle is None or not self._native_takes(target):
+        if handle is None:
             return super().solve(target)
+        if not self._native_takes(target):
+            raise NativeLoopUnavailable(RefusalReason.OPERAND_OFF_PREPARED)
         column = target if target.ndim == 2 else target.unsqueeze(-1)
         solution = native.triangular_solve(handle, column)
         return solution if target.ndim == 2 else solution.squeeze(-1)
@@ -709,7 +739,7 @@ def _library_unless_zero_pivot(
     return _unless_zero_pivot(matrix, direction, diagonal_tol, LibraryTriangularSolve)
 
 
-# Float32 and autograd operands keep the library call: the extension is float64-only.
+# Float32 operands keep the library call: the extension is float64-only.
 @native.unless_eligible(_library_unless_zero_pivot)
 def _native_unless_zero_pivot(
     matrix: torch.Tensor, direction: Literal["forward", "backward"], diagonal_tol: float
@@ -751,5 +781,5 @@ def prepare_triangular_solve(
         TriangularSolver: An object with ``solve(target)``.
     """
     _require_csr(matrix, "prepare_triangular_solve")
-    factory = TRIANGULAR_SOLVER_BY_DEVICE.get(matrix.device.type, _level_scheduled)
+    factory = dispatch(TRIANGULAR_SOLVER_BY_DEVICE, matrix.device, _level_scheduled)
     return factory(matrix, direction, diagonal_tol)

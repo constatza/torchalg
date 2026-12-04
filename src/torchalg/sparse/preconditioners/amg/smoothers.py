@@ -297,9 +297,9 @@ class BlockGaussSeidelSmoother:
     dof per node (and ``prepare``) is ``GaussSeidelSmoother``'s pointwise sweep. Larger
     blocks relax as pointwise Gauss-Seidel on ``M = D^+ A`` with identity diagonal
     blocks and right-hand side ``D^+ b`` (``multigrid.block_relaxation``), so the sweeps
-    on ``M`` are ``GaussSeidelSmoother``'s, native on the CPU. A block level is not
-    exported into the native whole cycle (``_native_cycle``), so a hierarchy with one
-    runs the torch cycle.
+    on ``M`` are ``GaussSeidelSmoother``'s, native on the CPU. A float64 CPU block level
+    exports into the native whole cycle (``_native_cycle``: ``LevelBlockGaussSeidel``,
+    the right-hand side scaled by ``D^+`` in the extension, the residual on ``A``).
 
     Cost:
         Setup (``prepare_blocks``, once per matrix), ``z = nnz``, ``b`` dofs per node,

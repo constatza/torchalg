@@ -21,8 +21,11 @@ from types import MappingProxyType
 
 import torch
 
+from torchalg.execution import dispatch
+from torchalg.models.execution import NativeLoopUnavailable, RefusalReason
 from torchalg.utils import native
 from torchalg.utils.csr_index import compact_csr_indices
+from torchalg.utils.grad_mode import reject_autograd
 
 
 def _breakdown_tolerance(dtype: torch.dtype) -> float:
@@ -83,11 +86,11 @@ def _classical_gram_schmidt(
 # UNMEASURED ON A GPU: the "cuda" entry is registered on trust (fewer launches). Remove it if
 # the block variant is not faster there.
 ORTHOGONALIZER_BY_DEVICE: Mapping[str, Orthogonalizer] = MappingProxyType(
-    {"cuda": _classical_gram_schmidt}
+    {"cpu": _modified_gram_schmidt, "cuda": _classical_gram_schmidt}
 )
-"""The one place that maps a device type to its Gram-Schmidt variant; unlisted types
-(the CPU) get ``_modified_gram_schmidt``, which keeps the estimate bit-identical to
-PyAMG's. The ``"cuda"`` entry is registered because a launch-bound device pays per
+"""The one place that maps a device type to its Gram-Schmidt variant; the ``"cpu"``
+entry is ``_modified_gram_schmidt``, which keeps the estimate bit-identical to
+PyAMG's, and it is also what an unlisted type runs. The ``"cuda"`` entry is registered because a launch-bound device pays per
 kernel and the block form issues a constant number of them (2 249 against 879 ATen
 dispatches per estimate on a CPU count); it is unmeasured on a GPU and must be
 removed if it is not faster there. On a CPU it was no faster and shifted the estimate
@@ -119,7 +122,7 @@ def _torch_krylov(
 def _default_torch_krylov(
     matrix: torch.Tensor, first: torch.Tensor, steps: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    orthogonalize = ORTHOGONALIZER_BY_DEVICE.get(matrix.device.type, _modified_gram_schmidt)
+    orthogonalize = dispatch(ORTHOGONALIZER_BY_DEVICE, matrix.device, _modified_gram_schmidt)
     return _torch_krylov(matrix, first, steps, orthogonalize)
 
 
@@ -128,6 +131,8 @@ def _native_krylov(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     narrowed = native.csr_operand(matrix)
     if narrowed is None:
+        if native.native_contract(matrix):
+            raise NativeLoopUnavailable(RefusalReason.INDEX_WIDTH)
         return _default_torch_krylov(matrix, first, steps)
     return native.arnoldi(narrowed, first, steps)
 
@@ -139,10 +144,15 @@ vector ``first``; basis vectors as rows."""
 KRYLOV_BY_DEVICE: Mapping[str, KrylovLoop] = MappingProxyType({"cpu": _native_krylov})
 """Device type to Krylov loop; unlisted types run the torch loop with the Gram-Schmidt variant
 of ``ORTHOGONALIZER_BY_DEVICE``. The CPU runs the Rust loop for a float64 CSR matrix with
-int32 indices outside autograd: one extension call per pass in place of about 530 ATen
+int32 indices: one extension call per pass in place of about 530 ATen
 dispatches. It keeps modified Gram-Schmidt's sequential projections, so it differs from the
 torch loop only in the summation order of the products and dots (rounding). Other CPU
 matrices run the torch loop, whose modified Gram-Schmidt stays bit-identical to PyAMG's."""
+
+
+def _krylov_loop(device: torch.device) -> KrylovLoop:
+    """The Arnoldi loop registered for ``device``'s type, else the torch loop (event on a miss)."""
+    return dispatch(KRYLOV_BY_DEVICE, device, _default_torch_krylov)
 
 
 def _arnoldi(
@@ -195,7 +205,7 @@ def _arnoldi(
     if orthogonalize is not None:
         basis, hessenberg = _torch_krylov(matrix, first, steps, orthogonalize)
     else:
-        loop = KRYLOV_BY_DEVICE.get(matrix.device.type, _default_torch_krylov)
+        loop = _krylov_loop(matrix.device)
         basis, hessenberg = loop(matrix, first, steps)
     hessenberg = hessenberg.cpu()
     threshold = _breakdown_tolerance(dtype)
@@ -256,9 +266,9 @@ def approximate_spectral_radius(
         torch.Tensor: Largest-magnitude Ritz value, 0-d, ``matrix``'s
             real dtype and device.
     """
+    reject_autograd(matrix, initial_guess)
     # Narrowed once: int64 indices would be copied and narrowed again by every SpMV.
-    if not matrix.requires_grad:
-        matrix = compact_csr_indices(matrix)
+    matrix = compact_csr_indices(matrix)
     start = (draw(matrix.shape[0]) if initial_guess is None else initial_guess).to(
         dtype=matrix.dtype, device=matrix.device
     )
@@ -272,7 +282,8 @@ def approximate_spectral_radius(
             break
         # An exactly real Ritz pair restarts in the matrix's real dtype, so the next pass keeps the
         # native Krylov kernel; ``eig`` returns complex dtype even for real pairs.
-        if bool((ritz_vector.imag == 0).all() & (values[top].imag == 0)):
+        # The numpy view of the host ``eig`` output dispatches no op: no sync or launch.
+        if not (values[top].numpy().imag or vectors[:, top].numpy().imag.any()):
             start = basis[:-1].mT @ ritz_vector.real.to(basis.dtype)
         else:
             start = basis[:-1].mT.to(vectors.dtype) @ ritz_vector

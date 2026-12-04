@@ -100,26 +100,20 @@ pcg(T, t, preconditioner=vcycle_amg(n_levels=2).setup(T))[1].iterations  # 3
 
 ### Autograd
 
-Solves run under `torch.inference_mode()` by default. Pass `differentiable=True` to
-backpropagate through the solve, e.g. to train a preconditioner end to end:
-
-```python
-rhs = b.clone().requires_grad_()
-x, info = pcg(A, rhs, differentiable=True)
-x.sum().backward()  # rhs.grad holds d(sum x)/d rhs
-```
+Autograd is unsupported. Solves run under `torch.inference_mode()`; a solve, a
+preconditioner setup or an apply with an operand that requires grad (grad mode on) raises
+`AutogradUnsupported`. Detach the operand or run under `torch.no_grad()`.
 
 ### Convergence traces
 
-`trace_mode=TraceMode.FULL` records every iterate. Default `MINIMAL` keeps residual norms
-only; `DISABLED` keeps nothing.
+`trace_mode=TraceMode.MINIMAL` (the default) records residual norms; `DISABLED`
+keeps nothing. Iterate vectors are never stored.
 
 ```python
 from torchalg.monitoring import TraceMode
 
-x, info = pcg(A, b, trace_mode=TraceMode.FULL)
+x, info = pcg(A, b, trace_mode=TraceMode.MINIMAL)
 info.residual_history_rel  # (1.0, 0.457..., 0.167..., ...)
-info.solution_vectors  # (iterations + 1, n)
 ```
 
 ### Comparing preconditioners

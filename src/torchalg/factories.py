@@ -25,9 +25,10 @@ import torch
 from torchalg.base import DEFAULT_ATOL, DEFAULT_RTOL, LinearSystemOperator
 from torchalg.conjugate_gradient import FCGSolver, PCGSolver
 from torchalg.deflation import DeflatedOperator, Deflation
+from torchalg.models.execution import LoopPolicy
 from torchalg.models.result import SolverResult
 from torchalg.monitoring import IterationHistory, TraceMode, coerce_trace_mode
-from torchalg.preconditioners.base import BindableInputs, Preconditioner
+from torchalg.preconditioners.base import BindableInputs, Linearity, Preconditioner
 from torchalg.preconditioners.implementations import (
     CallablePreconditioner,
     Identity,
@@ -39,6 +40,7 @@ from torchalg.strategies.orthogonalization import (
     create_fcg_orthogonalization,
 )
 from torchalg.utils.csr_index import compact_csr_indices
+from torchalg.utils.grad_mode import reject_autograd
 
 
 def flexible_cg(
@@ -55,8 +57,8 @@ def flexible_cg(
     maxiter: int | None = None,
     trace_mode: TraceMode | str = TraceMode.MINIMAL,
     x_exact: torch.Tensor | None = None,
-    differentiable: bool = False,
     device: torch.device | None = None,
+    loop: LoopPolicy = LoopPolicy.AUTO,
 ) -> tuple[torch.Tensor, SolverResult]:
     """Solve ``A x = b`` with Flexible Conjugate Gradient (Notay 2000).
 
@@ -117,19 +119,17 @@ def flexible_cg(
             exact ``||u_k - x_exact||_A`` per iteration, regardless of
             ``trace_mode`` - this is a single cheap dot product per
             iteration, not a stored vector history.
-        differentiable (bool): When ``False`` (default), the solve runs
-            under ``torch.inference_mode()`` since most callers use a
-            frozen preconditioner and never backpropagate through the
-            solve. Set ``True`` to keep normal autograd tracking, e.g. to
-            train a preconditioner by unrolling the iteration.
         device (torch.device | None): Overrides automatic CUDA/CPU
             resolution when given. See ``IterativeSolverBase.solve``.
+        loop (LoopPolicy): ``AUTO`` runs the native loop when it can take the solve,
+            ``NATIVE`` raises ``NativeLoopUnavailable`` when it cannot, ``TORCH`` forces
+            the torch loop. ``SolverResult.execution`` reports what ran.
 
     Returns:
         tuple[torch.Tensor, SolverResult]: Final solution and diagnostics.
     """
     trace_mode_enum = coerce_trace_mode(trace_mode)
-    precond_strategy = _coerce_preconditioner(preconditioner)
+    precond_strategy = _coerce_preconditioner(preconditioner, Linearity.NONLINEAR)
     _bind_extra_inputs(precond_strategy, extra_inputs)
     solver = FCGSolver(
         orthogonalization=create_fcg_orthogonalization(m_max=m_max),
@@ -145,8 +145,8 @@ def flexible_cg(
         rtol=rtol,
         atol=atol,
         maxiter=maxiter,
-        differentiable=differentiable,
         device=device,
+        loop=loop,
     )
 
 
@@ -165,8 +165,8 @@ def pcg(
     beta_formula: str = "fletcher_reeves",
     trace_mode: TraceMode | str = TraceMode.MINIMAL,
     x_exact: torch.Tensor | None = None,
-    differentiable: bool = False,
     device: torch.device | None = None,
+    loop: LoopPolicy = LoopPolicy.AUTO,
 ) -> tuple[torch.Tensor, SolverResult]:
     """Solve ``A x = b`` with Preconditioned Conjugate Gradient.
 
@@ -231,20 +231,22 @@ def pcg(
             exact ``||u_k - x_exact||_A`` per iteration, regardless of
             ``trace_mode`` - this is a single cheap dot product per
             iteration, not a stored vector history.
-        differentiable (bool): When ``False`` (default), the solve runs
-            under ``torch.inference_mode()`` since most callers use a
-            frozen preconditioner and never backpropagate through the
-            solve. Set ``True`` to keep normal autograd tracking, e.g. to
-            train a preconditioner by unrolling the iteration.
         device (torch.device | None): Overrides automatic CUDA/CPU
             resolution when given. See ``IterativeSolverBase.solve``.
+        loop (LoopPolicy): ``AUTO`` runs the native loop when it can take the solve,
+            ``NATIVE`` raises ``NativeLoopUnavailable`` when it cannot, ``TORCH`` forces
+            the torch loop. ``SolverResult.execution`` reports what ran.
 
     Returns:
         tuple[torch.Tensor, SolverResult]: Final solution and diagnostics.
+
+    Raises:
+        ValueError: If the preconditioner requires flexible CG (a K-cycle AMG, a neural
+            preconditioner, a ``CallablePreconditioner`` of ``Linearity.NONLINEAR``): use ``flexible_cg()``.
     """
     trace_mode_enum = coerce_trace_mode(trace_mode)
     rtol_value = rtol if tol is None else tol
-    precond_strategy = _coerce_preconditioner(preconditioner)
+    precond_strategy = _coerce_preconditioner(preconditioner, Linearity.LINEAR)
     _bind_extra_inputs(precond_strategy, extra_inputs)
     reorthogonalization = None
     if m_max is not None:
@@ -265,8 +267,8 @@ def pcg(
         rtol=rtol_value,
         atol=atol,
         maxiter=maxiter,
-        differentiable=differentiable,
         device=device,
+        loop=loop,
     )
 
 
@@ -281,6 +283,7 @@ def deflated_pcg(
     atol: float = DEFAULT_ATOL,
     maxiter: int | None = None,
     trace_mode: TraceMode | str = TraceMode.MINIMAL,
+    loop: LoopPolicy = LoopPolicy.AUTO,
 ) -> tuple[torch.Tensor, SolverResult]:
     """Solve ``A x = b`` with deflated PCG (DEF1 of Tang, Nabben, Vuik & Erlangga 2009).
 
@@ -317,6 +320,9 @@ def deflated_pcg(
         atol (float): Absolute tolerance on ``||b - A x||``.
         maxiter (int | None): Maximum iterations; defaults to ``10 * n``.
         trace_mode (TraceMode | str): Iteration-history verbosity.
+        loop (LoopPolicy): As in ``pcg``. ``SolverResult.execution`` reports the native
+            loop, or the ``DesignatedReason`` a dense, float32 or callable operand (or a
+            deflation that is not float64) kept the torch loop.
 
     Returns:
         tuple[torch.Tensor, SolverResult]: ``x`` and the diagnostics of the deflated
@@ -329,6 +335,9 @@ def deflated_pcg(
           two-level preconditioners derived from deflation, domain decomposition and
           multigrid methods. J. Sci. Comput. 39(3), 340-370.
     """
+    # b and x0 reach pcg's solve boundary (through P b and x0), which rejects them; A is
+    # wrapped in DeflatedOperator there, so the deflation operands are checked only here.
+    reject_autograd(A, deflation.operator_basis, deflation.basis, deflation.coarse_factor)
     deflated_operator = DeflatedOperator(compact_csr_indices(A), deflation)
     # PCG's test is relative to its own right-hand side P b, whose norm differs from
     # ||b||: the absolute bound carries the caller's ||b||-relative tolerance instead.
@@ -342,6 +351,7 @@ def deflated_pcg(
         atol=max(rtol * rhs_norm, atol),
         maxiter=maxiter,
         trace_mode=trace_mode,
+        loop=loop,
     )
     # Report against the caller's system: its tolerances, residuals relative to its ||b||
     # (absolute for b = 0, as pcg reports them).
@@ -360,13 +370,18 @@ def deflated_pcg(
 
 def _coerce_preconditioner(
     preconditioner: Preconditioner | Callable[[torch.Tensor], torch.Tensor] | None,
+    linearity: Linearity,
 ) -> Preconditioner:
-    """Normalize public preconditioner inputs to the ``Preconditioner`` interface."""
+    """Normalize public preconditioner inputs to the ``Preconditioner`` interface.
+
+    A raw callable takes the ``linearity`` of the solver that received it: choosing PCG
+    asserts it is a fixed linear ``M``, flexible CG assumes it is not.
+    """
     if preconditioner is None:
         return Identity()
     if isinstance(preconditioner, Preconditioner):
         return preconditioner
-    return CallablePreconditioner(preconditioner)
+    return CallablePreconditioner(preconditioner, linearity)
 
 
 def _bind_extra_inputs(

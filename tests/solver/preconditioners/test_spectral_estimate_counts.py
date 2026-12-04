@@ -139,7 +139,7 @@ def estimates(tree: Tree, monkeypatch: pytest.MonkeyPatch) -> Estimates:
 
 
 def _level_sizes(preconditioner: Any) -> list[int]:
-    return [int(level.matrix.shape[0]) for level in preconditioner._hierarchy.levels]
+    return [int(level.matrix.shape[0]) for level in preconditioner._hierarchy.levels.levels]
 
 
 def test_bootstrap_estimates_each_non_coarsest_level_once(
@@ -161,7 +161,7 @@ def test_bootcmatch_estimates_the_finest_matrix_once_across_hierarchies(
     hierarchies = preconditioner.hierarchies
     assert len(hierarchies) == 3
     expected = [POISSON_SIZE] + [
-        int(level.matrix.shape[0]) for h in hierarchies for level in h.levels[1:-1]
+        int(level.matrix.shape[0]) for h in hierarchies for level in h.levels.levels[1:-1]
     ]
     assert estimates.smoother == expected
     assert estimates.smoother.count(POISSON_SIZE) == 1

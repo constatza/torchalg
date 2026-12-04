@@ -176,15 +176,3 @@ def test_float32_stays_torch(
     galerkin.form_sparse_sparse(prolongation.to(torch.float32), single)
 
     assert native_calls == []
-
-
-def test_grad_tracking_stays_torch(
-    tracked_csr: torch.Tensor,
-    tentative: torch.Tensor,
-    prolongation: torch.Tensor,
-    native_calls: list[str],
-) -> None:
-    aggregation.sparse_smoothed_prolongation(tracked_csr, tentative, _OMEGA)
-    galerkin.form_sparse_sparse(prolongation, tracked_csr)
-
-    assert native_calls == []

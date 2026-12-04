@@ -119,21 +119,6 @@ class TestSparseIC0:
         with pytest.raises(ValueError, match="sparse CSR"):
             sparse_ic0(poisson_1d_dense)
 
-    def test_differentiable_through_values(self, poisson_1d_dense: torch.Tensor) -> None:
-        matrix = poisson_1d_dense.to_sparse_csr()
-        values = matrix.values().clone().requires_grad_(True)
-        matrix = torch.sparse_csr_tensor(
-            matrix.crow_indices(),
-            matrix.col_indices(),
-            values,
-            size=matrix.shape,
-            check_invariants=False,
-        )
-        factor = sparse_ic0(matrix)
-        factor.values().sum().backward()
-        assert values.grad is not None
-        assert torch.isfinite(values.grad).all()
-
 
 class TestIC0PreconditionerSparseDenseParity:
     """The sparse ``IC0Preconditioner``'s ``apply()`` matches the dense sibling's.

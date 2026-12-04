@@ -56,6 +56,7 @@ from types import MappingProxyType
 
 import torch
 
+from torchalg.execution import dispatch
 from torchalg.utils import native
 from torchalg.utils.matching_rounds import check_progress
 
@@ -96,7 +97,7 @@ def bootcmatch_parallel_matching(
         ValueError: A round loop made no progress (non-symmetric weights).
     """
     _require_csr(weights, "bootcmatch_parallel_matching")
-    return MATCHING_BY_DEVICE.get(weights.device.type, _torch_matching)(weights, fine_only_mask)
+    return dispatch(MATCHING_BY_DEVICE, weights.device, _torch_matching)(weights, fine_only_mask)
 
 
 def _torch_matching(weights: torch.Tensor, fine_only_mask: torch.Tensor) -> torch.Tensor:
@@ -181,5 +182,5 @@ def _native_matching(weights: torch.Tensor, fine_only_mask: torch.Tensor) -> tor
 MATCHING_BY_DEVICE: Mapping[str, Matching] = MappingProxyType({"cpu": _native_matching})
 """Device type to matching; unlisted devices run the torch round loop.
 
-CPU runs the rounds in the Rust extension (float64 outside autograd, else torch); an
+CPU runs the rounds in the Rust extension (float64, else torch); an
 accelerator keeps the vectorized scatter loop, whose rounds are data parallel."""

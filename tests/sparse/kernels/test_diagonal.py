@@ -33,19 +33,3 @@ class TestSparseDiagonal:
         """A dense (strided) tensor is rejected rather than silently misread."""
         with pytest.raises(ValueError, match="sparse CSR"):
             sparse_diagonal(poisson_1d_dense)
-
-    def test_differentiable_through_values(self, torch_dtype: torch.dtype) -> None:
-        """Gradients flow from the diagonal output back to the CSR ``values`` tensor."""
-        dense = torch.eye(3, dtype=torch_dtype) * torch.tensor([2.0, 3.0, 4.0], dtype=torch_dtype)
-        matrix = dense.to_sparse_csr()
-        values = matrix.values().clone().requires_grad_(True)
-        matrix = torch.sparse_csr_tensor(
-            matrix.crow_indices(),
-            matrix.col_indices(),
-            values,
-            size=matrix.shape,
-            check_invariants=False,
-        )
-        sparse_diagonal(matrix).sum().backward()
-        assert values.grad is not None
-        torch.testing.assert_close(values.grad, torch.ones_like(values))

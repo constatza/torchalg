@@ -1,39 +1,39 @@
-"""Whole-loop native PCG: the capability check and the device registry that runs it.
+"""Whole-loop native PCG: the contract parse, the plan and the device registry that runs it.
 
-A CG solve runs its loop in the extension, one call, when ``pcg_plan`` returns a plan:
-the Fletcher-Reeves two-term recurrence without reorthogonalization, the
-``CombinedToleranceCriterion`` on the Euclidean norm, ``TraceMode`` DISABLED or MINIMAL,
-an ``x_exact`` (if any) of ``b``'s shape on its device in float64, a float64 CSR matrix
-outside autograd on a device listed in ``NATIVE_PCG_BY_DEVICE`` whose indices fit 32
-bits, and a preconditioner that exports a ``native.PcgPreconditioner`` (the identity
-directly; others through ``ExportsPcgPreconditioner``, multigrid through the
-``CompiledCycle`` that ``HasCompiledCycle`` hands over). Anything else keeps the torch
-loop.
+``parse_contract`` parses a solve's operands once: on the native contract (a float64 CPU
+CSR matrix, float64 CPU vectors shaped as ``b``, a float64 deflation) it returns
+``OnContract``, else the ``DesignatedReason`` that keeps torch as the solve's path.
+Autograd never reaches here: the public boundaries raise ``AutogradUnsupported``.
+``pcg_plan`` then returns a closed outcome, matched once by the solver: a ``PcgPlan`` the
+extension runs in one call; a ``DesignatedReason`` (off the contract, or a direction
+strategy with no native loop: FCG, reorthogonalized PCG) for the torch loop; or a
+``RefusalReason`` that raises ``NativeLoopUnavailable``: a stopping test other than
+``CombinedToleranceCriterion`` on the Euclidean norm, no loop registered in
+``NATIVE_PCG_BY_DEVICE``, indices that do not fit 32 bits, or a preconditioner that does
+not export a ``native.PcgPreconditioner`` (the identity directly; others through
+``ExportsPcgPreconditioner``, multigrid through the ``Compiled`` form that
+``HasCycleForm`` hands over).
 
 The operator may be a ``DeflatedOperator`` (``deflated_pcg``): ``P A`` for a float64 CSR
-``A`` and a ``Deflation`` whose ``A Z``, ``Z`` and Cholesky factor are float64 outside
-autograd on the matrix's device. The plan then carries the deflation and the loop projects
-every product (``q = P A d``) and the initial residual, in the order of
-``Deflation.project``. Any other callable matrix keeps the torch loop.
+``A`` and a ``Deflation`` whose ``A Z``, ``Z`` and Cholesky factor are float64 on the CPU.
+The plan then carries the deflation and the loop projects every product (``q = P A d``)
+and the initial residual, in the order of ``Deflation.project``. A callable matrix is not
+visible as float64 CSR, so it runs the torch loop.
 
 The plan holds int32 indices: ``native.csr_operand`` narrows int64 ones, a no-op when
-placement already narrowed them (every matrix that does not require grad), so the
-extension never narrows per call. Narrowing at all costs 16-19 us per solve on the 2-d Laplacian
-n = 10 000 (0.1-0.2 % of a Jacobi or IC(0) solve), too little to cache per matrix.
-``x_exact`` adds one difference and one dot per iteration, as in the torch history, and
-leaves every other output bitwise unchanged; FULL tracing would return three vectors per
-iteration and stays torch, since its consumers pass a matvec callable that never runs
-natively anyway.
+placement already narrowed them, so the extension never narrows per call. Narrowing at all
+costs 16-19 us per solve on the 2-d Laplacian n = 10 000 (0.1-0.2 % of a Jacobi or IC(0)
+solve), too little to cache per matrix. ``x_exact`` adds one difference and one dot per
+iteration, as in the torch history, and leaves every other output bitwise unchanged.
 
 A ``BatchedPCGSolver`` solve or trace runs in the extension (``native.pcg_block``) when
-``batched_pcg_plan`` returns a plan: a float64 CSR matrix outside autograd on a device
-listed in ``NATIVE_BATCHED_PCG_BY_DEVICE`` whose indices fit 32 bits, a float64 ``(n, k)``
-block on that device, and a preconditioner that exports as an incomplete factorization's
-triangular pair or a compiled multigrid cycle (``_apply_unsupported``). The batched loop reads
-each matrix once per product or apply for all ``k`` columns (k-wide CSR rows,
-substitutions and multigrid cycle), where ``k`` native single-column solves read it ``k``
-times, and its column ``j`` is bitwise the native single-column loop on ``B[:, j]`` without a
-stopping test.
+``batched_pcg_plan`` returns a plan: the same parse with a float64 CPU ``(n, k)`` block, a
+loop listed in ``NATIVE_BATCHED_PCG_BY_DEVICE``, and a preconditioner that exports
+(identity, Jacobi, an incomplete factorization's triangular pair or a compiled multigrid
+cycle). The batched loop reads each matrix once per product or apply for all ``k`` columns
+(k-wide CSR rows, substitutions and multigrid cycle), where ``k`` native single-column
+solves read it ``k`` times, and its column ``j`` is bitwise the native single-column loop
+on ``B[:, j]`` without a stopping test.
 
 Why: per iteration the torch loop spends 50-115 us on Python dispatch, launches and its
 host read outside the SpMV and the preconditioner (measured CPU, float64, six torch
@@ -50,12 +50,13 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, assert_never, runtime_checkable
 
 import torch
 
 from torchalg.deflation import DeflatedOperator, Deflation
-from torchalg.monitoring import TraceMode
+from torchalg.models.execution import DesignatedReason, NativeApply, RefusalReason
+from torchalg.multigrid.hierarchy import Compiled, Refused, TorchCycle, TorchCycleCause
 from torchalg.preconditioners.base import Identity, Preconditioner
 from torchalg.strategies.convergence import CombinedToleranceCriterion, IConvergenceCriterion
 from torchalg.strategies.direction import DirectionStrategy, TwoTermRecurrenceStrategy
@@ -63,7 +64,7 @@ from torchalg.strategies.norms import euclidean_norm
 from torchalg.utils import native
 
 if TYPE_CHECKING:
-    from torchalg.multigrid import CompiledCycle
+    from torchalg.multigrid.hierarchy import DecidedForm
 
 
 @runtime_checkable
@@ -76,32 +77,64 @@ class ExportsPcgPreconditioner(Protocol):
 
 
 @runtime_checkable
-class HasCompiledCycle(Protocol):
-    """A preconditioner whose apply is one compiled cycle (``AMGPreconditioner``)."""
+class HasCycleForm(Protocol):
+    """A preconditioner whose apply is one multigrid cycle (``AMGPreconditioner``)."""
 
-    def compiled_cycle(self) -> CompiledCycle | None:
-        """The compiled cycle its apply runs, or ``None``."""
+    def cycle_form(self) -> DecidedForm:
+        """How its cycle runs: ``Compiled``, ``TorchCycle`` or ``Refused``."""
         ...
 
 
-def preconditioner_export(preconditioner: Preconditioner) -> native.PcgPreconditioner | None:
-    """The native loop's form of ``preconditioner``, or ``None`` to keep the torch loop.
+type Export = native.PcgPreconditioner | RefusalReason
+"""The native loop's form of a preconditioner, or why the loop does not apply it."""
+
+
+def _cycle_export(form: DecidedForm) -> Export:
+    """The native loop's form of a cycle, or why it has none.
+
+    The shared cycle decides the contract on the hierarchy's own finest matrix and again
+    after every move and load, so a ``TorchCycle`` meets an on-contract solve only when the
+    preconditioner was set up off the contract (another dtype or device):
+    ``PRECONDITIONER_OFF_CONTRACT``. ``Refused`` is ``NO_EXPORT``.
+    """
+    match form:
+        case Compiled(cycle=compiled):
+            if not isinstance(compiled, ExportsPcgPreconditioner):
+                return RefusalReason.NO_EXPORT
+            export = compiled.native_pcg_preconditioner()
+            return RefusalReason.NO_EXPORT if export is None else export
+        case TorchCycle(cause=cause):
+            match cause:
+                case TorchCycleCause.OFF_CONTRACT:
+                    return RefusalReason.PRECONDITIONER_OFF_CONTRACT
+                case TorchCycleCause.KEPT:
+                    return RefusalReason.TORCH_CYCLE_KEPT
+                case unreachable:
+                    assert_never(unreachable)
+        case Refused():
+            return RefusalReason.NO_EXPORT
+        case unreachable:
+            assert_never(unreachable)
+
+
+def preconditioner_export(preconditioner: Preconditioner) -> Export:
+    """The native loop's form of ``preconditioner``, or why the loop cannot apply it.
 
     Args:
         preconditioner (Preconditioner): The solver's preconditioner.
 
     Returns:
-        native.PcgPreconditioner | None: Its export.
+        Export: Its export, else ``NO_EXPORT``; for a multigrid cycle set up off the
+            contract ``PRECONDITIONER_OFF_CONTRACT``.
     """
     if type(preconditioner) is Identity:
         return native.PcgIdentity()
     if isinstance(preconditioner, ExportsPcgPreconditioner):
-        return preconditioner.native_pcg_preconditioner()
-    if isinstance(preconditioner, HasCompiledCycle):
-        compiled = preconditioner.compiled_cycle()
-        if isinstance(compiled, ExportsPcgPreconditioner):
-            return compiled.native_pcg_preconditioner()
-    return None
+        export = preconditioner.native_pcg_preconditioner()
+        return RefusalReason.NO_EXPORT if export is None else export
+    if isinstance(preconditioner, HasCycleForm):
+        return _cycle_export(preconditioner.cycle_form())
+    return RefusalReason.NO_EXPORT
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +180,10 @@ NATIVE_PCG_BY_DEVICE: Mapping[str, NativePcg] = MappingProxyType({"cpu": _run_ex
 """Device types with a native PCG loop; an unlisted device keeps the torch loop."""
 
 
+BatchedScratch = native.PcgScratch
+"""A ``BatchedPCGSolver``'s native working blocks, owned by that solver."""
+
+
 @dataclass(frozen=True, slots=True)
 class BatchedPcgPlan:
     """Everything the native batched loop takes besides the block and iteration count."""
@@ -159,7 +196,9 @@ class BatchedPcgPlan:
 class NativeBatchedPcg:
     """A device's native batched loop: the final iterate, or every step's residual and iterate."""
 
-    solve: Callable[[torch.Tensor, torch.Tensor, native.PcgPreconditioner, int], torch.Tensor]
+    solve: Callable[
+        [torch.Tensor, torch.Tensor, native.PcgPreconditioner, int, BatchedScratch], torch.Tensor
+    ]
     trace: Callable[
         [torch.Tensor, torch.Tensor, native.PcgPreconditioner, int],
         tuple[torch.Tensor, torch.Tensor],
@@ -172,77 +211,99 @@ NATIVE_BATCHED_PCG_BY_DEVICE: Mapping[str, NativeBatchedPcg] = MappingProxyType(
 """Device types with a native batched PCG loop; an unlisted device keeps the torch loop."""
 
 
-def _native_operand(tensor: torch.Tensor, device: torch.device) -> bool:
-    return tensor.device == device and native.eligible(tensor)
-
-
 def _native_vector(tensor: torch.Tensor | None, b: torch.Tensor) -> bool:
     """``tensor`` absent, or shaped as ``b`` and native on its device."""
     if tensor is None:
         return True
-    if tensor.shape != b.shape:
-        return False
-    return _native_operand(tensor, b.device)
+    return tensor.shape == b.shape and native.contract_operand(tensor)
 
 
-def _loop_unsupported(
-    direction_strategy: DirectionStrategy,
-    criterion: CombinedToleranceCriterion,
-    trace_mode: TraceMode,
-) -> str | None:
-    """Why the native loop cannot run this iteration and stopping test, or ``None``."""
-    if type(direction_strategy) is not TwoTermRecurrenceStrategy:
-        return "the direction strategy is not the Fletcher-Reeves two-term recurrence"
-    if criterion.norm is not euclidean_norm:
-        return "the stopping test does not use the Euclidean norm"
-    if trace_mode not in (TraceMode.DISABLED, TraceMode.MINIMAL):
-        return "FULL tracing returns vectors per iteration"
-    return None
+@dataclass(frozen=True, slots=True)
+class OnContract:
+    """A solve's operands parsed onto the native contract: float64 CPU CSR.
+
+    ``b`` and the other vectors are float64 CPU tensors shaped as ``b``,
+    so a plan built from this checks only what the native loop itself needs.
+    """
+
+    matrix: torch.Tensor
+    deflation: Deflation | None
 
 
-def _operands_unsupported(
-    matrix: torch.Tensor,
-    b: torch.Tensor,
-    x0: torch.Tensor | None,
-    x_exact: torch.Tensor | None,
-) -> str | None:
-    """Why the native loop cannot take these operands, or ``None``."""
-    if matrix.device.type not in NATIVE_PCG_BY_DEVICE:
-        return f"no native loop is registered for {matrix.device.type}"
-    if not _native_operand(b, matrix.device):
-        return "b is not float64 outside autograd on the matrix's device"
-    if not _native_vector(x0, b):
-        return "x0 is not native and shaped as b"
-    if not _native_vector(x_exact, b):
-        return "x_exact is not native and shaped as b"
-    return None
+def parse_contract(
+    operator: object, b: torch.Tensor, *vectors: torch.Tensor | None
+) -> OnContract | DesignatedReason:
+    """Parse a solve's operands once: on the native contract, or why torch is its path.
+
+    A ``DeflatedOperator`` counts with its matrix and its deflation's tensors, so a float32
+    deflation keeps the torch loop. A matvec callable is never on the contract: its matrix is
+    not visible here.
+
+    Args:
+        operator (object): The system operator, a matvec callable or a deflated operator.
+        b (torch.Tensor): The right-hand side (or block).
+        *vectors (torch.Tensor | None): The solve's other vectors (``x0``, ``x_exact``),
+            each shaped as ``b``.
+
+    Returns:
+        OnContract | DesignatedReason: The parsed operands, or the first contract condition
+            that fails.
+    """
+    deflation = None
+    if isinstance(operator, DeflatedOperator):
+        deflation, operator = operator.deflation, operator.matrix
+    if not isinstance(operator, torch.Tensor):
+        return DesignatedReason.CALLABLE_OPERATOR
+    if operator.device.type != "cpu":
+        return DesignatedReason.DEVICE
+    if not (native.contract_operand(b) and all(_native_vector(v, b) for v in vectors)):
+        return DesignatedReason.OPERANDS
+    if deflation is not None and not all(
+        native.contract_operand(t)
+        for t in (deflation.operator_basis, deflation.basis, deflation.coarse_factor)
+    ):
+        return DesignatedReason.DEFLATION
+    if not native.native_contract(operator):
+        return DesignatedReason.CSR_OPERAND
+    return OnContract(operator, deflation)
 
 
-def _deflation_unsupported(deflation: Deflation, b: torch.Tensor) -> str | None:
-    """Why the native loop cannot project with ``deflation``, or ``None``."""
-    operands = (deflation.operator_basis, deflation.basis, deflation.coarse_factor)
-    if not all(_native_operand(t, b.device) for t in operands):
-        return "the deflation is not float64 outside autograd on b's device"
-    return None
+def native_apply(export: native.PcgPreconditioner) -> NativeApply:
+    """The apply the native loop runs for ``export``."""
+    match export:
+        case native.PcgIdentity():
+            return NativeApply.NONE
+        case native.PcgJacobi():
+            return NativeApply.JACOBI
+        case native.PcgTriangularPair():
+            return NativeApply.TRIANGULAR
+        case native.PcgMultigrid():
+            return NativeApply.CYCLE
+        case unreachable:
+            assert_never(unreachable)
 
 
 def pcg_plan(
     *,
     direction_strategy: DirectionStrategy,
     criterion: IConvergenceCriterion,
-    trace_mode: TraceMode,
     x_exact: torch.Tensor | None,
     preconditioner: Preconditioner,
     matrix: object,
     b: torch.Tensor,
     x0: torch.Tensor | None,
-) -> PcgPlan | None:
-    """The native loop's plan for this solve, or ``None`` to run the torch loop.
+) -> PcgPlan | DesignatedReason | RefusalReason:
+    """The native loop's plan for this solve, or why torch runs or the loop refuses.
+
+    The operands are parsed once (``parse_contract``); off the contract torch is the path.
+    On it, a direction strategy with no native loop is designated to torch before anything
+    else is asked, so its stopping test and preconditioner never refuse (a callable or
+    neural apply runs as a torch leaf, a ``Refused`` cycle raises in its own apply); then
+    every remaining condition of the module docstring refuses.
 
     Args:
         direction_strategy (DirectionStrategy): The solver's direction strategy.
         criterion (IConvergenceCriterion): The solver's stopping test.
-        trace_mode (TraceMode): The solver's tracing level.
         x_exact (torch.Tensor | None): The exact solution the history measures errors
             against, if any.
         preconditioner (Preconditioner): The solver's preconditioner.
@@ -252,64 +313,35 @@ def pcg_plan(
         x0 (torch.Tensor | None): The placed initial guess.
 
     Returns:
-        PcgPlan | None: The plan when every condition of the module docstring holds.
+        PcgPlan | DesignatedReason | RefusalReason: The plan; a ``DesignatedReason`` for
+            the torch loop; a ``RefusalReason`` that raises.
     """
-    deflation = None
-    if isinstance(matrix, DeflatedOperator):
-        deflation, matrix = matrix.deflation, matrix.matrix
-    if not isinstance(criterion, CombinedToleranceCriterion) or not isinstance(
-        matrix, torch.Tensor
-    ):
-        return None
-    if _loop_unsupported(direction_strategy, criterion, trace_mode) is not None:
-        return None
-    if _operands_unsupported(matrix, b, x0, x_exact) is not None:
-        return None
-    if deflation is not None and _deflation_unsupported(deflation, b) is not None:
-        return None
-    narrowed = native.csr_operand(matrix)
+    contract = parse_contract(matrix, b, x0, x_exact)
+    if isinstance(contract, DesignatedReason):
+        return contract
+    if type(direction_strategy) is not TwoTermRecurrenceStrategy:
+        return DesignatedReason.DIRECTION_STRATEGY
+    if not isinstance(criterion, CombinedToleranceCriterion):
+        return RefusalReason.CRITERION_NOT_COMBINED
+    if criterion.norm is not euclidean_norm:
+        return RefusalReason.CRITERION_NORM
+    if contract.matrix.device.type not in NATIVE_PCG_BY_DEVICE:
+        return RefusalReason.NO_DEVICE_LOOP
+    narrowed = native.csr_operand(contract.matrix)
     if narrowed is None:
-        return None
+        return RefusalReason.INDEX_WIDTH
     export = preconditioner_export(preconditioner)
-    if export is None:
-        return None
-    return PcgPlan(narrowed, b, x0, export, criterion.rtol, criterion.atol, x_exact, deflation)
-
-
-def _block_unsupported(matrix: torch.Tensor, b: torch.Tensor) -> str | None:
-    """Why the native batched loop cannot take this matrix and block, or ``None``."""
-    if matrix.device.type not in NATIVE_BATCHED_PCG_BY_DEVICE:
-        return f"no native batched loop is registered for {matrix.device.type}"
-    if b.ndim != 2:
-        return "B is not an (n, k) block"
-    if not _native_operand(b, matrix.device):
-        return "B is not float64 outside autograd on the matrix's device"
-    return None
-
-
-def _apply_unsupported(export: native.PcgPreconditioner) -> str | None:
-    """Why the native batched loop keeps the torch loop for this apply, or ``None``.
-
-    Both loops already run the substitutions and the cycle natively and ``k`` wide, so the
-    native loop saves the torch loop's launches and vector passes, and those grow with the
-    apply (about 6 launches per iteration for IC(0), 51 for a three-level cycle, 1 for
-    Jacobi). Measured against the best torch time (whole block or column panels) at 4 and
-    6 threads, 10 iterations, k 4 and 16, on lap2d n = 10 000 and the 27-point box
-    n = 27 000: IC(0) 0.49 to 1.13 (geometric mean 0.83), the Gauss-Seidel AMG cycle 0.85
-    to 1.00 in 7 of 8 cells (geometric mean 0.92), identity and Jacobi 0.58 to 1.63
-    (geometric mean 1.11, slower in 11 of 16 cells).
-    """
-    match export:
-        case native.PcgIdentity() | native.PcgJacobi():
-            return "an identity or Jacobi apply runs no faster in the native batched loop"
-        case native.PcgTriangularPair() | native.PcgMultigrid():
-            return None
+    if isinstance(export, RefusalReason):
+        return export
+    return PcgPlan(
+        narrowed, b, x0, export, criterion.rtol, criterion.atol, x_exact, contract.deflation
+    )
 
 
 def batched_pcg_plan(
     *, matrix: object, b: torch.Tensor, preconditioner: Preconditioner
-) -> BatchedPcgPlan | None:
-    """The native batched loop's plan, or ``None`` to run the torch loop.
+) -> BatchedPcgPlan | DesignatedReason | RefusalReason:
+    """The native batched loop's plan, or why torch runs or the loop refuses.
 
     Args:
         matrix (object): The system operator.
@@ -317,32 +349,39 @@ def batched_pcg_plan(
         preconditioner (Preconditioner): The solver's preconditioner.
 
     Returns:
-        BatchedPcgPlan | None: The plan when every condition of the module docstring holds.
+        BatchedPcgPlan | DesignatedReason | RefusalReason: The plan; a ``DesignatedReason``
+            for the torch column loop; a ``RefusalReason`` that raises.
     """
-    if not isinstance(matrix, torch.Tensor) or _block_unsupported(matrix, b) is not None:
-        return None
-    narrowed = native.csr_operand(matrix)
+    contract = parse_contract(matrix, b)
+    if isinstance(contract, DesignatedReason):
+        return contract
+    if contract.matrix.device.type not in NATIVE_BATCHED_PCG_BY_DEVICE:
+        return RefusalReason.NO_DEVICE_LOOP
+    narrowed = native.csr_operand(contract.matrix)
     if narrowed is None:
-        return None
+        return RefusalReason.INDEX_WIDTH
     export = preconditioner_export(preconditioner)
-    if export is None or _apply_unsupported(export) is not None:
-        return None
+    if isinstance(export, RefusalReason):
+        return export
     return BatchedPcgPlan(narrowed, export)
 
 
-def solve_batched_plan(plan: BatchedPcgPlan, b: torch.Tensor, iterations: int) -> torch.Tensor:
+def solve_batched_plan(
+    plan: BatchedPcgPlan, b: torch.Tensor, iterations: int, scratch: BatchedScratch
+) -> torch.Tensor:
     """The iterate after ``iterations`` steps of ``plan``'s device loop.
 
     Args:
         plan (BatchedPcgPlan): A plan from ``batched_pcg_plan``.
         b (torch.Tensor): The ``(n, k)`` block the plan was made for.
         iterations (int): Exact number of iterations.
+        scratch (BatchedScratch): The calling solver's working blocks.
 
     Returns:
         torch.Tensor: The ``(n, k)`` iterate.
     """
     loop = NATIVE_BATCHED_PCG_BY_DEVICE[plan.matrix.device.type]
-    return loop.solve(plan.matrix, b, plan.preconditioner, iterations)
+    return loop.solve(plan.matrix, b, plan.preconditioner, iterations, scratch)
 
 
 def trace_batched_plan(

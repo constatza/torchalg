@@ -6,8 +6,11 @@ CG must take the same number of iterations. That holds for the aggregation prese
 coarse solve) and for the prebuilt-hierarchy presets (adaptive SA, bootstrap AMG and
 BootCMatch, pseudo-inverse coarse solve). An ``(n, k)`` block runs the k-wide native cycle,
 whose column ``j`` equals the one-column native cycle on column ``j`` bitwise. Operands the
-extension does not take (autograd, float32) and hierarchies it does not export (Jacobi smoothing, moved
-hierarchies) keep the torch cycle.
+extension does not take (autograd, float32) keep the torch cycle; a preconditioner moved
+or loaded back onto the native contract compiles its cycle again, and one set up off the
+contract names that cause when an on-contract solve refuses it. The torch-cycle oracle is
+the same preset with ``export=keep_torch_cycle``. ``test_jacobi_cycle_parity`` covers the
+weighted-Jacobi and POD2G hierarchies.
 """
 
 from __future__ import annotations
@@ -19,23 +22,33 @@ from functools import partial
 import pytest
 import torch
 
-from torchalg import _native_pcg, flexible_cg, pcg
+from torchalg import LoopPolicy, NativeLoopUnavailable, _native_pcg, flexible_cg, pcg
+from torchalg.models.execution import NativeApply, NativeLoop, RefusalReason
 from torchalg.models.result import SolverResult
-from torchalg.multigrid import AMGPreconditioner, PreparedHierarchy
+from torchalg.multigrid import (
+    AMGPreconditioner,
+    Compiled,
+    PreparedHierarchy,
+    TorchCycle,
+    Undecided,
+    VGamma,
+    keep_torch_cycle,
+)
 from torchalg.preconditioners.base import MatrixSetupPreconditioner
-from torchalg.sparse.preconditioners.amg import _native_cycle as native_cycle_module
 from torchalg.sparse.preconditioners.amg._native_cycle import NativeCycle
 from torchalg.sparse.preconditioners.amg.adaptive import AdaptiveSAPreconditioner
 from torchalg.sparse.preconditioners.amg.bootcmatch import BootCMatchPreconditioner
 from torchalg.sparse.preconditioners.amg.bootstrap import BootstrapAMGPreconditioner
 from torchalg.sparse.preconditioners.amg.smoothers import (
+    ForwardBackwardGaussSeidelSmoother,
     GaussSeidelSmoother,
-    JacobiSmoother,
     MulticolorGaussSeidelSmoother,
 )
 from torchalg.sparse.preconditioners.amg.variants import vcycle_amg, wcycle_amg
 from torchalg.utils import native
 from torchalg.utils.device import moved_to
+
+from .conftest import with_cycle_export
 
 _N_LEVELS = 3
 _THETA = 0.02
@@ -44,7 +57,9 @@ _SOLVE_RTOL = 1e-8
 _MAXITER = 500
 
 type Preset = Callable[..., AMGPreconditioner]
-type GaussSeidelKind = type[GaussSeidelSmoother | MulticolorGaussSeidelSmoother]
+type GaussSeidelKind = type[
+    GaussSeidelSmoother | MulticolorGaussSeidelSmoother | ForwardBackwardGaussSeidelSmoother
+]
 
 
 @pytest.fixture(params=[vcycle_amg, wcycle_amg], ids=["V", "W"])
@@ -53,10 +68,12 @@ def preset(request: pytest.FixtureRequest) -> Preset:
 
 
 @pytest.fixture(
-    params=[GaussSeidelSmoother, MulticolorGaussSeidelSmoother], ids=["natural", "multicolor"]
+    params=[GaussSeidelSmoother, MulticolorGaussSeidelSmoother, ForwardBackwardGaussSeidelSmoother],
+    ids=["natural", "multicolor", "forward_backward"],
 )
 def gauss_seidel(request: pytest.FixtureRequest) -> GaussSeidelKind:
-    """Both sweep orders the native cycle exports."""
+    """Every Gauss-Seidel smoother the native cycle exports: both symmetric sweep orders,
+    and forward pre- with backward post-smoothing (TOMS 2018)."""
     return request.param
 
 
@@ -88,26 +105,33 @@ def _hierarchy(preconditioner: AMGPreconditioner) -> PreparedHierarchy:
     return preconditioner._hierarchy
 
 
+def _native_cycle(hierarchy: PreparedHierarchy) -> NativeCycle:
+    """The hierarchy's compiled ``NativeCycle``; fails the test on any other form."""
+    assert isinstance(hierarchy.form, Compiled)
+    assert isinstance(hierarchy.form.cycle, NativeCycle)
+    return hierarchy.form.cycle
+
+
+def _is_native(hierarchy: PreparedHierarchy) -> bool:
+    return isinstance(hierarchy.form, Compiled) and isinstance(hierarchy.form.cycle, NativeCycle)
+
+
 @pytest.fixture
 def native_amg(
     preset: Preset, matrix: torch.Tensor, gauss_seidel: GaussSeidelKind
 ) -> AMGPreconditioner:
     preconditioner = _gauss_seidel_amg(preset, matrix, gauss_seidel)
-    assert isinstance(_hierarchy(preconditioner).compiled, NativeCycle)
+    assert _is_native(_hierarchy(preconditioner))
     return preconditioner
 
 
 @pytest.fixture
 def torch_amg(
-    preset: Preset,
-    matrix: torch.Tensor,
-    gauss_seidel: GaussSeidelKind,
-    monkeypatch: pytest.MonkeyPatch,
+    preset: Preset, matrix: torch.Tensor, gauss_seidel: GaussSeidelKind
 ) -> AMGPreconditioner:
-    with monkeypatch.context() as patch:
-        patch.setattr(native_cycle_module, "CYCLE_EXPORT_BY_DEVICE", {})
-        preconditioner = _gauss_seidel_amg(preset, matrix, gauss_seidel)
-    assert _hierarchy(preconditioner).compiled is None
+    unset = preset(n_levels=_N_LEVELS, theta=_THETA, smoother=gauss_seidel())
+    preconditioner = with_cycle_export(unset, keep_torch_cycle).setup(matrix)
+    assert isinstance(_hierarchy(preconditioner).form, TorchCycle)
     return preconditioner
 
 
@@ -149,21 +173,32 @@ def test_block_columns_equal_one_column_applies_bitwise(
     assert _relative(got, torch_amg.apply(block)) <= _REL_TOL
 
 
-@pytest.mark.parametrize("solve", [pcg, flexible_cg], ids=["pcg", "fcg"])
+# FCG has no native loop: its native-cycle run is the torch loop applying the compiled cycle.
+@pytest.mark.parametrize(
+    ("solve", "loop"),
+    [(pcg, LoopPolicy.AUTO), (flexible_cg, LoopPolicy.AUTO)],
+    ids=["pcg", "fcg"],
+)
 def test_solver_iterations_identical(
     native_amg: AMGPreconditioner,
     torch_amg: AMGPreconditioner,
     matrix: torch.Tensor,
     rhs: torch.Tensor,
     solve: Callable[..., tuple[torch.Tensor, SolverResult]],
+    loop: LoopPolicy,
 ) -> None:
-    def iterations(preconditioner: AMGPreconditioner) -> int:
+    def iterations(preconditioner: AMGPreconditioner, policy: LoopPolicy) -> int:
         _, info = solve(
-            matrix, rhs, preconditioner=preconditioner, rtol=_SOLVE_RTOL, maxiter=_MAXITER
+            matrix,
+            rhs,
+            preconditioner=preconditioner,
+            rtol=_SOLVE_RTOL,
+            maxiter=_MAXITER,
+            loop=policy,
         )
         return info.iterations
 
-    assert iterations(native_amg) == iterations(torch_amg)
+    assert iterations(native_amg, loop) == iterations(torch_amg, LoopPolicy.TORCH)
 
 
 def test_pcg_loop_takes_the_compiled_cycle(
@@ -171,8 +206,8 @@ def test_pcg_loop_takes_the_compiled_cycle(
 ) -> None:
     export = _native_pcg.preconditioner_export(native_amg)
     assert isinstance(export, native.PcgMultigrid)
-    assert isinstance(_hierarchy(native_amg).compiled, NativeCycle)
-    assert _native_pcg.preconditioner_export(torch_amg) is None
+    assert _is_native(_hierarchy(native_amg))
+    assert isinstance(_native_pcg.preconditioner_export(torch_amg), RefusalReason)
 
 
 def test_native_pcg_loop_matches_the_torch_loop(
@@ -182,30 +217,29 @@ def test_native_pcg_loop_matches_the_torch_loop(
     rhs: torch.Tensor,
 ) -> None:
     x_native, _ = pcg(matrix, rhs, preconditioner=native_amg, rtol=_SOLVE_RTOL, maxiter=_MAXITER)
-    x_torch, _ = pcg(matrix, rhs, preconditioner=torch_amg, rtol=_SOLVE_RTOL, maxiter=_MAXITER)
+    x_torch, _ = pcg(
+        matrix,
+        rhs,
+        preconditioner=torch_amg,
+        rtol=_SOLVE_RTOL,
+        maxiter=_MAXITER,
+        loop=LoopPolicy.TORCH,
+    )
     assert _relative(x_native, x_torch) <= _SOLVE_RTOL
 
 
 def test_other_cycle_shape_does_not_export_to_the_pcg_loop(native_amg: AMGPreconditioner) -> None:
     hierarchy = _hierarchy(native_amg)
-    assert isinstance(hierarchy.compiled, NativeCycle)
-    other = wcycle_amg if hierarchy.compiled.shape.gamma == 1 else vcycle_amg
+    other = wcycle_amg if _native_cycle(hierarchy).shape.gamma == VGamma() else vcycle_amg
     native_amg._cycle = other(
         n_levels=_N_LEVELS, theta=_THETA, smoother=GaussSeidelSmoother()
     )._cycle
-    assert _native_pcg.preconditioner_export(native_amg) is None
+    assert _native_pcg.preconditioner_export(native_amg) is RefusalReason.NO_EXPORT
 
 
 @pytest.mark.usefixtures("forbid_native_apply")
 class TestTorchCycleOperands:
     """Operands and hierarchies the extension does not take run the torch cycle."""
-
-    def test_rhs_tracked_by_autograd(
-        self, native_amg: AMGPreconditioner, rhs: torch.Tensor
-    ) -> None:
-        tracked = rhs.clone().requires_grad_()
-        native_amg.apply(tracked).sum().backward()
-        assert tracked.grad is not None
 
     def test_float32_hierarchy_does_not_export(
         self,
@@ -215,32 +249,74 @@ class TestTorchCycleOperands:
         gauss_seidel: GaussSeidelKind,
     ) -> None:
         preconditioner = _gauss_seidel_amg(preset, matrix.to(torch.float32), gauss_seidel)
-        assert _hierarchy(preconditioner).compiled is None
+        assert isinstance(_hierarchy(preconditioner).form, TorchCycle)
         preconditioner.apply(rhs.to(torch.float32))
 
-    def test_jacobi_hierarchy_does_not_export(
-        self, preset: Preset, matrix: torch.Tensor, rhs: torch.Tensor
-    ) -> None:
-        preconditioner = preset(n_levels=_N_LEVELS, theta=_THETA).setup(matrix)
-        assert _hierarchy(preconditioner).compiled is None
-        preconditioner.apply(rhs)
-
-    def test_move_drops_the_compiled_cycle(
+    def test_float32_move_keeps_the_torch_cycle(
         self, native_amg: AMGPreconditioner, rhs: torch.Tensor
     ) -> None:
-        assert moved_to(_hierarchy(native_amg), torch.device("cpu"), torch.float64).compiled is None
+        moved_hierarchy = moved_to(_hierarchy(native_amg), torch.device("cpu"), torch.float64)
+        assert isinstance(moved_hierarchy.form, Undecided)
         moved = native_amg.to(torch.float32)
-        assert _hierarchy(moved).compiled is None
+        assert isinstance(_hierarchy(moved).form, TorchCycle)
         moved.apply(rhs.to(torch.float32))
 
-    def test_other_cycle_shape_runs_its_own_recursion(
+    def test_other_cycle_shape_refuses_an_on_contract_rhs(
         self, native_amg: AMGPreconditioner, rhs: torch.Tensor
     ) -> None:
         hierarchy = _hierarchy(native_amg)
-        assert isinstance(hierarchy.compiled, NativeCycle)
-        other = wcycle_amg if hierarchy.compiled.shape.gamma == 1 else vcycle_amg
+        other = wcycle_amg if _native_cycle(hierarchy).shape.gamma == VGamma() else vcycle_amg
         cycle = other(n_levels=_N_LEVELS, theta=_THETA, smoother=GaussSeidelSmoother())._cycle
-        cycle.apply(hierarchy, rhs)
+        with pytest.raises(NativeLoopUnavailable) as raised:
+            cycle.apply(hierarchy, rhs)
+        assert raised.value.reason is RefusalReason.NO_EXPORT
+
+
+def _pcg_loop(
+    preconditioner: MatrixSetupPreconditioner, matrix: torch.Tensor, rhs: torch.Tensor
+) -> object:
+    _, info = pcg(matrix, rhs, preconditioner=preconditioner, rtol=_SOLVE_RTOL, maxiter=_MAXITER)
+    return info.execution.loop
+
+
+def test_dtype_round_trip_compiles_the_cycle_again(
+    native_amg: AMGPreconditioner, matrix: torch.Tensor, rhs: torch.Tensor
+) -> None:
+    """``.double()`` of a float32-moved AMG lands back on the contract: native, no setup."""
+    round_trip = native_amg.to(torch.float32).double()
+    assert _is_native(_hierarchy(round_trip))
+    assert _pcg_loop(round_trip, matrix, rhs) == NativeLoop(NativeApply.CYCLE)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_device_round_trip_compiles_the_cycle_again(
+    native_amg: AMGPreconditioner, matrix: torch.Tensor, rhs: torch.Tensor
+) -> None:
+    on_gpu = native_amg.to("cuda")
+    assert isinstance(_hierarchy(on_gpu).form, TorchCycle)
+    back = on_gpu.to("cpu")
+    assert _is_native(_hierarchy(back))
+    assert _pcg_loop(back, matrix, rhs) == NativeLoop(NativeApply.CYCLE)
+
+
+def test_preconditioner_set_up_off_the_contract_names_the_cause(
+    preset: Preset, matrix: torch.Tensor, rhs: torch.Tensor, gauss_seidel: GaussSeidelKind
+) -> None:
+    single = _gauss_seidel_amg(preset, matrix.to(torch.float32), gauss_seidel)
+    with pytest.raises(NativeLoopUnavailable) as raised:
+        pcg(matrix, rhs, preconditioner=single, rtol=_SOLVE_RTOL)
+    assert raised.value.reason is RefusalReason.PRECONDITIONER_OFF_CONTRACT
+
+
+def test_a_kept_torch_cycle_names_its_own_cause(
+    preset: Preset, matrix: torch.Tensor, rhs: torch.Tensor, gauss_seidel: GaussSeidelKind
+) -> None:
+    """``keep_torch_cycle`` on the contract is a choice, not a set-up off the contract."""
+    unset = preset(n_levels=_N_LEVELS, theta=_THETA, smoother=gauss_seidel())
+    kept = with_cycle_export(unset, keep_torch_cycle).setup(matrix)
+    with pytest.raises(NativeLoopUnavailable) as raised:
+        pcg(matrix, rhs, preconditioner=kept, rtol=_SOLVE_RTOL)
+    assert raised.value.reason is RefusalReason.TORCH_CYCLE_KEPT
 
 
 type Prebuilt = Callable[..., MatrixSetupPreconditioner]
@@ -277,29 +353,24 @@ def _gauss_seidel_prebuilt(build: Prebuilt, matrix: torch.Tensor) -> MatrixSetup
 def native_prebuilt(prebuilt: Prebuilt, matrix: torch.Tensor) -> MatrixSetupPreconditioner:
     preconditioner = _gauss_seidel_prebuilt(prebuilt, matrix)
     hierarchies = _prebuilt_hierarchies(preconditioner)
-    assert all(isinstance(h.compiled, NativeCycle) for h in hierarchies)
+    assert all(_is_native(h) for h in hierarchies)
     return preconditioner
 
 
 @pytest.fixture
-def torch_prebuilt(
-    prebuilt: Prebuilt, matrix: torch.Tensor, monkeypatch: pytest.MonkeyPatch
-) -> MatrixSetupPreconditioner:
-    with monkeypatch.context() as patch:
-        patch.setattr(native_cycle_module, "CYCLE_EXPORT_BY_DEVICE", {})
-        preconditioner = _gauss_seidel_prebuilt(prebuilt, matrix)
-    assert all(h.compiled is None for h in _prebuilt_hierarchies(preconditioner))
+def torch_prebuilt(prebuilt: Prebuilt, matrix: torch.Tensor) -> MatrixSetupPreconditioner:
+    unset = with_cycle_export(prebuilt(smoother=GaussSeidelSmoother()), keep_torch_cycle)
+    preconditioner = unset.setup(matrix)
+    assert all(isinstance(h.form, TorchCycle) for h in _prebuilt_hierarchies(preconditioner))
     return preconditioner
 
 
 def test_prebuilt_pcg_loop_export(
     native_prebuilt: MatrixSetupPreconditioner, torch_prebuilt: MatrixSetupPreconditioner
 ) -> None:
-    """Single-hierarchy presets run in the native PCG loop; BootCMatch's composite does not."""
-    want = None if isinstance(native_prebuilt, BootCMatchPreconditioner) else native.PcgMultigrid
-    export = _native_pcg.preconditioner_export(native_prebuilt)
-    assert (export if want is None else type(export)) is want
-    assert _native_pcg.preconditioner_export(torch_prebuilt) is None
+    """Every prebuilt preset runs in the native PCG loop, BootCMatch's composite included."""
+    assert isinstance(_native_pcg.preconditioner_export(native_prebuilt), native.PcgMultigrid)
+    assert isinstance(_native_pcg.preconditioner_export(torch_prebuilt), RefusalReason)
 
 
 def test_prebuilt_apply_matches_the_torch_cycle(
@@ -310,47 +381,64 @@ def test_prebuilt_apply_matches_the_torch_cycle(
     assert _relative(native_prebuilt.apply(rhs), torch_prebuilt.apply(rhs)) <= _REL_TOL
 
 
-@pytest.mark.parametrize("solve", [pcg, flexible_cg], ids=["pcg", "fcg"])
+@pytest.mark.parametrize(
+    ("solve", "loop"),
+    [(pcg, LoopPolicy.AUTO), (flexible_cg, LoopPolicy.AUTO)],
+    ids=["pcg", "fcg"],
+)
 def test_prebuilt_solver_iterations_identical(
     native_prebuilt: MatrixSetupPreconditioner,
     torch_prebuilt: MatrixSetupPreconditioner,
     matrix: torch.Tensor,
     rhs: torch.Tensor,
     solve: Callable[..., tuple[torch.Tensor, SolverResult]],
+    loop: LoopPolicy,
 ) -> None:
-    def iterations(preconditioner: MatrixSetupPreconditioner) -> int:
+    def iterations(preconditioner: MatrixSetupPreconditioner, policy: LoopPolicy) -> int:
         _, info = solve(
-            matrix, rhs, preconditioner=preconditioner, rtol=_SOLVE_RTOL, maxiter=_MAXITER
+            matrix,
+            rhs,
+            preconditioner=preconditioner,
+            rtol=_SOLVE_RTOL,
+            maxiter=_MAXITER,
+            loop=policy,
         )
         return info.iterations
 
-    assert iterations(native_prebuilt) == iterations(torch_prebuilt)
+    assert iterations(native_prebuilt, loop) == iterations(torch_prebuilt, LoopPolicy.TORCH)
 
 
-@pytest.mark.usefixtures("forbid_native_apply")
-def test_jacobi_prebuilt_does_not_export(
+def test_jacobi_prebuilt_apply_matches_the_torch_cycle(
     prebuilt: Prebuilt, matrix: torch.Tensor, rhs: torch.Tensor
 ) -> None:
-    """Weighted-Jacobi levels measured slower in the extension; they stay torch."""
-    preconditioner = prebuilt(smoother=JacobiSmoother()).setup(matrix)
-    assert all(h.compiled is None for h in _prebuilt_hierarchies(preconditioner))
-    preconditioner.apply(rhs)
+    """The default weighted-Jacobi levels export too, BootCMatch's composite included."""
+    native_jacobi = prebuilt().setup(matrix)
+    assert all(_is_native(h) for h in _prebuilt_hierarchies(native_jacobi))
+    torch_jacobi = with_cycle_export(prebuilt(), keep_torch_cycle).setup(matrix)
+    assert _relative(native_jacobi.apply(rhs), torch_jacobi.apply(rhs)) <= _REL_TOL
 
 
 def _round_trip[T: MatrixSetupPreconditioner](preconditioner: T) -> T:
     return pickle.loads(pickle.dumps(preconditioner))
 
 
-def test_pickle_drops_the_compiled_cycle(
-    native_amg: AMGPreconditioner,
-    torch_amg: AMGPreconditioner,
-    matrix: torch.Tensor,
-    rhs: torch.Tensor,
+def test_pickle_compiles_the_loaded_cycle_again(
+    native_amg: AMGPreconditioner, matrix: torch.Tensor, rhs: torch.Tensor
 ) -> None:
-    """A load applies the torch cycle until the next setup, as after ``.to()``."""
+    """A load compiles the loaded levels, no setup: the same native cycle, bitwise."""
     loaded = _round_trip(native_amg)
 
-    assert _hierarchy(loaded).compiled is None
-    assert torch.equal(loaded.apply(rhs), torch_amg.apply(rhs))
-    assert _relative(loaded.apply(rhs), native_amg.apply(rhs)) <= _REL_TOL
-    assert isinstance(_hierarchy(loaded.setup(matrix)).compiled, NativeCycle)
+    assert _is_native(_hierarchy(loaded))
+    assert torch.equal(loaded.apply(rhs), native_amg.apply(rhs))
+    assert _pcg_loop(loaded, matrix, rhs) == NativeLoop(NativeApply.CYCLE)
+
+
+def test_prebuilt_dtype_round_trip_compiles_every_cycle_again(
+    native_prebuilt: MatrixSetupPreconditioner, rhs: torch.Tensor
+) -> None:
+    """BootCMatch's composite included: each moved hierarchy compiles again, no setup."""
+    assert isinstance(native_prebuilt, torch.nn.Module)
+    round_trip = native_prebuilt.to(torch.float32).double()
+    assert isinstance(round_trip, MatrixSetupPreconditioner)
+    assert all(_is_native(h) for h in _prebuilt_hierarchies(round_trip))
+    assert torch.isfinite(round_trip.apply(rhs)).all()

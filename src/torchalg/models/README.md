@@ -16,13 +16,31 @@ Execution outputs live in `result.py`; iteration-time inputs live separately
 in `context.py`. Keeping the two records apart prevents result reporting from
 coupling to adaptive iteration collaborators.
 
+`execution.py` holds the `ExecutionReport` that `SolverResult.execution` carries: the
+device, the `PlacementDecision` and the loop as a `NativeLoop | TorchLoop` sum type,
+with the `LoopPolicy` that constrains it and the `NativeLoopUnavailable` raised when the
+native loop refuses a solve that must run it. The reasons are two closed types:
+`DesignatedReason` (torch is the path: off the contract, `FORCED`, `NO_NATIVE_LOOP`,
+`DIRECTION_STRATEGY` for FCG and reorthogonalized PCG), the only kind `TorchLoop`
+carries, and `RefusalReason` (a native component cannot take an on-contract solve),
+the only kind the solvers' refusal raises; `TorchReason` is their union, carried by
+`NativeLoopUnavailable` because `LoopPolicy.NATIVE` raises for either. Their values are
+distinct, since `StrEnum` members compare by value. The partition is the operation tree's (`torchalg/README.md`, "Native and torch paths"): a designated reason names a node whose path is torch (the FCG loop, an operand off the contract, an explicit `LoopPolicy.TORCH`), a refusal names a native node that could not take an operand on the contract. Autograd: unsupported (raises
+`AutogradUnsupported`, `utils/grad_mode.py`, at every public boundary).
+`OPERAND_OFF_PREPARED` names an apply-time operand (dtype, device or shape) off what a
+native-prepared component was prepared for: the component never runs torch in its place, so
+the caller moves the component or the operand.
+`PRECONDITIONER_OFF_CONTRACT` names a multigrid preconditioner set up off the native
+contract (float32, another device) meeting an on-contract solve, apart from
+`TORCH_CYCLE_KEPT` (a cycle built with `keep_torch_cycle`, an explicit torch-cycle choice) and
+`NO_EXPORT` (an on-contract preconditioner with no native form). It is pure data with no
+dependency on the solvers that fill it.
+
 `DirectionHistory` (`history.py`) is the one deliberately mutable record: an
 append-only accumulator, owned by a single solve, holding FCG's last `m`
 `(d_j, q_j)` pairs and their curvatures `(d_j, q_j)` in preallocated
 `(capacity, n)` buffers (grown geometrically up to `m` plus `m // 2` rows of
 slack, window shifted to the front once per `m // 2` appends). `window()`
 returns a `DirectionWindow` of contiguous views so orthogonalization is two
-matrix-vector products instead of a Python loop; when autograd tracks the
-stored pairs the views are cloned so later in-place appends cannot invalidate
-saved tensors. `CGState` itself stays frozen and carries the first-breakdown
+matrix-vector products instead of a Python loop. `CGState` itself stays frozen and carries the first-breakdown
 iteration as one device-side integer tensor.

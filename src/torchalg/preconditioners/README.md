@@ -18,6 +18,17 @@ dense representation (an `n x n` matvec is `2n^2` flops, a triangular solve
 one-off work) and `Apply` (one application, one sweep for a smoother).
 `tests/test_cost_docstrings.py` requires `W`, `D` and `L` in each phase.
 
+Where a preconditioner's apply runs is fixed by its place in the operation hierarchy
+(`torchalg/README.md`, "Native and torch paths"), not chosen per preconditioner. On the native
+contract (float64 CPU CSR) the IC(0), ILU(0) and incomplete-Cholesky substitutions, every AMG
+cycle (hand-built `AMGPreconditioner` and POD-2G included) and BootCMatch's composite are
+native, and so are identity and Jacobi inside the native PCG loops. The FCG loop is torch,
+designated, and its preconditioner applies still call those native leaves. A callable or neural
+preconditioner is a torch leaf: it runs in the FCG loop and a native PCG loop refuses it.
+Off the contract (dense matrices, float32, another device) every apply is torch. Identity and
+Jacobi are torch only as standalone leaves: they are embarrassingly parallel, so the
+native/torch rule gives them no native path of their own.
+
 Implementation modules keep validation local to their own scheduling or
 factorization rules. `ScheduledPreconditioner` rejects negative `start_iter`
 and negative bounded windows, and `NeuralPreconditioner` binds extra tensors
@@ -253,13 +264,27 @@ read-only `(*fine, coarsest)` view; a single-level hierarchy has an empty `fine`
 `build_hierarchy` returns a `MultigridHierarchy` of `MultigridFineLevel`s (matrix,
 transfer and `block_size`, the dofs per node: the fine candidates' `dofs_per_node`, then
 the candidate count on each aggregation-coarsened level, as in PyAMG's BSR levels) plus a `MultigridCoarsestLevel` (matrix only; no smoother, no coarse solve);
-`MultigridLevel` is their union. `cycle.prepare` / `prepare_hierarchy` return a
-`PreparedHierarchy` of `PreparedFineLevel`s (matrix, transfer, bound smoother) plus a
-`PreparedCoarsestLevel` (matrix, factorized solve); `PreparedLevel` is their union. A
-cycle's `apply` takes a `PreparedHierarchy` and recurses over `fine` down to `coarsest`
-without matching on level kinds; the one runtime `HierarchyNotPreparedError` check sits
-at `apply`'s entry, where a caller can still hand in an unprepared hierarchy. `prepare`
-of a `PreparedHierarchy` returns it unchanged. `assemble_hierarchy(matrices, transfers,
+`MultigridLevel` is their union. `prepare_hierarchy` returns `PreparedLevels`:
+`PreparedFineLevel`s (matrix, transfer, bound smoother) plus a `PreparedCoarsestLevel`
+(matrix, factorized solve); `PreparedLevel` is their union. `cycle.prepare` then decides
+the cycle's `CycleForm` (`Compiled | TorchCycle | Refused`) through its `export`, by
+default `multigrid.cycle.export_registered`: off the native contract
+(`utils.native.native_contract` on the finest matrix) `TorchCycle` (`TorchCycleCause.OFF_CONTRACT`; `keep_torch_cycle` gives `KEPT`), on it the compiler of
+the device registry `CYCLE_EXPORT_BY_DEVICE`, `Refused` for a device with none (see
+`sparse/README.md` for the CPU compiler). `PreparedLevels.exported(form)` gives the
+`PreparedHierarchy` it applies, which holds the `PreparedLevels` and the form and cannot
+be built any other way. A cycle's `apply` takes a `PreparedHierarchy`, runs a `Compiled`
+form for the operands it takes, raises `NativeLoopUnavailable(NO_EXPORT)` for a `Refused`
+form on a float64 CPU right-hand side, rejects an `Undecided` form (left by a move or a
+load until the next `prepare`) with `HierarchyNotPreparedError`, and otherwise recurses
+over `fine` down to `coarsest` without matching on level kinds; the runtime
+`HierarchyNotPreparedError` checks sit at `apply`'s entry, where a caller can still hand
+in an unprepared hierarchy. `KCycle` decides its form the same way, its `CycleShape`
+gamma a `KCycleGamma(threshold)`. Autograd: unsupported (raises `AutogradUnsupported`): every
+`MatrixSetupPreconditioner.setup` checks its matrix at the boundary and stores it detached; every `Preconditioner.apply` and cycle `apply` rejects a tracked residual outside inference mode (solves skip the per-apply check). `prepare` of a `PreparedHierarchy` returns it unchanged when
+its form is unchanged or `Refused`, and exports its levels again otherwise, so
+`AMGPreconditioner` re-derives the form after every move and pickle load without a new
+setup. `assemble_hierarchy(matrices, transfers,
 block_sizes=None)` builds a `MultigridHierarchy` from level matrices, the transfers
 between them and each fine level's block size (one by default). `prepare_hierarchy`
 prepares a `MultigridBlockSmoother` (`BlockGaussSeidelSmoother`) with
@@ -293,9 +318,9 @@ non-positive pivot once, after the loop). `ILUPreconditioner.apply` solves
 directly against the packed `L`/`U` factor (`solve_triangular` reads only its
 own triangle), so it builds no `tril`/`triu`/identity matrices.
 Both factorizations dispatch through `DENSE_IC0_BY_DEVICE` / `DENSE_ILU0_BY_DEVICE`: CPU
-float64 matrices outside autograd run the Rust kernels (`torchalg.utils.native`), which
+float64 matrices run the Rust kernels (`torchalg.utils.native`), which
 apply the same right-looking pivot order, one multiply-subtract per masked entry per
-pivot, over the numpy view of the dense matrix; float32, autograd and accelerator
+pivot, over the numpy view of the dense matrix; float32 and accelerator
 matrices keep the torch elimination, which is also the oracle the native results match.
 
 Weighted-Jacobi damping has two roles with separate parameters, both
@@ -329,8 +354,8 @@ BootCMatch estimate each distinct level matrix once. Adaptive SA also estimates
 inside its prolongator smoothing from the shared `draw` stream, so repeated
 estimates of one matrix start from different vectors and differ at the 1e-5
 level; they are not merged (merging changes the hierarchy). The Krylov loop
-of each Arnoldi pass is chosen per device (`utils.spectral.KRYLOV_BY_DEVICE`).
-On the CPU a float64 CSR matrix outside autograd whose indices fit 32 bits
+of each Arnoldi pass is chosen per device (`utils.spectral.KRYLOV_BY_DEVICE`; a device type it lacks runs the torch loop).
+On the CPU a float64 CSR matrix whose indices fit 32 bits
 (`utils.native.csr_operand`, which narrows int64) runs the
 whole loop in the Rust extension, one call per pass instead of about 530 ATen
 dispatches. It keeps PyAMG's modified Gram-Schmidt order (one dot, then one
@@ -343,7 +368,7 @@ kernel; `eig`'s complex dtype otherwise promoted the operator to complex and sen
 to the torch loop. The estimates differ from the complex restart at rounding level (up to
 2e-9 relative on adaptive SA, lap2d n = 10 000), with identical hierarchy sizes and
 iteration counts. `"cuda"` runs the torch loop with
-classical Gram-Schmidt and one reorthogonalization (`ORTHOGONALIZER_BY_DEVICE`:
+classical Gram-Schmidt and one reorthogonalization (`ORTHOGONALIZER_BY_DEVICE`, whose `"cpu"` entry is modified Gram-Schmidt:
 four block products per step, O(m) launches per pass).
 For `rho ~= 2` the rules give about 0.5 (`1 / rho`) and 0.67 (`(4/3) / rho`); unlike a fixed 0.67 they keep
 the smoother convergent when `rho > 3` (`omega` must stay below `2 / rho`).

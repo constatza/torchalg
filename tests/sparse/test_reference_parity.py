@@ -60,9 +60,10 @@ from tests.support.scipy_reference.models.result import SolverResult as SciPySol
 from tests.support.scipy_reference.preconditioners import CallablePreconditioner
 from tests.support.scipy_reference.preconditioners import Identity as SciPyIdentity
 from tests.support.scipy_reference.scipy_wrapper import SciPyCGSolver
-from torchalg import pcg
+from torchalg import LoopPolicy, pcg
 from torchalg.models import SolverResult
 from torchalg.monitoring import TraceMode
+from torchalg.multigrid import VCycle, keep_torch_cycle
 from torchalg.multigrid.protocols import MultigridSmoother
 from torchalg.preconditioners.implementations.amg.hierarchy import (
     MultigridHierarchy,
@@ -88,6 +89,7 @@ from torchalg.sparse.preconditioners.amg.aggregation import (
     sparse_standard_aggregation,
     sparse_strong_aggregation,
 )
+from torchalg.sparse.preconditioners.amg.coarse_solve import dense_pseudo_inverse_coarse_solver
 from torchalg.sparse.preconditioners.amg.coarsening import AggregationCoarsening
 from torchalg.sparse.preconditioners.amg.smoothers import (
     BlockGaussSeidelSmoother,
@@ -519,7 +521,15 @@ def _assert_block_cycle_matches_pyamg(
     One cycle agrees within rounding and the PCG counts are equal. Must run before
     ``with_pointwise_gauss_seidel`` changes ``reference``'s smoothers.
     """
-    cycle = prebuilt_cycle(BlockGaussSeidelSmoother())
+    # The block sweeps have no native form: on the native contract only the torch cycle
+    # (``keep_torch_cycle``) applies them; ``prebuilt_cycle``'s shape otherwise.
+    cycle = VCycle(
+        BlockGaussSeidelSmoother(),
+        n_pre=1,
+        n_post=1,
+        coarse_solver_factory=dense_pseudo_inverse_coarse_solver,
+        export=keep_torch_cycle,
+    )
     prepared = cycle.prepare(hierarchy)
     conditions = hierarchy_conditions([level.A.toarray() for level in reference.levels])
     assert_within_rounding(
@@ -549,6 +559,8 @@ def _pcg_iterations(
         rtol=PCG_RTOL,
         atol=0.0,
         trace_mode=TraceMode.MINIMAL,
+        # A matvec-callable preconditioner (PyAMG's cycle) has no native form.
+        loop=LoopPolicy.TORCH,
     )
     assert result.converged
     return result.iterations

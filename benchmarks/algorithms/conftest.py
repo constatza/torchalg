@@ -17,11 +17,14 @@ from benchmarks.algorithms.registry import (
     make_rhs_block,
     pod_snapshots,
 )
-from benchmarks.cases import MatrixCase, default_cases, large_csr_cases
+from benchmarks.cases import MatrixCase, default_cases, large_csr_cases, target_csr_cases
 
 CASES = (
     *(pytest.param(case, id=case.id) for case in default_cases()),
-    *(pytest.param(case, id=case.id, marks=pytest.mark.slow) for case in large_csr_cases()),
+    *(
+        pytest.param(case, id=case.id, marks=pytest.mark.slow)
+        for case in (*large_csr_cases(), *target_csr_cases())
+    ),
 )
 
 

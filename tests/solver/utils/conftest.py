@@ -547,6 +547,12 @@ def integer_matrix() -> torch.Tensor:
 
 
 @pytest.fixture
+def empty_matrix(torch_dtype: torch.dtype) -> torch.Tensor:
+    """A 0 x 0 floating matrix: nothing to scan, so nothing non-finite."""
+    return torch.empty(0, 0, dtype=torch_dtype)
+
+
+@pytest.fixture
 def non_finite_vector(torch_dtype: torch.dtype) -> torch.Tensor:
     """A length-3 vector containing an ``inf`` entry.
 

@@ -468,11 +468,11 @@ def differentiable_csr(poisson_2d_csr: torch.Tensor) -> torch.Tensor:
     )
 
 
-class TestLibraryTriangularSolveAutogradFallback:
-    """A target that requires grad goes through a level-scheduled fallback."""
+class TestLibraryTriangularSolveTrackedOperand:
+    """A tracked operand (off contract) goes through the level-scheduled torch solve."""
 
     @pytest.mark.parametrize("direction", ["forward", "backward"])
-    def test_fallback_is_built_once_for_a_constant_triangle(
+    def test_level_scheduled_solve_is_built_once_for_a_constant_triangle(
         self,
         poisson_2d_csr: torch.Tensor,
         poisson_2d_target: torch.Tensor,
@@ -487,7 +487,7 @@ class TestLibraryTriangularSolveAutogradFallback:
         assert len(prepared_solve_builds) == 1
 
     @pytest.mark.parametrize("direction", ["forward", "backward"])
-    def test_cached_fallback_gradients_match_level_scheduled(
+    def test_cached_level_scheduled_gradients_match_level_scheduled(
         self,
         poisson_2d_csr: torch.Tensor,
         poisson_2d_target: torch.Tensor,
@@ -507,7 +507,7 @@ class TestLibraryTriangularSolveAutogradFallback:
             assert target.grad is not None
             assert torch.equal(target.grad, expected)
 
-    def test_fallback_is_rebuilt_per_call_for_a_differentiable_triangle(
+    def test_level_scheduled_solve_is_rebuilt_per_call_for_a_differentiable_triangle(
         self, differentiable_csr: torch.Tensor, prepared_solve_builds: list[int]
     ) -> None:
         """The graph to ``values`` is captured at construction, so each call needs its own."""

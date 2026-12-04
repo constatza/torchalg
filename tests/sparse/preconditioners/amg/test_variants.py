@@ -60,8 +60,8 @@ class TestSparseVCycleAMGMultiLevel:
 
         hierarchy = precond._hierarchy
         assert hierarchy is not None
-        assert len(hierarchy.levels) == _N_LEVELS
-        for level in hierarchy.levels:
+        assert len(hierarchy.levels.levels) == _N_LEVELS
+        for level in hierarchy.levels.levels:
             assert level.matrix.is_sparse_csr, "every stored level must stay sparse CSR"
 
     def test_matches_equivalent_dense_preset(

@@ -12,8 +12,8 @@ explicit ``device=`` argument of ``solve()`` bypasses it, and ``solve()`` consul
 for a CPU-resident system matrix: one already on an accelerator stays there, since moving it
 to the CPU would copy it back on every solve.
 
-The two thresholds are provisional: they come from an AMD gfx1030 measurement (the only GPU
-measured so far) and must be re-measured on CUDA.
+The two thresholds come from an RTX 4090 against 4 CPU threads; a machine with a different
+CPU cache or GPU moves the crossover.
 """
 
 from __future__ import annotations
@@ -24,14 +24,25 @@ import torch
 
 from torchalg.preconditioners.base import Placement
 
-# PROVISIONAL: both thresholds come from an AMD gfx1030 (ROCm) measurement, not CUDA; re-measure
-# on CUDA (benchmarks/throughput/device_crossover.py) before trusting them.
-SPMV_GPU_MIN_NNZ = 500_000
-"""Stored entries from which SpMV-bound iterations beat the CPU (a Jacobi-PCG iteration won at
-``n = 90 000``, 450 000 entries, by 1.1 times and at 250 000 by 2.1 times)."""
+# Measured on an RTX 4090 against 4 CPU threads, float64, 3-D 7-point Laplacians. The CPU side of
+# the crossover follows its cache size, so re-measure on a machine with a different CPU.
+SPMV_GPU_MIN_NNZ = 2_500_000
+"""Stored entries from which an SpMV-bound PCG iteration beats the CPU: a Jacobi-PCG iteration
+lost at 1.81 million entries (0.42 against 0.51 ms) and won at 3.55 million (3.15 against
+0.73 ms). The CUDA iteration is launch-bound at about 0.5-0.7 ms whatever the size, while a
+bare SpMV already wins from about 10 000 rows; the loop's per-iteration floor sets the bound.
+
+POD-2G shares this bound although its coarse step is two dense products with the ``n x c``
+basis. On the 3-D 7-point Laplacian at ``n = 10 648`` that step ties the GPU at ``c = 100``
+(0.059 against 0.062 ms) and the whole native CPU iteration takes 0.29 ms, under the CUDA
+floor, so a POD-2G solve stays on the CPU below this stored-entry bound. The coarse step alone
+wins on the GPU from about ``n c = 10^6`` basis entries, once the basis leaves the CPU cache;
+the stored-entry bound does not track that size."""
 
 DENSE_GPU_MIN_N = 2_000
-"""Rows from which dense products beat the CPU (GEMV won 22 times at ``n = 2 744``)."""
+"""Rows from which dense products beat the CPU (``A @ Φ`` with 100 columns won 3.4 times at
+``n = 2 940``; a dense 100 x 100 LU factorization still loses 6 times, so this is for products,
+not factorizations)."""
 
 _CPU = torch.device("cpu")
 _CUDA = torch.device("cuda")

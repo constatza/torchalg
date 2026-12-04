@@ -182,18 +182,3 @@ class TestICholeskyPreconditionerShapes:
         assert precond._state().operator is previous_operator
         assert precond._state().solves is previous_cache
         torch.testing.assert_close(precond.apply(residual), expected)
-
-    def test_cached_state_preserves_autograd(
-        self,
-        differentiable_factor: tuple[torch.Tensor, torch.Tensor],
-        torch_dtype: torch.dtype,
-    ) -> None:
-        """Setup-time transpose materialization does not detach factor values."""
-        factor, values = differentiable_factor
-        residual = torch.ones(factor.shape[0], dtype=torch_dtype, requires_grad=True)
-        precond = ICholeskyPreconditioner().setup(factor)
-
-        precond.apply(residual).sum().backward()
-
-        assert values.grad is not None
-        assert residual.grad is not None

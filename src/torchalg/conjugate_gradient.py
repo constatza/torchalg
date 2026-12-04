@@ -23,17 +23,37 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from typing import assert_never
 
 import torch
 
-from torchalg._native_pcg import pcg_plan, run_pcg_plan
-from torchalg.base import DEFAULT_ATOL, DEFAULT_RTOL, IterativeSolverBase, LinearSystemOperator
+from torchalg._native_pcg import PcgPlan, native_apply, pcg_plan, run_pcg_plan
+from torchalg.base import (
+    DEFAULT_ATOL,
+    DEFAULT_RTOL,
+    IterativeSolverBase,
+    LinearSystemOperator,
+    NativeAttempt,
+    NativeFinal,
+    NativeRefusal,
+)
 from torchalg.models.diagnostics import TerminationDiagnostics
+from torchalg.models.execution import (
+    DesignatedReason,
+    ExecutionReport,
+    LoopPolicy,
+    RefusalReason,
+    TorchLoop,
+)
 from torchalg.models.history import DirectionHistory
 from torchalg.models.result import SolverResult
 from torchalg.models.state import CGState, SolverState
 from torchalg.monitoring import IterationHistory, TraceMode
-from torchalg.preconditioners.base import Identity, Preconditioner
+from torchalg.preconditioners.base import (
+    Identity,
+    Preconditioner,
+    require_fixed_preconditioner,
+)
 from torchalg.strategies.convergence import (
     CombinedToleranceCriterion,
     IConvergenceCriterion,
@@ -87,10 +107,8 @@ def _read_norms(
     """Read the final residual and right-hand-side norms as floats, once.
 
     Two tensors come back stacked in one host transfer instead of one
-    synchronization each. Both are detached first: ``float()`` of a
-    gradient-tracked scalar warns in ``differentiable=True`` solves, and the
-    result's norms are non-differentiable telemetry, so the returned
-    solution's graph is untouched.
+    synchronization each. Both are detached first, so ``tolist()`` reads
+    plain values.
     """
     if isinstance(residual_norm, torch.Tensor) and isinstance(rhs_norm, torch.Tensor):
         residual, rhs = torch.stack([residual_norm.detach(), rhs_norm.detach()]).tolist()
@@ -123,6 +141,7 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
         convergence_criterion: IConvergenceCriterion | None = None,
         iteration_history: IterationHistory | None = None,
         trace_mode: TraceMode = TraceMode.MINIMAL,
+        loop: LoopPolicy = LoopPolicy.AUTO,
     ) -> None:
         """Initialize CG solver."""
         self.direction_strategy = direction_strategy
@@ -131,7 +150,7 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
             rtol=DEFAULT_RTOL,
             atol=DEFAULT_ATOL,
         )
-        super().__init__(iteration_history=iteration_history, trace_mode=trace_mode)
+        super().__init__(iteration_history=iteration_history, trace_mode=trace_mode, loop=loop)
 
     def _initialize_state(
         self,
@@ -186,32 +205,44 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
         b: torch.Tensor,
         x0: torch.Tensor | None,
         maxiter: int,
-    ) -> CGState | None:
+    ) -> NativeAttempt[CGState]:
         """Run the whole loop in the extension when ``pcg_plan`` accepts the solve.
 
-        The extension returns the final vectors and every iteration's residual norm,
-        energy decrement and, given ``x_exact``, A-norm error; they are logged as the torch
-        loop logs them, and the state they form goes through the same ``_build_result``. A
-        loop that met a non-finite ``(r, w)`` or ``(d, q)``, or a non-finite error, returns
-        ``None`` before logging anything, so the solve reruns in torch, which recomputes
-        such a value with rescaled dots.
+        The plan's outcome is matched once, here: a ``DesignatedReason`` runs the torch
+        loop, a ``RefusalReason`` raises (through ``NativeRefusal``), a plan runs.
         """
         plan = pcg_plan(
             direction_strategy=self.direction_strategy,
             criterion=self.convergence_criterion,
-            trace_mode=self.trace_mode,
             x_exact=self.iteration_history.x_exact,
             preconditioner=self.preconditioner,
             matrix=A,
             b=b,
             x0=x0,
         )
-        if plan is None:
-            return None
+        match plan:
+            case DesignatedReason():
+                return TorchLoop(plan)
+            case RefusalReason():
+                return NativeRefusal(plan)
+            case PcgPlan():
+                return self._run_plan(plan, b, maxiter)
+            case unreachable:
+                assert_never(unreachable)
+
+    def _run_plan(self, plan: PcgPlan, b: torch.Tensor, maxiter: int) -> NativeAttempt[CGState]:
+        """Run ``plan`` in the extension and log it as the torch loop logs its iterations.
+
+        The extension returns the final vectors and every iteration's residual norm,
+        energy decrement and, given ``x_exact``, A-norm error; the state they form goes
+        through the same ``_build_result``. A loop that met a non-finite ``(r, w)`` or
+        ``(d, q)``, or a non-finite error, refuses (``NATIVE_NON_FINITE``) before logging
+        anything.
+        """
         rhs_norm = self.convergence_criterion.norm(b)
         run = run_pcg_plan(plan, float(rhs_norm), maxiter)
         if run.needs_torch_rerun:
-            return None
+            return NativeRefusal(RefusalReason.NATIVE_NON_FINITE)
         norms = run.residual_norms.tolist()
         energies: list[float | None] = [None, *run.energy_decrements.tolist()]
         errors: list[float | None] = run.error_norms.tolist() or [None] * len(norms)
@@ -223,7 +254,7 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
                 energy_decrement=energy_decrement,
                 error_norm=error_norm,
             )
-        return CGState(
+        state = CGState(
             iteration=run.iterations,
             converged=run.status is native.PcgStatus.CONVERGED,
             breakdown=False,
@@ -241,6 +272,7 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
             rw_prev=torch.tensor(run.rw, dtype=b.dtype),
             energy_decrement=run.energy_decrements[-1] if run.iterations else None,
         )
+        return NativeFinal(state, native_apply(plan.preconditioner))
 
     def _iterate_step(
         self,
@@ -435,6 +467,8 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
         rtol: float,
         atol: float,
         maxiter: int | None = None,
+        *,
+        execution: ExecutionReport,
     ) -> SolverResult:
         """Build immutable solver result from final state and telemetry."""
         solution_valid = check_solution_validity(state.u)
@@ -446,9 +480,6 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
         (
             residual_abs_hist,
             residual_rel_hist,
-            residual_vectors,
-            solution_vectors,
-            direction_vectors,
             error_history_a_norm,
             energy_decrements,
         ) = self._extract_histories_from_iteration_history(rhs_norm_float)
@@ -466,6 +497,7 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
             residual_abs=residual_norm_float,
             rhs_norm=rhs_norm_float,
             breakdown=breakdown,
+            execution=execution,
             info=self._info_code(converged, breakdown, state, maxiter),
             residual_history_rel=residual_rel_hist,
             residual_history_abs=residual_abs_hist,
@@ -474,9 +506,6 @@ class ConjugateGradientSolver(IterativeSolverBase[CGState]):
             maxiter=maxiter,
             diagnostics=diagnostics,
             stopping_criterion=stopping_criterion,
-            residual_vectors=residual_vectors,
-            solution_vectors=solution_vectors,
-            direction_vectors=direction_vectors,
             error_history_a_norm=error_history_a_norm,
             energy_decrements=energy_decrements,
         )
@@ -603,8 +632,15 @@ class PCGSolver(ConjugateGradientSolver):
         beta_formula: str = "fletcher_reeves",
         iteration_history: IterationHistory | None = None,
         trace_mode: TraceMode = TraceMode.MINIMAL,
+        loop: LoopPolicy = LoopPolicy.AUTO,
     ) -> None:
-        """Initialize PCG solver."""
+        """Initialize PCG solver.
+
+        Raises:
+            ValueError: If ``preconditioner`` requires flexible CG (use ``FCGSolver``).
+        """
+        if preconditioner is not None:
+            require_fixed_preconditioner(preconditioner, "PCG")
         self.reorthogonalization = reorthogonalization
         self.beta_formula = beta_formula
         base_strategy = TwoTermRecurrenceStrategy(beta_formula=beta_formula)
@@ -618,6 +654,7 @@ class PCGSolver(ConjugateGradientSolver):
             convergence_criterion=convergence_criterion,
             iteration_history=iteration_history,
             trace_mode=trace_mode,
+            loop=loop,
         )
 
 
@@ -641,6 +678,7 @@ class FCGSolver(ConjugateGradientSolver):
         convergence_criterion: IConvergenceCriterion | None = None,
         iteration_history: IterationHistory | None = None,
         trace_mode: TraceMode = TraceMode.MINIMAL,
+        loop: LoopPolicy = LoopPolicy.AUTO,
     ) -> None:
         """Initialize FCG solver."""
         self.orthogonalization = orthogonalization
@@ -650,4 +688,5 @@ class FCGSolver(ConjugateGradientSolver):
             convergence_criterion=convergence_criterion,
             iteration_history=iteration_history,
             trace_mode=trace_mode,
+            loop=loop,
         )

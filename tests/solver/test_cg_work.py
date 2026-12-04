@@ -19,9 +19,10 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from tests.support.dispatch_counter import DispatchCounter
-from torchalg import _native_pcg, flexible_cg, pcg
+from torchalg import LoopPolicy, flexible_cg, pcg
 from torchalg.base import DEFAULT_RTOL
 from torchalg.conjugate_gradient import FCGSolver, PCGSolver
+from torchalg.models.execution import ExecutionReport
 from torchalg.models.history import DirectionWindow
 from torchalg.strategies.orthogonalization import (
     DEFAULT_M_MAX,
@@ -264,28 +265,6 @@ class TestEquivalence:
         for observed, reference in zip(result.residual_history_abs, expected, strict=True):
             assert math.isclose(observed, reference, rel_tol=FCG_ROUNDING_RTOL, abs_tol=1e-13)
 
-    def test_differentiable_fcg_backpropagates_through_the_buffered_history(
-        self, spd_matrix: torch.Tensor, rhs: torch.Tensor
-    ) -> None:
-        """Autograd must not see the in-place buffer writes; d sum(x)/db = A^-1 1."""
-        tracked_rhs = rhs.clone().requires_grad_(True)
-        solution, result = flexible_cg(
-            spd_matrix,
-            tracked_rhs,
-            m_max=4,
-            maxiter=3 * SYSTEM_SIZE,
-            rtol=1e-12,
-            atol=1e-14,
-            differentiable=True,
-        )
-        assert result.converged
-
-        solution.sum().backward()
-
-        assert tracked_rhs.grad is not None
-        expected = torch.linalg.solve(spd_matrix, torch.ones_like(rhs))
-        torch.testing.assert_close(tracked_rhs.grad, expected, rtol=1e-6, atol=1e-8)
-
 
 MARGINAL_ITERATIONS = 4
 PCG_SYNCS_PER_ITERATION = 1
@@ -510,7 +489,7 @@ class TestStructuralCost:
         assert (long.launches - short.launches) <= launches_bound * MARGINAL_ITERATIONS
 
     def test_result_reads_both_norms_in_one_transfer(
-        self, spd_matrix: torch.Tensor, rhs: torch.Tensor
+        self, spd_matrix: torch.Tensor, rhs: torch.Tensor, execution_report: ExecutionReport
     ) -> None:
         """Only the validity and convergence tests read one flag each.
 
@@ -525,32 +504,17 @@ class TestStructuralCost:
             )
             counter = DispatchCounter()
             with counter:
-                result = solver._build_result(state, DEFAULT_RTOL, NO_TOLERANCE, maxiter=ITERATIONS)
+                result = solver._build_result(
+                    state,
+                    DEFAULT_RTOL,
+                    NO_TOLERANCE,
+                    maxiter=ITERATIONS,
+                    execution=execution_report,
+                )
 
         assert counter.syncs == RESULT_FLAG_READS
         assert result.rhs_norm == float(torch.linalg.norm(rhs))
         assert result.residual_abs == float(state.residual_norm)
-
-    def test_differentiable_pcg_backpropagates(
-        self, spd_matrix: torch.Tensor, rhs: torch.Tensor
-    ) -> None:
-        """The fused updates stay on the autograd tape; d sum(x)/db = A^-1 1."""
-        tracked_rhs = rhs.clone().requires_grad_(True)
-        solution, result = pcg(
-            spd_matrix,
-            tracked_rhs,
-            maxiter=3 * SYSTEM_SIZE,
-            rtol=1e-12,
-            atol=1e-14,
-            differentiable=True,
-        )
-        assert result.converged
-
-        solution.sum().backward()
-
-        assert tracked_rhs.grad is not None
-        expected = torch.linalg.solve(spd_matrix, torch.ones_like(rhs))
-        torch.testing.assert_close(tracked_rhs.grad, expected, rtol=1e-6, atol=1e-8)
 
 
 class IndexWidthRecorder(TorchDispatchMode):
@@ -607,16 +571,22 @@ class TestSystemMatrixIndexWidth:
         torch.testing.assert_close(narrow_u, wide_u, rtol=1e-12, atol=0.0)
 
     def test_spmv_sees_int32_indices_and_the_callers_matrix_keeps_int64(
-        self, spd_csr: torch.Tensor, rhs: torch.Tensor, monkeypatch: pytest.MonkeyPatch
+        self, spd_csr: torch.Tensor, rhs: torch.Tensor
     ) -> None:
         """The wrapped matvec narrows; the user's object is neither replaced nor mutated.
 
-        The torch loop is kept: the native loop dispatches no SpMV to record.
+        The torch loop is pinned: the native loop dispatches no SpMV to record.
         """
-        monkeypatch.setattr(_native_pcg, "NATIVE_PCG_BY_DEVICE", {})
         recorder = IndexWidthRecorder()
         with recorder:
-            pcg(spd_csr, rhs, maxiter=ITERATIONS, rtol=NO_TOLERANCE, atol=NO_TOLERANCE)
+            pcg(
+                spd_csr,
+                rhs,
+                maxiter=ITERATIONS,
+                rtol=NO_TOLERANCE,
+                atol=NO_TOLERANCE,
+                loop=LoopPolicy.TORCH,
+            )
 
         assert recorder.index_dtypes
         assert set(recorder.index_dtypes) == {torch.int32}
@@ -633,23 +603,3 @@ class TestSystemMatrixIndexWidth:
         assert result.converged
         residual = torch.linalg.norm(spd_matrix @ solution - rhs)
         assert residual <= 10 * DEFAULT_RTOL * torch.linalg.norm(rhs)
-
-    def test_differentiable_csr_system_keeps_its_graph(
-        self, spd_matrix: torch.Tensor, rhs: torch.Tensor
-    ) -> None:
-        """A CSR matrix that requires grad is not rebuilt, so gradients still reach it."""
-        values = spd_matrix.to_sparse_csr().values().clone().requires_grad_(True)
-        csr = spd_matrix.to_sparse_csr()
-        tracked = torch.sparse_csr_tensor(
-            csr.crow_indices(),
-            csr.col_indices(),
-            values,
-            csr.shape,
-            check_invariants=False,
-        )
-
-        solution, _ = pcg(tracked, rhs, maxiter=3 * SYSTEM_SIZE, differentiable=True)
-        solution.sum().backward()
-
-        assert values.grad is not None
-        assert bool(torch.isfinite(values.grad).all())

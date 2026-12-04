@@ -15,6 +15,8 @@ from torchalg.placement import (
     placement_problem,
 )
 from torchalg.preconditioners.base import Identity, Placement
+from torchalg.preconditioners.implementations.amg.amg import AMGPreconditioner
+from torchalg.preconditioners.implementations.pod.variants import pod2g_preconditioner
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -23,12 +25,48 @@ if TYPE_CHECKING:
 
 CPU = torch.device("cpu")
 CUDA = torch.device("cuda")
+LATTICE_SIDE = 22
+"""22^3 = 10 648 rows: the largest benchmark size, where POD-2G still stays on the CPU."""
+POD_RANK = 100
+POD_SNAPSHOTS = 200
 
 
 @pytest.fixture
 def tridiagonal_spd_small_torch(tridiagonal_spd_small: NDArray, to_torch: ToTorch) -> torch.Tensor:
     """Small SPD tridiagonal matrix as a float64 dense tensor."""
     return to_torch(tridiagonal_spd_small, dtype=torch.float64)
+
+
+@pytest.fixture
+def lattice_laplacian_csr() -> torch.Tensor:
+    """3-D 7-point Laplacian on a ``LATTICE_SIDE``-cube lattice, float64 CSR."""
+    index = torch.arange(LATTICE_SIDE**3).reshape(LATTICE_SIDE, LATTICE_SIDE, LATTICE_SIDE)
+    diagonal = index.flatten()
+    rows, cols, values = [diagonal], [diagonal], [torch.full(diagonal.shape, 6.0)]
+    for dim in range(3):
+        left = index.narrow(dim, 0, LATTICE_SIDE - 1).flatten()
+        right = index.narrow(dim, 1, LATTICE_SIDE - 1).flatten()
+        rows += [left, right]
+        cols += [right, left]
+        values += [torch.full(left.shape, -1.0)] * 2
+    n = LATTICE_SIDE**3
+    coo = torch.sparse_coo_tensor(
+        torch.stack([torch.cat(rows), torch.cat(cols)]),
+        torch.cat(values).to(torch.float64),
+        (n, n),
+        check_invariants=False,
+    )
+    return coo.coalesce().to_sparse_csr()
+
+
+@pytest.fixture
+def pod2g(test_seed: int) -> AMGPreconditioner:
+    """POD-2G fit on seeded random snapshots; placement reads no setup state."""
+    generator = torch.Generator().manual_seed(test_seed)
+    snapshots = torch.randn(
+        POD_SNAPSHOTS, LATTICE_SIDE**3, generator=generator, dtype=torch.float64
+    )
+    return pod2g_preconditioner(snapshots, rank=POD_RANK)
 
 
 @pytest.fixture
@@ -66,6 +104,16 @@ def test_spmv_bound_switches_at_nnz_threshold() -> None:
     above = PlacementProblem(n=1000, nnz=SPMV_GPU_MIN_NNZ, kind=Placement.SPMV_BOUND)
     assert choose_device(below) == CPU
     assert choose_device(above) == CUDA
+
+
+@pytest.mark.usefixtures("cuda_visible")
+def test_pod2g_on_csr_up_to_10k_rows_stays_on_cpu(
+    lattice_laplacian_csr: torch.Tensor, pod2g: AMGPreconditioner
+) -> None:
+    """POD-2G's dense coarse step does not pull a 10 648-row CSR solve onto the GPU."""
+    problem = placement_problem(lattice_laplacian_csr, pod2g)
+    assert problem.kind is Placement.SPMV_BOUND
+    assert choose_device(problem) == CPU
 
 
 @pytest.mark.usefixtures("cuda_visible")

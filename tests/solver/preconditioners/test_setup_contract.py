@@ -13,7 +13,7 @@ import pytest
 import torch
 
 from torchalg.multigrid import AMGPreconditioner
-from torchalg.preconditioners.base import PreconditionerNotReadyError
+from torchalg.preconditioners.base import Linearity, PreconditionerNotReadyError
 from torchalg.preconditioners.implementations.amg import AggregationCoarsening, JacobiSmoother
 from torchalg.preconditioners.implementations.amg.cycle import VCycle
 from torchalg.preconditioners.implementations.callable import CallablePreconditioner
@@ -103,7 +103,7 @@ class TestReadinessIsDerivedFromState:
 
     def test_static_preconditioners_are_ready_at_construction(self) -> None:
         assert Identity().is_ready
-        assert CallablePreconditioner(lambda residual: residual).is_ready
+        assert CallablePreconditioner(lambda residual: residual, Linearity.LINEAR).is_ready
 
     def test_failed_setup_keeps_the_previous_prepared_state(
         self, well_conditioned_matrix: torch.Tensor, non_spd_matrix_2x2_torch: torch.Tensor

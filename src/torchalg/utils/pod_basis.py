@@ -8,6 +8,7 @@ from typing import assert_never
 
 import torch
 
+from torchalg.utils.grad_mode import reject_autograd
 from torchalg.utils.validation import is_symmetric_within_rounding, projection_rounding_scale
 
 
@@ -480,6 +481,7 @@ def compute_pod_basis(
           Methods in Engineering, 125(2), e7372. doi:10.1002/nme.7372 (preprint
           arXiv:2207.02543, 2022).
     """
+    reject_autograd(snapshots)
     n_samples, n_dofs = snapshots.shape
     max_rank = min(n_samples, n_dofs)
 
@@ -606,6 +608,7 @@ def compute_ritz_basis(
         - Saad, Y. (2011). Numerical Methods for Large Eigenvalue Problems, 2nd ed.
           SIAM (the Rayleigh-Ritz procedure).
     """
+    reject_autograd(snapshots, matrix)
     max_rank = min(snapshots.shape)
     if not 1 <= rank <= max_rank:
         raise ValueError(f"rank must be in [1, min(n_samples, n_dofs)={max_rank}], got {rank}")

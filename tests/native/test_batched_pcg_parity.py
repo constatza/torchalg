@@ -1,11 +1,13 @@
 """Parity and dispatch of the native batched PCG loop (``BatchedPCGSolver`` on the CPU).
 
-A float64 CSR solve or trace whose preconditioner is an IC(0), ILU(0) or
-incomplete-Cholesky triangular pair or a Gauss-Seidel AMG cycle runs ``native.pcg_block``.
+A float64 CSR solve or trace whose preconditioner is the identity, sparse Jacobi, an
+IC(0), ILU(0) or incomplete-Cholesky triangular pair, a Gauss-Seidel AMG cycle or a
+hand-built POD-2G cycle runs ``native.pcg_block``.
 Column ``j`` must equal the native single-column loop on ``B[:, j]`` bitwise, and every
 traced iterate must agree with the torch batched loop to ``rel <= 1e-10`` normwise
-(residuals relative to ``||B||``). The identity and sparse Jacobi export to the
-single-column loop but keep the torch batched loop, as does anything else.
+(residuals relative to ``||B||``). The identity and sparse Jacobi applies run the same
+loop. A float32 Jacobi or triangular pair is widened to float64 at export. Anything else
+off the contract keeps the torch batched loop.
 """
 
 from __future__ import annotations
@@ -16,8 +18,9 @@ from typing import NoReturn
 import pytest
 import torch
 
-from torchalg import BatchedPCGSolver, _native_pcg
-from torchalg.preconditioners.base import Identity, Preconditioner
+from torchalg import BatchedPCGSolver, LoopPolicy, NativeLoopUnavailable, _native_pcg
+from torchalg.models.execution import RefusalReason
+from torchalg.preconditioners.base import Identity, Linearity, Preconditioner
 from torchalg.preconditioners.implementations.callable import CallablePreconditioner
 from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelSmoother
 from torchalg.sparse.preconditioners.amg.variants import vcycle_amg
@@ -27,18 +30,17 @@ from torchalg.sparse.preconditioners.ilu import ILUPreconditioner
 from torchalg.sparse.preconditioners.jacobi import JacobiPreconditioner
 from torchalg.utils import native
 
+from .conftest import Pod2gBuild
+
 _ITERATIONS = 12
 _COLUMNS = 5
 _ITERATE_REL_TOL = 1e-10
 
 type Build = Callable[[torch.Tensor], Preconditioner]
 
-_TORCH_LOOP_PRECONDITIONERS: dict[str, Build] = {
+_PRECONDITIONERS: dict[str, Build] = {
     "identity": lambda _a: Identity(),
     "jacobi": lambda a: JacobiPreconditioner().setup(a),
-}
-
-_PRECONDITIONERS: dict[str, Build] = {
     "ic0": lambda a: IC0Preconditioner().setup(a),
     "ilu": lambda a: ILUPreconditioner().setup(a),
     "icholesky": lambda a: ICholeskyPreconditioner().setup(sparse_ic0(a)),
@@ -46,27 +48,22 @@ _PRECONDITIONERS: dict[str, Build] = {
 }
 
 
-@pytest.fixture(params=list(_PRECONDITIONERS))
-def preconditioner(request: pytest.FixtureRequest, grid_csr: torch.Tensor) -> Preconditioner:
-    return _PRECONDITIONERS[request.param](grid_csr)
+_POD2G = "pod2g"
 
 
-@pytest.fixture(params=list(_TORCH_LOOP_PRECONDITIONERS))
-def torch_loop_preconditioner(
-    request: pytest.FixtureRequest, grid_csr: torch.Tensor
+@pytest.fixture(params=[*_PRECONDITIONERS, _POD2G])
+def preconditioner(
+    request: pytest.FixtureRequest, grid_csr: torch.Tensor, pod2g: Pod2gBuild
 ) -> Preconditioner:
-    return _TORCH_LOOP_PRECONDITIONERS[request.param](grid_csr)
+    """Each preconditioner, and POD2G built by hand (no preset, no ``export``)."""
+    build = pod2g if request.param == _POD2G else _PRECONDITIONERS[request.param]
+    return build(grid_csr)
 
 
 @pytest.fixture
 def block(grid_csr: torch.Tensor) -> torch.Tensor:
     generator = torch.Generator().manual_seed(11)
     return torch.rand(grid_csr.shape[0], _COLUMNS, generator=generator, dtype=torch.float64)
-
-
-@pytest.fixture
-def torch_loop(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_native_pcg, "NATIVE_BATCHED_PCG_BY_DEVICE", {})
 
 
 @pytest.fixture
@@ -83,7 +80,7 @@ def test_columns_equal_the_native_single_column_loop_bitwise(
     grid_csr: torch.Tensor, block: torch.Tensor, preconditioner: Preconditioner
 ) -> None:
     plan = _native_pcg.batched_pcg_plan(matrix=grid_csr, b=block, preconditioner=preconditioner)
-    assert plan is not None
+    assert isinstance(plan, _native_pcg.BatchedPcgPlan)
     x = BatchedPCGSolver(preconditioner).solve(grid_csr, block, iterations=_ITERATIONS)
     for j in range(_COLUMNS):
         column = block[:, j].contiguous()
@@ -101,13 +98,10 @@ def test_trace_matches_the_torch_loop_per_iterate(
     grid_csr: torch.Tensor,
     block: torch.Tensor,
     preconditioner: Preconditioner,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     solver = BatchedPCGSolver(preconditioner)
     got = solver.trace(grid_csr, block, iterations=_ITERATIONS)
-    with monkeypatch.context() as patch:
-        patch.setattr(_native_pcg, "NATIVE_BATCHED_PCG_BY_DEVICE", {})
-        want = solver.trace(grid_csr, block, iterations=_ITERATIONS)
+    want = solver.trace(grid_csr, block, iterations=_ITERATIONS, loop=LoopPolicy.TORCH)
     assert got.residuals.shape == want.residuals.shape == (_ITERATIONS + 1, *block.shape)
     assert torch.equal(got.residuals[0], block)
     assert torch.equal(got.iterates[0], torch.zeros_like(block))
@@ -139,25 +133,64 @@ class TestTorchLoopOperands:
     def test_float32(self, grid_csr: torch.Tensor, block: torch.Tensor) -> None:
         BatchedPCGSolver().solve(grid_csr.to(torch.float32), block.float(), iterations=2)
 
-    def test_identity_and_jacobi(
-        self, grid_csr: torch.Tensor, block: torch.Tensor, torch_loop_preconditioner: Preconditioner
-    ) -> None:
-        assert _native_pcg.preconditioner_export(torch_loop_preconditioner) is not None
-        plan = _native_pcg.batched_pcg_plan(
-            matrix=grid_csr, b=block, preconditioner=torch_loop_preconditioner
-        )
-        assert plan is None
-        BatchedPCGSolver(torch_loop_preconditioner).solve(grid_csr, block, iterations=2)
-
-    def test_preconditioner_without_an_export(
+    def test_preconditioner_without_an_export_is_refused(
         self, grid_csr: torch.Tensor, block: torch.Tensor
     ) -> None:
-        BatchedPCGSolver(CallablePreconditioner(lambda r: r)).solve(grid_csr, block, iterations=2)
+        with pytest.raises(NativeLoopUnavailable) as raised:
+            BatchedPCGSolver(CallablePreconditioner(lambda r: r, Linearity.LINEAR)).solve(
+                grid_csr, block, iterations=2
+            )
+        assert raised.value.reason is RefusalReason.NO_EXPORT
 
 
-@pytest.mark.usefixtures("torch_loop")
-def test_unregistered_device_keeps_the_torch_loop(
-    grid_csr: torch.Tensor, block: torch.Tensor, preconditioner: Preconditioner
+def test_unregistered_device_is_the_device_refusal(
+    grid_csr: torch.Tensor,
+    block: torch.Tensor,
+    preconditioner: Preconditioner,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(_native_pcg, "NATIVE_BATCHED_PCG_BY_DEVICE", {})
     plan = _native_pcg.batched_pcg_plan(matrix=grid_csr, b=block, preconditioner=preconditioner)
-    assert plan is None
+    assert plan is RefusalReason.NO_DEVICE_LOOP
+
+
+@pytest.mark.parametrize("name", ["jacobi", "ic0", "ilu", "icholesky"])
+def test_float32_preconditioner_runs_the_native_batched_loop(
+    name: str, grid_csr: torch.Tensor, block: torch.Tensor
+) -> None:
+    """The export widens a float32 factor exactly, so the loop equals its float64 twin."""
+    single = grid_csr.to(torch.float32)
+    builders: dict[str, Build] = {
+        "jacobi": lambda a: JacobiPreconditioner().setup(a),
+        "ic0": lambda a: IC0Preconditioner().setup(a),
+        "ilu": lambda a: ILUPreconditioner().setup(a),
+        "icholesky": lambda a: ICholeskyPreconditioner().setup(sparse_ic0(a)),
+    }
+    narrow = builders[name](single)
+    assert isinstance(narrow, torch.nn.Module)
+    wide = builders[name](single)
+    assert isinstance(wide, torch.nn.Module)
+    wide = wide.to(torch.float64)
+    plan = _native_pcg.batched_pcg_plan(matrix=grid_csr, b=block, preconditioner=narrow)
+    assert isinstance(plan, _native_pcg.BatchedPcgPlan)
+    got = BatchedPCGSolver(narrow).solve(grid_csr, block, iterations=_ITERATIONS)
+    want = BatchedPCGSolver(wide).solve(
+        grid_csr, block, iterations=_ITERATIONS, loop=LoopPolicy.TORCH
+    )
+    assert _relative(got, want, want) <= _ITERATE_REL_TOL
+
+
+def test_solver_keeps_one_scratch_across_block_shapes(
+    grid_csr: torch.Tensor, block: torch.Tensor
+) -> None:
+    """The solver creates its scratch on the first native solve and reuses it, bitwise."""
+    solver = BatchedPCGSolver()
+    assert solver._scratch is None
+    wide = solver.solve(grid_csr, block, iterations=_ITERATIONS)
+    scratch = solver._scratch
+    assert scratch is not None
+    narrow = solver.solve(grid_csr, block[:, :2].contiguous(), iterations=_ITERATIONS)
+    again = solver.solve(grid_csr, block, iterations=_ITERATIONS)
+    assert solver._scratch is scratch
+    assert torch.equal(again, wide)
+    assert torch.equal(narrow, wide[:, :2])

@@ -26,6 +26,8 @@ from torchalg.multigrid.hierarchy import (
     PreparedCoarsestLevel,
     PreparedFineLevel,
     PreparedHierarchy,
+    PreparedLevels,
+    TorchCycle,
     assemble_hierarchy,
     build_hierarchy,
     prepare_hierarchy,
@@ -160,9 +162,10 @@ class TestPreparedHierarchyTypes:
         prepared = prepare_hierarchy(built, JacobiSmoother(), lu_coarse_solver)
 
         assert isinstance(built, MultigridHierarchy)
-        assert isinstance(prepared, PreparedHierarchy)
+        assert isinstance(prepared, PreparedLevels)
         assert all(isinstance(level, PreparedFineLevel) for level in prepared.levels[:-1])
         assert isinstance(prepared.levels[-1], PreparedCoarsestLevel)
+        assert isinstance(prepared.exported(TorchCycle()), PreparedHierarchy)
 
     def test_prepared_levels_carry_their_state_non_optionally(
         self, poisson_matrix: torch.Tensor, coarsening: AggregationCoarsening
@@ -178,14 +181,17 @@ class TestPreparedHierarchyTypes:
         assert fine.smoother.residual(rhs, torch.zeros_like(rhs)).shape == rhs.shape
         assert callable(coarsest.coarse_solve)
 
-    def test_preparing_a_prepared_hierarchy_returns_it_unchanged(
+    def test_preparing_a_prepared_hierarchy_returns_its_levels_unchanged(
         self, poisson_matrix: torch.Tensor, coarsening: AggregationCoarsening
     ) -> None:
         prepared = prepare_hierarchy(
             build_hierarchy(poisson_matrix, coarsening, 3), JacobiSmoother(), lu_coarse_solver
-        )
+        ).exported(TorchCycle())
 
-        assert prepare_hierarchy(prepared, JacobiSmoother(), lu_coarse_solver) is prepared
+        again = prepare_hierarchy(prepared, JacobiSmoother(), lu_coarse_solver)
+
+        assert again.fine is prepared.fine
+        assert again.coarsest is prepared.coarsest
 
 
 class TestHierarchyStructure:
@@ -199,7 +205,7 @@ class TestHierarchyStructure:
 
     @pytest.fixture
     def prepared(self, built: MultigridHierarchy) -> PreparedHierarchy:
-        return prepare_hierarchy(built, JacobiSmoother(), lu_coarse_solver)
+        return prepare_hierarchy(built, JacobiSmoother(), lu_coarse_solver).exported(TorchCycle())
 
     def test_hierarchy_without_a_coarsest_level_cannot_be_constructed(
         self, built: MultigridHierarchy
@@ -209,11 +215,18 @@ class TestHierarchyStructure:
         with pytest.raises(TypeError):
             MultigridHierarchy(built.levels[:-1])  # ty: ignore[missing-argument, invalid-argument-type]
 
-    def test_prepared_hierarchy_without_a_coarsest_level_cannot_be_constructed(
+    def test_prepared_levels_without_a_coarsest_level_cannot_be_constructed(
         self, prepared: PreparedHierarchy
     ) -> None:
         with pytest.raises(TypeError):
-            PreparedHierarchy(prepared.levels[:-1])  # ty: ignore[missing-argument, invalid-argument-type]
+            PreparedLevels(prepared.levels.levels[:-1])  # ty: ignore[missing-argument, invalid-argument-type]
+
+    def test_prepared_hierarchy_is_built_only_by_the_export_transition(
+        self, prepared: PreparedHierarchy
+    ) -> None:
+        with pytest.raises(TypeError, match="exported"):
+            PreparedHierarchy(prepared.levels, TorchCycle())
+        assert prepared.levels.exported(TorchCycle()).levels is prepared.levels
 
     def test_coarsest_level_in_the_middle_is_rejected_at_construction(
         self, built: MultigridHierarchy
@@ -237,21 +250,21 @@ class TestHierarchyStructure:
         self, prepared: PreparedHierarchy
     ) -> None:
         with pytest.raises(TypeError, match=r"fine\[1\]"):
-            PreparedHierarchy(
+            PreparedLevels(
                 (prepared.fine[0], prepared.coarsest),  # ty: ignore[invalid-argument-type]
                 prepared.coarsest,
             )
         with pytest.raises(TypeError, match="coarsest"):
-            PreparedHierarchy(prepared.fine, prepared.fine[0])  # ty: ignore[invalid-argument-type]
+            PreparedLevels(prepared.fine, prepared.fine[0])  # ty: ignore[invalid-argument-type]
 
     def test_prepared_kinds_follow_the_unprepared_kinds(
         self, built: MultigridHierarchy, prepared: PreparedHierarchy
     ) -> None:
         assert len(prepared.fine) == len(built.fine)
-        assert prepared.levels == (*prepared.fine, prepared.coarsest)
+        assert prepared.levels.levels == (*prepared.fine, prepared.coarsest)
         assert all(
             prepared_level.matrix is level.matrix
-            for prepared_level, level in zip(prepared.levels, built.levels, strict=True)
+            for prepared_level, level in zip(prepared.levels.levels, built.levels, strict=True)
         )
 
     @pytest.mark.parametrize("cycle_class", [VCycle, WCycle])

@@ -72,11 +72,15 @@ def test_default_bootcmatch_matches_the_dense_oracle(
     dense = DenseBootCMatchPreconditioner(seed=0).setup(poisson_2d_30_dense)
     sparse = BootCMatchPreconditioner(seed=0).setup(poisson_2d_30_dense.to_sparse_csr())
 
-    dense_sizes = [[level.matrix.shape[0] for level in h.levels] for h in dense.hierarchies]
-    sparse_sizes = [[level.matrix.shape[0] for level in h.levels] for h in sparse.hierarchies]
+    dense_sizes = [[level.matrix.shape[0] for level in h.levels.levels] for h in dense.hierarchies]
+    sparse_sizes = [
+        [level.matrix.shape[0] for level in h.levels.levels] for h in sparse.hierarchies
+    ]
     assert sparse_sizes == dense_sizes
     for dense_h, sparse_h in zip(dense.hierarchies, sparse.hierarchies, strict=True):
-        for dense_level, sparse_level in zip(dense_h.levels, sparse_h.levels, strict=True):
+        for dense_level, sparse_level in zip(
+            dense_h.levels.levels, sparse_h.levels.levels, strict=True
+        ):
             torch.testing.assert_close(sparse_level.matrix.to_dense(), dense_level.matrix)
     torch.testing.assert_close(
         sparse.apply(poisson_2d_30_residual), dense.apply(poisson_2d_30_residual)
@@ -89,7 +93,7 @@ def test_default_coarsens_by_double_pairs_to_the_toms_bound(
     n = poisson_2d_30_dense.shape[0]
     preconditioner = BootCMatchPreconditioner(seed=0).setup(poisson_2d_30_dense.to_sparse_csr())
 
-    sizes = [level.matrix.shape[0] for level in preconditioner.hierarchies[0].levels]
+    sizes = [level.matrix.shape[0] for level in preconditioner.hierarchies[0].levels.levels]
 
     assert sizes[-1] <= toms_max_coarse(n) < sizes[-2]
     assert all(fine >= 3 * coarse for fine, coarse in itertools.pairwise(sizes))

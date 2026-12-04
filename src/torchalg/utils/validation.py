@@ -20,7 +20,10 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
 import torch
+
+_NUMPY_SCANNED = frozenset({torch.float32, torch.float64})
 
 
 def _all_finite(values: torch.Tensor) -> bool:
@@ -32,9 +35,19 @@ def _all_finite(values: torch.Tensor) -> bool:
     temporary and propagates ``nan``, so it is finite exactly when no entry
     is ``nan`` or ``+-inf``. Integer and boolean tensors cannot hold either,
     so they pass without a scan.
+
+    A CPU ``float32``/``float64`` tensor is scanned as ``max`` and ``min`` on
+    its numpy view instead. ATen splits any reduction over 32 768 or more entries
+    across the OpenMP pool, whose threads then spin for milliseconds and compete
+    with the extension's rayon workers for the same cores, which doubled a 4 ms
+    native PCG solve at 49 600 stored entries on 4 cores. The numpy scan is single
+    threaded and 4x faster at that size, equal at 16.8 M entries.
     """
-    if not (values.is_floating_point() or values.is_complex()):
+    if values.numel() == 0 or not (values.is_floating_point() or values.is_complex()):
         return True
+    if values.device.type == "cpu" and values.dtype in _NUMPY_SCANNED:
+        view = values.detach().numpy()
+        return bool(np.isfinite(view.max()) and np.isfinite(view.min()))
     return bool(torch.isfinite(torch.linalg.vector_norm(values.detach(), ord=math.inf)))
 
 

@@ -453,3 +453,20 @@ def pyamg_rho_start(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         np.random, "rand", lambda *shape: _seeded_draw(shape[0]).numpy().reshape(shape)
     )
+
+
+@pytest.fixture
+def elasticity_2d() -> tuple[torch.Tensor, torch.Tensor]:
+    """PyAMG's 2D elasticity on a 12x12 grid: CSR ``A`` and its rigid-body modes ``(n, 3)``."""
+    matrix, modes = pyamg.gallery.linear_elasticity((12, 12))
+    csr = matrix.tocsr()
+    return (
+        torch.sparse_csr_tensor(
+            torch.from_numpy(csr.indptr).long(),
+            torch.from_numpy(csr.indices).long(),
+            torch.from_numpy(csr.data).double(),
+            size=csr.shape,
+            check_invariants=False,
+        ),
+        torch.from_numpy(modes).double(),
+    )

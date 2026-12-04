@@ -1,7 +1,7 @@
 //! Deterministic parallel kernels on one rayon pool sized to torch's thread count.
 //!
 //! Row kernels split rows freely: each output entry has one writer and each row sums in
-//! storage order, so the split cannot change a result. Reductions are the only kernels
+//! a fixed order of its own entries, so the split cannot change a result. Reductions are the only kernels
 //! with a fixed split: [`DOT_CHUNK`]-entry chunks, each summed by [`dense_dot`], partials
 //! added in chunk order. Every result is therefore bitwise the same on any thread count,
 //! which plain rayon `.sum()` would not give even run to run (work stealing moves its
@@ -74,8 +74,8 @@ pub fn install<T: Send>(
     pool(threads)?.install(op)
 }
 
-/// Interleaved partial sums per dot: [`dense_dot`] and the Gauss-Seidel row dot
-/// (`crate::gauss_seidel`) both split on it, each combining the lanes pairwise as
+/// Interleaved partial sums per dot: [`dense_dot`], the CSR product row
+/// (`crate::csr`) and the Gauss-Seidel row dot (`crate::gauss_seidel`) all split on it, each combining the lanes pairwise as
 /// `(0 + 1) + (2 + 3)`, so the combine is written for four.
 pub const LANES: usize = 4;
 
@@ -445,6 +445,15 @@ mod tests {
     /// A seeded, sign-mixed vector whose sums are rounding-sensitive.
     fn vector(n: usize, seed: u64) -> Vec<f64> {
         rough(n, seed, 9)
+    }
+
+    #[test]
+    fn install_runs_on_a_pool_of_exactly_its_size() {
+        for count in [1, 2, 3] {
+            let threads = Threads::new(count).expect("positive");
+            let seen = install(threads, || Ok(rayon::current_num_threads())).expect("pool starts");
+            assert_eq!(seen, count);
+        }
     }
 
     #[test]

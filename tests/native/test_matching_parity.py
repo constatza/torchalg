@@ -170,14 +170,16 @@ def test_float32_weights_stay_torch(
 
 
 def _hierarchy_sizes(preconditioner: BootCMatchPreconditioner) -> list[list[int]]:
-    return [[level.matrix.shape[0] for level in h.levels] for h in preconditioner.hierarchies]
+    return [
+        [level.matrix.shape[0] for level in h.levels.levels] for h in preconditioner.hierarchies
+    ]
 
 
 @pytest.mark.parametrize("grid", ["lap2d_dense", "box3d_dense"])
 def test_hierarchy_and_pcg_iterations_identical(
     grid: str, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from torchalg import pcg
+    from torchalg import LoopPolicy, pcg
 
     matrix = request.getfixturevalue(grid).to_sparse_csr()
     generator = torch.Generator().manual_seed(11)
@@ -188,7 +190,14 @@ def test_hierarchy_and_pcg_iterations_identical(
             seed=3, max_levels=4, max_coarse=4, k_max=4, rho_desired=0.8, max_hierarchies=2
         )
         preconditioner.setup(matrix)
-        _, info = pcg(matrix, rhs, preconditioner=preconditioner, rtol=1e-8, maxiter=300)
+        _, info = pcg(
+            matrix,
+            rhs,
+            preconditioner=preconditioner,
+            rtol=1e-8,
+            maxiter=300,
+            loop=LoopPolicy.TORCH,
+        )
         return _hierarchy_sizes(preconditioner), info.iterations
 
     native_run = run()

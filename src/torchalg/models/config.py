@@ -11,7 +11,7 @@ is not ported yet - porting them now would be dead weight until
 that workflow lands.
 
 ``SolverConfig.trace_mode`` is typed as the literal string values
-``TraceMode`` uses (``"disabled" | "minimal" | "full"`` - see
+``TraceMode`` uses (``"disabled" | "minimal"`` - see
 ``torchalg.monitoring.TraceMode``), rather than importing
 ``TraceMode`` itself: ``torchalg.models`` must not depend on
 ``torchalg.monitoring`` (enforced by ``tach.toml``),
@@ -39,7 +39,7 @@ class SolverConfig:
         rtol (float): Relative tolerance for convergence.
         atol (float): Absolute tolerance for convergence.
         maxiter (int): Maximum number of iterations allowed.
-        trace_mode (Literal["disabled", "minimal", "full"]): Verbosity of
+        trace_mode (Literal["disabled", "minimal"]): Verbosity of
             iteration tracking.
         m_max (int | None): Orthogonalization window size (used by FCG).
         preconditioner (str | None): Name or description of the
@@ -60,7 +60,7 @@ class SolverConfig:
     maxiter: int
     """Maximum number of iterations allowed."""
 
-    trace_mode: Literal["disabled", "minimal", "full"]
+    trace_mode: Literal["disabled", "minimal"]
     """Verbosity of iteration tracking."""
 
     m_max: int | None = None

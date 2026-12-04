@@ -14,7 +14,12 @@ import pytest
 import torch
 
 from torchalg import flexible_cg
-from torchalg.multigrid import KCycle, MultigridCoarsestLevel, MultigridFineLevel, VCycle
+from torchalg.multigrid import (
+    KCycle,
+    MultigridCoarsestLevel,
+    MultigridFineLevel,
+    VCycle,
+)
 from torchalg.multigrid.bootcmatch_setup import toms_max_coarse
 from torchalg.multigrid.coarse_solve import (
     CoarseSolverFactory,
@@ -100,7 +105,9 @@ def smooth_vector_900() -> torch.Tensor:
 
 
 def _level_sizes(preconditioner: BootCMatchPreconditioner | DenseBootCMatch) -> list[list[int]]:
-    return [[level.matrix.shape[0] for level in h.levels] for h in preconditioner.hierarchies]
+    return [
+        [level.matrix.shape[0] for level in h.levels.levels] for h in preconditioner.hierarchies
+    ]
 
 
 def _assert_oracle(
@@ -110,7 +117,9 @@ def _assert_oracle(
 ) -> None:
     assert _level_sizes(sparse) == _level_sizes(dense)
     for dense_h, sparse_h in zip(dense.hierarchies, sparse.hierarchies, strict=True):
-        for dense_level, sparse_level in zip(dense_h.levels, sparse_h.levels, strict=True):
+        for dense_level, sparse_level in zip(
+            dense_h.levels.levels, sparse_h.levels.levels, strict=True
+        ):
             torch.testing.assert_close(sparse_level.matrix.to_dense(), dense_level.matrix)
     torch.testing.assert_close(sparse.apply(residual), dense.apply(residual))
 
@@ -352,8 +361,9 @@ def test_k_cycle_preconditioner_requires_flexible_cg(
 ) -> None:
     k_cycle = SolveCycle.K_CYCLE
     dense = DenseBootCMatch(seed=0, solve_cycle=k_cycle, max_hierarchies=1).setup(poisson_900)
-    sparse = BootCMatchPreconditioner(seed=0, solve_cycle=k_cycle, max_hierarchies=1)
-    sparse.setup(poisson_900.to_sparse_csr())
+    sparse = BootCMatchPreconditioner(seed=0, solve_cycle=k_cycle, max_hierarchies=1).setup(
+        poisson_900.to_sparse_csr()
+    )
 
     assert sparse.requires_flexible_cg
     assert not BootCMatchPreconditioner(seed=0).requires_flexible_cg

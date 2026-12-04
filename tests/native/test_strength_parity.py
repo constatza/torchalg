@@ -176,9 +176,7 @@ def test_native_kernels_are_called(spd_csr: torch.Tensor, monkeypatch: pytest.Mo
     assert calls == ["strength_of_connection", "node_strength", "strength_aggregation"]
 
 
-def test_float32_and_autograd_stay_torch(
-    spd_csr: torch.Tensor, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_float32_stays_torch(spd_csr: torch.Tensor, monkeypatch: pytest.MonkeyPatch) -> None:
     for name in ["strength_of_connection", "node_strength", "strength_aggregation"]:
         monkeypatch.setattr(native, name, lambda *a, **k: 1 / 0)
     single = torch.sparse_csr_tensor(
@@ -188,18 +186,10 @@ def test_float32_and_autograd_stay_torch(
         spd_csr.shape,
         check_invariants=False,
     )
-    tracked = torch.sparse_csr_tensor(
-        spd_csr.crow_indices(),
-        spd_csr.col_indices(),
-        spd_csr.values().clone().requires_grad_(),
-        spd_csr.shape,
-        check_invariants=False,
-    )
 
-    for matrix in (single, tracked):
-        sparse_strength_of_connection(matrix, 0.25)
-        sparse_node_strength(matrix, 1, 0.25)
-        sparse_strong_aggregation(matrix, 0.25)
+    sparse_strength_of_connection(single, 0.25)
+    sparse_node_strength(single, 1, 0.25)
+    sparse_strong_aggregation(single, 0.25)
 
 
 def test_tentative_prolongation_equals_coo_build(spd_csr: torch.Tensor) -> None:

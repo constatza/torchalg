@@ -23,7 +23,10 @@ Lifecycle and state design:
     problem needs. ``_apply`` (the ``nn.Module`` hook that ``.to()``/``.cuda()``/
     ``.double()`` etc. all funnel through) is overridden to move the hierarchy
     (``utils.device.moved_to``), so a preconditioner set up on the CPU stays ready
-    after ``.to("cuda")``.
+    after ``.to("cuda")``. A move or a load leaves the cycle's compiled copy behind, so
+    both hand the moved or loaded levels back to ``cycle.prepare``, which decides the
+    form again without rebuilding a level: a hierarchy that lands on the native contract
+    compiles, never degrading to the torch cycle.
 """
 
 from __future__ import annotations
@@ -41,14 +44,16 @@ from torchalg.preconditioners.base import (
 )
 from torchalg.utils.device import moved_to
 
-from .hierarchy import MultigridHierarchy, PreparedHierarchy, build_hierarchy
+from .cycle import KCycle
+from .hierarchy import MultigridHierarchy, PreparedHierarchy, Refused, build_hierarchy
 from .protocols import CompilesCycle
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import Self
 
-    from .protocols import CoarseningStrategy, CompiledCycle, MultigridCycle
+    from .hierarchy import DecidedForm
+    from .protocols import CoarseningStrategy, MultigridCycle
 
 
 class AMGPreconditioner(MatrixSetupPreconditioner, nn.Module):
@@ -74,7 +79,8 @@ class AMGPreconditioner(MatrixSetupPreconditioner, nn.Module):
         n_levels (int): Total number of levels; must be at least 2
             (2 = one coarse grid).
         linear (bool): Whether the preconditioner is linear (False for
-            neural AMG). Controls ``requires_flexible_cg``.
+            neural AMG). A ``KCycle`` is nonlinear whatever this says. Controls
+            ``requires_flexible_cg``.
 
     Cost:
         Format-agnostic: the formulas hold for any injected coarsening and cycle,
@@ -145,10 +151,11 @@ class AMGPreconditioner(MatrixSetupPreconditioner, nn.Module):
         not made of buffers, so ``fn`` is probed on an empty tensor of the finest matrix's
         device and dtype (no copy of the matrix) and, when that changes either, the whole
         hierarchy (level matrices, transfers, prepared smoothers, the coarse factorization)
-        is moved with ``utils.device.moved_to``. Readiness is kept: setup on the CPU, then
-        move and apply on a GPU. A dtype change casts the prepared state (as ``nn.Module``
-        casts its weights); it is not a re-setup in the new precision. Before ``setup()``
-        there is nothing to move.
+        is moved with ``utils.device.moved_to`` and the cycle decides its form again
+        (``cycle.prepare``: the levels are reused, only the export reruns). Readiness is
+        kept: setup on the CPU, then move and apply on a GPU. A dtype change casts the
+        prepared state (as ``nn.Module`` casts its weights); it is not a re-setup in the new
+        precision. Before ``setup()`` there is nothing to move.
 
         Args:
             fn (Callable): Conversion function applied to each
@@ -160,11 +167,25 @@ class AMGPreconditioner(MatrixSetupPreconditioner, nn.Module):
         """
         result = super()._apply(fn, recurse=recurse)
         if self._hierarchy is not None:
-            fine = self._hierarchy.levels[0].matrix
+            fine = self.matrix
             probe = fn(torch.empty(0, dtype=fine.dtype, device=fine.device))
             if probe.device != fine.device or probe.dtype != fine.dtype:
-                self._hierarchy = moved_to(self._hierarchy, probe.device, probe.dtype)
+                moved = moved_to(self._hierarchy, probe.device, probe.dtype)
+                self._hierarchy = self._cycle.prepare(moved)
         return result
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        """Restore a pickled preconditioner and let its cycle decide the loaded form again.
+
+        A pickle carries no compiled copy (``Compiled.__reduce__``); ``cycle.prepare`` on the
+        loaded levels compiles it again when they are on the native contract.
+
+        Args:
+            state (dict[str, object]): The pickled ``__dict__``.
+        """
+        super().__setstate__(state)
+        if self._hierarchy is not None:
+            self._hierarchy = self._cycle.prepare(self._hierarchy)
 
     # BindableInputs structural implementation ---------------------------------
 
@@ -219,7 +240,7 @@ class AMGPreconditioner(MatrixSetupPreconditioner, nn.Module):
             raise PreconditionerNotReadyError(
                 f"{type(self).__name__}.setup() must be called before the matrix is available."
             )
-        return self._hierarchy.levels[0].matrix
+        return self._hierarchy.levels.levels[0].matrix
 
     @property
     def n_levels(self) -> int:
@@ -235,10 +256,11 @@ class AMGPreconditioner(MatrixSetupPreconditioner, nn.Module):
         """Whether Flexible CG is required.
 
         Returns:
-            bool: ``True`` for neural AMG (non-linear cycle); ``False`` for
+            bool: ``True`` for neural AMG (``linear=False``) or a ``KCycle`` (its
+                inner flexible-CG solve is nonlinear in the residual); ``False`` for
                 classical AMG.
         """
-        return not self._linear
+        return not self._linear or isinstance(self._cycle, KCycle)
 
     def setup(
         self,
@@ -311,16 +333,23 @@ class AMGPreconditioner(MatrixSetupPreconditioner, nn.Module):
             )
         return self._cycle.apply(self._hierarchy, residual)
 
-    def compiled_cycle(self) -> CompiledCycle | None:
-        """The compiled cycle ``apply`` runs, for a solver loop to apply it directly.
+    def cycle_form(self) -> DecidedForm:
+        """How ``apply`` runs, for a solver loop to apply a compiled cycle directly.
 
         Returns:
-            CompiledCycle | None: ``None`` before ``setup``, for a cycle that does not
-                compile, or when the hierarchy holds no compiled cycle of this cycle's shape.
+            DecidedForm: The cycle's form over the prepared hierarchy; ``Refused`` for a
+                custom cycle that exposes no ``form``.
+
+        Raises:
+            PreconditionerNotReadyError: If ``setup()`` has not been called.
         """
-        if self._hierarchy is None or not isinstance(self._cycle, CompilesCycle):
-            return None
-        return self._cycle.compiled(self._hierarchy)
+        if self._hierarchy is None:
+            raise PreconditionerNotReadyError(
+                f"{type(self).__name__}.setup() must be called before cycle_form()."
+            )
+        if not isinstance(self._cycle, CompilesCycle):
+            return Refused()
+        return self._cycle.form(self._hierarchy)
 
     def _make_hierarchy(self, matrix: torch.Tensor) -> MultigridHierarchy:
         """Build the unprepared hierarchy of ``matrix``.

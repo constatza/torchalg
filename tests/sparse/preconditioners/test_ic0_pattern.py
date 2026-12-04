@@ -194,25 +194,6 @@ class TestTransposePermutation:
 
         _assert_same_csr(planned, expected)
 
-    def test_planned_transpose_is_differentiable_through_values(
-        self, poisson_2d_csr: torch.Tensor
-    ) -> None:
-        pattern = analyze_ic0(poisson_2d_csr)
-        values = poisson_2d_csr.values().clone().requires_grad_(True)
-        matrix = torch.sparse_csr_tensor(
-            poisson_2d_csr.crow_indices(),
-            poisson_2d_csr.col_indices(),
-            values,
-            size=poisson_2d_csr.shape,
-            check_invariants=False,
-        )
-        factor = sparse_ic0(matrix, pattern)
-
-        build_sparse_cholesky_solve_cache(factor, pattern).upper.values().sum().backward()
-
-        assert values.grad is not None
-        assert torch.isfinite(values.grad).all()
-
 
 STRUCTURAL_INDEX_FIELDS = (
     "row",

@@ -24,6 +24,7 @@ from types import MappingProxyType
 
 import torch
 
+from torchalg.execution import dispatch
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.sparse.kernels.rowscale import sparse_row_scale
 from torchalg.sparse.kernels.strength import sparse_strength_of_connection
@@ -115,7 +116,7 @@ STRONG_AGGREGATION_BY_DEVICE: Mapping[str, StrongAggregationBuilder] = MappingPr
 )
 """Device type to fused strength-and-aggregation; unlisted devices run the torch path.
 
-CPU runs one Rust call for float64 values outside autograd (the strength graph is never
+CPU runs one Rust call for float64 values (the strength graph is never
 built) and strength then aggregation in torch otherwise."""
 
 
@@ -140,7 +141,7 @@ def sparse_strong_aggregation(matrix: torch.Tensor, theta: float) -> torch.Tenso
         torch.Tensor: Long tensor of length n, the aggregate index of each node, or
             ``-1`` for an isolated node.
     """
-    return STRONG_AGGREGATION_BY_DEVICE.get(matrix.device.type, _torch_strong_aggregation)(
+    return dispatch(STRONG_AGGREGATION_BY_DEVICE, matrix.device, _torch_strong_aggregation)(
         matrix, theta
     )
 
@@ -192,7 +193,7 @@ SMOOTHED_PROLONGATION_BY_DEVICE: Mapping[str, SmoothedProlongation] = MappingPro
 )
 """Device type to prolongation smoothing; unlisted devices run the torch path.
 
-CPU runs one Rust call for float64 CSR operands outside autograd whose sizes fit 32-bit
+CPU runs one Rust call for float64 CSR operands whose sizes fit 32-bit
 indices (the product ``A P0`` on faer, summed in torch's order, then the row scaling and
 the subtraction over the union pattern) and the torch path otherwise."""
 
@@ -220,6 +221,8 @@ def sparse_smoothed_prolongation(
         torch.Tensor: Sparse CSR smoothed prolongation matrix ``P``, shape
             ``(n, n_coarse)``.
     """
-    return SMOOTHED_PROLONGATION_BY_DEVICE.get(matrix.device.type, _torch_smoothed_prolongation)(
-        matrix, tentative, omega
-    )
+    return dispatch(
+        SMOOTHED_PROLONGATION_BY_DEVICE,
+        matrix.device,
+        _torch_smoothed_prolongation,
+    )(matrix, tentative, omega)

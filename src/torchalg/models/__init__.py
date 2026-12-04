@@ -9,6 +9,8 @@ dataclasses, plus the structural Protocols used to type-check against them:
 - ``result``: Solver execution results (``SolverResult``,
   ``IterationContext``).
 - ``config``: Solver configuration (``SolverConfig``, ``SolverParams``).
+- ``execution``: Which loop, apply and device ran (``ExecutionReport``) and the
+  ``LoopPolicy`` that constrains it.
 - ``diagnostics``: One-shot termination facts (``TerminationDiagnostics``),
   replacing the reference's ``EventLog`` (see ``torchalg.models.diagnostics`` for why).
 - ``protocols``: Structural typing contracts (``HasVectors``,
@@ -25,6 +27,19 @@ Design Principles:
 from .config import SolverConfig, SolverParams
 from .context import IterationContext
 from .diagnostics import TerminationDiagnostics
+from .execution import (
+    DesignatedReason,
+    ExecutionReport,
+    LoopPolicy,
+    NativeApply,
+    NativeLoop,
+    NativeLoopUnavailable,
+    PlacementDecision,
+    PlacementSource,
+    RefusalReason,
+    TorchLoop,
+    TorchReason,
+)
 from .history import DirectionHistory, ResidualHistory
 from .result import SolverResult
 from .state import CGState, KrylovState, SolverState
@@ -40,6 +55,18 @@ __all__ = [
     # Results
     "SolverResult",
     "IterationContext",
+    # Execution report
+    "ExecutionReport",
+    "LoopPolicy",
+    "NativeApply",
+    "NativeLoop",
+    "NativeLoopUnavailable",
+    "PlacementDecision",
+    "PlacementSource",
+    "TorchLoop",
+    "TorchReason",
+    "DesignatedReason",
+    "RefusalReason",
     # Diagnostics
     "TerminationDiagnostics",
     # Config

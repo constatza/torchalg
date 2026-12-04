@@ -10,13 +10,41 @@ from .comparison import (
     summarize_best_combinations,
 )
 from .factories import flexible_cg, pcg
+from .models.execution import (
+    DesignatedReason,
+    ExecutionReport,
+    LoopPolicy,
+    LoopReport,
+    NativeApply,
+    NativeLoop,
+    NativeLoopUnavailable,
+    PlacementDecision,
+    PlacementSource,
+    RefusalReason,
+    TorchLoop,
+    TorchReason,
+)
+from .utils.grad_mode import AutogradUnsupported
 
 __all__ = [
+    "AutogradUnsupported",
     "BatchedPCGSolver",
     "BatchedTrace",
     "CGComparisonResult",
     "ComparisonRecommendations",
+    "ExecutionReport",
+    "LoopPolicy",
+    "LoopReport",
+    "NativeApply",
+    "NativeLoop",
+    "NativeLoopUnavailable",
+    "PlacementDecision",
+    "PlacementSource",
     "RankedRecommendation",
+    "TorchLoop",
+    "TorchReason",
+    "DesignatedReason",
+    "RefusalReason",
     "flexible_cg",
     "format_results_summary",
     "pcg",

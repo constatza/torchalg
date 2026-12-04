@@ -24,13 +24,13 @@ def test_fcg_pcg_residual_history_length_match(
         rhs_ones_3_torch,
         m_max=-1,
         rtol=1e-10,
-        trace_mode=TraceMode.FULL,
+        trace_mode=TraceMode.MINIMAL,
     )
     _, result_pcg = pcg(
         diagonal_3x3_torch,
         rhs_ones_3_torch,
         rtol=1e-10,
-        trace_mode=TraceMode.FULL,
+        trace_mode=TraceMode.MINIMAL,
     )
 
     expected_len = result_fcg.iterations + 1
@@ -59,7 +59,7 @@ def test_first_residual_is_r0_not_preconditioned_residual(
         preconditioner=preconditioner,
         m_max=-1,
         rtol=1e-10,
-        trace_mode=TraceMode.FULL,
+        trace_mode=TraceMode.MINIMAL,
     )
 
     expected_r0_norm = float(torch.linalg.norm(rhs_progression_4_torch))
@@ -83,14 +83,14 @@ def test_fcg_pcg_histories_match_with_jacobi(
         preconditioner=fcg_preconditioner,
         m_max=-1,
         rtol=1e-10,
-        trace_mode=TraceMode.FULL,
+        trace_mode=TraceMode.MINIMAL,
     )
     _, result_pcg = pcg(
         diagonal_4x4_torch,
         rhs_progression_4_torch,
         preconditioner=pcg_preconditioner,
         rtol=1e-10,
-        trace_mode=TraceMode.FULL,
+        trace_mode=TraceMode.MINIMAL,
     )
 
     assert result_fcg.iterations == result_pcg.iterations
@@ -144,7 +144,7 @@ def test_fcg_pcg_histories_match_with_finite_truncation_window(
         preconditioner=JacobiPreconditioner().setup(matrix),
         rtol=1e-12,
         atol=1e-14,
-        trace_mode=TraceMode.FULL,
+        trace_mode=TraceMode.MINIMAL,
     )
     x_fcg, result_fcg = flexible_cg(
         matrix,
@@ -154,7 +154,7 @@ def test_fcg_pcg_histories_match_with_finite_truncation_window(
         m_max=3,
         rtol=1e-12,
         atol=1e-14,
-        trace_mode=TraceMode.FULL,
+        trace_mode=TraceMode.MINIMAL,
     )
 
     assert result_fcg.iterations == result_pcg.iterations

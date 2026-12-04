@@ -22,6 +22,7 @@ from types import MappingProxyType
 
 import torch
 
+from torchalg.execution import dispatch
 from torchalg.utils import native
 
 
@@ -47,7 +48,7 @@ GALERKIN_BY_DEVICE: Mapping[str, GalerkinProduct] = MappingProxyType({"cpu": _na
 """Device type to Galerkin product; unlisted devices run the torch COO products.
 
 CPU runs one Rust call (faer's sparse products, summed in the torch products' order) when
-both operands are float64 CSR outside autograd whose sizes fit 32-bit indices, and the
+both operands are float64 CSR whose sizes fit 32-bit indices, and the
 torch path otherwise. Both keep the entries that cancel to zero and sort each row."""
 
 
@@ -56,8 +57,8 @@ def form_sparse_sparse(P: torch.Tensor, A: torch.Tensor) -> torch.Tensor:
 
     AMG shape: real AMG prolongation operators are themselves sparse (each
     fine node interpolates from a handful of coarse neighbors). Dispatched
-    through ``GALERKIN_BY_DEVICE``: on the CPU, float64 operands outside
-    autograd take one native call that multiplies CSR to CSR and sorts each
+    through ``GALERKIN_BY_DEVICE``: on the CPU, float64 operands
+    take one native call that multiplies CSR to CSR and sorts each
     row; elsewhere the torch path uses COO for the transpose step, since
     ``sparse_csr.t()`` yields CSC and mixed CSC/CSR sparse-sparse matmul
     support isn't something to assume.
@@ -88,4 +89,4 @@ def form_sparse_sparse(P: torch.Tensor, A: torch.Tensor) -> torch.Tensor:
         torch.Tensor: Sparse CSR coarse operator, shape
             ``(n_coarse, n_coarse)``.
     """
-    return GALERKIN_BY_DEVICE.get(A.device.type, _torch_galerkin)(P, A)
+    return dispatch(GALERKIN_BY_DEVICE, A.device, _torch_galerkin)(P, A)

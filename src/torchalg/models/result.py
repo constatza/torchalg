@@ -41,9 +41,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-import torch
-
 from .diagnostics import TerminationDiagnostics
+from .execution import ExecutionReport
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +64,8 @@ class SolverResult:
             termination.
         rhs_norm (float): Right-hand side norm ``||b||``.
         breakdown (bool): Whether numerical breakdown occurred.
+        execution (ExecutionReport): The loop, apply path and device that ran
+            (see ``torchalg.models.execution``).
         info (int): Status code (0=success, >0=warning, <0=error).
         residual_history_rel (tuple[float, ...] | None): Relative residual
             norms across iterations.
@@ -77,12 +78,6 @@ class SolverResult:
             (convergence/breakdown iteration and reason); see
             ``torchalg.models.diagnostics``.
         stopping_criterion (str | None): Description of why solver stopped.
-        residual_vectors (torch.Tensor | None): Optional full residual
-            vectors (shape: iterations x n).
-        solution_vectors (torch.Tensor | None): Optional full solution
-            vectors (shape: iterations x n).
-        direction_vectors (torch.Tensor | None): Optional full search-direction
-            vectors (shape: iterations x n).
 
     Example:
         >>> result = SolverResult(
@@ -92,6 +87,7 @@ class SolverResult:
         ...     residual_abs=1e-8,
         ...     rhs_norm=1.0,
         ...     breakdown=False,
+        ...     execution=execution,
         ... )
         >>> result.converged
         True
@@ -114,6 +110,9 @@ class SolverResult:
 
     breakdown: bool
     """Whether numerical breakdown occurred (NaN/Inf). Terminal condition."""
+
+    execution: ExecutionReport
+    """Which loop, preconditioner apply and device ran this solve."""
 
     info: int = 0
     """Status code: 0=success, >0=warning (max iter), <0=error (breakdown)."""
@@ -138,21 +137,6 @@ class SolverResult:
 
     stopping_criterion: str | None = None
     """Description of why solver stopped (e.g., 'converged', 'max_iter', 'breakdown')."""
-
-    residual_vectors: torch.Tensor | None = None
-    """Optional full residual vectors (shape: iterations x n). Always a CPU
-    tensor, regardless of the solve device - populated only in ``FULL``
-    trace mode. Heavy, use sparingly."""
-
-    solution_vectors: torch.Tensor | None = None
-    """Optional full solution vectors (shape: iterations x n). Always a CPU
-    tensor, regardless of the solve device - populated only in ``FULL``
-    trace mode. Heavy, use sparingly."""
-
-    direction_vectors: torch.Tensor | None = None
-    """Optional full search-direction vectors (shape: iterations x n). Always
-    a CPU tensor, regardless of the solve device - populated only in
-    ``FULL`` trace mode. Heavy, use sparingly."""
 
     error_history_a_norm: tuple[float, ...] | None = None
     """Exact ``||u_k - x_exact||_A`` per iteration; populated only when

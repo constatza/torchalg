@@ -9,6 +9,7 @@ import torch
 
 from torchalg.models.context import IterationContext
 from torchalg.models.diagnostics import TerminationDiagnostics
+from torchalg.models.execution import ExecutionReport
 from torchalg.models.result import SolverResult
 
 
@@ -33,7 +34,9 @@ class TestSolverResult:
         """
         assert minimal_solver_result.diagnostics == TerminationDiagnostics()
 
-    def test_each_result_gets_its_own_diagnostics_instance(self) -> None:
+    def test_each_result_gets_its_own_diagnostics_instance(
+        self, execution_report: ExecutionReport
+    ) -> None:
         """``field(default_factory=...)`` prevents a shared mutable default.
 
         Not that ``TerminationDiagnostics`` is mutable (it is frozen), but this
@@ -47,6 +50,7 @@ class TestSolverResult:
             residual_abs=1.0,
             rhs_norm=1.0,
             breakdown=False,
+            execution=execution_report,
         )
         second = SolverResult(
             converged=False,
@@ -55,10 +59,13 @@ class TestSolverResult:
             residual_abs=1.0,
             rhs_norm=1.0,
             breakdown=False,
+            execution=execution_report,
         )
         assert first.diagnostics is not second.diagnostics
 
-    def test_diagnostics_can_be_supplied_explicitly(self) -> None:
+    def test_diagnostics_can_be_supplied_explicitly(
+        self, execution_report: ExecutionReport
+    ) -> None:
         """A caller-supplied ``TerminationDiagnostics`` is stored as-is."""
         diagnostics = TerminationDiagnostics(converged_at=3)
         result = SolverResult(
@@ -68,6 +75,7 @@ class TestSolverResult:
             residual_abs=1e-9,
             rhs_norm=1.0,
             breakdown=False,
+            execution=execution_report,
             diagnostics=diagnostics,
         )
         assert result.diagnostics is diagnostics
@@ -77,7 +85,7 @@ class TestSolverResult:
         with pytest.raises(dataclasses.FrozenInstanceError):
             minimal_solver_result.iterations = 99  # ty: ignore[invalid-assignment]
 
-    def test_residual_history_accepts_tuple(self) -> None:
+    def test_residual_history_accepts_tuple(self, execution_report: ExecutionReport) -> None:
         """Residual histories are typed as immutable tuples, not lists."""
         result = SolverResult(
             converged=True,
@@ -86,6 +94,7 @@ class TestSolverResult:
             residual_abs=1e-8,
             rhs_norm=1.0,
             breakdown=False,
+            execution=execution_report,
             residual_history_rel=(1.0, 0.1, 1e-8),
             residual_history_abs=(1.0, 0.1, 1e-8),
         )

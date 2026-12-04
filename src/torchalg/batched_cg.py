@@ -25,14 +25,32 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from typing import assert_never
 
 import torch
 
-from torchalg._native_pcg import batched_pcg_plan, solve_batched_plan, trace_batched_plan
+from torchalg._native_pcg import (
+    BatchedPcgPlan,
+    BatchedScratch,
+    batched_pcg_plan,
+    solve_batched_plan,
+    trace_batched_plan,
+)
 from torchalg.base import LinearSystemOperator
-from torchalg.preconditioners.base import Identity, Preconditioner
+from torchalg.models.execution import (
+    DesignatedReason,
+    LoopPolicy,
+    NativeLoopUnavailable,
+    RefusalReason,
+)
+from torchalg.preconditioners.base import (
+    Identity,
+    Preconditioner,
+    require_fixed_preconditioner,
+)
 from torchalg.utils.cg_kernels import cg_update, inner, two_term_direction
 from torchalg.utils.csr_index import compact_csr_indices
+from torchalg.utils.grad_mode import reject_autograd
 from torchalg.utils.numerics import is_finite
 from torchalg.utils.validation import validate_matrix
 
@@ -62,9 +80,12 @@ class BatchedPCGSolver:
     computes its step length unconditionally too. Runs under ``torch.inference_mode()``
     on the device of its operands; it does not place them (``torchalg.placement``).
     When ``_native_pcg.batched_pcg_plan`` accepts the call (CPU float64 CSR, an
-    IC(0)/ILU(0)/incomplete-Cholesky pair or a compiled AMG cycle), the whole run is one extension call (``native.pcg_block``)
-    whose column ``j`` is bitwise the native single-column loop on ``B[:, j]``; it lets
-    a breakdown go non-finite in its column the same way.
+    IC(0)/ILU(0)/incomplete-Cholesky pair or a compiled AMG cycle), the whole run is one
+    extension call (``native.pcg_block``, working blocks owned by the solver, so one solver
+    must not solve from two threads at once: the second raises ``RuntimeError``) whose column ``j`` is bitwise the native
+    single-column loop on ``B[:, j]``; it lets a breakdown go non-finite in its column the
+    same way. On float64 CPU CSR a refusal raises ``NativeLoopUnavailable``; ``loop=
+    LoopPolicy.TORCH`` runs the column loop instead.
 
     Cost:
         Per iteration, beyond one preconditioner apply on the ``(n, k)`` block, with
@@ -95,9 +116,16 @@ class BatchedPCGSolver:
                 ``None`` is the identity.
         """
         self.preconditioner = preconditioner or Identity()
+        self._scratch: BatchedScratch | None = None
 
-    @torch.inference_mode()
-    def solve(self, A: LinearSystemOperator, B: torch.Tensor, *, iterations: int) -> torch.Tensor:
+    def solve(
+        self,
+        A: LinearSystemOperator,
+        B: torch.Tensor,
+        *,
+        iterations: int,
+        loop: LoopPolicy = LoopPolicy.AUTO,
+    ) -> torch.Tensor:
         """Return the iterates after ``iterations`` steps.
 
         Args:
@@ -105,23 +133,39 @@ class BatchedPCGSolver:
                 ``(n, k)`` block.
             B: Right-hand sides, one per column, shape ``(n, k)``.
             iterations: Exact number of iterations, ``>= 0``.
+            loop: Which loop runs; see ``LoopPolicy``.
+
+        Raises:
+            NativeLoopUnavailable: The native batched loop refused a solve that must run it.
+            AutogradUnsupported: Grad mode is on and ``A`` or ``B`` requires grad.
 
         Returns:
             ``x_iterations``, shape ``(n, k)``.
 
         Raises:
-            ValueError: If ``iterations < 0``, ``B`` is not 2-D or not finite, or a
+            ValueError: If the preconditioner requires flexible CG (use ``flexible_cg``),
+                ``iterations < 0``, ``B`` is not 2-D or not finite, or a
                 tensor ``A`` is not square, not finite, or has another row count.
         """
-        _validate(A, B, iterations)
-        plan = batched_pcg_plan(matrix=A, b=B, preconditioner=self.preconditioner)
-        if plan is not None:
-            return solve_batched_plan(plan, B, iterations)
-        last = deque(self._steps(_as_operator(A), B, iterations), maxlen=1)
-        return last[0][1]
+        reject_autograd(A if isinstance(A, torch.Tensor) else None, B)
+        require_fixed_preconditioner(self.preconditioner, "Batched PCG")
+        with torch.inference_mode():
+            _validate(A, B, iterations)
+            plan = self._plan(A, B, loop)
+            if plan is not None:
+                return solve_batched_plan(plan, B, iterations, self._native_scratch())
+            _require_finite(B)
+            last = deque(self._steps(_as_operator(A), B, iterations), maxlen=1)
+            return last[0][1]
 
-    @torch.inference_mode()
-    def trace(self, A: LinearSystemOperator, B: torch.Tensor, *, iterations: int) -> BatchedTrace:
+    def trace(
+        self,
+        A: LinearSystemOperator,
+        B: torch.Tensor,
+        *,
+        iterations: int,
+        loop: LoopPolicy = LoopPolicy.AUTO,
+    ) -> BatchedTrace:
         """Return the residual and iterate of every column at every step.
 
         Args:
@@ -129,26 +173,70 @@ class BatchedPCGSolver:
                 ``(n, k)`` block.
             B: Right-hand sides, one per column, shape ``(n, k)``.
             iterations: Exact number of iterations, ``>= 0``.
+            loop: Which loop runs; see ``LoopPolicy``.
+
+        Raises:
+            NativeLoopUnavailable: The native batched loop refused a solve that must run it.
+            AutogradUnsupported: Grad mode is on and ``A`` or ``B`` requires grad.
 
         Returns:
             Both histories, shape ``(iterations + 1, n, k)`` each.
 
         Raises:
-            ValueError: If ``iterations < 0``, ``B`` is not 2-D or not finite, or a
+            ValueError: If the preconditioner requires flexible CG (use ``flexible_cg``),
+                ``iterations < 0``, ``B`` is not 2-D or not finite, or a
                 tensor ``A`` is not square, not finite, or has another row count.
         """
-        _validate(A, B, iterations)
-        plan = batched_pcg_plan(matrix=A, b=B, preconditioner=self.preconditioner)
-        if plan is not None:
-            residuals, iterates = trace_batched_plan(plan, B, iterations)
+        reject_autograd(A if isinstance(A, torch.Tensor) else None, B)
+        require_fixed_preconditioner(self.preconditioner, "Batched PCG")
+        with torch.inference_mode():
+            _validate(A, B, iterations)
+            plan = self._plan(A, B, loop)
+            if plan is not None:
+                residuals, iterates = trace_batched_plan(plan, B, iterations)
+                return BatchedTrace(residuals=residuals, iterates=iterates)
+            _require_finite(B)
+            steps = self._steps(_as_operator(A), B, iterations)
+            residuals = B.new_empty((iterations + 1, *B.shape))
+            iterates = B.new_empty((iterations + 1, *B.shape))
+            for step, (r, x) in enumerate(steps):
+                residuals[step] = r
+                iterates[step] = x
             return BatchedTrace(residuals=residuals, iterates=iterates)
-        steps = self._steps(_as_operator(A), B, iterations)
-        residuals = B.new_empty((iterations + 1, *B.shape))
-        iterates = B.new_empty((iterations + 1, *B.shape))
-        for step, (r, x) in enumerate(steps):
-            residuals[step] = r
-            iterates[step] = x
-        return BatchedTrace(residuals=residuals, iterates=iterates)
+
+    def _native_scratch(self) -> BatchedScratch:
+        """The solver's native working blocks, created on the first native solve.
+
+        They are reused while ``(n, k)`` fits and freed with the solver. A second thread
+        solving on this solver during a native solve raises ``RuntimeError``.
+        """
+        if self._scratch is None:
+            self._scratch = BatchedScratch()
+        return self._scratch
+
+    def _plan(
+        self, A: LinearSystemOperator, B: torch.Tensor, loop: LoopPolicy
+    ) -> BatchedPcgPlan | None:
+        """The native batched plan for this call, or ``None`` for the torch column loop.
+
+        Raises:
+            NativeLoopUnavailable: The plan refused (``RefusalReason``), or ``loop`` is
+                ``NATIVE`` and torch is the designated path.
+        """
+        if loop is LoopPolicy.TORCH:
+            return None
+        plan = batched_pcg_plan(matrix=A, b=B, preconditioner=self.preconditioner)
+        match plan:
+            case BatchedPcgPlan():
+                return plan
+            case RefusalReason():
+                raise NativeLoopUnavailable(plan)
+            case DesignatedReason() if loop is LoopPolicy.NATIVE:
+                raise NativeLoopUnavailable(plan)
+            case DesignatedReason():
+                return None
+            case unreachable:
+                assert_never(unreachable)
 
     def _steps(
         self, op: _Operator, B: torch.Tensor, iterations: int
@@ -186,7 +274,11 @@ class BatchedPCGSolver:
 
 
 def _validate(A: LinearSystemOperator, B: torch.Tensor, iterations: int) -> None:
-    """Reject a call the batched recurrence cannot run, once, before any iteration."""
+    """Reject a call the batched recurrence cannot run, once, before any iteration.
+
+    ``B``'s finiteness is left to the loop that runs: ``_require_finite`` for the torch
+    loop, the extension for the native one.
+    """
     if iterations < 0:
         raise ValueError(f"iterations must be >= 0, got {iterations}")
     if B.ndim != 2:
@@ -195,6 +287,15 @@ def _validate(A: LinearSystemOperator, B: torch.Tensor, iterations: int) -> None
         validate_matrix(A)
         if A.shape[0] != B.shape[0]:
             raise ValueError(f"B has {B.shape[0]} rows, A has {A.shape[0]}")
+
+
+def _require_finite(B: torch.Tensor) -> None:
+    """Reject a non-finite ``B`` before the torch loop.
+
+    The native loop checks ``B`` itself while copying it: a torch reduction here would
+    leave torch's OpenMP workers spinning on the cores the native pool runs on next (lap2d
+    n = 50 176, k = 4, 4 threads: 8.0 ms against 3.7 ms without it).
+    """
     if not is_finite(B):
         raise ValueError("B must be finite")
 

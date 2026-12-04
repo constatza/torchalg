@@ -55,6 +55,8 @@ from typing import Protocol, Self, runtime_checkable
 
 import torch
 
+from torchalg.utils.grad_mode import reject_autograd, reject_autograd_outside_inference
+
 
 class Placement(Enum):
     """What bounds one application of a preconditioner, hence which device suits it.
@@ -113,6 +115,13 @@ class PreconditionerContext:
     iteration: int
     residual_norm: torch.Tensor | float
     rhs_norm: torch.Tensor | float
+
+
+class Linearity(Enum):
+    """Whether a caller-supplied function is a fixed linear ``M`` (PCG) or not (FCG)."""
+
+    LINEAR = auto()
+    NONLINEAR = auto()
 
 
 class Preconditioner(ABC):
@@ -212,6 +221,7 @@ class Preconditioner(ABC):
                 raise PreconditionerNotReadyError(
                     f"{type(self).__name__}.setup() must be called before apply()."
                 )
+            reject_autograd_outside_inference(*(a for a in args if isinstance(a, torch.Tensor)))
             return unguarded_apply(self, *args, **inner_kwargs)
 
         cls.apply = guarded_apply  # ty: ignore[invalid-assignment]
@@ -289,6 +299,24 @@ class Preconditioner(ABC):
         return self.apply(residual)
 
 
+def require_fixed_preconditioner(preconditioner: Preconditioner, solver: str) -> None:
+    """Reject, for a solver whose two-term recurrence needs a fixed SPD ``M``, one that is not.
+
+    Args:
+        preconditioner (Preconditioner): The preconditioner the solver was given.
+        solver (str): The solver's name, for the message.
+
+    Raises:
+        ValueError: If ``preconditioner.requires_flexible_cg``; flexible CG is the solver.
+    """
+    if preconditioner.requires_flexible_cg:
+        raise ValueError(
+            f"{solver} needs a fixed linear preconditioner, but "
+            f"{type(preconditioner).__name__} requires flexible CG; use flexible_cg() "
+            "(FCGSolver) instead."
+        )
+
+
 @runtime_checkable
 class BindableInputs(Protocol):
     """Protocol for preconditioners that accept named extra inputs beyond the residual.
@@ -320,7 +348,34 @@ class MatrixSetupPreconditioner(Preconditioner, ABC):
     from, the system matrix's actual values - Jacobi, IC0, ILU, ICholesky,
     every AMG/BootCMatch variant. Must be called again (discarding any
     previously built state) whenever the matrix changes.
+
+    Autograd is unsupported: every ``setup`` a subclass defines is wrapped (as ``apply``
+    is in ``Preconditioner.__init_subclass__``) to raise ``AutogradUnsupported`` when grad
+    mode is on and ``matrix`` requires grad.
     """
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        """Wrap a freshly-defined ``setup`` with the autograd boundary check.
+
+        Args:
+            **kwargs (object): Forwarded to ``Preconditioner.__init_subclass__``.
+        """
+        super().__init_subclass__(**kwargs)
+        if "setup" not in cls.__dict__:
+            return
+        unchecked_setup = cls.__dict__["setup"]
+
+        @functools.wraps(unchecked_setup)
+        def checked_setup(
+            self: MatrixSetupPreconditioner, matrix: torch.Tensor, *args: object, **inner: object
+        ) -> object:
+            reject_autograd(matrix)
+            # Detached so a no_grad setup over a Parameter stores no tracked reference.
+            return unchecked_setup(
+                self, matrix.detach() if matrix.requires_grad else matrix, *args, **inner
+            )
+
+        cls.setup = checked_setup  # ty: ignore[invalid-assignment]
 
     @abstractmethod
     def setup(

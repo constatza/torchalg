@@ -7,9 +7,9 @@ from collections.abc import Callable
 import pytest
 import torch
 
-from torchalg import BatchedPCGSolver, pcg
+from torchalg import BatchedPCGSolver, LoopPolicy, pcg
 from torchalg.monitoring import TraceMode
-from torchalg.preconditioners.base import Preconditioner
+from torchalg.preconditioners.base import Linearity, Preconditioner
 from torchalg.preconditioners.implementations.callable import CallablePreconditioner
 
 Operator = torch.Tensor | Callable[[torch.Tensor], torch.Tensor]
@@ -27,26 +27,31 @@ def test_trace_columns_match_single_rhs_pcg(
     batched_iterations: int,
 ) -> None:
     trace = BatchedPCGSolver(batched_preconditioner).trace(
-        batched_operator, batched_rhs, iterations=batched_iterations
+        batched_operator, batched_rhs, iterations=batched_iterations, loop=LoopPolicy.TORCH
     )
 
     for j in range(batched_rhs.shape[1]):
-        _, info = pcg(
+        x, info = pcg(
             batched_operator,
             batched_rhs[:, j],
             preconditioner=batched_preconditioner,
             maxiter=batched_iterations,
             rtol=0.0,
             atol=0.0,
-            trace_mode=TraceMode.FULL,
+            trace_mode=TraceMode.MINIMAL,
             device=torch.device("cpu"),
+            # The torch loop is the oracle here.
+            loop=LoopPolicy.TORCH,
         )
         assert info.iterations == batched_iterations
         torch.testing.assert_close(
-            trace.residuals[:, :, j], info.residual_vectors, rtol=ROUNDING_RTOL, atol=ROUNDING_ATOL
+            trace.residuals[:, :, j].norm(dim=1),
+            torch.tensor(info.residual_history_abs, dtype=trace.residuals.dtype),
+            rtol=ROUNDING_RTOL,
+            atol=ROUNDING_ATOL,
         )
         torch.testing.assert_close(
-            trace.iterates[:, :, j], info.solution_vectors, rtol=ROUNDING_RTOL, atol=ROUNDING_ATOL
+            trace.iterates[-1, :, j], x, rtol=ROUNDING_RTOL, atol=ROUNDING_ATOL
         )
 
 
@@ -69,9 +74,15 @@ def test_csr_matches_dense(
     batched_iterations: int,
 ) -> None:
     solver = BatchedPCGSolver(batched_preconditioner)
-    dense = solver.trace(batched_spd_matrix, batched_rhs, iterations=batched_iterations)
+    # The dense-built preconditioner has no native form; both runs are the torch loop.
+    dense = solver.trace(
+        batched_spd_matrix, batched_rhs, iterations=batched_iterations, loop=LoopPolicy.TORCH
+    )
     sparse = solver.trace(
-        batched_spd_matrix.to_sparse_csr(), batched_rhs, iterations=batched_iterations
+        batched_spd_matrix.to_sparse_csr(),
+        batched_rhs,
+        iterations=batched_iterations,
+        loop=LoopPolicy.TORCH,
     )
 
     torch.testing.assert_close(
@@ -90,8 +101,10 @@ def test_solve_is_last_traced_iterate(
 ) -> None:
     solver = BatchedPCGSolver(batched_preconditioner)
 
-    solution = solver.solve(batched_operator, batched_rhs, iterations=batched_iterations)
-    trace = solver.trace(batched_operator, batched_rhs, iterations=batched_iterations)
+    # A dense-built preconditioner has no native form on a CSR operator: pin the torch loop.
+    loop = LoopPolicy.TORCH
+    solution = solver.solve(batched_operator, batched_rhs, iterations=batched_iterations, loop=loop)
+    trace = solver.trace(batched_operator, batched_rhs, iterations=batched_iterations, loop=loop)
 
     assert torch.equal(solution, trace.iterates[-1])
 
@@ -127,12 +140,14 @@ def test_zero_iterations(batched_spd_matrix: torch.Tensor, batched_rhs: torch.Te
 
 
 def test_rejects_invalid_rhs(
-    batched_spd_matrix: torch.Tensor, invalid_batched_rhs: tuple[torch.Tensor, str]
+    batched_layout_matrix: torch.Tensor, invalid_batched_rhs: tuple[torch.Tensor, str]
 ) -> None:
     rhs, message = invalid_batched_rhs
 
     with pytest.raises(ValueError, match=message):
-        BatchedPCGSolver().solve(batched_spd_matrix, rhs, iterations=1)
+        BatchedPCGSolver().solve(batched_layout_matrix, rhs, iterations=1)
+    with pytest.raises(ValueError, match=message):
+        BatchedPCGSolver().trace(batched_layout_matrix, rhs, iterations=1)
 
 
 def test_rejects_negative_iterations(
@@ -145,7 +160,7 @@ def test_rejects_negative_iterations(
 def test_rejects_shape_changing_preconditioner(
     batched_spd_matrix: torch.Tensor, batched_rhs: torch.Tensor
 ) -> None:
-    solver = BatchedPCGSolver(CallablePreconditioner(lambda r: r[:, :1]))
+    solver = BatchedPCGSolver(CallablePreconditioner(lambda r: r[:, :1], Linearity.LINEAR))
 
     with pytest.raises(ValueError, match="shape"):
         solver.solve(batched_spd_matrix, batched_rhs, iterations=1)

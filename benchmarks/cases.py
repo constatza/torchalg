@@ -106,3 +106,14 @@ LARGE_LAP2D_N = 40000
 
 def large_csr_cases() -> tuple[MatrixCase, ...]:
     return (box3d_case(LARGE_BOX3D_N), lap2d_case(LARGE_LAP2D_N))
+
+
+TARGET_LAP2D_NS = (224**2, 316**2)
+"""Lattice sides 224 and 316 (n = 50 176 and 99 856), the target scale for CSR-only studies."""
+TARGET_BOX3D_NS = (40**3, 44**3)
+"""Lattice sides 40 and 44 (n = 64 000 and 85 184); side 46 peaked at 5.5 GB RSS on a 15 GB machine."""
+
+
+def target_csr_cases() -> tuple[MatrixCase, ...]:
+    """Slow CSR-only cases at n of 50 000 to 100 000; dense is never built for them."""
+    return (*(lap2d_case(n) for n in TARGET_LAP2D_NS), *(box3d_case(n) for n in TARGET_BOX3D_NS))
