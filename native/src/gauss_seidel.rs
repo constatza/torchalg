@@ -353,26 +353,22 @@ impl<I: Index> GaussSeidel<I> {
     ) -> Result<(), NativeError> {
         self.check_column(rhs, x, active)?;
         check("carried", self.n(), carried.len())?;
-        if levels::parallel()
-            && let Some(levels) = self.levels()
-        {
-            self.iterate_levels(levels, Iteration::Symmetric, rhs, x, start, steps, active);
-            return Ok(());
-        }
-        // `carried[i]` holds the half-row product the next sweep reuses: `upper_i` before a
-        // forward sweep, `lower_i` before a backward one (see [`Exchanged`]).
-        match start {
-            Start::Current => self.carried_into(Sweep::Forward, x, carried),
-            Start::Zero => {
-                x.fill(0.0);
-                carried.fill(0.0);
-            }
-        }
-        for _ in 0..steps {
-            self.sweep_with(Sweep::Forward, rhs, x, Exchanged(carried), active);
-            self.sweep_with(Sweep::Backward, rhs, x, Exchanged(carried), active);
-        }
+        self.smooth_into_unchecked(rhs, x, start, steps, active, carried);
         Ok(())
+    }
+
+    /// [`Self::smooth_into`] without the length checks, for callers whose operands are
+    /// sized by construction.
+    pub(crate) fn smooth_into_unchecked(
+        &self,
+        rhs: &[f64],
+        x: &mut [f64],
+        start: Start,
+        steps: usize,
+        active: Option<&[bool]>,
+        carried: &mut [f64],
+    ) {
+        self.run(Iteration::Symmetric, rhs, x, start, steps, active, carried);
     }
 
     /// `steps` sweeps in `direction` in place on the column `x`: [`Self::smooth_into`]
@@ -392,30 +388,81 @@ impl<I: Index> GaussSeidel<I> {
     ) -> Result<(), NativeError> {
         self.check_column(rhs, x, None)?;
         check("carried", self.n(), carried.len())?;
+        self.sweep_into_unchecked(direction, rhs, x, start, steps, carried);
+        Ok(())
+    }
+
+    /// [`Self::sweep_into`] without the length checks.
+    pub(crate) fn sweep_into_unchecked(
+        &self,
+        direction: Sweep,
+        rhs: &[f64],
+        x: &mut [f64],
+        start: Start,
+        steps: usize,
+        carried: &mut [f64],
+    ) {
+        let iteration = Iteration::Directional(direction);
+        self.run(iteration, rhs, x, start, steps, None, carried);
+    }
+
+    /// `steps` iterations of `iteration` on the column `x`; operand lengths are the
+    /// caller's.
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &self,
+        iteration: Iteration,
+        rhs: &[f64],
+        x: &mut [f64],
+        start: Start,
+        steps: usize,
+        active: Option<&[bool]>,
+        carried: &mut [f64],
+    ) {
+        debug_assert!(rhs.len() == self.n() && x.len() == self.n() && carried.len() == self.n());
         if levels::parallel()
             && let Some(levels) = self.levels()
         {
-            let iteration = Iteration::Directional(direction);
-            self.iterate_levels(levels, iteration, rhs, x, start, steps, None);
-            return Ok(());
+            self.iterate_levels(levels, iteration, rhs, x, start, steps, active);
+            return;
         }
-        if start == Start::Zero {
-            x.fill(0.0);
-        }
-        // Each step after a zero start sums its carried products first, rows in parallel,
-        // then sweeps with them, as the torch path's product before its substitution.
-        // Summed inline instead, the product lengthened the serial sweep (lap2d n = 50 176
-        // backward sweep, 1 thread: 360 against 325 us; 4 threads: 355 against 243).
-        for step in 0..steps {
-            match step_start(start, step) {
-                Start::Zero => self.sweep_with(direction, rhs, x, FromZero, None),
-                Start::Current => {
-                    self.carried_into(direction, x, carried);
-                    self.sweep_with(direction, rhs, x, Ahead(carried), None);
+        match iteration {
+            Iteration::Symmetric => {
+                // `carried[i]` holds the half-row product the next sweep reuses: `upper_i`
+                // before a forward sweep, `lower_i` before a backward one (see
+                // [`Exchanged`]).
+                match start {
+                    Start::Current => self.carried_into(Sweep::Forward, x, carried),
+                    Start::Zero => {
+                        x.fill(0.0);
+                        carried.fill(0.0);
+                    }
+                }
+                for _ in 0..steps {
+                    self.sweep_with(Sweep::Forward, rhs, x, Exchanged(carried), active);
+                    self.sweep_with(Sweep::Backward, rhs, x, Exchanged(carried), active);
+                }
+            }
+            Iteration::Directional(direction) => {
+                if start == Start::Zero {
+                    x.fill(0.0);
+                }
+                // Each step after a zero start sums its carried products first, rows in
+                // parallel, then sweeps with them, as the torch path's product before its
+                // substitution. Summed inline instead, the product lengthened the serial
+                // sweep (lap2d n = 50 176 backward sweep, 1 thread: 360 against 325 us; 4
+                // threads: 355 against 243).
+                for step in 0..steps {
+                    match step_start(start, step) {
+                        Start::Zero => self.sweep_with(direction, rhs, x, FromZero, None),
+                        Start::Current => {
+                            self.carried_into(direction, x, carried);
+                            self.sweep_with(direction, rhs, x, Ahead(carried), None);
+                        }
+                    }
                 }
             }
         }
-        Ok(())
     }
 
     /// Checks that `rhs`, `x` and `active` have one entry per row.
@@ -657,27 +704,21 @@ impl<I: Index> GaussSeidel<I> {
     ) -> Result<(), NativeError> {
         self.check_block(rhs, x, k)?;
         check("carried", self.n().saturating_mul(k), carried.len())?;
-        if k == 0 {
-            return Ok(());
-        }
-        if levels::parallel()
-            && let Some(levels) = self.levels()
-        {
-            self.iterate_block_levels(levels, Iteration::Symmetric, rhs, x, k, start, steps);
-            return Ok(());
-        }
-        match start {
-            Start::Current => self.carried_block_into(Sweep::Forward, x, k, carried),
-            Start::Zero => {
-                x.fill(0.0);
-                carried.fill(0.0);
-            }
-        }
-        for _ in 0..steps {
-            self.sweep_block(Sweep::Forward, rhs, x, k, carried);
-            self.sweep_block(Sweep::Backward, rhs, x, k, carried);
-        }
+        self.run_block(Iteration::Symmetric, rhs, x, k, start, steps, carried);
         Ok(())
+    }
+
+    /// [`Self::smooth_block_into`] without the length checks.
+    pub(crate) fn smooth_block_into_unchecked(
+        &self,
+        rhs: &[f64],
+        x: &mut [f64],
+        k: usize,
+        start: Start,
+        steps: usize,
+        carried: &mut [f64],
+    ) {
+        self.run_block(Iteration::Symmetric, rhs, x, k, start, steps, carried);
     }
 
     /// [`Self::sweep_into`] on a row-major `(n, k)` block, as [`Self::smooth_block_into`]:
@@ -698,27 +739,77 @@ impl<I: Index> GaussSeidel<I> {
     ) -> Result<(), NativeError> {
         self.check_block(rhs, x, k)?;
         check("carried", self.n().saturating_mul(k), carried.len())?;
+        self.sweep_block_into_unchecked(direction, rhs, x, k, start, steps, carried);
+        Ok(())
+    }
+
+    /// [`Self::sweep_block_into`] without the length checks.
+    #[allow(clippy::too_many_arguments)] // `sweep_block_into`'s operands
+    pub(crate) fn sweep_block_into_unchecked(
+        &self,
+        direction: Sweep,
+        rhs: &[f64],
+        x: &mut [f64],
+        k: usize,
+        start: Start,
+        steps: usize,
+        carried: &mut [f64],
+    ) {
+        let iteration = Iteration::Directional(direction);
+        self.run_block(iteration, rhs, x, k, start, steps, carried);
+    }
+
+    /// `steps` iterations of `iteration` on the row-major `(n, k)` block `x`; operand
+    /// lengths are the caller's.
+    #[allow(clippy::too_many_arguments)]
+    fn run_block(
+        &self,
+        iteration: Iteration,
+        rhs: &[f64],
+        x: &mut [f64],
+        k: usize,
+        start: Start,
+        steps: usize,
+        carried: &mut [f64],
+    ) {
+        let len = self.n().saturating_mul(k);
+        debug_assert!(rhs.len() == len && x.len() == len && carried.len() == len);
         if k == 0 {
-            return Ok(());
+            return;
         }
         if levels::parallel()
             && let Some(levels) = self.levels()
         {
-            let iteration = Iteration::Directional(direction);
             self.iterate_block_levels(levels, iteration, rhs, x, k, start, steps);
-            return Ok(());
+            return;
         }
-        if start == Start::Zero {
-            x.fill(0.0);
-            carried.fill(0.0);
-        }
-        for step in 0..steps {
-            if step_start(start, step) == Start::Current {
-                self.carried_block_into(direction, x, k, carried);
+        match iteration {
+            Iteration::Symmetric => {
+                match start {
+                    Start::Current => self.carried_block_into(Sweep::Forward, x, k, carried),
+                    Start::Zero => {
+                        x.fill(0.0);
+                        carried.fill(0.0);
+                    }
+                }
+                for _ in 0..steps {
+                    self.sweep_block(Sweep::Forward, rhs, x, k, carried);
+                    self.sweep_block(Sweep::Backward, rhs, x, k, carried);
+                }
             }
-            self.sweep_block(direction, rhs, x, k, carried);
+            Iteration::Directional(direction) => {
+                if start == Start::Zero {
+                    x.fill(0.0);
+                    carried.fill(0.0);
+                }
+                for step in 0..steps {
+                    if step_start(start, step) == Start::Current {
+                        self.carried_block_into(direction, x, k, carried);
+                    }
+                    self.sweep_block(direction, rhs, x, k, carried);
+                }
+            }
         }
-        Ok(())
     }
 
     /// Checks that `rhs` and `x` have `n * k` entries.

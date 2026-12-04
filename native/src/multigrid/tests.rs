@@ -258,17 +258,15 @@ fn block_smoothing_is_the_scaled_right_hand_side_swept() {
         for steps in 1..4 {
             let mut x = vec![f64::NAN; 4 * k];
             let (mut scaled, mut carried) = (vec![f64::NAN; 4 * k], vec![f64::NAN; 4 * k]);
-            level
-                .smooth(
-                    &rhs,
-                    &mut x,
-                    k,
-                    Start::Zero,
-                    steps,
-                    &mut scaled,
-                    &mut carried,
-                )
-                .unwrap();
+            level.smooth(
+                &rhs,
+                &mut x,
+                k,
+                Start::Zero,
+                steps,
+                &mut scaled,
+                &mut carried,
+            );
             assert_eq!(
                 bits(&x),
                 bits(&scale_then_sweep(&level, &rhs, k, steps)),

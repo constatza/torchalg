@@ -158,15 +158,15 @@ impl BlockGaussSeidel {
         steps: usize,
         scaled: &mut [f64],
         carried: &mut [f64],
-    ) -> Result<(), NativeError> {
+    ) {
         let scaled = &mut scaled[..rhs.len()];
         self.scale(rhs, k, scaled);
         if k == 1 {
             self.sweeps
-                .smooth_into(scaled, x, start, steps, None, carried)
+                .smooth_into_unchecked(scaled, x, start, steps, None, carried);
         } else {
             self.sweeps
-                .smooth_block_into(scaled, x, k, start, steps, carried)
+                .smooth_block_into_unchecked(scaled, x, k, start, steps, carried);
         }
     }
 }
@@ -216,25 +216,23 @@ impl FineLevel {
     ) {
         // `Hierarchy::new` chains the level sizes and `apply_into` checks `rhs`, `out` and
         // the workspace against them, so every length matches here.
-        let done = match (&self.smoother, k) {
-            (Smoother::GaussSeidel(gs), 1) => gs.smooth_into(rhs, x, start, steps, None, carried),
+        match (&self.smoother, k) {
+            (Smoother::GaussSeidel(gs), 1) => {
+                gs.smooth_into_unchecked(rhs, x, start, steps, None, carried);
+            }
             (Smoother::GaussSeidel(gs), _) => {
-                gs.smooth_block_into(rhs, x, k, start, steps, carried)
+                gs.smooth_block_into_unchecked(rhs, x, k, start, steps, carried);
             }
             (Smoother::ForwardBackwardGaussSeidel(gs), 1) => {
-                gs.sweep_into(pre_or_post(start), rhs, x, start, steps, carried)
+                gs.sweep_into_unchecked(pre_or_post(start), rhs, x, start, steps, carried);
             }
             (Smoother::ForwardBackwardGaussSeidel(gs), _) => {
-                gs.sweep_block_into(pre_or_post(start), rhs, x, k, start, steps, carried)
+                gs.sweep_block_into_unchecked(pre_or_post(start), rhs, x, k, start, steps, carried);
             }
-            (Smoother::Jacobi(jacobi), _) => {
-                jacobi.smooth(rhs, x, k, start, steps, carried);
-                Ok(())
-            }
+            (Smoother::Jacobi(jacobi), _) => jacobi.smooth(rhs, x, k, start, steps, carried),
             (Smoother::BlockGaussSeidel(block), _) => {
-                block.smooth(rhs, x, k, start, steps, scratch, carried)
+                block.smooth(rhs, x, k, start, steps, scratch, carried);
             }
-        };
-        done.expect("level and workspace lengths are checked before a cycle");
+        }
     }
 }
