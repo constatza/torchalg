@@ -54,7 +54,12 @@ import torch
 
 from torchalg.execution import dispatch
 from torchalg.models.execution import NativeLoopUnavailable, RefusalReason
-from torchalg.multigrid.multicolor import ColorClass, as_column, multicolor_sweeps
+from torchalg.multigrid.multicolor import (
+    ColorClass,
+    as_column,
+    level_residual,
+    multicolor_sweeps,
+)
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.sparse.kernels.triangular import (
     TriangularSolver,
@@ -93,6 +98,23 @@ def _strict_triangle(
         check_invariants=False,
     )
     return compact_csr_indices(triangle)
+
+
+def _split_triangles(matrix: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The strict lower and strict upper triangles of ``matrix``.
+
+    Args:
+        matrix (torch.Tensor): Sparse CSR matrix ``A``, shape ``(n, n)``.
+
+    Returns:
+        tuple[torch.Tensor, torch.Tensor]: ``(L, U)``, each sparse CSR.
+    """
+    row_index = _expand_row_index(matrix)
+    col = matrix.col_indices()
+    return (
+        _strict_triangle(row_index, matrix, col < row_index),
+        _strict_triangle(row_index, matrix, col > row_index),
+    )
 
 
 class SweepProducts(Enum):
@@ -191,7 +213,7 @@ class PreparedSymmetricGaussSeidel:
         Returns:
             torch.Tensor: Residual, same shape as ``rhs``.
         """
-        return rhs - self.matrix @ x
+        return level_residual(self.matrix, rhs, x)
 
     def smooth(
         self,
@@ -322,8 +344,11 @@ class PreparedSymmetricGaussSeidel:
         inactive = torch.ones(self.matrix.shape[0], dtype=torch.bool, device=x.device)
         inactive[rows] = False
         frozen = inactive
-        if isinstance(self.products, _ExplicitProducts):
-            frozen = frozen | self.products.frozen
+        match self.products:
+            case _ExplicitProducts(frozen=zero_pivot):
+                frozen = frozen | zero_pivot
+            case _ProductsFromSolves():
+                pass
         forward = self.forward.with_identity_rows(frozen)
         backward = self.backward.with_identity_rows(frozen)
         keep = as_column(inactive, x)
@@ -342,11 +367,11 @@ class PreparedSymmetricGaussSeidel:
         Returns:
             SymmetricGaussSeidel: The sweeps registered for the target.
         """
-        products = (
-            SweepProducts.FROM_SOLVES
-            if isinstance(self.products, _ProductsFromSolves)
-            else SweepProducts.EXPLICIT
-        )
+        match self.products:
+            case _ProductsFromSolves():
+                products = SweepProducts.FROM_SOLVES
+            case _ExplicitProducts():
+                products = SweepProducts.EXPLICIT
         return _reprepared(self.matrix, products, device, dtype)
 
 
@@ -383,7 +408,7 @@ class PreparedMulticolorGaussSeidel:
         Returns:
             torch.Tensor: Residual, same shape as ``rhs``.
         """
-        return rhs - self.matrix @ x
+        return level_residual(self.matrix, rhs, x)
 
     def smooth(
         self,
@@ -433,7 +458,9 @@ class PreparedMulticolorGaussSeidel:
         Returns:
             SymmetricGaussSeidel: The sweeps registered for the target.
         """
-        return _reprepared(self.matrix, SweepProducts.EXPLICIT, device, dtype, "multicolor")
+        return _reprepared(
+            self.matrix, SweepProducts.EXPLICIT, device, dtype, native.SweepOrder.MULTICOLOR
+        )
 
 
 def _class_rows(
@@ -547,7 +574,7 @@ class NativeSymmetricGaussSeidel:
         Returns:
             torch.Tensor: Residual, same shape as ``rhs``.
         """
-        return rhs - self.matrix @ x
+        return level_residual(self.matrix, rhs, x)
 
     def _takes(self, *operands: torch.Tensor) -> bool:
         # Every host float64 shape goes native: a sequential leaf (ruling 0036). A block of
@@ -652,29 +679,20 @@ GaussSeidelFactory = Callable[
 """Builds prepared symmetric Gauss-Seidel for ``(matrix, products, order)``."""
 
 
-def _prepare_torch(
-    matrix: torch.Tensor, products: SweepProducts, order: native.SweepOrder = "natural"
-) -> TorchGaussSeidel:
-    """Prepare the torch sweeps of ``order``.
-
-    Natural order: split ``matrix`` into its strict triangles and prepare both vendor
-    substitutions. Multicolour: ``_prepare_torch_multicolor``, which ignores ``products``.
+def _prepare_torch_natural(matrix: torch.Tensor, products: SweepProducts) -> TorchGaussSeidel:
+    """Split ``matrix`` into its strict triangles and prepare both vendor substitutions.
 
     Args:
         matrix (torch.Tensor): Sparse CSR matrix ``A``, shape ``(n, n)``.
-        products (SweepProducts): How a natural sweep gets its strict-triangle products; a
-            zero pivot forces ``EXPLICIT``.
-        order (native.SweepOrder): The row order of each iteration.
+        products (SweepProducts): How a sweep gets its strict-triangle products; a zero
+            pivot forces ``EXPLICIT``.
 
     Returns:
-        TorchGaussSeidel: Reusable sweeps over ``matrix``.
+        TorchGaussSeidel: Reusable natural-order sweeps over ``matrix``.
     """
-    if order == "multicolor":
-        return _prepare_torch_multicolor(matrix)
     # int32 triangles: the CPU library solve otherwise narrows int64 indices on every call.
     compact = compact_csr_indices(matrix)
-    row_index = _expand_row_index(matrix)
-    col = matrix.col_indices()
+    lower, upper = _split_triangles(matrix)
     diagonal = sparse_diagonal(matrix)
     zero_pivot = diagonal.abs() <= ZERO_PIVOT_TOL
     sweep_products: _ProductsFromSolves | _ExplicitProducts = _ExplicitProducts(zero_pivot)
@@ -682,18 +700,57 @@ def _prepare_torch(
         sweep_products = _ProductsFromSolves(diagonal)
     return PreparedSymmetricGaussSeidel(
         matrix=compact,
-        upper=_strict_triangle(row_index, matrix, col > row_index),
-        lower=_strict_triangle(row_index, matrix, col < row_index),
+        upper=upper,
+        lower=lower,
         forward=prepare_triangular_solve(compact, "forward"),
         backward=prepare_triangular_solve(compact, "backward"),
         products=sweep_products,
     )
 
 
+def _prepare_torch_multicolor_sweeps(
+    matrix: torch.Tensor, products: SweepProducts
+) -> TorchGaussSeidel:
+    """``_prepare_torch_multicolor``, which ignores ``products``."""
+    return _prepare_torch_multicolor(matrix)
+
+
+_TORCH_SWEEPS_BY_ORDER: Mapping[
+    native.SweepOrder, Callable[[torch.Tensor, SweepProducts], TorchGaussSeidel]
+] = MappingProxyType(
+    {
+        native.SweepOrder.NATURAL: _prepare_torch_natural,
+        native.SweepOrder.MULTICOLOR: _prepare_torch_multicolor_sweeps,
+    }
+)
+"""The one place that maps a sweep order to the preparation of its torch sweeps."""
+
+
+def _prepare_torch(
+    matrix: torch.Tensor,
+    products: SweepProducts,
+    order: native.SweepOrder = native.SweepOrder.NATURAL,
+) -> TorchGaussSeidel:
+    """Prepare the torch sweeps of ``order`` (see ``_TORCH_SWEEPS_BY_ORDER``).
+
+    Args:
+        matrix (torch.Tensor): Sparse CSR matrix ``A``, shape ``(n, n)``.
+        products (SweepProducts): How a natural sweep gets its strict-triangle products; a
+            zero pivot forces ``EXPLICIT``. A multicolour sweep ignores it.
+        order (native.SweepOrder): The row order of each iteration.
+
+    Returns:
+        TorchGaussSeidel: Reusable sweeps over ``matrix``.
+    """
+    return _TORCH_SWEEPS_BY_ORDER[order](matrix, products)
+
+
 # Float32 operands keep the torch sweeps: the extension is float64-only.
 @native.unless_eligible(_prepare_torch)
 def _prepare_native(
-    matrix: torch.Tensor, products: SweepProducts, order: native.SweepOrder = "natural"
+    matrix: torch.Tensor,
+    products: SweepProducts,
+    order: native.SweepOrder = native.SweepOrder.NATURAL,
 ) -> SymmetricGaussSeidel:
     return NativeSymmetricGaussSeidel(
         matrix=compact_csr_indices(matrix),
@@ -720,7 +777,7 @@ def _reprepared(
     products: SweepProducts,
     device: torch.device,
     dtype: torch.dtype,
-    order: native.SweepOrder = "natural",
+    order: native.SweepOrder = native.SweepOrder.NATURAL,
 ) -> SymmetricGaussSeidel:
     """Prepare ``matrix`` moved to ``device`` in ``dtype`` through ``GAUSS_SEIDEL_BY_DEVICE``.
 
@@ -742,7 +799,9 @@ def _reprepared(
 
 
 def prepare_csr_gauss_seidel(
-    matrix: torch.Tensor, products: SweepProducts, order: native.SweepOrder = "natural"
+    matrix: torch.Tensor,
+    products: SweepProducts,
+    order: native.SweepOrder | str = native.SweepOrder.NATURAL,
 ) -> SymmetricGaussSeidel:
     """Prepare the symmetric Gauss-Seidel registered for ``matrix``'s device type.
 
@@ -771,7 +830,7 @@ def prepare_csr_gauss_seidel(
         matrix (torch.Tensor): Sparse CSR matrix ``A``, shape ``(n, n)``.
         products (SweepProducts): How a torch sweep gets its strict-triangle products; a
             zero pivot forces ``EXPLICIT``.
-        order (native.SweepOrder): The row order of each iteration: ``"natural"``, or
+        order (native.SweepOrder | str): The row order of each iteration: ``"natural"``, or
             ``"multicolor"`` (greedy colour classes, each updated in parallel; a different
             smoother, see ``PreparedMulticolorGaussSeidel``). A multicolour prepare also
             colours the pattern, an ``O(nnz)`` host pass over the indices, and its torch
@@ -785,7 +844,7 @@ def prepare_csr_gauss_seidel(
     """
     _require_csr(matrix, "prepare_csr_gauss_seidel")
     factory = dispatch(GAUSS_SEIDEL_BY_DEVICE, matrix.device, _prepare_torch)
-    return factory(matrix, products, order)
+    return factory(matrix, products, native.SweepOrder(order))
 
 
 @dataclass(frozen=True, slots=True)
@@ -834,7 +893,7 @@ class PreparedForwardBackwardGaussSeidel:
         Returns:
             torch.Tensor: Residual, same shape as ``rhs``.
         """
-        return rhs - self.matrix @ x
+        return level_residual(self.matrix, rhs, x)
 
     def smooth_from_zero(self, rhs: torch.Tensor, steps: int) -> torch.Tensor:
         """Pre-smooth: ``steps`` forward sweeps from the zero iterate.
@@ -885,12 +944,11 @@ def prepare_forward_backward_gauss_seidel(
     """
     _require_csr(matrix, "prepare_forward_backward_gauss_seidel")
     compact = compact_csr_indices(matrix)
-    row_index = _expand_row_index(matrix)
-    col = matrix.col_indices()
+    lower, upper = _split_triangles(matrix)
     return PreparedForwardBackwardGaussSeidel(
         matrix=compact,
-        lower=_strict_triangle(row_index, matrix, col < row_index),
-        upper=_strict_triangle(row_index, matrix, col > row_index),
+        lower=lower,
+        upper=upper,
         forward=prepare_triangular_solve(compact, "forward"),
         backward=prepare_triangular_solve(compact, "backward"),
     )

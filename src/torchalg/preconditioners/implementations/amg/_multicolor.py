@@ -26,7 +26,7 @@ from dataclasses import dataclass
 
 import torch
 
-from torchalg.multigrid.multicolor import ColorClass, multicolor_sweeps
+from torchalg.multigrid.multicolor import ColorClass, level_residual, multicolor_sweeps
 from torchalg.utils import native
 from torchalg.utils.numerics import ZERO_PIVOT_TOL
 
@@ -59,7 +59,7 @@ class PreparedMulticolorGaussSeidel:
         Returns:
             torch.Tensor: Residual, same shape as ``rhs``.
         """
-        return rhs - self.matrix @ x
+        return level_residual(self.matrix, rhs, x)
 
     def smooth(self, rhs: torch.Tensor, x: torch.Tensor, steps: int) -> torch.Tensor:
         """Apply ``steps`` symmetric multicolour iterations from ``x``.

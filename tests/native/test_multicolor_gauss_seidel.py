@@ -144,9 +144,23 @@ def _native(matrix: torch.Tensor) -> NativeSymmetricGaussSeidel:
 
 
 def _torch(matrix: torch.Tensor) -> PreparedMulticolorGaussSeidel:
-    prepared = gauss_seidel_module._prepare_torch(matrix, EXPLICIT, "multicolor")
+    prepared = gauss_seidel_module._prepare_torch(matrix, EXPLICIT, native.SweepOrder.MULTICOLOR)
     assert isinstance(prepared, PreparedMulticolorGaussSeidel)
     return prepared
+
+
+class TestSweepOrderBoundary:
+    @pytest.mark.parametrize("order", [native.SweepOrder.MULTICOLOR, "multicolor"])
+    def test_string_and_member_prepare_the_same_smoother(
+        self, mc_csr: torch.Tensor, order: native.SweepOrder | str
+    ) -> None:
+        prepared = prepare_csr_gauss_seidel(mc_csr, EXPLICIT, order)
+        assert isinstance(prepared, NativeSymmetricGaussSeidel)
+        assert prepared.order is native.SweepOrder.MULTICOLOR
+
+    def test_unknown_order_raises(self, mc_csr: torch.Tensor) -> None:
+        with pytest.raises(ValueError, match="not a valid SweepOrder"):
+            prepare_csr_gauss_seidel(mc_csr, EXPLICIT, "reverse")
 
 
 class TestGreedyColoring:

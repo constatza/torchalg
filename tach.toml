@@ -155,7 +155,7 @@ path = "torchalg.sparse.preconditioners.amg._jacobi_omega"
 depends_on = ["torchalg.sparse.kernels.diagonal", "torchalg.sparse.kernels.rowscale", "torchalg.utils.spectral"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg.smoothers"
-depends_on = ["torchalg.multigrid", "torchalg.preconditioners.base", "torchalg.sparse.kernels.diagonal", "torchalg.utils.csr_index", "torchalg.sparse.preconditioners.amg._gauss_seidel", "torchalg.sparse.preconditioners.amg._jacobi_omega", "torchalg.utils.numerics"]
+depends_on = ["torchalg.multigrid", "torchalg.preconditioners.base", "torchalg.sparse.kernels.diagonal", "torchalg.sparse.kernels.triangular", "torchalg.utils.native", "torchalg.utils.csr_index", "torchalg.sparse.preconditioners.amg._gauss_seidel", "torchalg.sparse.preconditioners.amg._jacobi_omega", "torchalg.utils.numerics"]
 [[modules]]
 path = "torchalg.sparse.preconditioners.amg.transfer"
 depends_on = ["torchalg.utils.csr_index", "torchalg.utils.device"]
@@ -281,7 +281,7 @@ path = "torchalg.preconditioners.implementations.amg.hierarchy"
 depends_on = ["torchalg.multigrid"]
 [[modules]]
 path = "torchalg.preconditioners.implementations.amg._relaxation"
-depends_on = []
+depends_on = ["torchalg.multigrid"]
 [[modules]]
 path = "torchalg.preconditioners.implementations.amg._multicolor"
 depends_on = ["torchalg.utils.native", "torchalg.multigrid", "torchalg.utils.numerics"]

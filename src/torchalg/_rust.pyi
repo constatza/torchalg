@@ -191,7 +191,7 @@ def gauss_seidel(
     values: NDArray[np.float64],
     n: int,
     zero_pivot_tol: float,
-    order: Literal["natural", "multicolor"] = "natural",
+    order: str = "natural",
 ) -> GaussSeidel:
     """Return symmetric Gauss-Seidel on a square CSR matrix swept in ``order``; small pivots freeze their row."""
 
@@ -205,7 +205,7 @@ the stored count does not fit."""
 
 type MultigridSmoother = (
     tuple[Literal["jacobi"], CsrArg, NDArray[np.float64]]
-    | tuple[Literal["gauss_seidel"], CsrArg, float, Literal["natural", "multicolor"]]
+    | tuple[Literal["gauss_seidel"], CsrArg, float, str]
     | tuple[Literal["forward_backward_gauss_seidel"], CsrArg, float]
     | tuple[
         Literal["block_gauss_seidel"],
@@ -214,7 +214,7 @@ type MultigridSmoother = (
         int,
         CsrArg,
         float,
-        Literal["natural", "multicolor"],
+        str,
     ]
 )
 """Weighted Jacobi ``("jacobi", A, omega / diag(A))``, symmetric Gauss-Seidel

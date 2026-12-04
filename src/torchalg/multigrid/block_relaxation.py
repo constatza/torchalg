@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from .multicolor import level_residual
+
 if TYPE_CHECKING:
     from .protocols import PreparedSmoother
 
@@ -82,7 +84,7 @@ class PreparedBlockGaussSeidel:
         Returns:
             torch.Tensor: Residual, same shape as ``rhs``.
         """
-        return rhs - self.matrix @ x
+        return level_residual(self.matrix, rhs, x)
 
     def smooth(self, rhs: torch.Tensor, x: torch.Tensor, steps: int) -> torch.Tensor:
         """Apply ``steps`` symmetric block sweeps from ``x``.

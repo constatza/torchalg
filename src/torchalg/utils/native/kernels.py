@@ -8,6 +8,7 @@ from __future__ import annotations
 import functools
 from contextlib import contextmanager
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Concatenate, Literal, Protocol
 
 import torch
@@ -29,10 +30,21 @@ TriangularSolver = _rust.TriangularSolver
 GaussSeidel = _rust.GaussSeidel
 """A validated, immutable native copy of a CSR matrix for symmetric Gauss-Seidel."""
 
-type SweepOrder = Literal["natural", "multicolor"]
-"""The row order of a symmetric Gauss-Seidel iteration: ascending then descending
-(``"natural"``), or by greedy colour class, each class's rows updated in parallel
-(``"multicolor"``, ``greedy_coloring``)."""
+
+class SweepOrder(StrEnum):
+    """The row order of a symmetric Gauss-Seidel iteration.
+
+    The values are the strings the extension takes, so a member passes to it as is.
+
+    Attributes:
+        NATURAL: Ascending then descending row order.
+        MULTICOLOR: By greedy colour class (``greedy_coloring``), each class's rows
+            updated in parallel.
+    """
+
+    NATURAL = "natural"
+    MULTICOLOR = "multicolor"
+
 
 type NeighborOrder = Literal["sorted", "stored"]
 """The order standard aggregation's pass 2 walks a node's neighbours in, taking the first
@@ -457,7 +469,7 @@ def triangular_solve(solver: TriangularSolver, rhs: torch.Tensor) -> torch.Tenso
 
 
 def gauss_seidel(
-    matrix: torch.Tensor, zero_pivot_tol: float, order: SweepOrder = "natural"
+    matrix: torch.Tensor, zero_pivot_tol: float, order: SweepOrder = SweepOrder.NATURAL
 ) -> GaussSeidel:
     """Native copy of a square CSR matrix for symmetric Gauss-Seidel sweeps.
 

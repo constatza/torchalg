@@ -39,6 +39,20 @@ class ColorClass:
     frozen: torch.Tensor
 
 
+def level_residual(matrix: torch.Tensor, rhs: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    """Return ``rhs - A x`` for a dense or sparse CSR level matrix.
+
+    Args:
+        matrix (torch.Tensor): The level matrix ``A``, shape ``(n, n)``.
+        rhs (torch.Tensor): Right-hand side, shape ``(n,)`` or ``(n, k)``.
+        x (torch.Tensor): Current iterate, same shape as ``rhs``.
+
+    Returns:
+        torch.Tensor: Residual, same shape as ``rhs``.
+    """
+    return rhs - matrix @ x
+
+
 def as_column(values: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
     """``values`` as a column when ``like`` is a block ``(n, k)``, else unchanged."""
     return values.unsqueeze(-1) if like.ndim == 2 else values

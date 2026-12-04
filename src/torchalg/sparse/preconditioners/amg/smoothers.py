@@ -21,7 +21,9 @@ from torchalg.multigrid.jacobi import PreparedJacobi
 from torchalg.multigrid.jacobi import resolve_jacobi_default as shared_resolve_jacobi_default
 from torchalg.preconditioners.base import Placement
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
+from torchalg.sparse.kernels.triangular import _expand_row_index
 from torchalg.utils.csr_index import compact_csr_indices
+from torchalg.utils.native import SweepOrder
 from torchalg.utils.numerics import ZERO_PIVOT_TOL
 
 from ._gauss_seidel import (
@@ -192,13 +194,80 @@ def _ascending_columns(matrix: torch.Tensor) -> torch.Tensor:
     """
     n = matrix.shape[0]
     crow, col = matrix.crow_indices(), matrix.col_indices()
-    rows = torch.repeat_interleave(
-        torch.arange(n, dtype=col.dtype, device=col.device), crow.diff(), output_size=col.numel()
-    )
-    order = (rows.to(torch.int64) * n + col).argsort()
+    order = (_expand_row_index(matrix) * n + col).argsort()
     return torch.sparse_csr_tensor(
         crow, col[order], matrix.values()[order], matrix.shape, check_invariants=False
     )
+
+
+def _diagonal_blocks(A: torch.Tensor, block_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Mask of ``A``'s stored entries inside a diagonal block, and the blocks' pseudo-inverses.
+
+    Args:
+        A (torch.Tensor): System matrix (n x n), sparse CSR, rows node-major.
+        block_size (int): Dofs per node, dividing ``n``.
+
+    Returns:
+        tuple[torch.Tensor, torch.Tensor]: Boolean mask over the stored entries, and the
+            pseudo-inverses of the ``n / block_size`` diagonal blocks.
+    """
+    n = A.shape[0]
+    values = A.values()
+    rows = _expand_row_index(A)
+    cols = A.col_indices().to(rows.dtype)
+    node = rows // block_size
+    inside = node == cols // block_size
+    blocks = torch.zeros(n // block_size, block_size, block_size, dtype=A.dtype, device=A.device)
+    blocks.index_put_(
+        (node[inside], rows[inside] % block_size, cols[inside] % block_size),
+        values[inside],
+        accumulate=True,
+    )
+    return inside, block_pseudo_inverses(blocks)
+
+
+def _block_scaled_operator(
+    A: torch.Tensor, inside: torch.Tensor, inverse: torch.Tensor, block_size: int
+) -> torch.Tensor:
+    """``M = D^+ A``: ``A`` with its diagonal blocks replaced by the identity, scaled by ``D^+``.
+
+    Args:
+        A (torch.Tensor): System matrix (n x n), sparse CSR, rows node-major.
+        inside (torch.Tensor): Mask of the stored entries inside a diagonal block.
+        inverse (torch.Tensor): Pseudo-inverses of the diagonal blocks.
+        block_size (int): Dofs per node, dividing ``n``.
+
+    Returns:
+        torch.Tensor: Sparse CSR ``M`` with ascending columns per row.
+    """
+    n = A.shape[0]
+    index = A.crow_indices().dtype
+    off_blocks = torch.sparse_csr_tensor(
+        A.crow_indices(),
+        A.col_indices(),
+        torch.where(inside, 0.0, A.values()),
+        (n, n),
+        check_invariants=False,
+    )
+    # Row I*b + i of D^+ holds row i of D_I^+ at node I's columns.
+    block_columns = (torch.arange(n, dtype=index, device=A.device) // block_size) * block_size
+    block_diagonal = torch.sparse_csr_tensor(
+        torch.arange(0, n * block_size + 1, block_size, dtype=index, device=A.device),
+        (
+            block_columns.unsqueeze(1) + torch.arange(block_size, dtype=index, device=A.device)
+        ).flatten(),
+        inverse.flatten(),
+        (n, n),
+        check_invariants=False,
+    )
+    identity = torch.sparse_csr_tensor(
+        torch.arange(n + 1, dtype=index, device=A.device),
+        torch.arange(n, dtype=index, device=A.device),
+        torch.ones(n, dtype=A.dtype, device=A.device),
+        (n, n),
+        check_invariants=False,
+    )
+    return _ascending_columns(block_diagonal @ off_blocks + identity)
 
 
 class BlockGaussSeidelSmoother:
@@ -259,54 +328,13 @@ class BlockGaussSeidelSmoother:
         """
         if block_size == 1:
             return self.prepare(A)
-        n = A.shape[0]
-        values = A.values()
-        rows = torch.repeat_interleave(
-            torch.arange(n, device=A.device), A.crow_indices().diff(), output_size=values.numel()
-        )
-        cols = A.col_indices().to(rows.dtype)
-        node = rows // block_size
-        inside = node == cols // block_size
-        blocks = torch.zeros(
-            n // block_size, block_size, block_size, dtype=A.dtype, device=A.device
-        )
-        blocks.index_put_(
-            (node[inside], rows[inside] % block_size, cols[inside] % block_size),
-            values[inside],
-            accumulate=True,
-        )
-        inverse = block_pseudo_inverses(blocks)
-        index = A.crow_indices().dtype
-        off_blocks = torch.sparse_csr_tensor(
-            A.crow_indices(),
-            A.col_indices(),
-            torch.where(inside, 0.0, values),
-            (n, n),
-            check_invariants=False,
-        )
-        # Row I*b + i of D^+ holds row i of D_I^+ at node I's columns.
-        block_columns = (torch.arange(n, dtype=index, device=A.device) // block_size) * block_size
-        block_diagonal = torch.sparse_csr_tensor(
-            torch.arange(0, n * block_size + 1, block_size, dtype=index, device=A.device),
-            (
-                block_columns.unsqueeze(1) + torch.arange(block_size, dtype=index, device=A.device)
-            ).flatten(),
-            inverse.flatten(),
-            (n, n),
-            check_invariants=False,
-        )
-        identity = torch.sparse_csr_tensor(
-            torch.arange(n + 1, dtype=index, device=A.device),
-            torch.arange(n, dtype=index, device=A.device),
-            torch.ones(n, dtype=A.dtype, device=A.device),
-            (n, n),
-            check_invariants=False,
-        )
-        scaled = _ascending_columns(block_diagonal @ off_blocks + identity)
+        inside, inverse = _diagonal_blocks(A, block_size)
         return PreparedBlockGaussSeidel(
             compact_csr_indices(A),
             inverse,
-            prepare_csr_gauss_seidel(scaled, SweepProducts.FROM_SOLVES),
+            prepare_csr_gauss_seidel(
+                _block_scaled_operator(A, inside, inverse, block_size), SweepProducts.FROM_SOLVES
+            ),
         )
 
 
@@ -359,7 +387,7 @@ class MulticolorGaussSeidelSmoother:
         Returns:
             SymmetricGaussSeidel: Multicolour symmetric Gauss-Seidel bound to ``A``.
         """
-        return prepare_csr_gauss_seidel(A, SweepProducts.EXPLICIT, "multicolor")
+        return prepare_csr_gauss_seidel(A, SweepProducts.EXPLICIT, SweepOrder.MULTICOLOR)
 
 
 class GaussSeidelMemo:

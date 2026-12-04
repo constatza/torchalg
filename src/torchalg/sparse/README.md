@@ -282,7 +282,8 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   cases.
 - Every prepared smoother also implements `residual(rhs, x) = rhs - A x`, and the
   V- and W-cycles form level residuals through it, so the operator each level
-  multiplies by is the one `prepare` stored. Sparse prepared smoothers and
+  multiplies by is the one `prepare` stored (every prepared smoother of both trees
+  implements it through `multigrid.multicolor.level_residual`). Sparse prepared smoothers and
   `SparseTransferOperator` store their CSR operators with int32 indices
   (`utils.csr_index.compact_csr_indices`): PyTorch's CPU sparse BLAS narrows
   int64 indices on every product, so narrowing once at setup makes SpMV
@@ -295,7 +296,9 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   which never read each other, update at once. A different linear operator from
   `GaussSeidelSmoother` (red-black on a 5-point grid), so cycles and iteration counts
   differ. On the CPU a float64 matrix gets `NativeSymmetricGaussSeidel` with
-  `order="multicolor"` (the torch fallback sweeps with `multigrid.multicolor`'s `ColorClass` and
+  `order=native.SweepOrder.MULTICOLOR` (a `StrEnum` whose values are the strings the
+  extension takes; `prepare_csr_gauss_seidel` accepts either the member or its string and
+  converts once, and `_TORCH_SWEEPS_BY_ORDER` maps the order to its torch sweeps; the torch fallback sweeps with `multigrid.multicolor`'s `ColorClass` and
   `multicolor_sweeps`, shared with the dense tree): the extension stores each row's entries by colour (a counting
   sort per row) and runs each class as one parallel level over `torch.get_num_threads()`
   threads when some class exceeds 512 rows (`levels::splits`), else row by row in the

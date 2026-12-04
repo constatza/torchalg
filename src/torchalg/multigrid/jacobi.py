@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 import torch
 
+from .multicolor import level_residual
 from .protocols import MultigridSmoother
 
 
@@ -62,7 +63,7 @@ class PreparedJacobi:
         Returns:
             torch.Tensor: Residual, same shape as ``rhs``.
         """
-        return rhs - self.matrix @ x
+        return level_residual(self.matrix, rhs, x)
 
     def _scale_for(self, rhs: torch.Tensor) -> torch.Tensor:
         return self.diag_inv.unsqueeze(-1) if rhs.ndim == 2 else self.diag_inv
