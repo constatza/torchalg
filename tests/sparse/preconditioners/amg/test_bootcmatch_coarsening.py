@@ -35,25 +35,10 @@ def test_dense_and_sparse_build_transfer_agree(
     torch.testing.assert_close(
         sparse_coarsening.last_prolongation.to_dense(), dense_coarsening.last_prolongation
     )
-
-
-def test_smooth_vector_restricted_consistently_across_trees(
-    poisson_1d_dense: torch.Tensor, poisson_1d_csr: torch.Tensor
-) -> None:
-    n = poisson_1d_dense.shape[0]
-    generator = torch.Generator().manual_seed(1)
-    w = torch.rand(n, dtype=poisson_1d_dense.dtype, generator=generator)
-
-    dense_coarsening = DenseBootCMatchCoarsening(w.clone())
-    sparse_coarsening = SparseBootCMatchCoarsening(w.clone())
-
-    dense_coarse, _ = dense_coarsening.build_transfer(poisson_1d_dense)
-    sparse_coarse, _ = sparse_coarsening.build_transfer(poisson_1d_csr)
-
-    dense_w_coarse = dense_coarsening.smooth_vector_for(dense_coarse)
-    sparse_w_coarse = sparse_coarsening.smooth_vector_for(sparse_coarse)
-
-    torch.testing.assert_close(sparse_w_coarse, dense_w_coarse)
+    torch.testing.assert_close(
+        sparse_coarsening.smooth_vector_for(sparse_coarse),
+        dense_coarsening.smooth_vector_for(dense_coarse),
+    )
 
 
 def test_double_pairwise_composes_two_matchings_in_both_trees(

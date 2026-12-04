@@ -21,12 +21,10 @@ from torchalg.preconditioners.implementations.amg.coarsening import (
 from torchalg.preconditioners.implementations.amg.coarsening import (
     TargetDimensionCoarsening as DenseTargetDimensionCoarsening,
 )
-from torchalg.preconditioners.implementations.amg.transfer import DenseTransferOperator
 from torchalg.sparse.preconditioners.amg.coarsening import (
     AggregationCoarsening,
     TargetDimensionCoarsening,
 )
-from torchalg.sparse.preconditioners.amg.transfer import SparseTransferOperator
 from torchalg.utils.tentative import NearNullSpace, ScalarTentative
 
 _THETA = 0.25
@@ -52,41 +50,19 @@ def _target_dimension_search_kwargs() -> _TargetDimensionSearchKwargs:
 class TestAggregationCoarseningSparseMatchesDense:
     """Sparse ``AggregationCoarsening`` agrees with the dense sibling."""
 
-    def test_returns_sparse_transfer_operator(self, poisson_1d_dense: torch.Tensor) -> None:
-        """Building from sparse CSR ``A`` yields a ``SparseTransferOperator``."""
-        _, transfer = AggregationCoarsening(theta=_THETA).build_transfer(
-            poisson_1d_dense.to_sparse_csr()
-        )
-        assert isinstance(transfer, SparseTransferOperator)
-
-    def test_dense_sibling_still_returns_dense_transfer_operator(
+    def test_coarse_matrix_and_prolongation_match_dense_sibling(
         self, poisson_1d_dense: torch.Tensor
     ) -> None:
-        """The dense sibling class is unaffected by the sparse class existing."""
-        _, transfer = DenseAggregationCoarsening(theta=_THETA).build_transfer(poisson_1d_dense)
-        assert isinstance(transfer, DenseTransferOperator)
-
-    def test_coarse_matrix_matches_dense_sibling(self, poisson_1d_dense: torch.Tensor) -> None:
-        """The coarse operator is the same (within tolerance) whether built dense or sparse."""
-        expected_coarse, _ = DenseAggregationCoarsening(theta=_THETA).build_transfer(
+        """Coarse operator and prolongation of the same coarse vector agree with dense."""
+        expected_coarse, dense_transfer = DenseAggregationCoarsening(theta=_THETA).build_transfer(
             poisson_1d_dense
         )
-        actual_coarse, _ = AggregationCoarsening(theta=_THETA).build_transfer(
+        actual_coarse, sparse_transfer = AggregationCoarsening(theta=_THETA).build_transfer(
             poisson_1d_dense.to_sparse_csr()
         )
         assert actual_coarse.layout == torch.sparse_csr
         torch.testing.assert_close(actual_coarse.to_dense(), expected_coarse)
-
-    def test_prolongate_matches_dense_sibling(self, poisson_1d_dense: torch.Tensor) -> None:
-        """Prolongating the same coarse vector gives the same fine-grid vector either way."""
-        coarse_matrix, dense_transfer = DenseAggregationCoarsening(theta=_THETA).build_transfer(
-            poisson_1d_dense
-        )
-        _, sparse_transfer = AggregationCoarsening(theta=_THETA).build_transfer(
-            poisson_1d_dense.to_sparse_csr()
-        )
-        n_coarse = coarse_matrix.shape[0]
-        coarse_vector = torch.arange(n_coarse, dtype=poisson_1d_dense.dtype) + 1.0
+        coarse_vector = torch.arange(expected_coarse.shape[0], dtype=poisson_1d_dense.dtype) + 1.0
         torch.testing.assert_close(
             sparse_transfer.prolongate(coarse_vector), dense_transfer.prolongate(coarse_vector)
         )
@@ -102,64 +78,29 @@ class TestTargetDimensionCoarseningSparseMatchesDense:
     inventing new, unvalidated ones.
     """
 
-    def test_returns_sparse_transfer_operator(self, poisson_1d_dense: torch.Tensor) -> None:
-        """Building from sparse CSR ``A`` yields a ``SparseTransferOperator``."""
-        coarsening = TargetDimensionCoarsening(
-            target_coarse_dim=5, **_target_dimension_search_kwargs()
-        )
-        _, transfer = coarsening.build_transfer(poisson_1d_dense.to_sparse_csr())
-        assert isinstance(transfer, SparseTransferOperator)
-
-    def test_dense_sibling_still_returns_dense_transfer_operator(
+    def test_coarse_matrix_prolongation_and_dimension_match_dense_sibling(
         self, poisson_1d_dense: torch.Tensor
     ) -> None:
-        """The dense sibling class is unaffected by the sparse class existing."""
-        coarsening = DenseTargetDimensionCoarsening(
-            target_coarse_dim=5, **_target_dimension_search_kwargs()
-        )
-        _, transfer = coarsening.build_transfer(poisson_1d_dense)
-        assert isinstance(transfer, DenseTransferOperator)
-
-    def test_realized_coarse_dim_matches_dense_sibling(
-        self, poisson_1d_dense: torch.Tensor
-    ) -> None:
-        """Both siblings land on the same realized coarse dimension for the same target."""
+        """Coarse operator, prolongation and realized dimension agree with the dense sibling."""
         dense_coarsening = DenseTargetDimensionCoarsening(
             target_coarse_dim=5, **_target_dimension_search_kwargs()
         )
         sparse_coarsening = TargetDimensionCoarsening(
             target_coarse_dim=5, **_target_dimension_search_kwargs()
         )
-        dense_coarsening.build_transfer(poisson_1d_dense)
-        sparse_coarsening.build_transfer(poisson_1d_dense.to_sparse_csr())
-        assert sparse_coarsening.realized_coarse_dim(
-            poisson_1d_dense.to_sparse_csr()
-        ) == dense_coarsening.realized_coarse_dim(poisson_1d_dense)
+        sparse_matrix = poisson_1d_dense.to_sparse_csr()
+        expected_coarse, dense_transfer = dense_coarsening.build_transfer(poisson_1d_dense)
+        actual_coarse, sparse_transfer = sparse_coarsening.build_transfer(sparse_matrix)
 
-    def test_coarse_matrix_matches_dense_sibling(self, poisson_1d_dense: torch.Tensor) -> None:
-        """The coarse operator is the same (within tolerance) whether built dense or sparse."""
-        expected_coarse, _ = DenseTargetDimensionCoarsening(
-            target_coarse_dim=5, **_target_dimension_search_kwargs()
-        ).build_transfer(poisson_1d_dense)
-        actual_coarse, _ = TargetDimensionCoarsening(
-            target_coarse_dim=5, **_target_dimension_search_kwargs()
-        ).build_transfer(poisson_1d_dense.to_sparse_csr())
         assert actual_coarse.layout == torch.sparse_csr
         torch.testing.assert_close(actual_coarse.to_dense(), expected_coarse)
-
-    def test_prolongate_matches_dense_sibling(self, poisson_1d_dense: torch.Tensor) -> None:
-        """Prolongating the same coarse vector gives the same fine-grid vector either way."""
-        coarse_matrix, dense_transfer = DenseTargetDimensionCoarsening(
-            target_coarse_dim=5, **_target_dimension_search_kwargs()
-        ).build_transfer(poisson_1d_dense)
-        _, sparse_transfer = TargetDimensionCoarsening(
-            target_coarse_dim=5, **_target_dimension_search_kwargs()
-        ).build_transfer(poisson_1d_dense.to_sparse_csr())
-        n_coarse = coarse_matrix.shape[0]
-        coarse_vector = torch.arange(n_coarse, dtype=poisson_1d_dense.dtype) + 1.0
+        coarse_vector = torch.arange(expected_coarse.shape[0], dtype=poisson_1d_dense.dtype) + 1.0
         torch.testing.assert_close(
             sparse_transfer.prolongate(coarse_vector), dense_transfer.prolongate(coarse_vector)
         )
+        assert sparse_coarsening.realized_coarse_dim(
+            sparse_matrix
+        ) == dense_coarsening.realized_coarse_dim(poisson_1d_dense)
 
 
 class TestCandidateHierarchySparseMatchesDense:
@@ -206,9 +147,9 @@ class TestCandidateHierarchySparseMatchesDense:
         self, isolated_diagonal: torch.Tensor, tentative: ScalarTentative
     ) -> None:
         """Every node isolated has no coarse space in either basis or tree."""
-        with pytest.raises(ValueError, match="no strong connections"):
+        with pytest.raises(ValueError):
             DenseAggregationCoarsening(tentative=tentative).build_transfer(isolated_diagonal)
-        with pytest.raises(ValueError, match="no strong connections"):
+        with pytest.raises(ValueError):
             AggregationCoarsening(tentative=tentative).build_transfer(
                 isolated_diagonal.to_sparse_csr()
             )

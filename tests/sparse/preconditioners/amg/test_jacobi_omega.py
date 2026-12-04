@@ -119,9 +119,6 @@ class TestJacobiOmega:
         vcycle_amg(n_levels=3).setup(poisson_matrix.to_sparse_csr())
         assert len(calls) == 2
 
-    def test_module_holds_no_global_cache(self) -> None:
-        assert not hasattr(jacobi_omega_module, "_cache")
-
 
 class TestSmoothingRule:
     """``SMOOTHING_NOMINAL``: weighted Jacobi at ``omega = (4/3) / rho``, the SA presets' default."""

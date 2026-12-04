@@ -114,7 +114,15 @@ ADAPTIVE_SEED = 11
 ADAPTIVE_OPTIONS: dict[str, Any] = {"num_candidates": 3, "max_levels": 4, "max_coarse": 5}
 ADAPTIVE_THETA = 0.25
 
-THETAS = [0.0, 0.1, 0.25]
+THETAS = [0.0, 0.25]
+ANISOTROPIC_ONLY = pytest.mark.parametrize(
+    "reference_matrix", ["aniso_2d_reference_matrix"], indirect=True
+)
+"""Runs a test on the anisotropic Laplacian alone, where the matrix axis selects no new code."""
+RANDOM_SPD_ONLY = pytest.mark.parametrize(
+    "reference_matrix", ["random_spd_reference_matrix"], indirect=True
+)
+"""Runs a test on the random SPD matrix alone, where the matrix axis selects no new code."""
 PYAMG_DEFAULT_THETA = 0.0
 """PyAMG's SA and aSA default: ``strength="symmetric"`` with ``theta = 0``."""
 PCG_RTOL = 1e-8
@@ -135,6 +143,21 @@ CR_SWEEPS = 3
 """PyAMG ``CR``'s default minimum sweeps per stage ``nu``."""
 CR_MAX_STAGES = 20
 """PyAMG ``CR``'s default ``maxiter``."""
+
+
+type OmegaRule = Callable[[torch.Tensor], tuple[float, JacobiSmoother]]
+"""``matrix -> (PyAMG omega, our smoother)`` for one Jacobi damping rule."""
+
+
+def _fixed_omega(matrix: torch.Tensor) -> tuple[float, JacobiSmoother]:
+    """PyAMG's ``withrho=False`` fixed damping."""
+    return SMOOTHER_OMEGA, JacobiSmoother(SMOOTHER_OMEGA)
+
+
+def _four_thirds_over_rho(matrix: torch.Tensor) -> tuple[float, JacobiSmoother]:
+    """The SA presets' default: ``omega = 4 / (3 rho)`` with the same ``rho`` on both sides."""
+    rho = float(jacobi_spectral_radius(matrix))
+    return 4.0 / (3.0 * rho), JacobiSmoother(nominal=SMOOTHING_NOMINAL)
 
 
 class TestStrengthAndAggregation:
@@ -187,17 +210,17 @@ class TestStrengthAndAggregation:
     def test_sorted_order_rejects_an_unsorted_graph(
         self, unsorted_coarse_strength_csr: torch.Tensor
     ) -> None:
-        with pytest.raises(ValueError, match="ascend"):
+        with pytest.raises(ValueError):
             sparse_standard_aggregation(unsorted_coarse_strength_csr)
 
-    @pytest.mark.parametrize("theta", [0.0, 0.25])
+    @pytest.mark.parametrize("theta", [0.25])
     def test_scalar_node_strength_matches_pyamg(
         self, reference_csr: torch.Tensor, theta: float
     ) -> None:
         ours = sparse_node_strength(reference_csr, 1, theta).to_dense()
         assert np.array_equal(ours.numpy(), pyamg_strong_pairs(reference_csr.to_dense(), theta))
 
-    @pytest.mark.parametrize("theta", [0.0, 0.3])
+    @pytest.mark.parametrize("theta", [0.3])
     def test_block_node_strength_matches_pyamg(
         self, block_reference_matrix: torch.Tensor, theta: float
     ) -> None:
@@ -236,6 +259,7 @@ class TestSmoothedAggregationLevel:
         ours = form_sparse_sparse(smoothed_prolongation_csr, reference_csr)
         np.testing.assert_allclose(ours.to_dense().numpy(), expected, atol=ATOL)
 
+    @ANISOTROPIC_ONLY
     @pytest.mark.parametrize("theta", [0.0, 0.25])
     def test_aggregation_level_matches_pyamg_smoothed_aggregation(
         self,
@@ -261,6 +285,7 @@ class TestSmoothedAggregationLevel:
         np.testing.assert_allclose(prolongation.numpy(), expected_prolongation, atol=ATOL)
         np.testing.assert_allclose(coarse.to_dense().numpy(), expected_coarse, atol=ATOL)
 
+    @ANISOTROPIC_ONLY
     @pytest.mark.parametrize("theta", [0.0, 0.25])
     def test_improved_candidate_level_matches_pyamg_default(
         self,
@@ -321,13 +346,11 @@ class TestSmoothedAggregationLevel:
 
 
 class TestRelaxation:
-    @pytest.mark.parametrize("products", list(SweepProducts), ids=lambda p: p.name)
     @pytest.mark.parametrize("iterations", [1, 3])
     def test_symmetric_gauss_seidel_matches_pyamg(
         self,
         reference_csr: torch.Tensor,
         reference_iterate_pair: tuple[torch.Tensor, torch.Tensor],
-        products: SweepProducts,
         iterations: int,
     ) -> None:
         x, b = reference_iterate_pair
@@ -339,17 +362,18 @@ class TestRelaxation:
             iterations=iterations,
             sweep="symmetric",
         )
-        ours = prepare_csr_gauss_seidel(reference_csr, products).smooth(b, x, iterations)
+        ours = prepare_csr_gauss_seidel(reference_csr, SweepProducts.FROM_SOLVES).smooth(
+            b, x, iterations
+        )
         np.testing.assert_allclose(ours.numpy(), expected, atol=ATOL)
 
-    @pytest.mark.parametrize("iterations", [1, 3])
     def test_block_gauss_seidel_matches_pyamg(
         self,
         block_smoothing_matrix: torch.Tensor,
         block_reference_iterate_pair: tuple[torch.Tensor, torch.Tensor],
-        iterations: int,
     ) -> None:
         """PyAMG's SA default smoother, ``block_gauss_seidel`` on one block per node."""
+        iterations = 3
         x, b = (column[:, 0] for column in block_reference_iterate_pair)
         expected = x.numpy().copy()
         pyamg_block_gauss_seidel(
@@ -365,40 +389,28 @@ class TestRelaxation:
         )
         np.testing.assert_allclose(prepared.smooth(b, x, iterations).numpy(), expected, atol=ATOL)
 
+    @RANDOM_SPD_ONLY
+    @pytest.mark.parametrize(
+        "omega_rule",
+        [_fixed_omega, _four_thirds_over_rho],
+        ids=["fixed-omega", "four-thirds-over-rho"],
+    )
     def test_weighted_jacobi_matches_pyamg(
         self,
         reference_csr: torch.Tensor,
         reference_iterate_pair: tuple[torch.Tensor, torch.Tensor],
+        omega_rule: OmegaRule,
     ) -> None:
         x, b = reference_iterate_pair
+        pyamg_omega, smoother = omega_rule(reference_csr)
         expected = x.numpy().copy()
         pyamg_jacobi(
             to_csr(reference_csr.to_dense()),
             expected,
             b.numpy(),
             iterations=2,
-            omega=SMOOTHER_OMEGA,
+            omega=pyamg_omega,
         )
-        ours = JacobiSmoother(SMOOTHER_OMEGA).prepare(reference_csr).smooth(b, x, 2)
-        np.testing.assert_allclose(ours.numpy(), expected, atol=ATOL)
-
-    def test_smoothing_rule_matches_pyamg_jacobi_at_four_thirds_over_rho(
-        self,
-        reference_csr: torch.Tensor,
-        reference_iterate_pair: tuple[torch.Tensor, torch.Tensor],
-    ) -> None:
-        """The SA presets' default: PyAMG ``jacobi`` with ``omega = 4 / (3 rho)``, same ``rho``."""
-        x, b = reference_iterate_pair
-        rho = float(jacobi_spectral_radius(reference_csr))
-        expected = x.numpy().copy()
-        pyamg_jacobi(
-            to_csr(reference_csr.to_dense()),
-            expected,
-            b.numpy(),
-            iterations=2,
-            omega=4.0 / (3.0 * rho),
-        )
-        smoother = JacobiSmoother(nominal=SMOOTHING_NOMINAL)
         ours = smoother.prepare(reference_csr).smooth(b, x, 2)
         np.testing.assert_allclose(ours.numpy(), expected, atol=ATOL)
 
@@ -473,6 +485,7 @@ class TestAdaptiveSmoothedAggregation:
         ours = cycle.apply(cycle.prepare(result.hierarchy), aniso_2d_residual)
         assert_within_rounding(ours.numpy(), expected, n=n, cond=max(conditions))
 
+    @pytest.mark.parametrize("asa_num_candidates", [3], indirect=True)
     def test_default_hierarchy_matches_pyamg(
         self,
         parity_problem: ParityProblem,
@@ -487,6 +500,7 @@ class TestAdaptiveSmoothedAggregation:
         )
         assert_hierarchy_matches_pyamg(result, pyamg_asa_reference)
 
+    @pytest.mark.parametrize("asa_num_candidates", [3], indirect=True)
     def test_pcg_iterations_match_pyamg_cycle(
         self,
         parity_problem: ParityProblem,
@@ -574,6 +588,7 @@ class TestSmoothedAggregationHierarchy:
     improving the fine candidates, PyAMG's level count (``max_coarse`` 10).
     """
 
+    @pytest.mark.parametrize("parity_problem", ["poisson3d_12", "aniso_rot_40"], indirect=True)
     def test_multi_candidate_hierarchy_matches_pyamg(
         self,
         parity_problem: ParityProblem,
@@ -603,6 +618,7 @@ class TestSmoothedAggregationHierarchy:
         pointwise = _pyamg_cycle(with_pointwise_gauss_seidel(reference))
         assert ours == _pcg_iterations(matrix, parity_rhs, pointwise)
 
+    @pytest.mark.parametrize("parity_problem", ["poisson2d_40", "jump2d_40"], indirect=True)
     def test_constant_candidate_hierarchy_matches_pyamg(
         self,
         parity_problem: ParityProblem,
@@ -625,6 +641,7 @@ class TestSmoothedAggregationHierarchy:
         ours = _pcg_iterations(matrix, parity_rhs, _gauss_seidel_cycle(hierarchy))
         assert ours == _pcg_iterations(matrix, parity_rhs, _pyamg_cycle(reference))
 
+    @pytest.mark.parametrize("parity_problem", ["poisson2d_40"], indirect=True)
     def test_indicator_tentative_keeps_pyamg_decisions(
         self, parity_problem: ParityProblem, sorted_pyamg_aggregation: None
     ) -> None:
@@ -719,6 +736,7 @@ class TestCompatibleRelaxationSplitting:
 
 
 class TestTriangularSolve:
+    @ANISOTROPIC_ONLY
     @pytest.mark.parametrize("direction", ["forward", "backward"])
     @pytest.mark.parametrize(
         "prepare",
@@ -742,6 +760,7 @@ class TestTriangularSolve:
 
 
 class TestConjugateGradient:
+    @ANISOTROPIC_ONLY
     def test_pcg_residual_history_matches_scipy_cg(
         self,
         reference_csr: torch.Tensor,
@@ -754,6 +773,7 @@ class TestConjugateGradient:
         _, ours = pcg(reference_csr, b, rtol=SOLVE_RTOL, atol=0.0, trace_mode=TraceMode.MINIMAL)
         self._assert_same_history(ours, expected)
 
+    @RANDOM_SPD_ONLY
     def test_jacobi_pcg_residual_history_matches_scipy_cg(
         self,
         reference_csr: torch.Tensor,

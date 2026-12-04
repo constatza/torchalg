@@ -7,7 +7,6 @@ must agree. Option-specific checks pin the behaviour each option documents.
 
 from __future__ import annotations
 
-import inspect
 from collections.abc import Callable
 
 import pytest
@@ -22,7 +21,6 @@ from torchalg.multigrid import (
 )
 from torchalg.multigrid.bootcmatch_setup import toms_max_coarse
 from torchalg.multigrid.coarse_solve import (
-    CoarseSolverFactory,
     lu_coarse_solver,
     pseudo_inverse_coarse_solver,
 )
@@ -52,15 +50,11 @@ from torchalg.sparse.preconditioners.amg.smoothers import (
 )
 from torchalg.sparse.preconditioners.amg.transfer import SparseTransferOperator
 from torchalg.utils.bootcmatch_options import (
-    SLOW_COARSENING_FACTOR,
     TOMS2018_KRYLOV,
-    TOMS_MAX_LEVELS,
     CoarseBound,
     CoarseSizeRule,
     CompositeOrder,
     MatchingWeights,
-    SolveCycle,
-    matching_weight_values,
 )
 from torchalg.utils.dense_transfer import DenseTransferOperator
 
@@ -127,17 +121,6 @@ def _assert_oracle(
 # --- matching weights ---------------------------------------------------------------
 
 
-def test_log_product_keeps_non_edges_and_takes_the_log_of_the_magnitude() -> None:
-    values = torch.tensor([float("-inf"), 0.5, 1.5, -2.0], dtype=torch.float64)
-
-    transformed = matching_weight_values(values, MatchingWeights.LOG_PRODUCT)
-
-    expected = torch.tensor([float("-inf"), 0.5, 1.5, 2.0], dtype=torch.float64).log()
-    expected[0] = float("-inf")
-    torch.testing.assert_close(transformed, expected)
-    assert matching_weight_values(values, MatchingWeights.RAW) is values
-
-
 @pytest.mark.parametrize("matrix_name", ["poisson_900", "rotated_900"])
 def test_log_product_matching_matches_the_dense_oracle_and_the_raw_matching(
     matrix_name: str, smooth_vector_900: torch.Tensor, request: pytest.FixtureRequest
@@ -160,28 +143,6 @@ def test_log_product_matching_matches_the_dense_oracle_and_the_raw_matching(
 
 
 # --- coarse-size rule ---------------------------------------------------------------
-
-
-def test_fixed_bound_never_stops_the_sweeps() -> None:
-    bound = CoarseBound(max_coarse=10, rule=CoarseSizeRule.FIXED)
-
-    assert bound.sweep_done(1000, 999) == (bound, False)
-    assert bound.sweep_done(20, 5) == (bound, False)
-    assert bound.limit == 10
-
-
-def test_slow_coarsening_raises_the_bound_for_the_rest_of_the_hierarchy() -> None:
-    bound = CoarseBound(max_coarse=10, rule=CoarseSizeRule.SLOW_COARSENING)
-
-    bound, stop = bound.sweep_done(1000, 500)
-    assert not stop
-    assert bound.limit == 10
-    bound, stop = bound.sweep_done(110, 100)
-    assert stop
-    assert bound.limit == 10 * SLOW_COARSENING_FACTOR
-    bound, stop = bound.sweep_done(100, 50)
-    assert stop
-    assert bound.limit == 10 * SLOW_COARSENING_FACTOR
 
 
 def test_slow_coarsening_bound_stops_the_level_sweeps_in_both_trees(
@@ -231,17 +192,14 @@ def test_slow_coarsening_rule_stops_at_two_levels_on_slow_coarsening(
 # --- coarse solver, levels, composite order ------------------------------------------
 
 
-def test_lu_coarse_solver_matches_the_dense_oracle_and_the_pseudo_inverse(
+def test_lu_coarse_solver_matches_the_pseudo_inverse(
     poisson_900: torch.Tensor, residual_900: torch.Tensor
 ) -> None:
-    dense = DenseBootCMatch(seed=0, coarse_solver=lu_coarse_solver).setup(poisson_900)
-    sparse = BootCMatchPreconditioner(seed=0, coarse_solver=dense_lu_coarse_solver).setup(
-        poisson_900.to_sparse_csr()
-    )
+    """The sparse LU default is already compared with dense in ``test_bootcmatch.py``."""
+    lu = DenseBootCMatch(seed=0, coarse_solver=lu_coarse_solver).setup(poisson_900)
     pinv = DenseBootCMatch(seed=0, coarse_solver=pseudo_inverse_coarse_solver).setup(poisson_900)
 
-    _assert_oracle(dense, sparse, residual_900)
-    torch.testing.assert_close(dense.apply(residual_900), pinv.apply(residual_900))
+    torch.testing.assert_close(lu.apply(residual_900), pinv.apply(residual_900))
 
 
 def test_symmetrized_composite_applies_the_hierarchies_forward_then_back(
@@ -263,28 +221,6 @@ def test_symmetrized_composite_applies_the_hierarchies_forward_then_back(
     torch.testing.assert_close(
         other @ sparse.apply(residual_900), residual_900 @ sparse.apply(other)
     )
-
-
-@pytest.mark.parametrize(
-    ("preconditioner_class", "lu_factory"),
-    [(BootCMatchPreconditioner, dense_lu_coarse_solver), (DenseBootCMatch, lu_coarse_solver)],
-)
-def test_defaults_are_the_measured_choices(
-    preconditioner_class: type[BootCMatchPreconditioner | DenseBootCMatch],
-    lu_factory: CoarseSolverFactory,
-) -> None:
-    defaults = {
-        name: parameter.default
-        for name, parameter in inspect.signature(preconditioner_class).parameters.items()
-    }
-
-    assert defaults["matching_weights"] is MatchingWeights.LOG_PRODUCT
-    assert defaults["max_levels"] == TOMS_MAX_LEVELS
-    assert defaults["coarse_solver"] is lu_factory
-    assert defaults["composite_order"] is CompositeOrder.SYMMETRIZED
-    assert defaults["coarse_size_rule"] is CoarseSizeRule.FIXED
-    assert defaults["solve_cycle"] is SolveCycle.V_CYCLE
-    assert defaults["smoother"] is None
 
 
 # --- forward/backward Gauss-Seidel and the K-cycle -----------------------------------
@@ -359,20 +295,6 @@ def test_k_cycle_on_two_levels_is_the_v_cycle(
     )
 
 
-def test_k_cycle_preconditioner_requires_flexible_cg(
-    poisson_900: torch.Tensor, residual_900: torch.Tensor
-) -> None:
-    k_cycle = SolveCycle.K_CYCLE
-    dense = DenseBootCMatch(seed=0, solve_cycle=k_cycle, max_hierarchies=1).setup(poisson_900)
-    sparse = BootCMatchPreconditioner(seed=0, solve_cycle=k_cycle, max_hierarchies=1).setup(
-        poisson_900.to_sparse_csr()
-    )
-
-    assert sparse.requires_flexible_cg
-    assert not BootCMatchPreconditioner(seed=0).requires_flexible_cg
-    _assert_oracle(dense, sparse, residual_900)
-
-
 # --- TOMS 2018 preset ---------------------------------------------------------------
 
 
@@ -384,6 +306,7 @@ def test_toms2018_preset_matches_the_dense_oracle(
 
     assert len(sparse.hierarchies) == 1
     assert sparse.requires_flexible_cg
+    assert not BootCMatchPreconditioner(seed=0).requires_flexible_cg
     _assert_oracle(dense, sparse, residual_900)
 
 

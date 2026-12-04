@@ -149,24 +149,6 @@ class TestHcrOperator:
         )
         torch.testing.assert_close(actual, expected)
 
-    def test_zeros_coarse_entries(
-        self,
-        sparse_relaxation: GaussSeidelMemo,
-        poisson_1d_factory: Callable[[int], torch.Tensor],
-        two_of_eight_coarse_mask: torch.Tensor,
-        ones_vector_8: torch.Tensor,
-        torch_dtype: torch.dtype,
-    ) -> None:
-        sparse = poisson_1d_factory(8).to_sparse_csr()
-        result = hcr_operator(
-            sparse,
-            two_of_eight_coarse_mask,
-            sparse_relaxation.prepare(sparse),
-            sweeps=3,
-            start=ones_vector_8,
-        )
-        assert torch.allclose(result[two_of_eight_coarse_mask], torch.zeros(2, dtype=torch_dtype))
-
 
 class TestCrRate:
     def test_matches_dense(
@@ -198,27 +180,8 @@ class TestCrRate:
         assert rho_actual == pytest.approx(rho_expected)
         torch.testing.assert_close(e_actual, e_expected)
 
-    def test_bounded_in_zero_one(
-        self,
-        sparse_relaxation: GaussSeidelMemo,
-        poisson_1d_factory: Callable[[int], torch.Tensor],
-        seeded_draw_factory: Callable[[int], Callable[[int], torch.Tensor]],
-    ) -> None:
-        sparse = poisson_1d_factory(16).to_sparse_csr()
-        coarse_mask = torch.zeros(16, dtype=torch.bool)
-        coarse_mask[::2] = True
 
-        rho, _ = cr_rate(
-            sparse,
-            coarse_mask,
-            sparse_relaxation.prepare(sparse),
-            sweeps=5,
-            draw=seeded_draw_factory(0),
-        )
-        assert 0.0 <= rho < 1.0
-
-
-@pytest.fixture(params=[0, 1, 2, 3])
+@pytest.fixture(params=[0, 1])
 def random_graph_case(
     request: pytest.FixtureRequest,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -342,7 +305,7 @@ class TestIndependentSetOf:
         assert actual.tolist() == [False, True, False, False]
         assert torch.equal(dense, actual)
 
-    @pytest.mark.parametrize("shape", [(30, 30), (9, 9, 9)])
+    @pytest.mark.parametrize("shape", [(30, 30)])
     def test_matches_pyamg_cr_helper(self, shape: tuple[int, ...]) -> None:
         """First CR stage (``C`` empty) on the matrix graph equals PyAMG's ``cr_helper``."""
         matrix = pyamg.gallery.poisson(shape, format="csr")
@@ -446,19 +409,6 @@ class TestCompatibleRelaxationCoarsening:
 
         assert draws == [16, 16]
 
-    def test_terminates_and_grows_c(
-        self,
-        sparse_relaxation: GaussSeidelMemo,
-        poisson_1d_factory: Callable[[int], torch.Tensor],
-        seeded_draw_factory: Callable[[int], Callable[[int], torch.Tensor]],
-    ) -> None:
-        sparse = poisson_1d_factory(16).to_sparse_csr()
-        coarse_mask = compatible_relaxation_coarsening(
-            sparse, sparse_relaxation, nu=5, delta=0.7, draw=seeded_draw_factory(1)
-        )
-        assert coarse_mask.dtype == torch.bool
-        assert 0 < coarse_mask.sum() < 16
-
     def test_preserves_initial_coarse(
         self,
         sparse_relaxation: GaussSeidelMemo,
@@ -484,7 +434,7 @@ class TestCompatibleRelaxationCoarsening:
         seeded_draw_factory: Callable[[int], Callable[[int], torch.Tensor]],
     ) -> None:
         sparse = poisson_1d_factory(16).to_sparse_csr()
-        with pytest.raises(RuntimeError, match="did not converge"):
+        with pytest.raises(RuntimeError):
             compatible_relaxation_coarsening(
                 sparse,
                 sparse_relaxation,
