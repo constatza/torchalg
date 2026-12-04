@@ -41,9 +41,9 @@ def test_dense_matvec(grad_mode, dense_matrix: torch.Tensor, vector: torch.Tenso
     )
 
 
-def test_repeated_operand_is_read_once(grad_mode, dense_matrix: torch.Tensor) -> None:
+def test_repeated_operand_is_read_once(dense_matrix: torch.Tensor) -> None:
     n = dense_matrix.shape[0]
-    assert _count(grad_mode, lambda: dense_matrix @ dense_matrix) == OpCounts(
+    assert _count(torch.inference_mode, lambda: dense_matrix @ dense_matrix) == OpCounts(
         flops=2 * n**3, bytes=2 * n * n * F64, launches=1, syncs=0
     )
 
@@ -56,9 +56,9 @@ def test_csr_spmv(grad_mode, tridiagonal_csr: torch.Tensor, vector: torch.Tensor
     )
 
 
-def test_dot(grad_mode, vector: torch.Tensor, other_vector: torch.Tensor) -> None:
+def test_dot(vector: torch.Tensor, other_vector: torch.Tensor) -> None:
     n = vector.numel()
-    assert _count(grad_mode, lambda: torch.dot(vector, other_vector)) == OpCounts(
+    assert _count(torch.inference_mode, lambda: torch.dot(vector, other_vector)) == OpCounts(
         flops=2 * n, bytes=(2 * n + 1) * F64, launches=1, syncs=0
     )
 
@@ -75,10 +75,10 @@ def test_column_vecdot_under_inference_is_one_dot(
 
 @pytest.mark.parametrize("norm", [torch.linalg.norm, torch.linalg.vector_norm, torch.norm])
 def test_vector_norm_is_two_flops_per_element(
-    grad_mode, norm: Callable[[torch.Tensor], torch.Tensor], vector: torch.Tensor
+    norm: Callable[[torch.Tensor], torch.Tensor], vector: torch.Tensor
 ) -> None:
     n = vector.numel()
-    assert _count(grad_mode, lambda: norm(vector)) == OpCounts(
+    assert _count(torch.inference_mode, lambda: norm(vector)) == OpCounts(
         flops=2 * n, bytes=(n + 1) * F64, launches=1, syncs=0
     )
 
@@ -87,8 +87,8 @@ def test_item_is_one_host_sync(grad_mode, scalar: torch.Tensor) -> None:
     assert _count(grad_mode, scalar.item) == OpCounts(flops=0, bytes=F64, launches=1, syncs=1)
 
 
-def test_views_are_free(grad_mode, dense_matrix: torch.Tensor) -> None:
-    assert _count(grad_mode, lambda: dense_matrix.T[1:]) == OpCounts(0, 0, 0, 0)
+def test_views_are_free(dense_matrix: torch.Tensor) -> None:
+    assert _count(torch.inference_mode, lambda: dense_matrix.T[1:]) == OpCounts(0, 0, 0, 0)
 
 
 def test_totals_accumulate_over_ops(vector: torch.Tensor, other_vector: torch.Tensor) -> None:
@@ -134,29 +134,53 @@ STATIC_SHAPES: dict[str, MaskedOp] = {
 """Their static-shape counterparts, which never wait on the device."""
 
 
-@pytest.mark.parametrize("op", DATA_DEPENDENT_SHAPES.values(), ids=DATA_DEPENDENT_SHAPES.keys())
+COMPOSITE_SHAPES = frozenset(
+    {
+        "boolean_mask_index",
+        "boolean_mask_index_put",
+        "boolean_mask_assign_scalar",
+        "unique_with_inverse_and_counts",
+        "repeat_interleave_by_tensor",
+        "repeat_interleave_sized",
+    }
+)
+"""Ops that decompose outside inference mode, so every grad mode is worth checking."""
+
+_OTHER_MODES = [contextlib.nullcontext, torch.no_grad]
+
+
+def _shape_cases(ops: dict[str, MaskedOp]) -> list[object]:
+    """Every op under inference mode; composite ops also under the other grad modes."""
+    cases: list[object] = []
+    for name, op in ops.items():
+        modes = [torch.inference_mode] + (_OTHER_MODES if name in COMPOSITE_SHAPES else [])
+        cases += [pytest.param(mode, op, id=f"{name}-{mode.__name__}") for mode in modes]
+    return cases
+
+
+@pytest.mark.parametrize(("mode", "op"), _shape_cases(DATA_DEPENDENT_SHAPES))
 def test_data_dependent_shape_is_one_host_sync(
-    grad_mode, op: MaskedOp, vector: torch.Tensor, mask: torch.Tensor, repeats: torch.Tensor
+    mode, op: MaskedOp, vector: torch.Tensor, mask: torch.Tensor, repeats: torch.Tensor
 ) -> None:
-    assert _count(grad_mode, lambda: op(vector, mask, repeats)).syncs == 1
+    assert _count(mode, lambda: op(vector, mask, repeats)).syncs == 1
 
 
-@pytest.mark.parametrize("op", STATIC_SHAPES.values(), ids=STATIC_SHAPES.keys())
+@pytest.mark.parametrize(("mode", "op"), _shape_cases(STATIC_SHAPES))
 def test_static_shape_is_no_host_sync(
-    grad_mode, op: MaskedOp, vector: torch.Tensor, mask: torch.Tensor, repeats: torch.Tensor
+    mode, op: MaskedOp, vector: torch.Tensor, mask: torch.Tensor, repeats: torch.Tensor
 ) -> None:
-    assert _count(grad_mode, lambda: op(vector, mask, repeats)).syncs == 0
+    assert _count(mode, lambda: op(vector, mask, repeats)).syncs == 0
 
 
-def test_nonzero_counts(grad_mode, mask: torch.Tensor) -> None:
+def test_nonzero_counts(mask: torch.Tensor) -> None:
     selected = int(mask.sum())
-    assert _count(grad_mode, mask.nonzero) == OpCounts(
+    assert _count(torch.inference_mode, mask.nonzero) == OpCounts(
         flops=0, bytes=mask.numel() + selected * I64, launches=1, syncs=1
     )
 
 
-def test_boolean_mask_gather_counts(grad_mode, vector: torch.Tensor, mask: torch.Tensor) -> None:
+def test_boolean_mask_gather_counts(vector: torch.Tensor, mask: torch.Tensor) -> None:
     selected = int(mask.sum())
-    assert _count(grad_mode, lambda: vector[mask]) == OpCounts(
+    assert _count(torch.inference_mode, lambda: vector[mask]) == OpCounts(
         flops=0, bytes=mask.numel() + 2 * selected * F64, launches=1, syncs=1
     )

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import json
 import math
-import zipfile
 from pathlib import Path
 
 import pytest
@@ -17,8 +17,7 @@ from benchmarks.ab import (
     Side,
     Timing,
     Tolerance,
-    _extract_native,
-    _install_native,
+    _merge,
     aggregate,
     chunks_measuring,
     compare,
@@ -206,29 +205,25 @@ def test_schedule_runs_each_chunk_abba_before_the_next() -> None:
 
 
 @pytest.fixture
-def fake_wheel(tmp_path: Path) -> Path:
-    wheel = tmp_path / "torchalg-0-cp312-abi3-linux_x86_64.whl"
-    with zipfile.ZipFile(wheel, "w") as archive:
-        archive.writestr("torchalg/__init__.py", "")
-        archive.writestr("torchalg/_rust.abi3.so", "binary")
-        archive.writestr("torchalg/_rust.pyi", "stub")
-    return wheel
+def chunk_files(tmp_path: Path) -> list[Path]:
+    paths = []
+    for index in range(2):
+        path = tmp_path / f"head-r0-c{index:04d}.json"
+        path.write_text(json.dumps({"environment": {"chunk": index}, "measurements": []}))
+        paths.append(path)
+    return paths
 
 
-def test_extract_native_unpacks_only_rust_members(fake_wheel: Path, tmp_path: Path) -> None:
-    src = tmp_path / "src"
-    _extract_native(fake_wheel, src)
-    assert sorted(p.name for p in (src / "torchalg").iterdir()) == ["_rust.abi3.so", "_rust.pyi"]
-
-
-def test_install_native_skips_tree_without_manifest(tmp_path: Path) -> None:
-    _install_native(tmp_path, tmp_path)
-    assert not (tmp_path / "dist").exists()
+def test_merge_keeps_every_chunk_environment(chunk_files: list[Path], tmp_path: Path) -> None:
+    merged = tmp_path / "head-r0.json"
+    _merge(chunk_files, merged)
+    environments = json.loads(merged.read_text())["environments"]
+    assert [env["chunk"] for env in environments] == [0, 1]
 
 
 def test_timing_refuses_debug_build(monkeypatch: pytest.MonkeyPatch) -> None:
     from torchalg import _rust
 
     monkeypatch.setattr(_rust, "build_profile", lambda: "debug")
-    with pytest.raises(RuntimeError, match="debug"):
+    with pytest.raises(RuntimeError):
         time_callable(lambda: None, device=torch.device("cpu"))

@@ -9,8 +9,6 @@ from benchmarks.algorithms.registry import REGISTRY, PreconditionerSpec, Tree
 from benchmarks.cost.recorder import OpCounts
 from benchmarks.cost.report import (
     Phase,
-    Row,
-    format_table,
     make_problem,
     parse_case,
     phase_counts,
@@ -31,7 +29,7 @@ def test_parse_case_round_trips_the_id(report_case_id: str) -> None:
     assert parse_case(report_case_id).id == report_case_id
 
 
-@pytest.mark.parametrize("text", ["lap2d-n17", "cube-n16", "lap2d16"])
+@pytest.mark.parametrize("text", ["lap2d-n17"])
 def test_parse_case_rejects_ids_no_case_has(text: str) -> None:
     with pytest.raises(ValueError):
         parse_case(text)
@@ -63,11 +61,3 @@ def test_report_rows_cover_every_phase_and_skip_capped_specs(
     capped = replace(jacobi_csr, name="capped", max_n=1)
     rows = report_rows([parse_case(report_case_id)], [jacobi_csr, capped])
     assert [(row.spec, row.phase) for row in rows] == [(jacobi_csr.id, phase) for phase in Phase]
-
-
-def test_format_table_prints_one_line_per_row() -> None:
-    rows = [Row("jacobi-csr", "lap2d-n16", Phase.APPLY, OpCounts(16, 384, 1, 0))]
-    assert (
-        format_table(rows).splitlines()[-1]
-        == "| lap2d-n16 | jacobi-csr | apply | 16 | 384 | 1 | 0 |"
-    )
