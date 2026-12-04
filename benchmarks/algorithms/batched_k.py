@@ -4,7 +4,7 @@ Ways to run PCG on ``k`` right-hand sides of one matrix (CPU, float64, int32 CSR
 indices), timed by ``bench_batched_k.py``:
 
 - (a) ``NATIVE_SINGLE``: ``k`` calls of ``torchalg.pcg``, each one native single-column loop
-  (``native/src/pcg.rs``);
+  (``native/src/pcg/block.rs``);
 - (b) ``TORCH_BATCHED``: one ``BatchedPCGSolver.solve`` on the ``(n, k)`` block;
 - (b') ``TORCH_PANELLED``: one ``BatchedPCGSolver.solve`` per contiguous column panel of
   ``PANEL_WIDTHS`` columns, the best width per cell reported (a panel that fits the cache
@@ -291,7 +291,7 @@ def _native_loop(shape: SystemShape, k: int, *, serial_cycle: bool) -> Cost:
 
     Direction ``d = w + beta d`` (3 vectors), product ``q = A d`` with its ``(d, q)``
     partials (matrix, ``d`` read, ``q`` written), update of ``x`` and ``r`` with the
-    ``(r, r)`` partials (6 vectors), as ``pcg.rs`` fuses them.
+    ``(r, r)`` partials (6 vectors), as ``pcg/block.rs`` fuses them.
     """
     vn = V * shape.n * k
     loop = Cost(shape.matrix.bytes + 11 * vn, 0.0)

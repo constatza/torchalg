@@ -158,12 +158,12 @@ one packed host read per call, no `bincount` or `nonzero`), `_node_strength.py`
 (symmetric strength on the node graph; coarse levels carry `k` dofs per node,
 strength uses block Frobenius norms), `_prolongation.py` (Jacobi prolongator
 smoothing with `omega / rho(D^-1 A)` and the bridging prolongator),
-`_spectral.py` (restarted-Arnoldi estimate of `rho`, random start, ~1 %
+`utils.spectral` (restarted-Arnoldi estimate of `rho`, random start, ~1 %
 tolerance), and `_relaxation.py` (symmetric Gauss-Seidel as triangular solves;
 PyAMG's aSA `gauss_seidel` relaxes point by point on its BSR levels too, hence
 identical). Candidate construction
 applies the hierarchy with PyAMG's symmetric-GS V(1,1)-cycle and a
-pseudo-inverse coarse solve (`cycle.pseudo_inverse_solve`), so setup remains
+pseudo-inverse coarse solve (`multigrid.pseudo_inverse_coarse_solver`), so setup remains
 faithful to PyAMG. The public preconditioner's solve-time V(1,1)-cycle also
 defaults to symmetric Gauss-Seidel (`GaussSeidelSmoother`, PyAMG's
 `prepostsmoother`): against weighted Jacobi at `1 / rho` and `(4/3) / rho` and

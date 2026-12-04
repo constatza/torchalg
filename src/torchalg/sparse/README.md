@@ -24,8 +24,10 @@ algorithm based on the matrix representation they already own.
   and forward/backward, one column or a block), the weighted-Jacobi levels inside a cycle, the
   transfers and the coarse apply are native on the contract (float64 CPU CSR); the Jacobi prepare,
   the coarse factorization and the LS greedy are torch. The smoother's own `smooth` outside a
-  cycle is native for any host float64 shape of symmetric Gauss-Seidel (a `k > 1` block is one
-  block sweep) and torch for forward/backward, the latter reached only by the torch cycle (off the contract, or the oracle).
+  cycle is native for any host float64 shape of symmetric and block Gauss-Seidel (a `k > 1`
+  block is one block sweep) and raises `NativeLoopUnavailable(OPERAND_OFF_PREPARED)` on an
+  operand off the prepared host float64 matrix; the forward/backward smoother called directly
+  runs the torch triangular solves, its native sweeps exist only inside a compiled cycle.
 - Every public sparse preconditioner, smoother and coarsening (and the
   `vcycle_amg`/`wcycle_amg` factories) documents its cost in a `Cost:` docstring
   section: work `W`, bytes moved `Q`, depth `D`, kernel launches `L` and, where
@@ -378,7 +380,7 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   with no native form) makes the
   composite `Refused`, never half native; otherwise it is the hierarchies' `TorchCycle`.
   Its setup, which applies its own composite, runs a separate cycle built with
-  `keep_torch_cycle` (`_build_setup_cycle`; the solve cycle then `prepare`s the returned
+  `keep_torch_cycle` (`BootCMatchBackend.setup_export`; the solve cycle then `prepare`s the returned
   hierarchies), so the hierarchies are bitwise the torch path's for any number of them
   and only the solve-time composite is native. `apply` then runs one extension call per
   float64 `(n,)` column or `(n, k)` block; a block runs one k-wide

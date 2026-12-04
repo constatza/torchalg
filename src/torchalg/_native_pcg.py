@@ -11,8 +11,7 @@ strategy with no native loop: FCG, reorthogonalized PCG) for the torch loop; or 
 ``CombinedToleranceCriterion`` on the Euclidean norm, no loop registered in
 ``NATIVE_PCG_BY_DEVICE``, indices that do not fit 32 bits, or a preconditioner that does
 not export a ``native.PcgPreconditioner`` (the identity directly; others through
-``ExportsPcgPreconditioner``, multigrid through the ``Compiled`` form that
-``HasCycleForm`` hands over).
+``ExportsPcgPreconditioner``, multigrid through the ``Compiled`` form of its cycle).
 
 The operator may be a ``DeflatedOperator`` (``deflated_pcg``): ``P A`` for a float64 CSR
 ``A`` and a ``Deflation`` whose ``A Z``, ``Z`` and Cholesky factor are float64 on the CPU.
