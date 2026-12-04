@@ -56,6 +56,7 @@ impl PartialOrd for Candidate {
 /// # Errors
 /// A `measure`, `eligible` or `fine` of length other than `n`, or a CSR violation of
 /// `(crow, col)` (columns in any order).
+/// Cost (W, Q, D, complexity): see `torchalg.utils.native.independent_set`.
 pub fn independent_set<I: Index>(
     n: usize,
     measure: &[f64],

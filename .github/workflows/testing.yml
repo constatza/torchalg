@@ -34,7 +34,7 @@ jobs:
           workspaces: native
 
       - name: Synchronize dependencies
-        run: uv sync --dev --group benchmark
+        run: uv sync --dev --group benchmark --group docs
 
       - name: Run cargo fmt check
         run: cargo fmt --manifest-path native/Cargo.toml --check
@@ -73,6 +73,12 @@ jobs:
           ATEN_CPU_CAPABILITY: default
         run: uv run pytest tests -m "not slow" --maxfail=1 --disable-warnings -q
 
+      - name: Check cost tables
+        run: uv run python -m benchmarks.cost.summary --check
+
+      - name: Build docs
+        run: uv run sphinx-build -W --keep-going -b html docs docs/_build
+
   test-windows:
     runs-on: windows-latest
     strategy:
@@ -100,7 +106,7 @@ jobs:
           workspaces: native
 
       - name: Synchronize dependencies
-        run: uv sync --dev --group benchmark
+        run: uv sync --dev --group benchmark --group docs
 
       - name: Run Ruff lint
         run: uv run ruff check .

@@ -98,6 +98,7 @@ impl<I: Index> Triangular<I> {
     /// # Errors
     /// A CSR violation, or a row whose diagonal is not stored at the end (lower) or
     /// start (upper) of the row.
+    /// Cost (W, Q, D, complexity): see `torchalg.utils.native.triangular_solver`.
     pub fn new<'a>(
         triangle: Triangle,
         n: usize,

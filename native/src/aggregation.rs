@@ -44,6 +44,7 @@ enum Mark {
 /// # Errors
 /// An invalid CSR structure of `(crow, col)` for an `n x n` matrix, or under
 /// [`Order::Sorted`] a row whose columns do not strictly ascend.
+/// Cost (W, Q, D, complexity): see `torchalg.utils.native.standard_aggregation`.
 pub fn standard_aggregation<I: Index>(
     n: usize,
     crow: &[I],

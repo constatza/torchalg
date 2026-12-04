@@ -30,6 +30,7 @@ const ROW_BLOCK: usize = 64;
 ///
 /// # Errors
 /// An invalid CSR structure of `(crow, col)` for an `n x n` matrix.
+/// Cost (W, Q, D, complexity): see `torchalg.utils.native.depth_neighborhood`.
 pub fn depth_neighborhood<I: Index>(
     n: usize,
     crow: &[I],
@@ -50,6 +51,7 @@ pub fn depth_neighborhood<I: Index>(
 ///
 /// # Errors
 /// An invalid CSR structure, or a `coarse_mask` whose length is not `n`.
+/// Cost (W, Q, D, complexity): see `torchalg.utils.native.ls_candidates`.
 pub fn ls_candidates<I: Index>(
     n: usize,
     crow: &[I],

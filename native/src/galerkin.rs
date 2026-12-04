@@ -81,6 +81,7 @@ pub fn product<I: Index>(a: CsrRef<'_, I>, b: CsrRef<'_, I>) -> Result<Csr<I>, N
 ///
 /// # Errors
 /// As [`product`], and [`NativeError::Length`] when `a` is not square.
+/// Cost (W, Q, D, complexity): see `torchalg.utils.native.galerkin`.
 pub fn galerkin<I: Index>(a: CsrRef<'_, I>, p: CsrRef<'_, I>) -> Result<Csr<I>, NativeError> {
     check("columns", a.n_rows(), a.n_cols())?;
     let ap = product(a, p)?;

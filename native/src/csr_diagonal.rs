@@ -13,6 +13,7 @@ use faer::Index;
 ///
 /// # Errors
 /// A CSR violation; columns may come in any order.
+/// Cost (W, Q, D, complexity): see `torchalg.utils.native.csr_diagonal`.
 pub fn diagonal<I: Index>(
     shape: (usize, usize),
     crow: &[I],

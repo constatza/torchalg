@@ -117,6 +117,7 @@ fn split(values: Vec<f64>, col: &[usize], crow: &[usize], diag: &[usize]) -> Ilu
 ///
 /// # Errors
 /// As [`csr::csr`] and [`ilu0`].
+/// Cost (W, Q, D, complexity): see `torchalg.utils.native.ilu0_factor`.
 pub fn ilu0_from_parts<I: Index>(
     n: usize,
     crow: &[I],

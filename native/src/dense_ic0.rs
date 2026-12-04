@@ -22,6 +22,7 @@ use crate::error::NativeError;
 /// [`NativeError::Length`] when `a.len() != n * n`; [`NativeError::Ic0Breakdown`] for the
 /// first pivot that is `<= 0.0` (NaN is not flagged), which also covers a zero or missing
 /// diagonal.
+/// Cost (W, Q, D, complexity): see `torchalg.utils.native.dense_ic0_factor`.
 pub fn dense_ic0(a: &[f64], n: usize) -> Result<Vec<f64>, NativeError> {
     check("matrix", n.saturating_mul(n), a.len())?;
     let in_pattern = |i: usize, j: usize| j <= i && a[i * n + j].abs() > 0.0;

@@ -39,6 +39,7 @@ use std::cmp::Ordering;
 /// happen on a pointer cycle of non-symmetric weights: with symmetric weights the
 /// heaviest remaining edge is always mutual. The torch loop would repeat that round
 /// forever.
+/// Cost (W, Q, D, complexity): see `torchalg.utils.native.bootcmatch_matching`.
 pub fn matching<I: Index>(
     crow: &[I],
     col: &[I],

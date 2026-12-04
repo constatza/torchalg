@@ -187,6 +187,7 @@ impl BlockScratch {
 /// a preconditioner operand does not match `n`; [`NativeError::NonFinite`] when `b` is not
 /// finite; [`NativeError::WrongTriangle`] for a swapped triangular pair; a substitution's
 /// or cycle's own errors.
+/// Cost (W, Q, D, complexity): see `torchalg.utils.native.pcg_block`.
 #[allow(clippy::many_single_char_names)] // the algorithm's own names
 pub fn pcg_block(
     a: CsrRef<'_>,

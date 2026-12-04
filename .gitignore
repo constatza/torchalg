@@ -13,6 +13,14 @@ docs/
 !docs/
 docs/*
 !docs/dependency-architecture.md
+# Sphinx site and the cost-analysis pages CI checks; other docs stay local-only.
+!docs/conf.py
+!docs/index.md
+!docs/_templates/
+!docs/api/
+!docs/implementations/
+docs/implementations/*
+!docs/implementations/cost-*.md
 
 # Testing / coverage
 .pytest_cache/
@@ -56,3 +64,7 @@ benchmarks/tmp/
 /native/target/
 /src/torchalg/_rust*.so
 /src/torchalg/_rust*.pyd
+
+# Sphinx output
+/docs/_build/
+/docs/api/_autosummary/

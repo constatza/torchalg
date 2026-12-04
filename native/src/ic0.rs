@@ -216,6 +216,7 @@ fn with_transpose(lower: Lower, n: usize) -> Ic0 {
 ///
 /// # Errors
 /// As [`csr::csr`] and [`ic0`].
+/// Cost (W, Q, D, complexity): see `torchalg.utils.native.ic0_factor`.
 pub fn ic0_from_parts<I: Index>(
     n: usize,
     crow: &[I],

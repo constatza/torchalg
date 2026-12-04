@@ -124,6 +124,7 @@ impl Hierarchy {
     ///
     /// # Errors
     /// [`NativeError::Length`] at the first dimension that does not chain.
+    /// Cost (W, Q, D, complexity): see `torchalg.utils.native.multigrid`.
     pub fn new(
         fine: Vec<FineLevel>,
         coarsest: Coarse,

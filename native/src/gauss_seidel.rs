@@ -210,6 +210,7 @@ impl<I: Index> GaussSeidel<I> {
     /// # Errors
     /// As [`CsrRef::new`] with [`Order::Sorted`]: the first violated CSR invariant, an
     /// unsorted row, or a values array of the wrong length.
+    /// Cost (W, Q, D, complexity): see `torchalg.utils.native.gauss_seidel`.
     pub fn with_order<'a>(
         n: usize,
         crow: impl Into<Cow<'a, [I]>>,

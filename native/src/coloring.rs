@@ -27,6 +27,7 @@ use faer::Index;
 ///
 /// # Errors
 /// The first violated CSR invariant.
+/// Cost (W, Q, D, complexity): see `torchalg.utils.native.greedy_coloring`.
 pub fn greedy_csr<I: Index>(n: usize, crow: &[I], col: &[I]) -> Result<Vec<usize>, NativeError> {
     Ok(greedy(validate((n, n), crow, col, Order::Any)?))
 }

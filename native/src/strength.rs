@@ -58,6 +58,7 @@ fn keep_where<I: Index>(
 ///
 /// # Errors
 /// An invalid CSR structure or a `values` length other than the stored count.
+/// Cost (W, Q, D, complexity): see `torchalg.utils.native.strength_of_connection`.
 pub fn strength_of_connection<I: Index>(
     n: usize,
     crow: &[I],
@@ -88,6 +89,7 @@ pub fn strength_of_connection<I: Index>(
 ///
 /// # Errors
 /// An invalid CSR structure or a `values` length other than the stored count.
+/// Cost (W, Q, D, complexity): see `torchalg.utils.native.node_strength`.
 pub fn node_strength<I: Index>(
     n: usize,
     crow: &[I],
@@ -117,6 +119,7 @@ pub fn node_strength<I: Index>(
 ///
 /// # Errors
 /// An invalid CSR structure or a `values` length other than the stored count.
+/// Cost (W, Q, D, complexity): see `torchalg.utils.native.strength_aggregation`.
 pub fn strength_aggregation<I: Index>(
     n: usize,
     crow: &[I],

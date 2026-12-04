@@ -44,6 +44,20 @@ repos:
         stages: [pre-push]
         # uv run rebuilds the editable extension when the crate changes (tool.uv cache-keys).
         files: ^(src/|tests/|native/|rust-toolchain\.toml|\.cargo/|pyproject\.toml|uv\.lock|\.pre-commit-config\.yaml|\.github/workflows/|README\.md)
+      - id: cost-summary
+        name: "cost tables: summary --check"
+        entry: uv run python -m benchmarks.cost.summary --check
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+        files: ^(src/|benchmarks/cost/|docs/implementations/cost-)
+      - id: sphinx
+        name: "sphinx: build docs"
+        entry: uv run sphinx-build -W --keep-going -b html docs docs/_build
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+        files: ^(src/|docs/|pyproject\.toml|uv\.lock)
       - id: cargo-fmt
         name: "cargo: format"
         entry: cargo fmt --manifest-path native/Cargo.toml

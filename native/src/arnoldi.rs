@@ -44,6 +44,7 @@ pub struct Krylov {
 /// [`NativeError::Length`] when `a` is not square or `first` does not have one entry per
 /// row; [`NativeError::Allocation`] when the basis or Hessenberg size overflows or cannot
 /// be allocated.
+/// Cost (W, Q, D, complexity): see `torchalg.utils.native.arnoldi`.
 pub fn arnoldi(a: CsrRef<'_>, first: &[f64], steps: usize) -> Result<Krylov, NativeError> {
     let n = a.n_rows();
     check("columns", n, a.n_cols())?;

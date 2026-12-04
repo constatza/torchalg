@@ -65,6 +65,7 @@ fn merge_row<I: Index>(
 /// row of `a`; [`NativeError::UnsortedRow`] when a row of `tentative` does not strictly
 /// ascend; [`NativeError::IndexOverflow`] when the result's stored count does not fit
 /// `I`; otherwise as [`galerkin::product`].
+/// Cost (W, Q, D, complexity): see `torchalg.utils.native.smoothed_prolongation`.
 pub fn smoothed_prolongation<I: Index>(
     a: CsrRef<'_, I>,
     tentative: CsrRef<'_, I>,

@@ -35,6 +35,7 @@ impl Composite {
     /// # Errors
     /// [`NativeError::Length`] on a dimension mismatch; [`NativeError::CompositeOrder`] at
     /// the first order entry that is missing or names no component.
+    /// Cost (W, Q, D, complexity): see `torchalg.utils.native.multigrid_composite`.
     pub fn new(
         a: Csr,
         components: Vec<Arc<Hierarchy>>,

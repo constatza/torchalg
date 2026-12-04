@@ -19,6 +19,7 @@ use crate::error::NativeError;
 ///
 /// # Errors
 /// [`NativeError::Length`] when `a.len() != n * n`.
+/// Cost (W, Q, D, complexity): see `torchalg.utils.native.dense_ilu0_factor`.
 pub fn dense_ilu0(a: &[f64], n: usize) -> Result<Vec<f64>, NativeError> {
     check("matrix", n.saturating_mul(n), a.len())?;
     let stored = |i: usize, j: usize| a[i * n + j] != 0.0;

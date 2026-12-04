@@ -148,6 +148,7 @@ pub fn parallel() -> bool {
 /// # Errors
 /// A length mismatch, an edge that is out of range, out of row order or not strict for
 /// `triangle`, or an `n` too large to allocate.
+/// Cost (W, Q, D, complexity): see `torchalg.utils.native.level_schedule`.
 pub fn schedule<I: Index>(
     dep_row: &[I],
     dep_col: &[I],

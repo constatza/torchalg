@@ -725,6 +725,7 @@ impl<'a> PcgState<'a> {
 /// or row per row of `A`; [`NativeError::WrongTriangle`] when the triangular pair is not
 /// a lower then an upper substitution; a substitution's or multigrid cycle's own errors;
 /// [`NativeError::Length`] when a deflation's `Z` does not have `n` rows.
+/// Cost (W, Q, D, complexity): see `torchalg.utils.native.pcg`.
 #[allow(clippy::many_single_char_names)] // the algorithm's own names
 pub fn pcg<'a>(
     a: CsrRef<'_>,
