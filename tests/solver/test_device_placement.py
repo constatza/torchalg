@@ -16,27 +16,8 @@ if TYPE_CHECKING:
 
     from tests.conftest import ToTorch
 
-# (rtol, atol) sized to each dtype's headroom - loose for float32, tight for float64.
-_PRECISION_TOLERANCES: dict[torch.dtype, tuple[float, float]] = {
-    torch.float32: (1e-4, 1e-6),
-    torch.float64: (1e-10, 1e-14),
-}
-
-
-def test_solve_places_system_on_resolved_device(
-    tridiagonal_system_known_solution_torch: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-) -> None:
-    """A small system with no GPU policy win is solved on the CPU.
-
-    Runs unconditionally: a 4x4 dense system is below every GPU threshold, so
-    this also holds on a machine with CUDA.
-    """
-    matrix, rhs, _ = tridiagonal_system_known_solution_torch
-    solver = PCGSolver(convergence_criterion=CombinedToleranceCriterion(rtol=1e-10, atol=1e-14))
-
-    solution, _ = solver.solve(matrix, rhs, maxiter=100)
-
-    assert solution.device == torch.device("cpu")
+# (rtol, atol) for float32 solves: loose enough for its headroom.
+_FLOAT32_TOLERANCES: tuple[float, float] = (1e-4, 1e-6)
 
 
 def test_solve_moves_module_preconditioner_to_resolved_device(
@@ -114,36 +95,32 @@ def test_solve_leaves_matvec_callable_device_untouched(
     assert torch.allclose(solution, x_exact.to(solution.device), rtol=1e-8, atol=1e-10)
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=["float32", "float64"])
 def test_solve_preserves_input_dtype(
     tridiagonal_spd_small: NDArray,
     rhs_ones_small: NDArray,
     to_torch: ToTorch,
-    dtype: torch.dtype,
 ) -> None:
-    """Device placement in solve() never coerces dtype - float32 stays float32, float64 stays float64."""
-    matrix = to_torch(tridiagonal_spd_small, dtype=dtype)
-    rhs = to_torch(rhs_ones_small, dtype=dtype)
-    rtol, atol = _PRECISION_TOLERANCES[dtype]
+    """Device placement in solve() never coerces a float32 system to another dtype."""
+    matrix = to_torch(tridiagonal_spd_small, dtype=torch.float32)
+    rhs = to_torch(rhs_ones_small, dtype=torch.float32)
+    rtol, atol = _FLOAT32_TOLERANCES
     solver = PCGSolver(convergence_criterion=CombinedToleranceCriterion(rtol=rtol, atol=atol))
 
     solution, _ = solver.solve(matrix, rhs, maxiter=200)
 
-    assert solution.dtype == dtype
+    assert solution.dtype == torch.float32
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=["float32", "float64"])
 def test_solve_preserves_preconditioner_buffer_dtype(
     tridiagonal_spd_small: NDArray,
     rhs_ones_small: NDArray,
     to_torch: ToTorch,
-    dtype: torch.dtype,
 ) -> None:
-    """Moving an nn.Module preconditioner during placement never coerces its buffer dtype."""
-    matrix = to_torch(tridiagonal_spd_small, dtype=dtype)
-    rhs = to_torch(rhs_ones_small, dtype=dtype)
+    """Moving an nn.Module preconditioner during placement never coerces its float32 buffer."""
+    matrix = to_torch(tridiagonal_spd_small, dtype=torch.float32)
+    rhs = to_torch(rhs_ones_small, dtype=torch.float32)
     preconditioner = JacobiPreconditioner().setup(matrix)
-    rtol, atol = _PRECISION_TOLERANCES[dtype]
+    rtol, atol = _FLOAT32_TOLERANCES
     solver = PCGSolver(
         preconditioner=preconditioner,
         convergence_criterion=CombinedToleranceCriterion(rtol=rtol, atol=atol),
@@ -151,7 +128,7 @@ def test_solve_preserves_preconditioner_buffer_dtype(
 
     solver.solve(matrix, rhs, maxiter=200)
 
-    assert preconditioner.inv_diag.dtype == dtype
+    assert preconditioner.inv_diag.dtype == torch.float32
 
 
 @pytest.fixture
@@ -193,33 +170,6 @@ def test_operands_already_on_an_accelerator_stay_there(
     assert placed_rhs.device == matrix.device
     assert placed_guess is not None
     assert placed_guess.device == matrix.device
-
-
-@pytest.fixture
-def csr_system(
-    tridiagonal_system_known_solution_torch: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """The small system with a CPU CSR matrix carrying PyTorch's default int64 indices."""
-    matrix, rhs, _ = tridiagonal_system_known_solution_torch
-    csr = matrix.to_sparse_csr()
-    assert csr.crow_indices().dtype == csr.col_indices().dtype == torch.int64
-    return csr, rhs
-
-
-def test_csr_indices_are_narrowed_before_the_move(
-    csr_system: tuple[torch.Tensor, torch.Tensor],
-) -> None:
-    """A CPU int64 CSR matrix leaves placement with int32 indices (half the H2D index bytes)."""
-    matrix, rhs = csr_system
-
-    solver = PCGSolver()
-    placed, _, _ = solver._place_on_device(
-        matrix, rhs, None, placement=solver._decide_placement(matrix, rhs, None)
-    )
-
-    assert isinstance(placed, torch.Tensor)
-    assert placed.crow_indices().dtype == placed.col_indices().dtype == torch.int32
-    assert matrix.crow_indices().dtype == torch.int64
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")

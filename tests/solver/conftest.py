@@ -763,18 +763,6 @@ def zero_initial_guess_small() -> NDArray:
 
 
 @pytest.fixture
-def diagonal_3x3_torch(torch_dtype: torch.dtype) -> torch.Tensor:
-    """Small 3x3 diagonal SPD matrix for residual-history solver tests."""
-    return torch.diag(torch.tensor([2.0, 3.0, 4.0], dtype=torch_dtype))
-
-
-@pytest.fixture
-def rhs_ones_3_torch(torch_dtype: torch.dtype) -> torch.Tensor:
-    """Three-element all-ones RHS vector for residual-history solver tests."""
-    return torch.ones(3, dtype=torch_dtype)
-
-
-@pytest.fixture
 def diagonal_4x4_torch(torch_dtype: torch.dtype) -> torch.Tensor:
     """Small 4x4 diagonal SPD matrix for preconditioned solver tests."""
     return torch.diag(torch.tensor([2.0, 4.0, 6.0, 8.0], dtype=torch_dtype))

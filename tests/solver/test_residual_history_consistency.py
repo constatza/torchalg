@@ -14,38 +14,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-def test_fcg_pcg_residual_history_length_match(
-    diagonal_3x3_torch: torch.Tensor,
-    rhs_ones_3_torch: torch.Tensor,
-) -> None:
-    """FCG and PCG log initial residual plus one value per iteration."""
-    _, result_fcg = flexible_cg(
-        diagonal_3x3_torch,
-        rhs_ones_3_torch,
-        m_max=-1,
-        rtol=1e-10,
-        trace_mode=TraceMode.MINIMAL,
-    )
-    _, result_pcg = pcg(
-        diagonal_3x3_torch,
-        rhs_ones_3_torch,
-        rtol=1e-10,
-        trace_mode=TraceMode.MINIMAL,
-    )
-
-    expected_len = result_fcg.iterations + 1
-    assert result_fcg.iterations == result_pcg.iterations
-    assert result_fcg.residual_history_abs is not None
-    assert result_pcg.residual_history_abs is not None
-    assert len(result_fcg.residual_history_abs) == expected_len
-    assert len(result_pcg.residual_history_abs) == expected_len
-    assert torch.isclose(
-        torch.tensor(result_fcg.residual_history_abs[0]),
-        torch.tensor(result_pcg.residual_history_abs[0]),
-        rtol=1e-12,
-    )
-
-
 def test_first_residual_is_r0_not_preconditioned_residual(
     diagonal_4x4_torch: torch.Tensor,
     rhs_progression_4_torch: torch.Tensor,
@@ -73,7 +41,7 @@ def test_fcg_pcg_histories_match_with_jacobi(
     diagonal_4x4_torch: torch.Tensor,
     rhs_progression_4_torch: torch.Tensor,
 ) -> None:
-    """FCG and PCG produce the same residual history for fixed Jacobi preconditioning."""
+    """FCG and PCG histories match under Jacobi: one entry per iteration plus the initial."""
     fcg_preconditioner = JacobiPreconditioner().setup(diagonal_4x4_torch)
     pcg_preconditioner = JacobiPreconditioner().setup(diagonal_4x4_torch)
 
@@ -96,6 +64,8 @@ def test_fcg_pcg_histories_match_with_jacobi(
     assert result_fcg.iterations == result_pcg.iterations
     assert result_fcg.residual_history_abs is not None
     assert result_pcg.residual_history_abs is not None
+    assert len(result_fcg.residual_history_abs) == result_fcg.iterations + 1
+    assert len(result_pcg.residual_history_abs) == result_pcg.iterations + 1
     assert torch.allclose(
         torch.tensor(result_fcg.residual_history_abs),
         torch.tensor(result_pcg.residual_history_abs),

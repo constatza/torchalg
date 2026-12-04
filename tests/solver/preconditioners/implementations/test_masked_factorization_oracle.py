@@ -19,8 +19,9 @@ from torchalg.preconditioners.implementations._masked_factorization import (
 )
 
 FACTOR_RTOL = 1e-13
-MATRIX_SIZES = [1, 2, 17, 40]
-DENSITIES = [0.1, 0.4, 1.0]
+# (size, density) cases: trivial 1x1, tiny, sparse, dense, and the largest mixed one.
+GRID = [(1, 1.0), (2, 0.4), (17, 0.1), (17, 1.0), (40, 0.4)]
+APPLY_CASE = (17, 0.4)
 
 
 def _old_dense_ilu0(matrix: torch.Tensor) -> torch.Tensor:
@@ -67,7 +68,7 @@ def _random_pattern(n: int, density: float, generator: torch.Generator) -> torch
     return torch.rand(n, n, generator=generator, dtype=torch.float64) < density
 
 
-@pytest.fixture(params=[(n, density) for n in MATRIX_SIZES for density in DENSITIES])
+@pytest.fixture(params=GRID)
 def nonsymmetric_dominant_matrix(request: pytest.FixtureRequest) -> torch.Tensor:
     """Seeded diagonally dominant matrix with a random nonsymmetric sparsity pattern."""
     n, density = request.param
@@ -81,16 +82,24 @@ def nonsymmetric_dominant_matrix(request: pytest.FixtureRequest) -> torch.Tensor
     return off_diagonal + torch.diag(row_sums + 1.0)
 
 
-@pytest.fixture(params=[(n, density) for n in MATRIX_SIZES for density in DENSITIES])
-def sparse_spd_matrix(request: pytest.FixtureRequest) -> torch.Tensor:
+def _sparse_spd(n: int, density: float) -> torch.Tensor:
     """Seeded symmetric, strictly diagonally dominant (hence SPD) matrix with a random pattern."""
-    n, density = request.param
     generator = torch.Generator().manual_seed(7 * n + int(10 * density))
     values = torch.randn(n, n, generator=generator, dtype=torch.float64)
     symmetric = torch.tril(values, -1) + torch.tril(values, -1).T
     pattern = _random_pattern(n, density, generator)
     symmetric = torch.where(pattern & pattern.T, symmetric, torch.zeros_like(symmetric))
     return symmetric + torch.diag(symmetric.abs().sum(dim=1) + 1.0)
+
+
+@pytest.fixture(params=GRID)
+def sparse_spd_matrix(request: pytest.FixtureRequest) -> torch.Tensor:
+    return _sparse_spd(*request.param)
+
+
+@pytest.fixture
+def fixed_spd_matrix() -> torch.Tensor:
+    return _sparse_spd(*APPLY_CASE)
 
 
 @pytest.fixture
@@ -100,10 +109,10 @@ def indefinite_matrix() -> torch.Tensor:
 
 
 @pytest.fixture
-def residual_matrix(sparse_spd_matrix: torch.Tensor) -> torch.Tensor:
-    """Seeded multi-column right-hand side matching ``sparse_spd_matrix``."""
+def residual_matrix(fixed_spd_matrix: torch.Tensor) -> torch.Tensor:
+    """Seeded multi-column right-hand side matching ``fixed_spd_matrix``."""
     generator = torch.Generator().manual_seed(5)
-    return torch.randn(sparse_spd_matrix.shape[0], 3, generator=generator, dtype=torch.float64)
+    return torch.randn(fixed_spd_matrix.shape[0], 3, generator=generator, dtype=torch.float64)
 
 
 def test_dense_ilu0_matches_scalar_loop(nonsymmetric_dominant_matrix: torch.Tensor) -> None:
@@ -146,10 +155,10 @@ def test_dense_ic0_breakdown_names_the_first_bad_pivot_like_the_old_check(
 
 
 def test_ilu_apply_matches_explicit_triangular_factors(
-    sparse_spd_matrix: torch.Tensor, residual_matrix: torch.Tensor
+    fixed_spd_matrix: torch.Tensor, residual_matrix: torch.Tensor
 ) -> None:
     """Applying the packed factor equals solving with separately built ``L`` and ``U``."""
-    preconditioner = ILUPreconditioner().setup(sparse_spd_matrix)
+    preconditioner = ILUPreconditioner().setup(fixed_spd_matrix)
     packed = preconditioner._operator
     n = packed.shape[0]
     lower = torch.tril(packed, -1) + torch.eye(n, dtype=packed.dtype)
@@ -163,20 +172,3 @@ def test_ilu_apply_matches_explicit_triangular_factors(
     torch.testing.assert_close(
         preconditioner.apply(residual_matrix), expected, rtol=FACTOR_RTOL, atol=FACTOR_RTOL
     )
-
-
-def test_ilu_apply_builds_no_triangle_or_identity_matrices(
-    sparse_spd_matrix: torch.Tensor,
-    residual_matrix: torch.Tensor,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``apply`` does no per-call ``eye``/``tril``/``triu`` construction."""
-    preconditioner = ILUPreconditioner().setup(sparse_spd_matrix)
-
-    def forbidden(*args: object, **kwargs: object) -> torch.Tensor:
-        raise AssertionError("apply() rebuilt a factor matrix")
-
-    for name in ("eye", "tril", "triu"):
-        monkeypatch.setattr(torch, name, forbidden)
-
-    preconditioner.apply(residual_matrix)

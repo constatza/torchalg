@@ -20,25 +20,8 @@ def test_solver_matches_direct_solution_high_precision(
     convergence_tolerances: tuple[float, float],
     request: pytest.FixtureRequest,
 ) -> None:
-    """Torch-native CG solvers match known direct solutions at strict tolerances."""
+    """Torch-native CG solvers match known direct solutions and the reported residual at strict tolerances."""
     matrix, rhs, expected = request.getfixturevalue(system_fixture)
-    rtol, atol = convergence_tolerances
-    solver = flexible_cg if solver_name == "fcg" else pcg
-
-    solution, result = solver(matrix, rhs, rtol=rtol, atol=atol, maxiter=200)
-
-    assert result.converged is True
-    assert torch.allclose(solution, expected, rtol=rtol, atol=atol)
-
-
-@pytest.mark.parametrize("solver_name", ["fcg", "pcg"])
-def test_solver_residual_equation_matches_reported_residual(
-    solver_name: str,
-    tridiagonal_system_known_solution_torch: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-    convergence_tolerances: tuple[float, float],
-) -> None:
-    """Reported absolute residual matches explicit ``b - A @ x`` recomputation."""
-    matrix, rhs, _ = tridiagonal_system_known_solution_torch
     rtol, atol = convergence_tolerances
     solver = flexible_cg if solver_name == "fcg" else pcg
 
@@ -46,6 +29,7 @@ def test_solver_residual_equation_matches_reported_residual(
 
     explicit_residual = rhs - matrix @ solution
     assert result.converged is True
+    assert torch.allclose(solution, expected, rtol=rtol, atol=atol)
     assert torch.isclose(
         torch.tensor(result.residual_abs, dtype=rhs.dtype),
         torch.linalg.norm(explicit_residual),

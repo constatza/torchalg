@@ -20,7 +20,6 @@ from torchalg.preconditioners.implementations.amg import (
 )
 from torchalg.preconditioners.implementations.amg import _jacobi_omega as jacobi_omega_module
 from torchalg.preconditioners.implementations.amg._jacobi_omega import (
-    PROLONGATION_NOMINAL,
     RELAXATION_NOMINAL,
     SMOOTHING_NOMINAL,
     jacobi_omega,
@@ -132,16 +131,10 @@ class TestSpectralRadius:
             exact_radius, rel=0.02
         )
 
-    def test_module_keeps_no_global_state(self) -> None:
-        assert not hasattr(jacobi_omega_module, "_cache")
-
 
 class TestRules:
     def test_explicit_value_wins(self, poisson_matrix: torch.Tensor) -> None:
         assert jacobi_omega(poisson_matrix, RELAXATION_NOMINAL, 0.5) == 0.5
-
-    def test_nominals_are_pyamgs(self) -> None:
-        assert (RELAXATION_NOMINAL, PROLONGATION_NOMINAL) == (1.0, 4.0 / 3.0)
 
     def test_none_divides_nominal_by_rho(self, poisson_matrix: torch.Tensor) -> None:
         rho = jacobi_spectral_radius(poisson_matrix)

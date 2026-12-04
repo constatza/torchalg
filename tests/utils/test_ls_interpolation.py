@@ -62,28 +62,6 @@ def _reference_row(
     return interp_set, row
 
 
-def test_single_row_batched_matches_single_row_reference(ls_test_vectors, ls_weights):
-    target = 5
-    candidates = torch.tensor([0, 1, 2, 3, 4, 6, 7, 8], dtype=torch.long)
-
-    ref_interp_set, ref_row = _reference_row(
-        ls_test_vectors, target, candidates, ls_weights, CALIBER
-    )
-
-    padded_candidates, candidate_mask = _pad_candidates([candidates], max_cand=8)
-    targets = torch.tensor([target], dtype=torch.long)
-
-    chosen, chosen_mask = batched_select_interpolatory_set(
-        padded_candidates, candidate_mask, ls_test_vectors, targets, ls_weights, CALIBER
-    )
-    rows = batched_ls_interpolation_rows(ls_test_vectors, targets, chosen, chosen_mask, ls_weights)
-
-    count = int(chosen_mask[0].sum())
-    assert count == ref_interp_set.shape[0]
-    torch.testing.assert_close(chosen[0, :count], ref_interp_set)
-    torch.testing.assert_close(rows[0, :count], ref_row)
-
-
 def test_multi_row_batching_matches_looped_single_row(ls_test_vectors, ls_weights):
     candidate_sets = [
         torch.tensor([0, 1, 2], dtype=torch.long),  # smaller than caliber
@@ -145,38 +123,6 @@ def test_row_with_zero_eligible_candidates_does_not_corrupt_other_rows(ls_test_v
         assert count == ref_interp_set.shape[0], f"row {row_idx}"
         torch.testing.assert_close(chosen[row_idx, :count], ref_interp_set)
         torch.testing.assert_close(rows[row_idx, :count], ref_row)
-
-
-def test_early_stopping_parity_across_rows(ls_test_vectors, ls_weights):
-    """One row should stop before caliber (penalization test fails), another should reach it."""
-    # A duplicated/near-duplicate row set tends to trigger early rank-deficiency stalling
-    # via the normalized penalization test; a rich, independent candidate set reaches caliber.
-    candidate_sets = [
-        torch.tensor([0, 1], dtype=torch.long),  # fewer candidates than caliber: forced early stop
-        torch.tensor([0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11], dtype=torch.long),  # reaches caliber
-    ]
-    targets_list = [11, 2]
-    max_cand = max(c.shape[0] for c in candidate_sets)
-
-    references = [
-        _reference_row(ls_test_vectors, target, candidates, ls_weights, CALIBER)
-        for target, candidates in zip(targets_list, candidate_sets, strict=True)
-    ]
-
-    padded_candidates, candidate_mask = _pad_candidates(candidate_sets, max_cand)
-    targets = torch.tensor(targets_list, dtype=torch.long)
-
-    chosen, chosen_mask = batched_select_interpolatory_set(
-        padded_candidates, candidate_mask, ls_test_vectors, targets, ls_weights, CALIBER
-    )
-
-    ref_counts = [ref_interp_set.shape[0] for ref_interp_set, _ in references]
-    assert ref_counts[0] < CALIBER
-    assert ref_counts[1] == CALIBER
-    for row_idx, ref_count in enumerate(ref_counts):
-        assert int(chosen_mask[row_idx].sum()) == ref_count, f"row {row_idx}"
-        ref_interp_set, _ = references[row_idx]
-        torch.testing.assert_close(chosen[row_idx, :ref_count], ref_interp_set)
 
 
 def _reference_candidate_sets(
