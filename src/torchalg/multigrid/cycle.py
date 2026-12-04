@@ -538,6 +538,11 @@ K_CYCLE_THRESHOLD = 0.25
 fraction (Notay 2010 Algorithm 3.2; the BootCMatch reference's ``rtol = 0.25``)."""
 
 
+def _column_dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Inner product of two vectors ``(n,)`` (0-d) or of each column of two blocks ``(n, k)``."""
+    return torch.dot(a, b) if a.ndim == 1 else (a * b).sum(0)
+
+
 class KCycle:
     """Notay's K-cycle: two inner flexible-CG steps around each intermediate coarse solve.
 
@@ -651,7 +656,8 @@ class KCycle:
 
         Args:
             hierarchy (PreparedHierarchy): Hierarchy returned by ``prepare``.
-            rhs (torch.Tensor): Right-hand side vector on the finest grid.
+            rhs (torch.Tensor): Right-hand side on the finest grid, a vector ``(n,)`` or a block
+                ``(n, k)`` whose columns each take their own inner steps.
 
         Returns:
             torch.Tensor: Approximate solution after one K-cycle.
@@ -689,15 +695,21 @@ class KCycle:
         matrix = hierarchy.fine[level_idx].matrix
         c = self._cycle(hierarchy, rhs, level_idx)
         v = matrix @ c
-        rho1 = torch.dot(c, v)
-        alpha1 = torch.dot(c, rhs)
+        rho1 = _column_dot(c, v)
+        alpha1 = _column_dot(c, rhs)
         rhs_tilde = rhs - (alpha1 / rho1) * v
-        if torch.linalg.vector_norm(rhs_tilde) <= self._threshold * torch.linalg.vector_norm(rhs):
-            return (alpha1 / rho1) * c
+        one_step = (alpha1 / rho1) * c
+        stop = torch.linalg.vector_norm(
+            rhs_tilde, dim=0
+        ) <= self._threshold * torch.linalg.vector_norm(rhs, dim=0)
+        if stop.all():
+            return one_step
         d = self._cycle(hierarchy, rhs_tilde, level_idx)
         w = matrix @ d
-        gamma = torch.dot(d, v)
-        beta = torch.dot(d, w)
-        alpha2 = torch.dot(d, rhs_tilde)
+        gamma = _column_dot(d, v)
+        beta = _column_dot(d, w)
+        alpha2 = _column_dot(d, rhs_tilde)
         rho2 = beta - gamma * gamma / rho1
-        return (alpha1 / rho1 - gamma * alpha2 / (rho1 * rho2)) * c + (alpha2 / rho2) * d
+        two_step = (alpha1 / rho1 - gamma * alpha2 / (rho1 * rho2)) * c + (alpha2 / rho2) * d
+        # Each column of a block stops on its own; a vector has the single column.
+        return torch.where(stop, one_step, two_step)

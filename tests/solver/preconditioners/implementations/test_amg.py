@@ -593,6 +593,43 @@ class TestVCycle:
 
 
 # ---------------------------------------------------------------------------
+# KCycle on blocks
+# ---------------------------------------------------------------------------
+
+_BLOCK_COLUMNS = 3
+
+
+@pytest.fixture
+def float32_k_cycle_amg(poisson_1d_factory: Callable[[int], torch.Tensor]) -> AMGPreconditioner:
+    """Three-level K-cycle AMG over a float32 matrix: off the native contract, so torch runs it."""
+    matrix = poisson_1d_factory(40).to(torch.float32)
+    return AMGPreconditioner(
+        coarsening=AggregationCoarsening(),
+        cycle=KCycle(smoother=JacobiSmoother()),
+        n_levels=3,
+    ).setup(matrix)
+
+
+@pytest.fixture
+def float32_block(float32_k_cycle_amg: AMGPreconditioner) -> torch.Tensor:
+    generator = torch.Generator().manual_seed(23)
+    return torch.rand(40, _BLOCK_COLUMNS, generator=generator, dtype=torch.float32)
+
+
+class TestKCycleBlock:
+    def test_torch_block_apply_matches_column_applies(
+        self, float32_k_cycle_amg: AMGPreconditioner, float32_block: torch.Tensor
+    ) -> None:
+        """Each column of an ``(n, k)`` torch K-cycle apply equals that column's ``(n,)`` apply."""
+        got = float32_k_cycle_amg.apply(float32_block)
+        assert got.shape == float32_block.shape
+        for j in range(_BLOCK_COLUMNS):
+            torch.testing.assert_close(
+                got[:, j], float32_k_cycle_amg.apply(float32_block[:, j].contiguous())
+            )
+
+
+# ---------------------------------------------------------------------------
 # AMGPreconditioner
 # ---------------------------------------------------------------------------
 
