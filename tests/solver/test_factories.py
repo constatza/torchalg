@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Self, cast
 import pytest
 import torch
 
+from torchalg.conjugate_gradient import PCGSolver
 from torchalg.factories import flexible_cg, pcg
 from torchalg.monitoring import TraceMode
 from torchalg.preconditioners.base import (
@@ -139,7 +140,8 @@ def test_factory_disabled_trace_omits_histories(
     rhs_ones_small: NDArray,
     to_torch: Callable[[NDArray], torch.Tensor],
 ) -> None:
-    """DISABLED trace mode avoids storing residual histories."""
+    """DISABLED trace mode avoids storing residual histories; an unset history means DISABLED."""
+    assert PCGSolver(iteration_history=None).iteration_history.mode == TraceMode.DISABLED
     matrix = to_torch(identity_matrix_small)
     rhs = to_torch(rhs_ones_small)
 

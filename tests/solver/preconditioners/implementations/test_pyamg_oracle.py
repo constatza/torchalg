@@ -110,6 +110,7 @@ class TestResidualHistoryAgainstPyAMG:
             **options,
         )
         ours.setup(aniso_matrix)
+        assert len(ours.result.matrices) == len(reference.levels)
         oracle = as_torch_preconditioner(reference, "V", torch_dtype)
         _, ours_info = pcg(aniso_matrix, rhs, preconditioner=ours, rtol=1e-10, trace_mode="minimal")
         _, oracle_info = pcg(

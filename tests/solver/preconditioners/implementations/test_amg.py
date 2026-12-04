@@ -40,6 +40,7 @@ from torchalg.preconditioners.implementations.amg import (
     JacobiSmoother,
     MultigridSmoother,
     NeuralCoarseningStrategy,
+    NeuralTransferOperator,
     TargetDimensionCoarsening,
     VCycle,
     vcycle_amg,
@@ -596,8 +597,8 @@ class TestAMGWithFCGSolver:
 class TestNeuralStubs:
     """Regression tests for the deliberately-unimplemented neural AMG extension points.
 
-    ``NeuralCoarseningStrategy`` is ported as-is, matching the reference -
-    a genuine OCP extension point, not dead code. This test keeps
+    ``NeuralCoarseningStrategy``/``NeuralTransferOperator`` are ported as-is,
+    matching the reference - genuine OCP extension points, not dead code. These tests keep
     this a deliberate, tracked gap: if a future change accidentally "fixes"
     ``build_transfer`` without anyone noticing, this test starts failing
     instead of the gap silently rotting.
@@ -610,6 +611,22 @@ class TestNeuralStubs:
         strategy = NeuralCoarseningStrategy(prolongator=_RecordingPredictor(), restrictor=None)
         with pytest.raises(NotImplementedError):
             strategy.build_transfer(poisson_1d)
+
+    def test_neural_transfer_operator_forwards_to_predictors(self) -> None:
+        """``NeuralTransferOperator`` is functional glue, not itself a stub.
+
+        It forwards ``prolongate``/``restrict`` calls to the injected predictors unchanged.
+        """
+        prolongator = _RecordingPredictor()
+        restrictor = _RecordingPredictor()
+        transfer = NeuralTransferOperator(prolongator=prolongator, restrictor=restrictor)
+
+        coarse = torch.ones(3, dtype=torch.float64)
+        fine = torch.ones(6, dtype=torch.float64)
+        torch.testing.assert_close(transfer.prolongate(coarse), coarse * 2)
+        torch.testing.assert_close(transfer.restrict(fine), fine * 2)
+        assert prolongator.calls == [coarse]
+        assert restrictor.calls == [fine]
 
 
 class _RecordingPredictor(ExtraInputPredictorPort):

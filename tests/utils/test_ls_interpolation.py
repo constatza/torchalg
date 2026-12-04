@@ -68,8 +68,9 @@ def test_multi_row_batching_matches_looped_single_row(ls_test_vectors, ls_weight
         torch.tensor([0, 1, 2, 3, 4, 5, 6, 8, 9, 10], dtype=torch.long),  # larger than caliber
         torch.tensor([1, 3, 5, 7], dtype=torch.long),  # exactly caliber-sized
         torch.tensor([2, 4, 6, 9, 10, 11], dtype=torch.long),
+        torch.tensor([0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11], dtype=torch.long),  # reaches caliber
     ]
-    targets_list = [3, 11, 0, 7]
+    targets_list = [3, 11, 0, 7, 2]
     max_cand = max(c.shape[0] for c in candidate_sets)
 
     references = [
@@ -85,6 +86,10 @@ def test_multi_row_batching_matches_looped_single_row(ls_test_vectors, ls_weight
     )
     rows = batched_ls_interpolation_rows(ls_test_vectors, targets, chosen, chosen_mask, ls_weights)
 
+    # Row 1 has enough candidates but the penalization test stops it early; row 4 reaches
+    # caliber. Both stopping regimes run in one batch.
+    assert references[1][0].shape[0] < CALIBER
+    assert references[4][0].shape[0] == CALIBER
     for row_idx, (ref_interp_set, ref_row) in enumerate(references):
         count = int(chosen_mask[row_idx].sum())
         assert count == ref_interp_set.shape[0], f"row {row_idx}"
