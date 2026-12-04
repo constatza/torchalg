@@ -16,8 +16,6 @@ import importlib
 import re
 from functools import reduce
 
-import pytest
-
 _AMG = "torchalg.sparse.preconditioners.amg"
 _SPARSE = "torchalg.sparse.preconditioners"
 _DENSE = "torchalg.preconditioners.implementations"
@@ -177,21 +175,28 @@ def _missing_quantities(text: str) -> list[str]:
     ]
 
 
-@pytest.mark.parametrize(("module_path", "qualname"), COST_DOCUMENTED)
-def test_docstring_has_cost_section(module_path: str, qualname: str) -> None:
-    assert "Cost:" in _docstring_of(module_path, qualname), (
-        f"{module_path}.{qualname} lacks a Cost: section"
-    )
+def test_docstring_has_cost_section() -> None:
+    offenders: list[str] = []
+    for module_path, qualname in COST_DOCUMENTED:
+        if "Cost:" not in _docstring_of(module_path, qualname):
+            offenders.append(f"{module_path}.{qualname} lacks a Cost: section")
+    assert not offenders, "\n".join(offenders)
 
 
-@pytest.mark.parametrize(("module_path", "qualname", "phases"), PHASED_COST_DOCUMENTED)
-def test_cost_section_states_work_depth_and_launches(
-    module_path: str, qualname: str, phases: tuple[str, ...]
-) -> None:
-    section = _cost_section(_docstring_of(module_path, qualname))
-    assert section, f"{module_path}.{qualname} lacks a Cost: section"
-    texts = {phase: _phase_text(section, phase) for phase in phases} or {"Cost": section}
-    for phase, text in texts.items():
-        assert text, f"{module_path}.{qualname}: Cost: has no {phase} paragraph"
-        missing = _missing_quantities(text)
-        assert not missing, f"{module_path}.{qualname}: {phase} cost lacks {missing}"
+def test_cost_section_states_work_depth_and_launches() -> None:
+    offenders: list[str] = []
+    for module_path, qualname, phases in PHASED_COST_DOCUMENTED:
+        symbol = f"{module_path}.{qualname}"
+        section = _cost_section(_docstring_of(module_path, qualname))
+        if not section:
+            offenders.append(f"{symbol} lacks a Cost: section")
+            continue
+        texts = {phase: _phase_text(section, phase) for phase in phases} or {"Cost": section}
+        for phase, text in texts.items():
+            if not text:
+                offenders.append(f"{symbol}: Cost: has no {phase} paragraph")
+                continue
+            missing = _missing_quantities(text)
+            if missing:
+                offenders.append(f"{symbol}: {phase} cost lacks {missing}")
+    assert not offenders, "\n".join(offenders)
