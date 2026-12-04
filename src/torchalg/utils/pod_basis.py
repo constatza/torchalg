@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import assert_never
 
@@ -42,6 +43,64 @@ class BasisRoute(StrEnum):
 DEFAULT_BASIS_ROUTE = BasisRoute.SVD
 """Route used when a caller names none. A timing study sets the final default; change it here."""
 
+
+@dataclass(frozen=True, slots=True)
+class FixedRank:
+    """Keep exactly ``count`` modes."""
+
+    count: int
+
+
+@dataclass(frozen=True, slots=True)
+class EnergyFraction:
+    """Keep the fewest modes whose cumulative captured energy reaches ``threshold``."""
+
+    threshold: float
+
+    def __post_init__(self) -> None:
+        """Refuse a threshold outside (0, 1]."""
+        if not (0.0 < self.threshold <= 1.0):
+            raise ValueError(f"rank as an energy threshold must be in (0, 1], got {self.threshold}")
+
+
+type RankSpec = FixedRank | EnergyFraction
+"""How many modes a POD basis keeps."""
+
+
+@dataclass(frozen=True, slots=True)
+class WeightedInnerProduct:
+    """A validated SPD weight ``W`` of shape ``(n_dofs, n_dofs)``, strided or sparse CSR."""
+
+    weight: torch.Tensor
+
+
+type BasisMethod = BasisRoute | WeightedInnerProduct
+"""The one way a POD basis is computed: a Euclidean route or the weighted QR/SVD fit."""
+
+
+def _parse_rank(rank: float) -> RankSpec:
+    """A float is an energy threshold, anything else a mode count."""
+    return EnergyFraction(rank) if isinstance(rank, float) else FixedRank(rank)
+
+
+def _parse_method(
+    inner_product: torch.Tensor | None, route: BasisRoute, n_dofs: int
+) -> BasisMethod:
+    """Validate ``inner_product`` once; without one the Euclidean ``route`` applies."""
+    if inner_product is None:
+        return route
+    if inner_product.layout not in (torch.strided, torch.sparse_csr):
+        raise ValueError(
+            "inner_product must be a strided or sparse CSR tensor, "
+            f"got layout {inner_product.layout}"
+        )
+    if inner_product.shape != (n_dofs, n_dofs):
+        raise ValueError(
+            f"inner_product must have shape ({n_dofs}, {n_dofs}), got {tuple(inner_product.shape)}"
+        )
+    return WeightedInnerProduct(inner_product)
+
+
 _GRAM_ORTHOGONALITY_TOLERANCE = 1e-10
 """Largest loss of orthonormality accepted from the Gram route's POD basis.
 
@@ -75,45 +134,54 @@ def _span_relative_tolerance(snapshots: torch.Tensor) -> float:
     return max(snapshots.shape) * torch.finfo(snapshots.dtype).eps
 
 
-def _resolve_rank(singular_values: torch.Tensor, rank: float, max_rank: int) -> int:
+def _resolve_rank(singular_values: torch.Tensor, rank: RankSpec, max_rank: int) -> int:
     """Resolve a mode count from a fixed count or an energy-capture threshold.
 
     Args:
         singular_values (torch.Tensor): Singular values, descending (from
             ``torch.linalg.svd``, or the square roots of the Gram eigenvalues).
-        rank (int | float): Fixed mode count (int) or minimum cumulative
-            captured energy (float in (0, 1], e.g. 0.9999 - matches
-            Nikolopoulos et al. 2024, §4.1: "r=8 ... over 99.99% of the
-            variance").
+        rank (RankSpec): Fixed mode count, or minimum cumulative captured energy in (0, 1],
+            e.g. 0.9999 - matches Nikolopoulos et al. 2024, §4.1: "r=8 ... over 99.99% of
+            the variance".
         max_rank (int): Upper bound (``min(n_samples, n_dofs)``).
 
     Returns:
-        int: Resolved mode count, clamped to ``max_rank``.
+        int: Resolved mode count, clamped to ``max_rank`` for an energy threshold.
 
     Raises:
-        ValueError: If ``rank`` is a float outside (0, 1], or an int below 1 or
-            exceeding ``max_rank``.
+        ValueError: If a fixed count is below 1 or exceeds ``max_rank``.
     """
-    if isinstance(rank, float):
-        if not (0.0 < rank <= 1.0):
-            raise ValueError(f"rank as an energy threshold must be in (0, 1], got {rank}")
-        cumulative = torch.cumsum(singular_values.pow(2), dim=0)
-        # Normalize by the last cumulative entry, not ``sum()``: the two add in different
-        # orders, and an ulp gap keeps every ratio below 1.0, so ``rank=1.0`` would pick
-        # up eps-level tail modes depending on the platform's summation order.
-        cumulative = cumulative / cumulative[-1]
-        resolved = int((cumulative < rank).sum().item()) + 1
-        return min(resolved, max_rank)
-
-    if rank < 1:
-        raise ValueError(f"rank must be at least 1, got {rank}")
-    if rank > max_rank:
-        raise ValueError(f"rank ({rank}) cannot exceed min(n_samples, n_dofs) ({max_rank})")
-    return rank
+    match rank:
+        case EnergyFraction(threshold):
+            cumulative = torch.cumsum(singular_values.pow(2), dim=0)
+            # Normalize by the last cumulative entry, not ``sum()``: the two add in different
+            # orders, and an ulp gap keeps every ratio below 1.0, so ``rank=1.0`` would pick
+            # up eps-level tail modes depending on the platform's summation order.
+            cumulative = cumulative / cumulative[-1]
+            resolved = int((cumulative < threshold).sum().item()) + 1
+            return min(resolved, max_rank)
+        case FixedRank(count):
+            if count < 1:
+                raise ValueError(f"rank must be at least 1, got {count}")
+            if count > max_rank:
+                raise ValueError(
+                    f"rank ({count}) cannot exceed min(n_samples, n_dofs) ({max_rank})"
+                )
+            return count
+        case _:
+            assert_never(rank)
 
 
 type _ModeCount = Callable[[torch.Tensor], int]
 """Number of modes to keep, from the descending singular values of the snapshots."""
+
+
+_GRAM_ROUTE_NAMES = "The Gram routes (BasisRoute.GRAM, BasisRoute.GRAM_UNORTHOGONALIZED)"
+
+
+def _gram_refusal(detail: str) -> ValueError:
+    """Refusal shared by the Gram routes; it always names the SVD, which never squares ``cond(S)``."""
+    return ValueError(f"{_GRAM_ROUTE_NAMES}{detail}; use BasisRoute.SVD")
 
 
 def _gram_eigenpairs(snapshots: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -143,9 +211,9 @@ def _gram_eigenpairs(snapshots: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
             carry an error above ``_GRAM_ORTHOGONALITY_TOLERANCE``, float32 included).
     """
     if torch.finfo(snapshots.dtype).eps >= _GRAM_ORTHOGONALITY_TOLERANCE:
-        raise ValueError(
-            f"The Gram routes (BasisRoute.GRAM, BasisRoute.GRAM_UNORTHOGONALIZED) cannot resolve {snapshots.dtype} snapshots (eps is not below "
-            f"{_GRAM_ORTHOGONALITY_TOLERANCE:g}); use BasisRoute.SVD"
+        raise _gram_refusal(
+            f" cannot resolve {snapshots.dtype} snapshots (eps is not below "
+            f"{_GRAM_ORTHOGONALITY_TOLERANCE:g})"
         )
     n_samples, n_dofs = snapshots.shape
     gram = snapshots @ snapshots.mT if n_samples <= n_dofs else snapshots.mT @ snapshots
@@ -211,10 +279,10 @@ def _gram_basis(snapshots: torch.Tensor, mode_count: _ModeCount) -> torch.Tensor
     resolved_rank = mode_count(energy.sqrt())
     smallest_ratio = torch.finfo(snapshots.dtype).eps / _GRAM_ORTHOGONALITY_TOLERANCE
     if not energy[resolved_rank - 1] > smallest_ratio * energy[0]:
-        raise ValueError(
-            "The Gram routes (BasisRoute.GRAM, BasisRoute.GRAM_UNORTHOGONALIZED): the selected modes are too small for the Gram eigenproblem's "
+        raise _gram_refusal(
+            ": the selected modes are too small for the Gram eigenproblem's "
             f"squared conditioning in {snapshots.dtype} (or the snapshots are zero or "
-            "non-finite); use BasisRoute.SVD"
+            "non-finite)"
         )
     return _gram_modes(snapshots, energy, vectors, resolved_rank)
 
@@ -288,10 +356,32 @@ def _svd_basis(snapshots: torch.Tensor, mode_count: _ModeCount) -> torch.Tensor:
     return u[:, :resolved_rank].contiguous()  # (n, r), orthonormal columns
 
 
+def _route_basis(
+    snapshots: torch.Tensor,
+    mode_count: _ModeCount,
+    route: BasisRoute,
+    gram: Callable[[torch.Tensor, _ModeCount], torch.Tensor],
+) -> torch.Tensor:
+    """Run the one named route; ``gram`` is that caller's (unorthogonalized) Gram basis.
+
+    ``SVD`` and ``GRAM_UNORTHOGONALIZED`` return the factor as is; ``GRAM`` adds one
+    Cholesky-QR pass. No route runs a second time.
+    """
+    match route:
+        case BasisRoute.SVD:
+            return _svd_basis(snapshots, mode_count)
+        case BasisRoute.GRAM:
+            return _cholesky_qr(gram(snapshots, mode_count))
+        case BasisRoute.GRAM_UNORTHOGONALIZED:
+            return gram(snapshots, mode_count)
+        case _:
+            assert_never(route)
+
+
 def _euclidean_basis(
     snapshots: torch.Tensor, mode_count: _ModeCount, route: BasisRoute
 ) -> torch.Tensor:
-    """Leading Euclidean modes by the named route; no route runs a second time.
+    """Leading Euclidean modes by the named route, the Gram routes guarded.
 
     Args:
         snapshots (torch.Tensor): Snapshot matrix, shape ``(N, n)``.
@@ -301,15 +391,7 @@ def _euclidean_basis(
     Returns:
         torch.Tensor: Basis ``(n, k)`` with orthonormal columns.
     """
-    match route:
-        case BasisRoute.SVD:
-            return _svd_basis(snapshots, mode_count)
-        case BasisRoute.GRAM:
-            return _cholesky_qr(_gram_basis(snapshots, mode_count))
-        case BasisRoute.GRAM_UNORTHOGONALIZED:
-            return _gram_basis(snapshots, mode_count)
-        case _:
-            assert_never(route)
+    return _route_basis(snapshots, mode_count, route, _gram_basis)
 
 
 def _sigma_ratio_floor(route: BasisRoute, snapshots: torch.Tensor) -> float:
@@ -334,15 +416,41 @@ def _ritz_trial_basis(
     def mode_count(sigma: torch.Tensor) -> int:
         return int((sigma > min_sigma_ratio * sigma[0]).sum()) if sigma[0] > 0.0 else 0
 
-    match route:
-        case BasisRoute.SVD:
-            return _svd_basis(snapshots, mode_count)
-        case BasisRoute.GRAM:
-            return _cholesky_qr(_gram_unorthogonalized_ritz_basis(snapshots, mode_count))
-        case BasisRoute.GRAM_UNORTHOGONALIZED:
-            return _gram_unorthogonalized_ritz_basis(snapshots, mode_count)
-        case _:
-            assert_never(route)
+    return _route_basis(snapshots, mode_count, route, _gram_unorthogonalized_ritz_basis)
+
+
+def _scale_rows(snapshots: torch.Tensor, row_scales: torch.Tensor) -> torch.Tensor:
+    """``row_scales[:, None] * snapshots``, with the scales cast to the snapshots' dtype."""
+    n_samples = snapshots.shape[0]
+    if row_scales.shape != (n_samples,):
+        raise ValueError(
+            f"row_scales must have shape ({n_samples},), got {tuple(row_scales.shape)}"
+        )
+    return snapshots * row_scales.to(dtype=snapshots.dtype).unsqueeze(-1)
+
+
+def _weighted_basis(
+    snapshots: torch.Tensor, inner_product: WeightedInnerProduct, mode_count: _ModeCount
+) -> torch.Tensor:
+    """``W``-orthonormal POD basis from the thin QR of ``S^T`` and a ``k x k`` SVD.
+
+    Raises:
+        ValueError: If ``W`` is not symmetric on the snapshot span.
+        torch.linalg.LinAlgError: If ``W`` is not positive definite on the snapshot span.
+    """
+    weight = inner_product.weight.to(device=snapshots.device, dtype=snapshots.dtype)
+    q, r = torch.linalg.qr(snapshots.mT)  # S^T = Q R; Q: (n_dofs, k), R: (k, n_samples)
+    projected = q.mT @ (weight @ q)  # B = Q^T W Q, (k, k)
+    # Cholesky reads only the lower triangle, so an asymmetric W would be accepted silently.
+    if not is_symmetric_within_rounding(projected, projection_rounding_scale(weight, q)):
+        raise ValueError("inner_product must be symmetric")
+    factor = torch.linalg.cholesky(projected)  # B = C C^T
+    _, s, zh = torch.linalg.svd(r.mT @ factor, full_matrices=False)  # R^T C = U S Z^T
+    resolved_rank = mode_count(s)
+    # Phi_r = Q C^{-T} Z_r: W-orthonormal columns. Row-major like the Euclidean branch,
+    # since transfers multiply by it every cycle.
+    coefficients = torch.linalg.solve_triangular(factor.mT, zh[:resolved_rank].mT, upper=True)
+    return (q @ coefficients).contiguous()  # (n_dofs, r)
 
 
 def compute_pod_basis(
@@ -486,39 +594,22 @@ def compute_pod_basis(
     max_rank = min(n_samples, n_dofs)
 
     snapshots_t = snapshots if dtype is None else snapshots.to(dtype=dtype)
-
     if row_scales is not None:
-        if row_scales.shape != (n_samples,):
-            raise ValueError(
-                f"row_scales must have shape ({n_samples},), got {tuple(row_scales.shape)}"
-            )
-        snapshots_t = snapshots_t * row_scales.to(dtype=snapshots_t.dtype).unsqueeze(-1)
+        snapshots_t = _scale_rows(snapshots_t, row_scales)
 
-    if inner_product is None:
-        return _euclidean_basis(snapshots_t, lambda s: _resolve_rank(s, rank, max_rank), route)
+    method = _parse_method(inner_product, route, n_dofs)
+    rank_spec = _parse_rank(rank)
 
-    if inner_product.layout not in (torch.strided, torch.sparse_csr):
-        raise ValueError(
-            "inner_product must be a strided or sparse CSR tensor, "
-            f"got layout {inner_product.layout}"
-        )
-    if inner_product.shape != (n_dofs, n_dofs):
-        raise ValueError(
-            f"inner_product must have shape ({n_dofs}, {n_dofs}), got {tuple(inner_product.shape)}"
-        )
-    weight = inner_product.to(device=snapshots_t.device, dtype=snapshots_t.dtype)
-    q, r = torch.linalg.qr(snapshots_t.mT)  # S^T = Q R; Q: (n_dofs, k), R: (k, n_samples)
-    projected = q.mT @ (weight @ q)  # B = Q^T W Q, (k, k)
-    # Cholesky reads only the lower triangle, so an asymmetric W would be accepted silently.
-    if not is_symmetric_within_rounding(projected, projection_rounding_scale(weight, q)):
-        raise ValueError("inner_product must be symmetric")
-    factor = torch.linalg.cholesky(projected)  # B = C C^T
-    _, s, zh = torch.linalg.svd(r.mT @ factor, full_matrices=False)  # R^T C = U S Z^T
-    resolved_rank = _resolve_rank(s, rank, max_rank)
-    # Phi_r = Q C^{-T} Z_r: W-orthonormal columns. Row-major like the Euclidean branch,
-    # since transfers multiply by it every cycle.
-    coefficients = torch.linalg.solve_triangular(factor.mT, zh[:resolved_rank].mT, upper=True)
-    return (q @ coefficients).contiguous()  # (n_dofs, r)
+    def mode_count(singular_values: torch.Tensor) -> int:
+        return _resolve_rank(singular_values, rank_spec, max_rank)
+
+    match method:
+        case WeightedInnerProduct():
+            return _weighted_basis(snapshots_t, method, mode_count)
+        case BasisRoute():
+            return _euclidean_basis(snapshots_t, mode_count, method)
+        case _:
+            assert_never(method)
 
 
 def compute_ritz_basis(
@@ -609,6 +700,20 @@ def compute_ritz_basis(
           SIAM (the Rayleigh-Ritz procedure).
     """
     reject_autograd(snapshots, matrix)
+    min_sigma_ratio = _validated_min_sigma_ratio(snapshots, rank, route, min_sigma_ratio)
+    matrix = matrix.to(device=snapshots.device, dtype=snapshots.dtype)
+    trial = _ritz_trial_basis(snapshots, route, min_sigma_ratio)  # (n, r)
+    return _rayleigh_ritz(trial, matrix, rank)
+
+
+def _validated_min_sigma_ratio(
+    snapshots: torch.Tensor, rank: int, route: BasisRoute, min_sigma_ratio: float | None
+) -> float:
+    """Check the request and return the trial-space cutoff (the route's floor for ``None``).
+
+    Raises:
+        ValueError: As ``compute_ritz_basis``, for ``rank``, the snapshots and the cutoff.
+    """
     max_rank = min(snapshots.shape)
     if not 1 <= rank <= max_rank:
         raise ValueError(f"rank must be in [1, min(n_samples, n_dofs)={max_rank}], got {rank}")
@@ -616,19 +721,26 @@ def compute_ritz_basis(
         raise ValueError("snapshots are zero or non-finite")
     floor = _sigma_ratio_floor(route, snapshots)
     if min_sigma_ratio is None:
-        min_sigma_ratio = floor
-    elif not floor <= min_sigma_ratio < 1.0:
+        return floor
+    if not floor <= min_sigma_ratio < 1.0:
         raise ValueError(
             f"min_sigma_ratio must be in [{floor:.3g}, 1) for BasisRoute.{route.name}, "
             f"got {min_sigma_ratio}"
         )
-    matrix = matrix.to(device=snapshots.device, dtype=snapshots.dtype)
-    orthonormal = _ritz_trial_basis(snapshots, route, min_sigma_ratio)  # (n, r)
-    trial_dimension = orthonormal.shape[1]
+    return min_sigma_ratio
+
+
+def _rayleigh_ritz(trial: torch.Tensor, matrix: torch.Tensor, rank: int) -> torch.Tensor:
+    """The ``rank`` smallest Ritz vectors of ``matrix`` on the trial basis, ``Z = Q Y_c``.
+
+    Raises:
+        ValueError: If ``rank`` exceeds the trial dimension or ``matrix`` is not symmetric on it.
+    """
+    trial_dimension = trial.shape[1]
     if rank > trial_dimension:
         raise ValueError(f"rank ({rank}) exceeds the trial space dimension ({trial_dimension})")
-    projected = orthonormal.mT @ (matrix @ orthonormal)
-    if not is_symmetric_within_rounding(projected, projection_rounding_scale(matrix, orthonormal)):
+    projected = trial.mT @ (matrix @ trial)
+    if not is_symmetric_within_rounding(projected, projection_rounding_scale(matrix, trial)):
         raise ValueError("matrix must be symmetric")
     _, eigenvectors = torch.linalg.eigh(projected)  # ascending
-    return (orthonormal @ eigenvectors[:, :rank]).contiguous()
+    return (trial @ eigenvectors[:, :rank]).contiguous()

@@ -108,6 +108,10 @@ sides or probes the data come from is the caller's choice; the benchmark recipes
 errors, Jacobi probes, converged solutions, sparse CSR only) live in
 `benchmarks/algorithms/snapshots.py`.
 
+`utils/pod_basis.py` converts its public arguments once into closed types: `rank` into
+`FixedRank | EnergyFraction`, and `inner_product` plus `route` into
+`BasisRoute | WeightedInnerProduct`. The internals match both exhaustively.
+
 `BatchedPCGSolver` (`batched_cg.py`) runs PCG on the `k` columns of a
 right-hand-side block `B` of shape `(n, k)` against one matrix: one
 sparse-dense product `A @ D` per iteration, a step length per column, and
