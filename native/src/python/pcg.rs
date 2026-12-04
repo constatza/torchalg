@@ -282,12 +282,17 @@ fn pcg_block_trace<'py>(
             })
         })?)
     })?;
-    let shaped = |v: Vec<f64>| {
-        Array3::from_shape_vec((steps, rows, columns), v)
-            .expect("one (n, k) block per step")
-            .into_pyarray(py)
+    let shaped = |v: Vec<f64>| -> Result<_, NativeError> {
+        let got = v.len();
+        let array =
+            Array3::from_shape_vec((steps, rows, columns), v).map_err(|_| NativeError::Length {
+                what: "trace block",
+                expected: steps.saturating_mul(rows).saturating_mul(columns),
+                got,
+            })?;
+        Ok(array.into_pyarray(py))
     };
-    Ok((shaped(residuals), shaped(iterates)))
+    Ok((shaped(residuals)?, shaped(iterates)?))
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

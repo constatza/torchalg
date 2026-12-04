@@ -26,7 +26,8 @@ from dataclasses import dataclass
 
 import torch
 
-from torchalg.multigrid.multicolor import ColorClass, level_residual, multicolor_sweeps
+from torchalg.multigrid.multicolor import ColorClass, multicolor_sweeps
+from torchalg.multigrid.residual import level_residual
 from torchalg.utils import native
 from torchalg.utils.numerics import ZERO_PIVOT_TOL
 

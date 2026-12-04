@@ -222,11 +222,24 @@ const BLOCK_INVERSE: [f64; 8] = [0.5, 0.25, -0.125, 0.75, 1.5, -0.5, 0.25, 0.125
 fn block_level() -> BlockGaussSeidel {
     BlockGaussSeidel::new(
         csr((4, 4), &CROW, &COL, &VALUES),
-        &BLOCK_INVERSE,
+        BLOCK_INVERSE.to_vec(),
         2,
         gauss_seidel(),
     )
     .unwrap()
+}
+
+#[test]
+fn block_smoother_rejects_a_zero_block_size() {
+    assert!(matches!(
+        BlockGaussSeidel::new(
+            csr((4, 4), &CROW, &COL, &VALUES),
+            BLOCK_INVERSE.to_vec(),
+            0,
+            gauss_seidel(),
+        ),
+        Err(NativeError::Empty { what: "block size" })
+    ));
 }
 
 /// `D^+ rhs` by node, one column of the block at a time, then the plain sweeps.

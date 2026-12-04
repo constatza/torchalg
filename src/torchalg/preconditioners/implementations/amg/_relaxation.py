@@ -29,7 +29,7 @@ from dataclasses import dataclass
 
 import torch
 
-from torchalg.multigrid.multicolor import level_residual
+from torchalg.multigrid.residual import level_residual
 
 
 @dataclass(frozen=True, slots=True)

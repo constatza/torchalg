@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from .multicolor import level_residual
+from .residual import level_residual
 
 if TYPE_CHECKING:
     from .protocols import PreparedSmoother

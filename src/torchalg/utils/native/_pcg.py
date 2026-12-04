@@ -12,8 +12,8 @@ from numpy.typing import NDArray
 from torchalg import _rust
 from torchalg.models.execution import RefusalReason
 from torchalg.utils.native._arrays import _csr, _view
+from torchalg.utils.native._multigrid import Multigrid, MultigridComposite
 from torchalg.utils.native.kernels import TriangularSolver
-from torchalg.utils.native.multigrid import Multigrid, MultigridComposite
 
 
 @dataclass(frozen=True, slots=True)

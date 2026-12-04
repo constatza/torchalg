@@ -58,9 +58,9 @@ from torchalg.models.execution import NativeLoopUnavailable, RefusalReason
 from torchalg.multigrid.multicolor import (
     ColorClass,
     as_column,
-    level_residual,
     multicolor_sweeps,
 )
+from torchalg.multigrid.residual import level_residual
 from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.sparse.kernels.triangular import (
     TriangularSolver,

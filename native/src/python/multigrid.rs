@@ -160,7 +160,7 @@ impl SmootherParts<'_> {
                 order,
             } => Smoother::BlockGaussSeidel(BlockGaussSeidel::new(
                 matrix.owned()?,
-                inverse,
+                inverse.to_vec(),
                 *block,
                 sweeps(scaled, *zero_pivot_tol, *order)?,
             )?),

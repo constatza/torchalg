@@ -13,8 +13,8 @@ from dataclasses import dataclass
 
 import torch
 
-from .multicolor import level_residual
 from .protocols import MultigridSmoother
+from .residual import level_residual
 
 
 @dataclass(frozen=True, slots=True)

@@ -101,22 +101,25 @@ impl BlockGaussSeidel {
     /// `block x block` block per node and `sweeps` is on a matrix of `a`'s size.
     ///
     /// # Errors
-    /// [`NativeError::Length`] on any mismatch.
+    /// [`NativeError::Empty`] when `block` is zero, else [`NativeError::Length`] on any
+    /// mismatch.
     pub fn new(
         a: Csr,
-        inverse: &[f64],
+        inverse: Vec<f64>,
         block: usize,
         sweeps: GaussSeidel<u32>,
     ) -> Result<Self, NativeError> {
         let (n, n_cols) = (a.as_ref().n_rows(), a.as_ref().n_cols());
         check("block matrix columns", n, n_cols)?;
-        check("block size", 1, block.min(1))?;
+        if block == 0 {
+            return Err(NativeError::Empty { what: "block size" });
+        }
         check("block rows", 0, n % block)?;
         check("block sweeps", n, sweeps.n())?;
         check("block inverses", n * block, inverse.len())?;
         Ok(Self {
             a,
-            inverse: inverse.to_vec(),
+            inverse,
             block,
             sweeps,
         })

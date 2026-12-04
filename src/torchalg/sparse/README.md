@@ -284,7 +284,7 @@ matrix-dependent one-off computation and returns the object that sweeps, so
 - Every prepared smoother also implements `residual(rhs, x) = rhs - A x`, and the
   V- and W-cycles form level residuals through it, so the operator each level
   multiplies by is the one `prepare` stored (every prepared smoother of both trees
-  implements it through `multigrid.multicolor.level_residual`). Sparse prepared smoothers and
+  implements it through `multigrid.residual.level_residual`). Sparse prepared smoothers and
   `SparseTransferOperator` store their CSR operators with int32 indices
   (`utils.csr_index.compact_csr_indices`): PyTorch's CPU sparse BLAS narrows
   int64 indices on every product, so narrowing once at setup makes SpMV
@@ -361,7 +361,7 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   (`utils.native.csr_fits`) before it narrows an index or copies anything, so refusing
   costs one pass over the level kinds. On the contract it narrows each level CSR once and
   copies the whole prepared hierarchy into the extension
-  (`NativeCycle`, `utils.native.multigrid`) when every level exports: float64 CSR level
+  (`NativeCycle`, `utils.native._multigrid`) when every level exports: float64 CSR level
   matrices and transfers whose indices fit 32 bits (`utils.native.csr_operand`
   narrows int64) or a float64 dense basis transfer (`DenseTransferOperator`, POD2G), the
   native Gauss-Seidel, the forward/backward Gauss-Seidel
