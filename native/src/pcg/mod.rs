@@ -48,13 +48,20 @@
 //!   gradients. *The Computer Journal*, 7(2), 149-154. The `beta = rw / rw_prev` formula.
 #![forbid(unsafe_code)]
 
+mod block;
+mod deflation;
+
+use block::BlockStage;
+pub use block::{BlockScratch, pcg_block};
+pub use deflation::Deflation;
+use deflation::Projector;
+
 use crate::csr::{CsrRef, check};
 use crate::error::NativeError;
 use crate::multigrid::{Composite, CompositeWorkspace, Hierarchy, Workspace};
 use crate::par::{
-    Block, DOT_CHUNK, ROW_MIN, Slots, block_dot_chunk, block_partials, block_pass, block_row_min,
-    chunk, chunks, column_sums, dense_dot, dot_pairs, dot_with, entries, groups, pass, serial, sum,
-    with_width,
+    DOT_CHUNK, ROW_MIN, Slots, block_dot_chunk, chunk, chunks, dense_dot, dot_pairs, dot_with,
+    entries, groups, pass, sum, with_width,
 };
 use crate::trsv::{Triangle, Triangular};
 use faer::Index;
@@ -159,16 +166,39 @@ impl<'a> Preconditioner<'a> {
             Preconditioner::Identity => ahead(Pointwise::Identity),
             Preconditioner::Jacobi(inv_diag) => ahead(Pointwise::Jacobi(inv_diag)),
             Preconditioner::Triangular { forward, backward } => {
-                Stage::Triangular { forward, backward }
+                Stage::Direct(DirectApply::Triangular { forward, backward })
             }
-            Preconditioner::Multigrid(hierarchy) => Stage::Multigrid {
+            Preconditioner::Multigrid(hierarchy) => Stage::Direct(DirectApply::Multigrid {
                 hierarchy,
                 work: hierarchy.workspace(),
-            },
-            Preconditioner::Composite(composite) => Stage::Composite {
+            }),
+            Preconditioner::Composite(composite) => Stage::Direct(DirectApply::Composite {
                 composite,
                 work: composite.workspace(),
-            },
+            }),
+        }
+    }
+
+    /// The preconditioner prepared for one solve of `k` columns of `n` rows.
+    fn block_stage(&self, n: usize, k: usize) -> BlockStage<'a> {
+        let ahead = |m| BlockStage::Ahead {
+            m,
+            rw: vec![0.0; chunks(n) * k],
+        };
+        match *self {
+            Preconditioner::Identity => ahead(Pointwise::Identity),
+            Preconditioner::Jacobi(inv_diag) => ahead(Pointwise::Jacobi(inv_diag)),
+            Preconditioner::Triangular { forward, backward } => {
+                BlockStage::Direct(DirectApply::Triangular { forward, backward })
+            }
+            Preconditioner::Multigrid(hierarchy) => BlockStage::Direct(DirectApply::Multigrid {
+                hierarchy,
+                work: hierarchy.block_workspace(k),
+            }),
+            Preconditioner::Composite(composite) => BlockStage::Direct(DirectApply::Composite {
+                composite,
+                work: composite.block_workspace(k),
+            }),
         }
     }
 }
@@ -213,6 +243,118 @@ impl Pointwise<'_> {
             }
         }
     }
+
+    /// `w = M r` on the `k`-column chunk starting at row `first`.
+    fn block_chunk(self, first: usize, r: &[f64], w: &mut [f64], k: usize) {
+        match self {
+            Pointwise::Identity => w.copy_from_slice(r),
+            Pointwise::Jacobi(inv_diag) => {
+                for (row, (out, x)) in w.chunks_mut(k).zip(r.chunks(k)).enumerate() {
+                    let d = inv_diag[first + row];
+                    for (o, x) in out.iter_mut().zip(x) {
+                        *o = d * x;
+                    }
+                }
+            }
+        }
+    }
+
+    /// `(r, M r)` for every column of the `k`-column chunk starting at row `first`, as
+    /// [`block_dot_chunk`] of `r` and the stored `M r`.
+    fn block_dot(self, first: usize, r: &[f64], k: usize, partials: &mut [f64]) {
+        match self {
+            Pointwise::Identity => block_dot_chunk(r, r, k, partials),
+            Pointwise::Jacobi(inv_diag) => {
+                let rows = r.len() / k;
+                for (s, w) in groups(k) {
+                    with_width!(w, W => {
+                        let dots = dot_pairs::<W>(
+                            rows,
+                            |m| entries(r, m * k + s),
+                            |m| {
+                                let d = inv_diag[first + m];
+                                entries::<W>(r, m * k + s).map(|x| d * x)
+                            },
+                        );
+                        partials[s..s + W].copy_from_slice(&dots);
+                    });
+                }
+            }
+        }
+    }
+
+    /// `d = M r + beta d` per column on the `k`-column chunk starting at row `first`.
+    fn block_direction(self, first: usize, r: &[f64], beta: &[f64], d: &mut [f64], k: usize) {
+        for (row, (d, r)) in d.chunks_exact_mut(k).zip(r.chunks_exact(k)).enumerate() {
+            match self {
+                Pointwise::Identity => {
+                    for ((di, wi), beta) in d.iter_mut().zip(r).zip(beta) {
+                        *di = wi + beta * *di;
+                    }
+                }
+                Pointwise::Jacobi(inv_diag) => {
+                    let inv = inv_diag[first + row];
+                    for ((di, x), beta) in d.iter_mut().zip(r).zip(beta) {
+                        *di = inv * x + beta * *di;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A preconditioner applied by one whole-vector call at the start of each iteration, with
+/// the workspace that call reuses: it cannot be split by rows, so it is no [`Pointwise`].
+enum DirectApply<'a> {
+    /// Two substitutions.
+    Triangular {
+        forward: &'a dyn Substitution,
+        backward: &'a dyn Substitution,
+    },
+    /// One multigrid cycle.
+    Multigrid {
+        hierarchy: &'a Hierarchy,
+        work: Workspace,
+    },
+    /// One composite sweep.
+    Composite {
+        composite: &'a Composite,
+        work: CompositeWorkspace,
+    },
+}
+
+impl DirectApply<'_> {
+    /// `w = M r` for one column.
+    fn apply(&mut self, r: &[f64], w: &mut [f64]) -> Result<(), NativeError> {
+        match self {
+            DirectApply::Triangular { forward, backward } => {
+                w.copy_from_slice(r);
+                forward.substitute(w)?;
+                backward.substitute(w)?;
+            }
+            DirectApply::Multigrid { hierarchy, work } => hierarchy.apply_into(work, r, w)?,
+            DirectApply::Composite { composite, work } => composite.apply_into(work, r, w)?,
+        }
+        Ok(())
+    }
+
+    /// `w = M r` on the `k` columns of a row-major block, the workspace being a block one.
+    fn apply_block(&mut self, r: &[f64], w: &mut [f64], k: usize) -> Result<(), NativeError> {
+        match self {
+            DirectApply::Triangular { forward, backward } => {
+                w.copy_from_slice(r);
+                forward.substitute_block(w, k)?;
+                backward.substitute_block(w, k)?;
+            }
+            DirectApply::Multigrid { hierarchy, work } => {
+                hierarchy.apply_block_into(work, r, w, k)?;
+            }
+            DirectApply::Composite { composite, work } => {
+                composite.apply_block_into(work, r, w, k)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A preconditioner during one solve, with the buffers its apply reuses.
@@ -224,21 +366,8 @@ enum Stage<'a> {
         w_next: Vec<f64>,
         rw: Vec<f64>,
     },
-    /// Two substitutions at the start of each iteration.
-    Triangular {
-        forward: &'a dyn Substitution,
-        backward: &'a dyn Substitution,
-    },
-    /// One cycle at the start of each iteration, through one workspace.
-    Multigrid {
-        hierarchy: &'a Hierarchy,
-        work: Workspace,
-    },
-    /// One composite sweep at the start of each iteration, through one workspace.
-    Composite {
-        composite: &'a Composite,
-        work: CompositeWorkspace,
-    },
+    /// Applied at the start of each iteration.
+    Direct(DirectApply<'a>),
 }
 
 impl Stage<'_> {
@@ -252,13 +381,7 @@ impl Stage<'_> {
     ) -> Result<f64, NativeError> {
         match self {
             Stage::Ahead { m, .. } => m.apply_all(r, w),
-            Stage::Triangular { forward, backward } => {
-                w.copy_from_slice(r);
-                forward.substitute(w)?;
-                backward.substitute(w)?;
-            }
-            Stage::Multigrid { hierarchy, work } => hierarchy.apply_into(work, r, w)?,
-            Stage::Composite { composite, work } => composite.apply_into(work, r, w)?,
+            Stage::Direct(direct) => direct.apply(r, w)?,
         }
         Ok(dot_with(r, w, partials))
     }
@@ -276,9 +399,7 @@ impl Stage<'_> {
                 std::mem::swap(w, w_next);
                 Ok(sum(rw))
             }
-            Stage::Triangular { .. } | Stage::Multigrid { .. } | Stage::Composite { .. } => {
-                self.apply(r, w, partials)
-            }
+            Stage::Direct(_) => self.apply(r, w, partials),
         }
     }
 }
@@ -290,134 +411,6 @@ fn product(a: CsrRef<'_>, d: &[f64], q: &mut [f64], partials: &mut [f64]) -> f64
         a.mul_rows_into(k * DOT_CHUNK, d, q);
         dense_dot(d_chunk, q)
     })
-}
-
-/// The DEF1 projection `P = I - A Z E^-1 Z^T` of a deflated run: `A Z` and `Z`, both
-/// row-major `(n, k)`, and the row-major `(k, k)` lower Cholesky factor of `E = Z^T A Z`
-/// (only its lower triangle is read).
-#[derive(Clone, Copy)]
-pub struct Deflation<'a> {
-    az: &'a [f64],
-    z: &'a [f64],
-    factor: &'a [f64],
-    k: usize,
-}
-
-impl<'a> Deflation<'a> {
-    /// The projection of the `k`-column basis `z`, its image `az` and `E`'s factor.
-    ///
-    /// # Errors
-    /// [`NativeError::Length`] when `k` is zero, `az` and `z` differ in length, their length
-    /// is not a multiple of `k` or `factor` does not have `k * k` entries.
-    pub fn new(
-        az: &'a [f64],
-        z: &'a [f64],
-        factor: &'a [f64],
-        k: usize,
-    ) -> Result<Self, NativeError> {
-        check("deflation columns", 1, k.min(1))?;
-        check("A Z", z.len(), az.len())?;
-        check("Z", z.len() / k * k, z.len())?;
-        check("E factor", k * k, factor.len())?;
-        Ok(Self { az, z, factor, k })
-    }
-
-    fn check(&self, n: usize) -> Result<(), NativeError> {
-        check("Z", n * self.k, self.z.len())
-    }
-}
-
-/// Rows per task of the deflation's thin products `Z^T q` and `q -= (A Z) c`. They cost `k`
-/// flops per row, so [`DOT_CHUNK`] rows would leave only 3 tasks at n = 10 000; the fixed
-/// size keeps `Z^T q` bitwise independent of the pool size.
-const THIN_CHUNK: usize = 1024;
-
-/// A deflation with its scratch: the `k` coefficients and one partial vector per
-/// [`THIN_CHUNK`] rows.
-struct Projector<'a> {
-    deflation: Deflation<'a>,
-    coefficients: Vec<f64>,
-    partials: Vec<f64>,
-}
-
-impl<'a> Projector<'a> {
-    fn new(deflation: Deflation<'a>, n: usize) -> Self {
-        Self {
-            deflation,
-            coefficients: vec![0.0; deflation.k],
-            partials: vec![0.0; n.div_ceil(THIN_CHUNK) * deflation.k],
-        }
-    }
-
-    /// `c = Z^T q`: chunk `i` of [`THIN_CHUNK`] rows adds them into `partials[i * k..]`, then
-    /// the partials are added in chunk order, so `c` is the same on any pool size.
-    fn coarse_residual(&mut self, q: &[f64]) {
-        let Deflation { z, k, .. } = self.deflation;
-        let rows = |i: usize, out: &mut [f64]| {
-            out.fill(0.0);
-            let q_chunk = &q[i * THIN_CHUNK..q.len().min((i + 1) * THIN_CHUNK)];
-            let z_chunk = &z[i * THIN_CHUNK * k..][..q_chunk.len() * k];
-            for (qi, zi) in q_chunk.iter().zip(z_chunk.chunks_exact(k)) {
-                for (o, zij) in out.iter_mut().zip(zi) {
-                    *o += zij * qi;
-                }
-            }
-        };
-        if serial(q.len().div_ceil(THIN_CHUNK)) {
-            for (i, out) in self.partials.chunks_exact_mut(k).enumerate() {
-                rows(i, out);
-            }
-        } else {
-            self.partials
-                .par_chunks_exact_mut(k)
-                .enumerate()
-                .for_each(|(i, out)| rows(i, out));
-        }
-        column_sums(&self.partials, k, &mut self.coefficients);
-    }
-
-    /// `c = E^-1 c` by the forward then the backward substitution with `L`.
-    fn coarse_solve(&mut self) {
-        let Deflation { factor, k, .. } = self.deflation;
-        let c = &mut self.coefficients;
-        for i in 0..k {
-            let below = (0..i).fold(0.0, |s, j| s + factor[i * k + j] * c[j]);
-            c[i] = (c[i] - below) / factor[i * k + i];
-        }
-        for i in (0..k).rev() {
-            let above = (i + 1..k).fold(0.0, |s, j| s + factor[j * k + i] * c[j]);
-            c[i] = (c[i] - above) / factor[i * k + i];
-        }
-    }
-
-    /// `q = P q` in place; each chunk's `tail(i, q chunk)` partial is summed in chunk order
-    /// and returned: `(d, q)` for the product, zero where the caller wants none.
-    fn project(
-        &mut self,
-        q: &mut [f64],
-        partials: &mut [f64],
-        tail: impl Fn(usize, &[f64]) -> f64 + Sync,
-    ) -> f64 {
-        self.coarse_residual(q);
-        self.coarse_solve();
-        let (az, k, c) = (self.deflation.az, self.deflation.k, &self.coefficients);
-        let update = |i: usize, q_chunk: &mut [f64]| {
-            let az_chunk = &az[i * THIN_CHUNK * k..][..q_chunk.len() * k];
-            for (qi, row) in q_chunk.iter_mut().zip(az_chunk.chunks_exact(k)) {
-                *qi -= dense_dot(row, c);
-            }
-        };
-        if serial(q.len().div_ceil(THIN_CHUNK)) {
-            q.chunks_mut(THIN_CHUNK)
-                .enumerate()
-                .for_each(|(i, q_chunk)| update(i, q_chunk));
-        } else {
-            q.par_chunks_mut(THIN_CHUNK)
-                .enumerate()
-                .for_each(|(i, q_chunk)| update(i, q_chunk));
-        }
-        pass(&*q, partials, tail)
-    }
 }
 
 /// `q = A d` and `(d, q)`, or `q = P A d` and its `(d, q)` when the run is deflated.
@@ -463,9 +456,7 @@ fn update(
 ) -> f64 {
     match stage {
         Stage::Ahead { m, w_next, rw } => update_ahead(*m, (w_next, rw), alpha, xr, dq, rr),
-        Stage::Triangular { .. } | Stage::Multigrid { .. } | Stage::Composite { .. } => {
-            update_plain(alpha, xr, dq, rr)
-        }
+        Stage::Direct(_) => update_plain(alpha, xr, dq, rr),
     }
 }
 
@@ -744,418 +735,7 @@ fn energy_error(
     (if quadratic < 0.0 { 0.0 } else { quadratic }).sqrt()
 }
 
-/// A preconditioner during one block solve, with the buffers its apply reuses.
-enum BlockStage<'a> {
-    /// Applied entry by entry where `w` is read, so no `w` block is stored: the update
-    /// pass takes the next `(r, M r)` chunk partials, `k` per chunk, into `rw`, and the
-    /// direction pass forms `M r` again, the same products to the bit.
-    Ahead { m: Pointwise<'a>, rw: Vec<f64> },
-    /// Two block substitutions at the start of each iteration.
-    Triangular {
-        forward: &'a dyn Substitution,
-        backward: &'a dyn Substitution,
-    },
-    /// One k-wide cycle at the start of each iteration, through one block workspace.
-    Multigrid {
-        hierarchy: &'a Hierarchy,
-        work: Workspace,
-    },
-    /// One k-wide composite sweep at the start of each iteration, through one workspace.
-    Composite {
-        composite: &'a Composite,
-        work: CompositeWorkspace,
-    },
-}
-
-impl Pointwise<'_> {
-    /// `w = M r` on the `k`-column chunk starting at row `first`.
-    fn block_chunk(self, first: usize, r: &[f64], w: &mut [f64], k: usize) {
-        match self {
-            Pointwise::Identity => w.copy_from_slice(r),
-            Pointwise::Jacobi(inv_diag) => {
-                for (row, (out, x)) in w.chunks_mut(k).zip(r.chunks(k)).enumerate() {
-                    let d = inv_diag[first + row];
-                    for (o, x) in out.iter_mut().zip(x) {
-                        *o = d * x;
-                    }
-                }
-            }
-        }
-    }
-
-    /// `(r, M r)` for every column of the `k`-column chunk starting at row `first`, as
-    /// [`block_dot_chunk`] of `r` and the stored `M r`.
-    fn block_dot(self, first: usize, r: &[f64], k: usize, partials: &mut [f64]) {
-        match self {
-            Pointwise::Identity => block_dot_chunk(r, r, k, partials),
-            Pointwise::Jacobi(inv_diag) => {
-                let rows = r.len() / k;
-                for (s, w) in groups(k) {
-                    with_width!(w, W => {
-                        let dots = dot_pairs::<W>(
-                            rows,
-                            |m| entries(r, m * k + s),
-                            |m| {
-                                let d = inv_diag[first + m];
-                                entries::<W>(r, m * k + s).map(|x| d * x)
-                            },
-                        );
-                        partials[s..s + W].copy_from_slice(&dots);
-                    });
-                }
-            }
-        }
-    }
-
-    /// `d = M r + beta d` per column on the `k`-column chunk starting at row `first`.
-    fn block_direction(self, first: usize, r: &[f64], beta: &[f64], d: &mut [f64], k: usize) {
-        for (row, (d, r)) in d.chunks_exact_mut(k).zip(r.chunks_exact(k)).enumerate() {
-            match self {
-                Pointwise::Identity => {
-                    for ((di, wi), beta) in d.iter_mut().zip(r).zip(beta) {
-                        *di = wi + beta * *di;
-                    }
-                }
-                Pointwise::Jacobi(inv_diag) => {
-                    let inv = inv_diag[first + row];
-                    for ((di, x), beta) in d.iter_mut().zip(r).zip(beta) {
-                        *di = inv * x + beta * *di;
-                    }
-                }
-            }
-        }
-    }
-}
-
-impl<'a> Preconditioner<'a> {
-    /// The preconditioner prepared for one solve of `k` columns of `n` rows.
-    fn block_stage(&self, n: usize, k: usize) -> BlockStage<'a> {
-        let ahead = |m| BlockStage::Ahead {
-            m,
-            rw: vec![0.0; chunks(n) * k],
-        };
-        match *self {
-            Preconditioner::Identity => ahead(Pointwise::Identity),
-            Preconditioner::Jacobi(inv_diag) => ahead(Pointwise::Jacobi(inv_diag)),
-            Preconditioner::Triangular { forward, backward } => {
-                BlockStage::Triangular { forward, backward }
-            }
-            Preconditioner::Multigrid(hierarchy) => BlockStage::Multigrid {
-                hierarchy,
-                work: hierarchy.block_workspace(k),
-            },
-            Preconditioner::Composite(composite) => BlockStage::Composite {
-                composite,
-                work: composite.block_workspace(k),
-            },
-        }
-    }
-}
-
-impl BlockStage<'_> {
-    /// `w = M r` and `(r, w)` per column into `rw`, computed now.
-    fn apply(
-        &mut self,
-        r: &[f64],
-        w: &mut [f64],
-        k: usize,
-        partials: &mut [f64],
-        rw: &mut [f64],
-    ) -> Result<(), NativeError> {
-        match self {
-            BlockStage::Ahead { m, .. } => {
-                let m = *m;
-                w.par_chunks_mut(DOT_CHUNK * k)
-                    .zip(r.par_chunks(DOT_CHUNK * k))
-                    .enumerate()
-                    .for_each(|(c, (w, r))| m.block_chunk(c * DOT_CHUNK, r, w, k));
-            }
-            BlockStage::Triangular { forward, backward } => {
-                w.copy_from_slice(r);
-                forward.substitute_block(w, k)?;
-                backward.substitute_block(w, k)?;
-            }
-            BlockStage::Multigrid { hierarchy, work } => {
-                hierarchy.apply_block_into(work, r, w, k)?;
-            }
-            BlockStage::Composite { composite, work } => {
-                composite.apply_block_into(work, r, w, k)?;
-            }
-        }
-        block_pass(
-            (Block(r, k), Block(&*w, k)),
-            k,
-            partials,
-            rw,
-            |_, (r, w), p| {
-                block_dot_chunk(r, w, k, p);
-            },
-        );
-        Ok(())
-    }
-
-    /// `d = w + beta d` per column; an ahead stage forms `w = M r` in place.
-    #[allow(clippy::many_single_char_names)] // the algorithm's own names
-    fn direction(&self, r: &[f64], w: &[f64], beta: &[f64], d: &mut [f64], k: usize) {
-        match self {
-            BlockStage::Ahead { m, .. } => {
-                let m = *m;
-                d.par_chunks_mut(DOT_CHUNK * k)
-                    .zip(r.par_chunks(DOT_CHUNK * k))
-                    .enumerate()
-                    .for_each(|(c, (d, r))| m.block_direction(c * DOT_CHUNK, r, beta, d, k));
-            }
-            BlockStage::Triangular { .. }
-            | BlockStage::Multigrid { .. }
-            | BlockStage::Composite { .. } => {
-                d.par_chunks_mut(k)
-                    .zip(w.par_chunks(k))
-                    .with_min_len(block_row_min(k))
-                    .for_each(|(d, w)| {
-                        for ((di, wi), beta) in d.iter_mut().zip(w).zip(beta) {
-                            *di = wi + beta * *di;
-                        }
-                    });
-            }
-        }
-    }
-
-    /// The `w` block the stage reads: none for an ahead stage.
-    fn w_block(&self, len: usize, scratch: &mut BlockScratch) -> Vec<f64> {
-        match self {
-            BlockStage::Ahead { .. } => Vec::new(),
-            BlockStage::Triangular { .. }
-            | BlockStage::Multigrid { .. }
-            | BlockStage::Composite { .. } => scratch.zeros(len),
-        }
-    }
-
-    /// `w = M r` and `(r, w)` at the start of an iteration: an ahead stage sums what the
-    /// last update pass took and leaves `w` unwritten.
-    fn next(
-        &mut self,
-        r: &[f64],
-        w: &mut [f64],
-        k: usize,
-        partials: &mut [f64],
-        rw: &mut [f64],
-    ) -> Result<(), NativeError> {
-        match self {
-            BlockStage::Ahead { rw: pending, .. } => {
-                column_sums(pending, k, rw);
-                Ok(())
-            }
-            BlockStage::Triangular { .. }
-            | BlockStage::Multigrid { .. }
-            | BlockStage::Composite { .. } => self.apply(r, w, k, partials, rw),
-        }
-    }
-}
-
-/// Most blocks a [`BlockScratch`] keeps: the `r`, `d`, `q` and `w` of one [`pcg_block`].
-const SCRATCH_BLOCKS: usize = 4;
-
-/// Blocks a finished [`pcg_block`] leaves for the next call on the same scratch, oldest
-/// first. A new `n * k` block is new pages, and their first-touch faults outweighed the
-/// iterations: lap2d n = 50 176, k = 16, 4 threads, 10 iterations ran 8.5 ms of passes and
-/// about 20 ms of faults on new blocks (9 400 faults a call), as the torch loop pays on its
-/// own. The owner (a solver) drops it with itself, so nothing outlives its solves.
-#[derive(Debug, Default)]
-pub struct BlockScratch {
-    blocks: Vec<Vec<f64>>,
-}
-
-impl BlockScratch {
-    /// A block of `len` entries, reused when one is long enough; its entries are stale, so
-    /// the caller writes every one.
-    fn take(&mut self, len: usize) -> Vec<f64> {
-        match self.blocks.iter().position(|block| block.len() >= len) {
-            Some(i) => {
-                let mut block = self.blocks.remove(i);
-                block.truncate(len);
-                block
-            }
-            None => vec![0.0; len],
-        }
-    }
-
-    /// A zero block of `len` entries, through [`Self::take`].
-    fn zeros(&mut self, len: usize) -> Vec<f64> {
-        let mut block = self.take(len);
-        block.par_chunks_mut(ROW_MIN).for_each(|c| c.fill(0.0));
-        block
-    }
-
-    /// Keeps `blocks`, dropping the oldest past [`SCRATCH_BLOCKS`].
-    fn keep(&mut self, blocks: impl IntoIterator<Item = Vec<f64>>) {
-        self.blocks
-            .extend(blocks.into_iter().filter(|block| !block.is_empty()));
-        let excess = self.blocks.len().saturating_sub(SCRATCH_BLOCKS);
-        self.blocks.drain(..excess);
-    }
-
-    /// `b` copied into a [`Self::take`] block, checked finite on the way.
-    ///
-    /// # Errors
-    /// [`NativeError::NonFinite`] when an entry of `b` is not finite.
-    fn finite_copy(&mut self, b: &[f64]) -> Result<Vec<f64>, NativeError> {
-        let mut r = self.take(b.len());
-        let finite = r
-            .par_chunks_mut(ROW_MIN)
-            .zip(b.par_chunks(ROW_MIN))
-            .map(|(r, b)| {
-                r.copy_from_slice(b);
-                b.iter().all(|v| v.is_finite())
-            })
-            .reduce(|| true, |a, b| a && b);
-        if finite {
-            Ok(r)
-        } else {
-            self.keep([r]);
-            Err(NativeError::NonFinite { what: "B" })
-        }
-    }
-}
-
-/// Batched PCG on the `k` columns of the row-major `(n, k)` block `b`: exactly
-/// `iterations` steps of the loop of [`pcg`] from `x0 = 0` on every column, with no
-/// stopping test, calling `observe(r, x)` at iteration 0 and after every iteration.
-/// Returns the final `x`.
-///
-/// Every column keeps its own `alpha` and `beta`; each product reads `A` once for all
-/// columns, each preconditioner apply reads its matrices once (k-wide substitutions and
-/// cycle), and every dot is taken per column in [`DOT_CHUNK`] chunk order. Column `j` is
-/// therefore bitwise [`pcg`] on `b_j` with [`Stop::Never`] and `maxiter = iterations`,
-/// on any pool size, for as long as that loop runs. `scratch` supplies the working blocks
-/// and takes them back, so a caller that keeps it across calls skips their page faults.
-///
-/// Non-finite values: as the torch `BatchedPCGSolver`, the step lengths are unguarded,
-/// so a column whose `(r, w)` or `(d, q)` is zero or not finite turns non-finite in that
-/// column only and the run continues; [`pcg`] stops there with [`Status::NonFinite`].
-///
-/// # Errors
-/// [`NativeError::Length`] when `A` is not square, `b` does not have `n * k` entries or
-/// a preconditioner operand does not match `n`; [`NativeError::NonFinite`] when `b` is not
-/// finite; [`NativeError::WrongTriangle`] for a swapped triangular pair; a substitution's
-/// or cycle's own errors.
-#[allow(clippy::many_single_char_names)] // the algorithm's own names
-pub fn pcg_block(
-    a: CsrRef<'_>,
-    b: &[f64],
-    k: usize,
-    m: &Preconditioner<'_>,
-    iterations: usize,
-    scratch: &mut BlockScratch,
-    mut observe: impl FnMut(&[f64], &[f64]),
-) -> Result<Vec<f64>, NativeError> {
-    let n = a.n_rows();
-    check("A columns", n, a.n_cols())?;
-    check("b", n.saturating_mul(k), b.len())?;
-    m.check(n)?;
-    let mut r = scratch.finite_copy(b)?;
-    let mut x = scratch.zeros(n * k);
-    observe(&r, &x);
-    if k == 0 {
-        return Ok(x);
-    }
-    let mut partials = vec![0.0; chunks(n) * k];
-    let mut stage = m.block_stage(n, k);
-    let (mut rw, mut rw_next, mut curvature, mut step) =
-        (vec![0.0; k], vec![0.0; k], vec![0.0; k], vec![0.0; k]);
-    // The first direction is `w` itself, so the first apply writes `d`.
-    let mut d = scratch.zeros(n * k);
-    stage.apply(&r, &mut d, k, &mut partials, &mut rw)?;
-    let mut w = stage.w_block(n * k, scratch);
-    let mut q = scratch.zeros(n * k);
-    block_product(a, &d, &mut q, k, &mut partials, &mut curvature);
-    for iteration in 0..iterations {
-        if iteration > 0 {
-            stage.next(&r, &mut w, k, &mut partials, &mut rw_next)?;
-            for ((beta, now), previous) in step.iter_mut().zip(&rw_next).zip(&rw) {
-                *beta = now / previous;
-            }
-            std::mem::swap(&mut rw, &mut rw_next);
-            stage.direction(&r, &w, &step, &mut d, k);
-            block_product(a, &d, &mut q, k, &mut partials, &mut curvature);
-        }
-        for ((alpha, rw), dq) in step.iter_mut().zip(&rw).zip(&curvature) {
-            *alpha = rw / dq;
-        }
-        block_update(&mut stage, &step, (&mut x, &mut r), (&d, &q), k);
-        observe(&r, &x);
-    }
-    scratch.keep([r, d, q, w]);
-    Ok(x)
-}
-
-/// `q = A d` on `k`-column blocks chunk by chunk, each chunk's `(d, q)` partials taken as
-/// soon as its rows are done, into `curvature`.
-fn block_product(
-    a: CsrRef<'_>,
-    d: &[f64],
-    q: &mut [f64],
-    k: usize,
-    partials: &mut [f64],
-    curvature: &mut [f64],
-) {
-    block_pass(
-        (Block(q, k), Block(d, k)),
-        k,
-        partials,
-        curvature,
-        |c, (q, d_chunk), p| {
-            a.mul_rows_block_into(c * DOT_CHUNK, d, k, q);
-            block_dot_chunk(d_chunk, q, k, p);
-        },
-    );
-}
-
-/// `x += alpha d` and `r -= alpha q` per column, chunk by chunk; an ahead stage also
-/// takes the next `(r, M r)` partials.
-#[allow(clippy::many_single_char_names)] // the algorithm's own names
-fn block_update(
-    stage: &mut BlockStage<'_>,
-    alpha: &[f64],
-    (x, r): (&mut [f64], &mut [f64]),
-    (d, q): (&[f64], &[f64]),
-    k: usize,
-) {
-    match stage {
-        BlockStage::Ahead { m, rw } => {
-            let m = *m;
-            let operands = ((Block(x, k), Block(r, k)), (Block(d, k), Block(q, k)));
-            block_partials(operands, k, rw, |c, (xr, dq), p| {
-                step_rows(alpha, (&mut *xr.0, &mut *xr.1), dq, k);
-                m.block_dot(c * DOT_CHUNK, xr.1, k, p);
-            });
-        }
-        BlockStage::Triangular { .. }
-        | BlockStage::Multigrid { .. }
-        | BlockStage::Composite { .. } => {
-            x.par_chunks_mut(k)
-                .zip(r.par_chunks_mut(k))
-                .zip(d.par_chunks(k).zip(q.par_chunks(k)))
-                .with_min_len(block_row_min(k))
-                .for_each(|(xr, dq)| step_rows(alpha, xr, dq, k));
-        }
-    }
-}
-
-/// `x += alpha d` and `r -= alpha q` per column on the rows of `k`-column blocks, in one
-/// sweep.
-#[allow(clippy::many_single_char_names)] // the algorithm's own names
-fn step_rows(alpha: &[f64], (x, r): (&mut [f64], &mut [f64]), (d, q): (&[f64], &[f64]), k: usize) {
-    let rows = x.chunks_exact_mut(k).zip(r.chunks_exact_mut(k));
-    for ((x, r), (d, q)) in rows.zip(d.chunks_exact(k).zip(q.chunks_exact(k))) {
-        for ((x, r), ((d, q), alpha)) in x.iter_mut().zip(r).zip(d.iter().zip(q).zip(alpha)) {
-            *x += alpha * d;
-            *r -= alpha * q;
-        }
-    }
-}
-
 #[cfg(test)]
-#[path = "pcg_reference.rs"]
 mod reference;
 
 #[cfg(test)]
