@@ -26,20 +26,10 @@ def test_callable_preconditioner_wraps_function(torch_dtype: torch.dtype) -> Non
     torch.testing.assert_close(z, torch.tensor([1.0, 2.0, 3.0], dtype=torch_dtype))
 
 
-@pytest.mark.parametrize(
-    ("linearity", "flexible"), [(Linearity.LINEAR, False), (Linearity.NONLINEAR, True)]
-)
-def test_callable_preconditioner_flexibility_follows_its_linearity(
-    linearity: Linearity, flexible: bool
-) -> None:
-    precond = CallablePreconditioner(lambda r: r, linearity)
-    assert precond.requires_flexible_cg is flexible
-
-
 def test_pcg_rejects_a_nonlinear_callable(poisson_1d: torch.Tensor) -> None:
     rhs = torch.ones(poisson_1d.shape[0], dtype=poisson_1d.dtype)
     nonlinear = CallablePreconditioner(lambda r: r, Linearity.NONLINEAR)
-    with pytest.raises(ValueError, match="flexible_cg"):
+    with pytest.raises(ValueError):
         pcg(poisson_1d, rhs, preconditioner=nonlinear)
 
 

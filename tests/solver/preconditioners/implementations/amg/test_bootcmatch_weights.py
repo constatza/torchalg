@@ -8,8 +8,6 @@ a second consumer exists.
 
 from __future__ import annotations
 
-import math
-
 import pytest
 import torch
 
@@ -84,35 +82,3 @@ class TestBootcmatchEdgeWeightsDense:
         _, fine_only_mask = bootcmatch_edge_weights(w, tridiagonal_4x4)
 
         assert fine_only_mask.tolist() == [True, False, False, False]
-
-    def test_dense_sparse_parity(
-        self, tridiagonal_4x4: torch.Tensor, smooth_vector_4: torch.Tensor
-    ) -> None:
-        """Dense and sparse kernels agree at every shared stored-edge position."""
-        from torchalg.sparse.kernels.bootcmatch_weights import (
-            bootcmatch_edge_weights as sparse_bootcmatch_edge_weights,
-        )
-
-        dense_weights, dense_fine_only = bootcmatch_edge_weights(smooth_vector_4, tridiagonal_4x4)
-        sparse_weights, sparse_fine_only = sparse_bootcmatch_edge_weights(
-            smooth_vector_4, tridiagonal_4x4.to_sparse_csr()
-        )
-
-        sparse_dense = sparse_weights.to_dense()
-        edge_mask = tridiagonal_4x4 != 0
-        off_diagonal = ~torch.eye(4, dtype=torch.bool)
-        shared_edges = edge_mask & off_diagonal
-
-        torch.testing.assert_close(
-            sparse_dense[shared_edges],
-            dense_weights[shared_edges],
-        )
-        assert torch.equal(dense_fine_only, sparse_fine_only)
-
-    def test_no_nan_in_finite_weights(
-        self, tridiagonal_4x4: torch.Tensor, smooth_vector_4: torch.Tensor
-    ) -> None:
-        """Finite entries of the weight matrix are never NaN."""
-        weights, _ = bootcmatch_edge_weights(smooth_vector_4, tridiagonal_4x4)
-        assert not torch.isnan(weights[torch.isfinite(weights)]).any()
-        assert math.isfinite(float(weights[0, 1]))

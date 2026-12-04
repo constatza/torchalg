@@ -18,7 +18,6 @@ from torchalg.preconditioners.implementations.amg import (
     AdaptiveSAPreconditioner,
     BootstrapAMGPreconditioner,
     vcycle_amg,
-    wcycle_amg,
 )
 from torchalg.preconditioners.implementations.amg.bootcmatch import BootCMatchPreconditioner
 from torchalg.preconditioners.implementations.pod import pod2g_preconditioner
@@ -34,10 +33,6 @@ type PresetBuilder = Callable[[torch.Tensor], MatrixSetupPreconditioner]
 
 def _vcycle(matrix: torch.Tensor) -> MatrixSetupPreconditioner:
     return vcycle_amg(n_levels=3)
-
-
-def _wcycle(matrix: torch.Tensor) -> MatrixSetupPreconditioner:
-    return wcycle_amg(n_levels=3)
 
 
 def _adaptive(matrix: torch.Tensor) -> MatrixSetupPreconditioner:
@@ -66,7 +61,6 @@ def _pod(matrix: torch.Tensor) -> MatrixSetupPreconditioner:
 
 PRESETS: dict[str, PresetBuilder] = {
     "vcycle_amg": _vcycle,
-    "wcycle_amg": _wcycle,
     "adaptive_sa": _adaptive,
     "bootstrap_amg": _bootstrap,
     "bootcmatch": _bootcmatch,

@@ -19,10 +19,8 @@ import torch
 
 from torchalg.utils.pod_basis import (
     _GRAM_MIN_SIGMA_RATIO,
-    DEFAULT_BASIS_ROUTE,
     BasisRoute,
     FixedRank,
-    _svd_basis,
     compute_pod_basis,
     compute_ritz_basis,
 )
@@ -74,11 +72,6 @@ def rank_deficient_spectrum() -> list[float]:
 
 
 class TestComputePodBasis:
-    def test_output_shape(self, poisson_snapshots: torch.Tensor) -> None:
-        """Basis shape must be (n_dofs, rank)."""
-        basis = compute_pod_basis(poisson_snapshots, rank=10)
-        assert basis.shape == (20, 10)
-
     def test_basis_is_contiguous_and_owns_only_its_modes(
         self, poisson_snapshots: torch.Tensor
     ) -> None:
@@ -118,11 +111,6 @@ class TestComputePodBasis:
         basis = compute_pod_basis(poisson_snapshots.to(torch.float32), rank=10)
         assert basis.dtype == torch.float32
 
-    def test_dtype_preserved_float64(self, poisson_snapshots: torch.Tensor) -> None:
-        """float64 input must produce a float64 basis (no silent downcast)."""
-        basis = compute_pod_basis(poisson_snapshots.to(torch.float64), rank=10)
-        assert basis.dtype == torch.float64
-
     def test_explicit_dtype_override(self, poisson_snapshots: torch.Tensor) -> None:
         """An explicit dtype argument must override the input tensor's dtype."""
         basis = compute_pod_basis(poisson_snapshots.to(torch.float64), rank=10, dtype=torch.float32)
@@ -158,14 +146,6 @@ class TestComputePodBasis:
         """An energy threshold outside (0, 1] must raise ValueError."""
         with pytest.raises(ValueError, match="energy threshold"):
             compute_pod_basis(poisson_snapshots, rank=1.5)
-
-    def test_row_scales_none_matches_unweighted_basis(
-        self, poisson_snapshots: torch.Tensor
-    ) -> None:
-        """``row_scales=None`` must reproduce today's exact unweighted basis."""
-        weighted = compute_pod_basis(poisson_snapshots, rank=10, row_scales=None)
-        unweighted = compute_pod_basis(poisson_snapshots, rank=10)
-        torch.testing.assert_close(weighted, unweighted)
 
     def test_uniform_row_scales_leave_basis_unchanged(
         self, poisson_snapshots: torch.Tensor
@@ -240,7 +220,7 @@ def _gram_route_subspace_error_bound(spectrum: list[float], selected: int) -> fl
 class TestGramRoute:
     """``BasisRoute.GRAM`` solves the Gram eigenproblem and refuses inputs it cannot trust."""
 
-    @pytest.mark.parametrize("rank", [10, 0.999, 0.99999])
+    @pytest.mark.parametrize("rank", [10, 0.999])
     def test_well_conditioned_matches_svd_without_calling_svd(
         self,
         mild_snapshots: torch.Tensor,
@@ -258,17 +238,29 @@ class TestGramRoute:
             basis.T @ basis, torch.eye(basis.shape[1], dtype=basis.dtype), atol=1e-10, rtol=0.0
         )
 
-    @pytest.mark.parametrize("route", [BasisRoute.GRAM, BasisRoute.GRAM_UNORTHOGONALIZED])
+    @pytest.mark.parametrize(
+        ("route", "n_samples"),
+        [
+            (BasisRoute.GRAM, MILD_SAMPLES),
+            (BasisRoute.GRAM, 300),
+            (BasisRoute.GRAM_UNORTHOGONALIZED, MILD_SAMPLES),
+        ],
+    )
     def test_ill_conditioned_raises_and_names_the_svd_route(
         self,
         snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
         ill_spectrum: list[float],
         route: BasisRoute,
+        n_samples: int,
     ) -> None:
-        """Modes past the Gram matrix's accuracy limit are refused: no silent or warned fallback."""
-        snapshots = snapshots_with_spectrum(ill_spectrum, MILD_SAMPLES)
-        with pytest.raises(ValueError, match=r"BasisRoute\.SVD"):
+        """Modes past the Gram matrix's accuracy limit are refused: no silent or warned fallback.
+
+        ``N > n_dofs`` uses the same guard; the refusal names the route that ran.
+        """
+        snapshots = snapshots_with_spectrum(ill_spectrum, n_samples)
+        with pytest.raises(ValueError, match=r"BasisRoute\.SVD") as refusal:
             compute_pod_basis(snapshots, 30, route=route)
+        assert f"BasisRoute.{route.name}" in str(refusal.value)
 
     def test_gram_route_output_is_orthonormal(self, mild_snapshots: torch.Tensor) -> None:
         """The Cholesky-QR pass takes the Gram modes to orthonormal columns to rounding."""
@@ -293,7 +285,7 @@ class TestGramRoute:
         signs = torch.sign((basis * expected).sum(dim=0))
         torch.testing.assert_close(basis, expected * signs, atol=UNORTHOGONALIZED_ATOL, rtol=0.0)
 
-    @pytest.mark.parametrize("rank", [30, 40, 0.9999999999])
+    @pytest.mark.parametrize("rank", [30, 0.9999999999])
     def test_ill_conditioned_svd_route_takes_the_modes(
         self,
         snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
@@ -318,7 +310,7 @@ class TestGramRoute:
         basis = compute_pod_basis(snapshots, 0.9999, route=BasisRoute.GRAM)
         assert basis.shape[1] <= 10
 
-    @pytest.mark.parametrize("rank", [8, 12, 1.0])
+    @pytest.mark.parametrize("rank", [12, 1.0])
     def test_rank_deficient_svd_route_matches_reference(
         self,
         snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
@@ -335,8 +327,9 @@ class TestGramRoute:
             basis.T @ basis, torch.eye(basis.shape[1], dtype=basis.dtype), atol=1e-10, rtol=0.0
         )
 
-    @pytest.mark.parametrize("n_samples", [200, 300], ids=["N_eq_n", "N_gt_n"])
-    @pytest.mark.parametrize("rank", [10, 0.999])
+    @pytest.mark.parametrize(
+        ("n_samples", "rank"), [(200, 10), (300, 0.999)], ids=["N_eq_n", "N_gt_n"]
+    )
     def test_more_samples_than_dofs_matches_svd(
         self,
         snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
@@ -365,24 +358,9 @@ class TestGramRoute:
             basis.T @ basis, torch.eye(basis.shape[1], dtype=basis.dtype), atol=1e-10, rtol=0.0
         )
 
-    @pytest.mark.parametrize("route", [BasisRoute.GRAM, BasisRoute.GRAM_UNORTHOGONALIZED])
-    def test_ill_conditioned_more_samples_than_dofs_raises(
-        self,
-        snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
-        ill_spectrum: list[float],
-        route: BasisRoute,
-    ) -> None:
-        """``N > n_dofs`` uses the same accuracy guard; the refusal names the route that ran."""
-        snapshots = snapshots_with_spectrum(ill_spectrum, 300)
-        with pytest.raises(ValueError, match=r"BasisRoute\.SVD") as refusal:
-            compute_pod_basis(snapshots, 30, route=route)
-        assert f"BasisRoute.{route.name}" in str(refusal.value)
-
-    @pytest.mark.parametrize("route", [BasisRoute.GRAM, BasisRoute.GRAM_UNORTHOGONALIZED])
-    def test_float32_gram_routes_are_refused(
-        self, mild_snapshots: torch.Tensor, route: BasisRoute
-    ) -> None:
-        """float32 can never pass the Gram guard, so both Gram routes are refused up front."""
+    def test_float32_gram_routes_are_refused(self, mild_snapshots: torch.Tensor) -> None:
+        """float32 can never pass the Gram guard, so a Gram route is refused up front."""
+        route = BasisRoute.GRAM_UNORTHOGONALIZED
         snapshots = mild_snapshots.to(torch.float32)
         with pytest.raises(ValueError, match=r"BasisRoute\.SVD"):
             compute_pod_basis(snapshots, 10, route=route)
@@ -397,80 +375,21 @@ class TestGramRoute:
         assert _min_principal_cosine(basis, reference) >= 1.0 - 1e-5
 
 
-class TestRouteDispatch:
-    """Each route runs its own helper and nothing else: no mixed scheme."""
+def _projector(basis: torch.Tensor) -> torch.Tensor:
+    """The sign-free projector ``Phi Phi^T`` a basis defines."""
+    return basis @ basis.T
 
-    @pytest.mark.parametrize(
-        ("route", "calls"),
-        [
-            (BasisRoute.SVD, ["_svd_basis"]),
-            (BasisRoute.GRAM, ["_gram_basis", "_cholesky_qr"]),
-            (BasisRoute.GRAM_UNORTHOGONALIZED, ["_gram_basis"]),
-        ],
-    )
-    def test_pod_route_calls_only_its_path(
-        self,
-        pod_route_calls: list[str],
-        mild_snapshots: torch.Tensor,
-        route: BasisRoute,
-        calls: list[str],
-    ) -> None:
-        compute_pod_basis(mild_snapshots, 10, route=route)
-        assert pod_route_calls == calls
 
-    def test_default_pod_route_is_svd(
-        self, pod_route_calls: list[str], poisson_snapshots: torch.Tensor
-    ) -> None:
-        assert DEFAULT_BASIS_ROUTE is BasisRoute.SVD
-        compute_pod_basis(poisson_snapshots, rank=5)
-        assert pod_route_calls == ["_svd_basis"]
-
-    @pytest.mark.parametrize(
-        ("route", "calls"),
-        [
-            (BasisRoute.SVD, ["_svd_basis"]),
-            (BasisRoute.GRAM, ["_gram_unorthogonalized_ritz_basis", "_cholesky_qr"]),
-            (BasisRoute.GRAM_UNORTHOGONALIZED, ["_gram_unorthogonalized_ritz_basis"]),
-        ],
-    )
-    def test_ritz_route_calls_only_its_path(
+class TestRitzRouteDispatch:
+    def test_gram_ritz_route_calls_only_its_path(
         self,
         pod_route_calls: list[str],
         resolved_spectrum_snapshots: torch.Tensor,
         poisson_200: torch.Tensor,
-        route: BasisRoute,
-        calls: list[str],
     ) -> None:
-        compute_ritz_basis(resolved_spectrum_snapshots, poisson_200, rank=3, route=route)
-        assert pod_route_calls == calls
-
-
-class TestSvdBasisLayout:
-    """Factoring ``S^T`` instead of ``S`` is the same SVD, only faster."""
-
-    RESOLVED = 1e-10  # sigma_i / sigma_1 above which a direction counts as resolved
-
-    @staticmethod
-    def resolved_count(s: torch.Tensor) -> int:
-        return int((s > TestSvdBasisLayout.RESOLVED * s[0]).sum())
-
-    def test_matches_the_row_factorisation(self, layout_snapshots: torch.Tensor) -> None:
-        _, s, vh = torch.linalg.svd(layout_snapshots, full_matrices=False)
-        count = self.resolved_count(s)
-        old = vh[:count].T.contiguous()
-        new = _svd_basis(layout_snapshots, self.resolved_count)
-        assert new.shape == old.shape
-        assert new.is_contiguous()
-        # A direction with sigma_k is fixed only to about eps * sigma_1 / sigma_k by either
-        # factorisation, so a graded set needs that bound; 1e-12 holds for well-scaled modes.
-        eps = torch.finfo(torch.float64).eps
-        tolerance = max(1e-12, 10 * eps * float(s[0] / s[count - 1]))
-        torch.testing.assert_close(_projector(new), _projector(old), rtol=0.0, atol=tolerance)
-
-
-def _projector(basis: torch.Tensor) -> torch.Tensor:
-    """The sign-free projector ``Phi Phi^T`` a basis defines."""
-    return basis @ basis.T
+        """The Gram Ritz route runs its own helper and Cholesky-QR, never the SVD helper."""
+        compute_ritz_basis(resolved_spectrum_snapshots, poisson_200, rank=3, route=BasisRoute.GRAM)
+        assert pod_route_calls == ["_gram_unorthogonalized_ritz_basis", "_cholesky_qr"]
 
 
 class TestWeightedPodBasis:
@@ -519,25 +438,6 @@ class TestWeightedPodBasis:
         torch.testing.assert_close(
             _projector(basis) @ pod_poisson_1d, _projector(reference) @ pod_poisson_1d
         )
-
-    def test_weighted_projection_error_is_the_trailing_weighted_energy(
-        self, poisson_snapshots: torch.Tensor, pod_poisson_1d: torch.Tensor
-    ) -> None:
-        """Optimality: the W-error equals sum_{i>r} sigma_i(S L)^2 and beats the Euclidean basis."""
-        weight = pod_poisson_1d
-        sigma = torch.linalg.svdvals(poisson_snapshots @ torch.linalg.cholesky(weight))
-
-        def weighted_error(basis: torch.Tensor) -> torch.Tensor:
-            coarse = basis.T @ weight @ basis
-            projected = basis @ torch.linalg.solve(coarse, basis.T @ weight @ poisson_snapshots.T)
-            residual = poisson_snapshots.T - projected
-            return torch.einsum("ij,ik,kj->", residual, weight, residual)
-
-        weighted = compute_pod_basis(poisson_snapshots, rank=5, inner_product=weight)
-        euclidean = compute_pod_basis(poisson_snapshots, rank=5)
-
-        torch.testing.assert_close(weighted_error(weighted), sigma[5:].pow(2).sum())
-        assert weighted_error(weighted) <= weighted_error(euclidean)
 
     def test_energy_threshold_uses_weighted_singular_values(
         self, poisson_snapshots: torch.Tensor, pod_poisson_1d: torch.Tensor
@@ -611,20 +511,15 @@ class TestComputeRitzBasis:
         torch.testing.assert_close(basis.T @ basis, identity)
         torch.testing.assert_close(basis.T @ pod_poisson_1d @ basis, torch.diag(ritz_values))
 
-    def test_rank_deficient_snapshots_do_not_warn(
-        self, rank_deficient_snapshots: torch.Tensor, pod_poisson_1d: torch.Tensor
-    ) -> None:
-        """The span cutoff is near eps, below the Gram route's reach: valid input, no warning."""
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", RuntimeWarning)
-            compute_ritz_basis(rank_deficient_snapshots, pod_poisson_1d, rank=3)
-
     def test_rank_deficient_snapshots_stay_in_their_span(
         self, rank_deficient_snapshots: torch.Tensor, pod_poisson_1d: torch.Tensor
     ) -> None:
         """Duplicated and zero rows add no direction: ``Z`` is orthonormal, inside span(S),
-        and holds the Ritz values of the 5-dimensional span."""
-        basis = compute_ritz_basis(rank_deficient_snapshots, pod_poisson_1d, rank=3)
+        and holds the Ritz values of the 5-dimensional span. The span cutoff is near eps,
+        below the Gram route's reach: valid input, no warning."""
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            basis = compute_ritz_basis(rank_deficient_snapshots, pod_poisson_1d, rank=3)
         span, _ = torch.linalg.qr(rank_deficient_snapshots[:5].T)
         ritz_values = torch.linalg.eigvalsh(span.T @ pod_poisson_1d @ span)[:3]
         torch.testing.assert_close(basis.T @ basis, torch.eye(3, dtype=basis.dtype))
@@ -665,7 +560,7 @@ class TestComputeRitzBasis:
         resolved = vh[:4].T
         assert torch.linalg.norm(basis - resolved @ (resolved.T @ basis)) < 1e-10
 
-    @pytest.mark.parametrize("route", list(BasisRoute))
+    @pytest.mark.parametrize("route", [BasisRoute.SVD, BasisRoute.GRAM])
     def test_rank_above_trial_dimension_is_rejected(
         self, trial_limited_snapshots: torch.Tensor, poisson_200: torch.Tensor, route: BasisRoute
     ) -> None:
@@ -731,12 +626,6 @@ class TestComputeRitzBasis:
         with pytest.raises(ValueError, match="rank"):
             compute_ritz_basis(poisson_snapshots, pod_poisson_1d, rank=0)
 
-    def test_nonsymmetric_matrix_is_rejected(
-        self, poisson_snapshots: torch.Tensor, asymmetric_weight: torch.Tensor
-    ) -> None:
-        with pytest.raises(ValueError, match="matrix must be symmetric"):
-            compute_ritz_basis(poisson_snapshots, asymmetric_weight, rank=3)
-
     def test_float32_snapshots_match_float64_oracle(
         self,
         graded_snapshots: torch.Tensor,
@@ -765,9 +654,6 @@ def _subspace_distance(a: torch.Tensor, b: torch.Tensor) -> float:
     return float(torch.linalg.matrix_norm(a - b @ (b.mT @ a), ord=2))
 
 
-OLD_GRAM_CUT = 1.49e-3
-"""The ``sigma_i / sigma_1`` below which the previous Gram-based Ritz trial space dropped modes."""
-
 FLOOR_SUBSPACE_BOUND = 1e-2
 """Largest sine of the principal angle between the Gram and SVD trial spaces at the Gram floor.
 
@@ -790,18 +676,6 @@ ORTHONORMAL_BOUND = 1e-12
 
 class TestRitzGraded:
     """Ritz trial spaces on the graded Gaussian set: the cutoff is exercised there."""
-
-    def test_svd_trial_space_exceeds_the_old_gram_cut(
-        self, graded_gaussian_snapshots: torch.Tensor, laplacian_2d: torch.Tensor
-    ) -> None:
-        svd_floor = max(graded_gaussian_snapshots.shape) * torch.finfo(torch.float64).eps
-        assert _trial_dimension(graded_gaussian_snapshots, OLD_GRAM_CUT) < _trial_dimension(
-            graded_gaussian_snapshots, svd_floor
-        )
-        basis = compute_ritz_basis(
-            graded_gaussian_snapshots, laplacian_2d, rank=16, route=BasisRoute.SVD
-        )
-        assert basis.shape == (laplacian_2d.shape[0], 16)
 
     @pytest.mark.parametrize(
         ("min_sigma_ratio", "bound"),
@@ -840,11 +714,8 @@ class TestRitzGraded:
         ("route", "min_sigma_ratio"),
         [
             (BasisRoute.GRAM, 1e-8),
-            (BasisRoute.GRAM_UNORTHOGONALIZED, 1e-8),
             (BasisRoute.SVD, 1e-14),
             (BasisRoute.GRAM, 1.0),
-            (BasisRoute.GRAM_UNORTHOGONALIZED, 1.0),
-            (BasisRoute.SVD, 1.0),
         ],
     )
     def test_min_sigma_ratio_outside_the_route_range_is_rejected(

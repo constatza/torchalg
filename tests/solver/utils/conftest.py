@@ -92,29 +92,6 @@ def rank_deficient_snapshots(poisson_snapshots: torch.Tensor) -> torch.Tensor:
 
 
 @pytest.fixture
-def duplicated_snapshots(poisson_snapshots: torch.Tensor) -> torch.Tensor:
-    """Five independent snapshots, each repeated three times: span dimension 5.
-
-    Returns:
-        torch.Tensor: Shape (15, 20), rank 5.
-    """
-    return poisson_snapshots[:5].repeat(3, 1)
-
-
-@pytest.fixture(params=["graded", "rank_deficient", "duplicated"])
-def layout_snapshots(
-    request: pytest.FixtureRequest,
-    snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
-    rank_deficient_snapshots: torch.Tensor,
-    duplicated_snapshots: torch.Tensor,
-) -> torch.Tensor:
-    """Snapshot sets with a graded, a rank-deficient and a duplicated-row spectrum."""
-    if request.param == "graded":
-        return snapshots_with_spectrum([1.0, 0.3, 1e-2, 1e-4, 1e-6, 1e-8], 6)
-    return rank_deficient_snapshots if request.param == "rank_deficient" else duplicated_snapshots
-
-
-@pytest.fixture
 def pod_basis(poisson_snapshots: torch.Tensor) -> torch.Tensor:
     """POD basis (rank 10) built from ``poisson_snapshots``.
 
@@ -507,16 +484,6 @@ def non_square_matrix(torch_dtype: torch.dtype) -> torch.Tensor:
     return torch.ones((2, 3), dtype=torch_dtype)
 
 
-@pytest.fixture
-def non_finite_matrix(torch_dtype: torch.dtype) -> torch.Tensor:
-    """A 2x2 matrix containing a ``nan`` entry.
-
-    Returns:
-        torch.Tensor: Square matrix with one non-finite entry.
-    """
-    return torch.tensor([[1.0, float("nan")], [0.0, 1.0]], dtype=torch_dtype)
-
-
 @pytest.fixture(params=[(2, 2, "nan"), (0, 3, "inf"), (3, 0, "-inf"), (3, 3, "nan")])
 def poisoned_dense_matrix(request: pytest.FixtureRequest) -> torch.Tensor:
     """A 4x4 float64 matrix with one ``nan``/``+-inf`` entry at a varied position."""
@@ -707,6 +674,31 @@ def jacobi_preconditioned_spd_system(
     return matrix, apply_jacobi
 
 
+@pytest.fixture
+def nonsymmetric_arnoldi_matrix(test_seed: int) -> torch.Tensor:
+    """Generic diagonally dominant nonsymmetric matrix: the full-length Krylov path."""
+    n = 40
+    generator = torch.Generator().manual_seed(test_seed)
+    return torch.rand(n, n, generator=generator, dtype=torch.float64) + n * torch.eye(
+        n, dtype=torch.float64
+    )
+
+
+@pytest.fixture
+def breakdown_arnoldi_matrix() -> torch.Tensor:
+    """Three distinct eigenvalues: the Krylov space is exhausted after three steps."""
+    n = 40
+    return torch.diag(
+        torch.tensor([1.0, 2.0, 5.0] * (n // 3) + [1.0] * (n % 3), dtype=torch.float64)
+    )
+
+
+@pytest.fixture(params=["nonsymmetric", "breakdown"])
+def budget_arnoldi_matrix(request: pytest.FixtureRequest) -> torch.Tensor:
+    """The full-length and the early-exit Krylov paths, for the sync and launch budgets."""
+    return request.getfixturevalue(f"{request.param}_arnoldi_matrix")
+
+
 @pytest.fixture(
     params=["nonsymmetric", "poisson", "breakdown"],
 )
@@ -717,20 +709,15 @@ def arnoldi_matrix(request: pytest.FixtureRequest, test_seed: int) -> torch.Tens
     exhausted after three steps and the happy-breakdown branch is taken.
     """
     n = 40
-    generator = torch.Generator().manual_seed(test_seed)
     if request.param == "nonsymmetric":
-        return torch.rand(n, n, generator=generator, dtype=torch.float64) + n * torch.eye(
-            n, dtype=torch.float64
-        )
+        return request.getfixturevalue("nonsymmetric_arnoldi_matrix")
     if request.param == "poisson":
         return (
             2.0 * torch.eye(n, dtype=torch.float64)
             - torch.diag(torch.ones(n - 1, dtype=torch.float64), 1)
             - torch.diag(torch.ones(n - 1, dtype=torch.float64), -1)
         )
-    return torch.diag(
-        torch.tensor([1.0, 2.0, 5.0] * (n // 3) + [1.0] * (n % 3), dtype=torch.float64)
-    )
+    return request.getfixturevalue("breakdown_arnoldi_matrix")
 
 
 @pytest.fixture

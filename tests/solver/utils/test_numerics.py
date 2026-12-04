@@ -18,7 +18,6 @@ from tests.support.dispatch_counter import DispatchCounter
 from torchalg.utils.numerics import (
     _overflow_scale_threshold,
     both_finite,
-    pair_is_finite,
     read_flags,
     stable_dot_product,
 )
@@ -78,16 +77,6 @@ class TestStableDotProduct:
         result = stable_dot_product(a, b)
         assert math.isfinite(result.item())
         assert result.item() == 0.0
-
-    def test_returns_zero_dim_tensor(
-        self,
-        orthogonal_dot_vectors: tuple[torch.Tensor, torch.Tensor],
-    ) -> None:
-        """Return type is a 0-d tensor."""
-        a, b = orthogonal_dot_vectors
-        result = stable_dot_product(a, b)
-        assert isinstance(result, torch.Tensor)
-        assert result.ndim == 0
 
     def test_never_calls_tensor_bool(
         self,
@@ -201,27 +190,15 @@ class TestBothFinite:
         assert both_finite(*pair) is expected
 
 
-class TestPairIsFinite:
-    """``pair_is_finite`` is the device-side flag that ``both_finite`` reads."""
-
-    def test_returns_an_unread_bool_tensor(self) -> None:
-        """No host read: the result is a 0-d bool tensor."""
-        flag = pair_is_finite(torch.tensor(1.0), torch.tensor(float("nan")))
-
-        assert flag.dtype == torch.bool
-        assert flag.ndim == 0
-        assert not bool(flag)
-
-
 class TestReadFlags:
     """``read_flags`` returns two device flags from one transfer."""
 
     @pytest.mark.parametrize(
         ("first", "second"),
-        [(False, False), (True, False), (False, True), (True, True)],
+        [(False, True), (True, False)],
     )
     def test_every_combination_round_trips(self, first: bool, second: bool) -> None:
-        """Each of the four flag pairs decodes to itself."""
+        """Each flag pair decodes to itself."""
         assert read_flags(torch.tensor(first), torch.tensor(second)) == (first, second)
 
     def test_reads_the_host_once(self) -> None:

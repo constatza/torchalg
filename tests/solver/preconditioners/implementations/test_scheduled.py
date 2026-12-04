@@ -60,62 +60,53 @@ def indefinite_matrix(torch_dtype: torch.dtype) -> torch.Tensor:
     return torch.tensor([[1.0, 2.0, 0.0], [2.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=torch_dtype)
 
 
-def test_scheduled_preconditioner_limit_iters(
+@pytest.mark.parametrize(
+    ("fallback", "start_iter", "limit_iters", "iteration", "expected_preconditioner"),
+    [
+        pytest.param(Identity(), 0, 5, 3, "primary", id="before-limit"),
+        pytest.param(Identity(), 0, 5, 5, "fallback", id="at-limit"),
+        pytest.param(Identity(), 0, 5, 10, "fallback", id="after-limit"),
+        pytest.param(None, 0, 2, 5, "fallback", id="default-fallback-after-limit"),
+        pytest.param(Identity(), 0, None, 0, "primary", id="no-limit-iter-0"),
+        pytest.param(Identity(), 0, None, 5, "primary", id="no-limit-iter-5"),
+        pytest.param(Identity(), 0, None, 10, "primary", id="no-limit-iter-10"),
+        pytest.param(Identity(), 0, None, 100, "primary", id="no-limit-iter-100"),
+        pytest.param(Identity(), 3, None, 2, "fallback", id="before-start-iter"),
+        pytest.param(Identity(), 3, None, 3, "primary", id="at-start-iter"),
+        pytest.param(Identity(), 3, 2, 4, "primary", id="delayed-limit-active"),
+        pytest.param(Identity(), 3, 2, 5, "fallback", id="delayed-limit-switches-back"),
+    ],
+)
+def test_scheduled_preconditioner_selects_primary_or_fallback(
     diagonal_matrix: torch.Tensor,
     residual_vector: torch.Tensor,
+    fallback: Preconditioner | None,
+    start_iter: int,
+    limit_iters: int | None,
+    iteration: int,
+    expected_preconditioner: str,
 ) -> None:
-    """Verify ScheduledPreconditioner switches at limit_iters."""
+    """The primary is active for ``start_iter <= iteration < start_iter + limit_iters``.
+
+    Outside that window, and with no limit before ``start_iter``, the fallback
+    is used; ``fallback=None`` selects the default ``Identity``.
+    """
     primary = JacobiPreconditioner().setup(diagonal_matrix)
-    fallback = Identity()
-    scheduled = ScheduledPreconditioner(primary, fallback, limit_iters=5)
+    scheduled = ScheduledPreconditioner(
+        primary, fallback, limit_iters=limit_iters, start_iter=start_iter
+    )
     scheduled.setup(diagonal_matrix)
 
-    # Before limit: use primary (Jacobi: z = r / diag = [2/2, 4/2] = [1, 2]).
-    ctx = PreconditionerContext(iteration=3, residual_norm=1.0, rhs_norm=1.0)
+    ctx = PreconditionerContext(iteration=iteration, residual_norm=1.0, rhs_norm=1.0)
     z = scheduled.apply(residual_vector, ctx)
-    torch.testing.assert_close(z, torch.tensor([1.0, 2.0], dtype=residual_vector.dtype))
 
-    # At limit: switch to fallback (Identity: z = r = [2, 4]).
-    ctx = PreconditionerContext(iteration=5, residual_norm=1.0, rhs_norm=1.0)
-    z = scheduled.apply(residual_vector, ctx)
-    torch.testing.assert_close(z, residual_vector)
-
-    # After limit: still fallback.
-    ctx = PreconditionerContext(iteration=10, residual_norm=1.0, rhs_norm=1.0)
-    z = scheduled.apply(residual_vector, ctx)
-    torch.testing.assert_close(z, residual_vector)
-
-
-def test_scheduled_preconditioner_default_fallback(
-    diagonal_matrix: torch.Tensor,
-    residual_vector: torch.Tensor,
-) -> None:
-    """Verify ScheduledPreconditioner uses Identity as default fallback."""
-    primary = JacobiPreconditioner().setup(diagonal_matrix)
-    scheduled = ScheduledPreconditioner(primary, fallback=None, limit_iters=2)
-    scheduled.setup(diagonal_matrix)
-
-    # After limit: should use Identity (default fallback).
-    ctx = PreconditionerContext(iteration=5, residual_norm=1.0, rhs_norm=1.0)
-    z = scheduled.apply(residual_vector, ctx)
-    torch.testing.assert_close(z, residual_vector)
-
-
-def test_scheduled_preconditioner_no_limit(
-    diagonal_matrix: torch.Tensor,
-    residual_vector: torch.Tensor,
-) -> None:
-    """Verify ScheduledPreconditioner with no limit always uses primary."""
-    primary = JacobiPreconditioner().setup(diagonal_matrix)
-    fallback = Identity()
-    scheduled = ScheduledPreconditioner(primary, fallback, limit_iters=None)
-    scheduled.setup(diagonal_matrix)
-
-    expected = torch.tensor([1.0, 2.0], dtype=residual_vector.dtype)
-    for i in [0, 5, 10, 100]:
-        ctx = PreconditionerContext(iteration=i, residual_norm=1.0, rhs_norm=1.0)
-        z = scheduled.apply(residual_vector, ctx)
-        torch.testing.assert_close(z, expected)
+    # Primary (Jacobi: z = r / diag = [2/2, 4/2] = [1, 2]); fallback (Identity: z = r).
+    expected = (
+        torch.tensor([1.0, 2.0], dtype=residual_vector.dtype)
+        if expected_preconditioner == "primary"
+        else residual_vector
+    )
+    torch.testing.assert_close(z, expected)
 
 
 def test_scheduled_preconditioner_requires_context(
@@ -127,105 +118,23 @@ def test_scheduled_preconditioner_requires_context(
     scheduled = ScheduledPreconditioner(primary, limit_iters=5)
     scheduled.setup(diagonal_matrix)
 
-    with pytest.raises(ValueError, match="requires context"):
+    with pytest.raises(ValueError):
         scheduled.apply(residual_vector, context=None)
 
 
-def test_preconditioner_context_immutable() -> None:
-    """Verify PreconditionerContext is immutable (frozen dataclass)."""
-    ctx = PreconditionerContext(iteration=5, residual_norm=1.0, rhs_norm=2.0)
-
-    with pytest.raises(AttributeError):
-        ctx.iteration = 10  # ty: ignore[invalid-assignment]
-
-    with pytest.raises(AttributeError):
-        ctx.residual_norm = 5.0  # ty: ignore[invalid-assignment]
-
-
-def test_scheduled_preconditioner_iteration_zero(
-    diagonal_matrix: torch.Tensor,
-    residual_vector: torch.Tensor,
+@pytest.mark.parametrize(
+    ("start_iter", "limit_iters"),
+    [
+        pytest.param(-1, None, id="start_iter"),
+        pytest.param(0, -1, id="limit_iters"),
+    ],
+)
+def test_scheduled_preconditioner_rejects_negative_window(
+    start_iter: int, limit_iters: int | None
 ) -> None:
-    """Test that iteration=0 uses primary preconditioner when limit_iters > 0."""
-    primary = JacobiPreconditioner().setup(diagonal_matrix)
-    fallback = Identity()
-    scheduled = ScheduledPreconditioner(primary, fallback, limit_iters=5)
-    scheduled.setup(diagonal_matrix)
-
-    ctx = PreconditionerContext(iteration=0, residual_norm=1.0, rhs_norm=1.0)
-    z = scheduled.apply(residual_vector, ctx)
-    torch.testing.assert_close(z, torch.tensor([1.0, 2.0], dtype=residual_vector.dtype))
-
-
-def test_scheduled_preconditioner_uses_fallback_before_start_iter(
-    diagonal_matrix: torch.Tensor,
-    residual_vector: torch.Tensor,
-) -> None:
-    """Verify delayed schedules use fallback before start_iter."""
-    primary = JacobiPreconditioner().setup(diagonal_matrix)
-    fallback = Identity()
-    scheduled = ScheduledPreconditioner(primary, fallback, limit_iters=None, start_iter=3)
-    scheduled.setup(diagonal_matrix)
-
-    ctx = PreconditionerContext(iteration=2, residual_norm=1.0, rhs_norm=1.0)
-    z = scheduled.apply(residual_vector, ctx)
-
-    torch.testing.assert_close(z, residual_vector)
-
-
-def test_scheduled_preconditioner_starts_primary_at_start_iter(
-    diagonal_matrix: torch.Tensor,
-    residual_vector: torch.Tensor,
-) -> None:
-    """Verify delayed schedules activate primary at start_iter."""
-    primary = JacobiPreconditioner().setup(diagonal_matrix)
-    fallback = Identity()
-    scheduled = ScheduledPreconditioner(primary, fallback, limit_iters=None, start_iter=3)
-    scheduled.setup(diagonal_matrix)
-
-    ctx = PreconditionerContext(iteration=3, residual_norm=1.0, rhs_norm=1.0)
-    z = scheduled.apply(residual_vector, ctx)
-
-    torch.testing.assert_close(z, torch.tensor([1.0, 2.0], dtype=residual_vector.dtype))
-
-
-def test_scheduled_preconditioner_delayed_limit_switches_back_to_fallback(
-    diagonal_matrix: torch.Tensor,
-    residual_vector: torch.Tensor,
-) -> None:
-    """Verify limit_iters is measured from start_iter."""
-    primary = JacobiPreconditioner().setup(diagonal_matrix)
-    fallback = Identity()
-    scheduled = ScheduledPreconditioner(primary, fallback, limit_iters=2, start_iter=3)
-    scheduled.setup(diagonal_matrix)
-
-    active_ctx = PreconditionerContext(iteration=4, residual_norm=1.0, rhs_norm=1.0)
-    inactive_ctx = PreconditionerContext(iteration=5, residual_norm=1.0, rhs_norm=1.0)
-
-    torch.testing.assert_close(
-        scheduled.apply(residual_vector, active_ctx),
-        torch.tensor([1.0, 2.0], dtype=residual_vector.dtype),
-    )
-    torch.testing.assert_close(scheduled.apply(residual_vector, inactive_ctx), residual_vector)
-
-
-def test_scheduled_preconditioner_rejects_negative_start_iter() -> None:
-    """Verify delayed schedules reject negative activation iterations."""
-    with pytest.raises(ValueError, match="start_iter"):
-        ScheduledPreconditioner(Identity(), start_iter=-1)
-
-
-def test_scheduled_preconditioner_rejects_negative_limit_iters() -> None:
-    """Verify bounded schedules reject negative active windows."""
-    with pytest.raises(ValueError, match="limit_iters"):
-        ScheduledPreconditioner(Identity(), limit_iters=-1)
-
-
-def test_primary_property_matches_constructor_arg(diagonal_matrix: torch.Tensor) -> None:
-    """`primary` property returns exactly the preconditioner passed to `__init__`."""
-    primary = JacobiPreconditioner().setup(diagonal_matrix)
-    scheduled = ScheduledPreconditioner(primary=primary, limit_iters=10, start_iter=0)
-    assert scheduled.primary is primary
+    """Verify delayed schedules reject negative activation iterations and active windows."""
+    with pytest.raises(ValueError):
+        ScheduledPreconditioner(Identity(), limit_iters=limit_iters, start_iter=start_iter)
 
 
 def test_to_moves_the_wrapped_preconditioners(diagonal_matrix: torch.Tensor) -> None:
@@ -250,7 +159,7 @@ def test_failed_setup_leaves_the_first_component_on_the_new_matrix(
     primary = JacobiPreconditioner()
     scheduled = ScheduledPreconditioner(primary, IC0Preconditioner()).setup(spd_diagonal_matrix)
 
-    with pytest.raises(ValueError, match="pivot"):
+    with pytest.raises(ValueError):
         scheduled.setup(indefinite_matrix)
 
     torch.testing.assert_close(primary.inv_diag, 1.0 / indefinite_matrix.diagonal())

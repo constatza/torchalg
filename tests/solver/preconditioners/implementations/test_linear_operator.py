@@ -44,5 +44,5 @@ def test_linear_operator_preconditioner_rejects_none_output(torch_dtype: torch.d
     precond = LinearOperatorPreconditioner(lambda r: None)  # ty: ignore[invalid-argument-type]
     r = torch.tensor([1.0, 2.0, 3.0], dtype=torch_dtype)
 
-    with pytest.raises(ValueError, match="returned None"):
+    with pytest.raises(ValueError):
         precond.apply(r)

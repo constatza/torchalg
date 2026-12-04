@@ -10,7 +10,6 @@ elimination to answer.
 
 Verifies that:
 - IC(0)'s sparsity mask preserves the original sparsity pattern exactly.
-- nnz(mask) ≤ nnz(A) in all cases (non-filling).
 - Normalized matrices maintain the same sparsity properties.
 """
 
@@ -83,82 +82,35 @@ def sparse_mixed_spd_matrix(torch_dtype: torch.dtype) -> torch.Tensor:
     return matrix
 
 
+@pytest.fixture
+def normalized_sparse_mixed_spd_matrix(sparse_mixed_spd_matrix: torch.Tensor) -> torch.Tensor:
+    """``sparse_mixed_spd_matrix`` after diagonal equilibration to unit diagonal."""
+    return _equilibrate_matrix(sparse_mixed_spd_matrix)
+
+
 class TestIC0SparsityMask:
     """Tests for IC(0)'s sparsity mask across normalizations."""
 
-    def test_raw_matrix_preserves_sparsity(
-        self,
-        sparse_mixed_spd_matrix: torch.Tensor,
+    @pytest.mark.parametrize(
+        "matrix_fixture",
+        ["sparse_mixed_spd_matrix", "normalized_sparse_mixed_spd_matrix"],
+    )
+    def test_mask_preserves_sparsity(
+        self, request: pytest.FixtureRequest, matrix_fixture: str
     ) -> None:
-        """Verify that the mask has exactly the same sparsity pattern as the input.
+        """Verify the mask has exactly the same sparsity pattern as the lower triangle.
 
         The mask condition ``|A_ij| > 0`` keeps every structurally non-zero
-        entry - no numerical dropping. The mask's sparsity should be
-        identical to the lower triangle of the input.
+        entry - no numerical dropping - for both the raw and the equilibrated
+        matrix.
         """
-        matrix = sparse_mixed_spd_matrix
+        matrix: torch.Tensor = request.getfixturevalue(matrix_fixture)
         mask = ic0_sparsity_mask(matrix)
 
-        lower_triangle = torch.tril(matrix)
-        nnz_original = _nnz(lower_triangle)
+        nnz_lower = _nnz(torch.tril(matrix))
         nnz_mask = _nnz(mask)
 
-        assert nnz_mask == nnz_original, (
+        assert nnz_mask == nnz_lower, (
             f"IC(0) mask must match input's sparsity pattern: "
-            f"nnz(A_lower)={nnz_original}, nnz(mask)={nnz_mask}"
-        )
-
-    def test_raw_matrix_mask_smaller_than_original(
-        self,
-        sparse_mixed_spd_matrix: torch.Tensor,
-    ) -> None:
-        """Verify that nnz(mask) ≤ nnz(A).
-
-        The mask is defined as ``lower_triangle & (|A| > 0)`` - an
-        AND against the input's own support - so it can only maintain or
-        shrink the sparsity pattern, never add entries outside it.
-        """
-        matrix = sparse_mixed_spd_matrix
-        nnz_original = _nnz(torch.tril(matrix))
-        nnz_mask = _nnz(ic0_sparsity_mask(matrix))
-
-        assert nnz_mask <= nnz_original, (
-            f"nnz(mask)={nnz_mask} > nnz(A_lower)={nnz_original} - mask has more entries than input"
-        )
-
-    def test_normalized_matrix_preserves_sparsity(
-        self,
-        sparse_mixed_spd_matrix: torch.Tensor,
-    ) -> None:
-        """Verify the mask of an equilibrated matrix preserves its sparsity pattern.
-
-        After diagonal equilibration (row/column scaling to unit diagonal),
-        the sparsity pattern should remain unchanged, and the mask should
-        match it exactly.
-        """
-        matrix = sparse_mixed_spd_matrix
-        normalized = _equilibrate_matrix(matrix)
-        mask = ic0_sparsity_mask(normalized)
-
-        lower_triangle = torch.tril(normalized)
-        nnz_normalized = _nnz(lower_triangle)
-        nnz_mask = _nnz(mask)
-
-        assert nnz_mask == nnz_normalized, (
-            f"IC(0) mask on normalized matrix must match pattern: "
-            f"nnz(A_lower_norm)={nnz_normalized}, nnz(mask)={nnz_mask}"
-        )
-
-    def test_normalized_matrix_mask_smaller_than_original(
-        self,
-        sparse_mixed_spd_matrix: torch.Tensor,
-    ) -> None:
-        """Verify that nnz(mask) ≤ nnz(A_normalized)."""
-        matrix = sparse_mixed_spd_matrix
-        normalized = _equilibrate_matrix(matrix)
-        nnz_normalized = _nnz(torch.tril(normalized))
-        nnz_mask = _nnz(ic0_sparsity_mask(normalized))
-
-        assert nnz_mask <= nnz_normalized, (
-            f"nnz(mask_norm)={nnz_mask} > nnz(A_lower_norm)={nnz_normalized}"
+            f"nnz(A_lower)={nnz_lower}, nnz(mask)={nnz_mask}"
         )

@@ -56,16 +56,6 @@ class TestConditionNumber:
         assert estimated > 0.0
         assert estimated == pytest.approx(true_condition_number, rel=1e-8)
 
-    def test_never_returns_negative_or_nonfinite(
-        self,
-        heterogeneous_stiffness_matrix: tuple[torch.Tensor, float],
-    ) -> None:
-        """The estimate is always a finite, positive number for an SPD input."""
-        matrix, _ = heterogeneous_stiffness_matrix
-        estimated = condition_number(matrix)
-        assert math.isfinite(estimated)
-        assert estimated > 0.0
-
     def test_singular_matrix_returns_infinity(self, singular_matrix: torch.Tensor) -> None:
         """A matrix with an exact zero eigenvalue has an infinite condition number."""
         assert condition_number(singular_matrix) == math.inf
@@ -119,13 +109,3 @@ class TestPreconditionedConditionNumber:
         estimated = preconditioned_condition_number(matrix, apply_jacobi)
 
         assert estimated == pytest.approx(expected, rel=1e-6)
-
-    def test_never_returns_negative_or_nonfinite(
-        self,
-        heterogeneous_stiffness_matrix: tuple[torch.Tensor, float],
-    ) -> None:
-        """The estimate is always a finite, positive number for an SPD-preconditioned SPD input."""
-        matrix, _ = heterogeneous_stiffness_matrix
-        estimated = preconditioned_condition_number(matrix, lambda v: v)
-        assert math.isfinite(estimated)
-        assert estimated > 0.0

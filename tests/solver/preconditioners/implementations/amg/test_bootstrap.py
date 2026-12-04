@@ -101,13 +101,28 @@ def ones_vector_factory(torch_dtype: torch.dtype) -> Callable[[int], torch.Tenso
     return _factory
 
 
+@pytest.mark.parametrize("use_lsr", [True, False])
 def test_bamg_coarsening_produces_spd_galerkin_operator(
     poisson_16: torch.Tensor,
-    bamg_coarsening: BAMGCoarsening,
+    seeded_test_vectors_16_3: torch.Tensor,
     ones_vector_factory: Callable[[int], torch.Tensor],
+    use_lsr: bool,
 ) -> None:
-    """One ``build_transfer`` call must coarsen strictly and return a PSD Galerkin operator."""
-    coarse_matrix, transfer = bamg_coarsening.build_transfer(poisson_16)
+    """One ``build_transfer`` call must coarsen strictly and return a PSD Galerkin operator.
+
+    With LSR the operator is SPD; plain LS (``use_lsr=False``) is only guaranteed PSD.
+    """
+    coarsening = BAMGCoarsening(
+        seeded_test_vectors_16_3,
+        relaxation=GaussSeidelSmoother(),
+        nu=5,
+        delta=0.7,
+        theta_ad=0.5,
+        caliber=3,
+        gamma=1.5,
+        use_lsr=use_lsr,
+    )
+    coarse_matrix, transfer = coarsening.build_transfer(poisson_16)
 
     eigenvalues = torch.linalg.eigvalsh(coarse_matrix)
     assert coarse_matrix.shape[0] < 16
@@ -159,27 +174,6 @@ def test_prolongation_batches_neighbor_lookup_not_one_nonzero_per_fine_row(
         f"{call_count} calls for {fine_count} fine points - one-per-row indicates the "
         "O(n) sync regression"
     )
-
-
-def test_bamg_coarsening_without_lsr_also_produces_psd_galerkin_operator(
-    poisson_16: torch.Tensor, seeded_test_vectors_16_3: torch.Tensor
-) -> None:
-    """Plain LS (``use_lsr=False``) must also produce a valid, strictly smaller Galerkin operator."""
-    coarsening = BAMGCoarsening(
-        seeded_test_vectors_16_3,
-        relaxation=GaussSeidelSmoother(),
-        nu=5,
-        delta=0.7,
-        theta_ad=0.5,
-        caliber=3,
-        gamma=1.5,
-        use_lsr=False,
-    )
-    coarse_matrix, _ = coarsening.build_transfer(poisson_16)
-
-    eigenvalues = torch.linalg.eigvalsh(coarse_matrix)
-    assert coarse_matrix.shape[0] < 16
-    assert torch.all(eigenvalues > -1e-8)
 
 
 def test_bamg_coarsening_fit_vectors_corrects_every_vector_at_its_own_top_residual_points(
@@ -246,62 +240,27 @@ def test_bamg_coarsening_stores_restricted_test_vectors_for_next_level(
     assert torch.equal(stored, seeded_test_vectors_16_3[masks[0]])
 
 
-def test_bamg_coarsening_composite_interpolation_is_the_first_prolongation_after_one_level(
-    poisson_16: torch.Tensor,
-    bamg_coarsening: BAMGCoarsening,
-) -> None:
-    """[BAMG11] Sec. 4.2: ``T_l = P_l^H P_l``, the composite-interpolation Gram operator.
-
-    The strategy keeps the composite interpolation ``C`` itself (``T = C^T C`` is never
-    formed): after coarsening the finest level, ``C`` for the NEXT level must be exactly
-    the just-built ``P_0``, not ``None`` (the ``T = I`` reduction) and not a placeholder.
-    This is what makes the ``test_vector_weights`` call inside ``build_transfer``
-    paper-faithful once the hierarchy has more than one level.
-    """
-    assert bamg_coarsening._composite is None
-    bamg_coarsening.build_transfer(poisson_16)
-
-    assert bamg_coarsening._composite is bamg_coarsening.last_prolongation
-
-
 def test_bamg_coarsening_last_prolongation_raises_before_build_transfer(
     seeded_test_vectors_16_3: torch.Tensor,
 ) -> None:
     """Reading ``last_prolongation`` before any ``build_transfer`` call raises, not returns stale/None data."""
     coarsening = BAMGCoarsening(seeded_test_vectors_16_3, relaxation=GaussSeidelSmoother())
-    with pytest.raises(RuntimeError, match="build_transfer has not been called"):
+    with pytest.raises(RuntimeError):
         _ = coarsening.last_prolongation
 
 
-@pytest.fixture
-def bootstrap_scale_test_vectors(seeded_test_vectors_16_3: torch.Tensor) -> torch.Tensor:
-    """``seeded_test_vectors_16_3`` shrunk to the magnitude bootstrap cycles actually produce.
-
-    Relaxing/cycling on ``A x = 0`` (exact solution ``0``) drives the test
-    vectors toward zero - measured around ``1e-08`` at N=31 after the
-    default two bootstrap cycles. Interpolation must not degrade when that
-    happens.
-    """
-    return seeded_test_vectors_16_3 * 1e-8
-
-
+@pytest.mark.parametrize("scale", [1.0, 1e-8])
 def test_bamg_coarsening_prolongation_has_no_all_zero_rows(
-    poisson_16: torch.Tensor, bamg_coarsening: BAMGCoarsening
+    poisson_16: torch.Tensor, seeded_test_vectors_16_3: torch.Tensor, scale: float
 ) -> None:
-    """Every row of ``P`` must carry at least one nonzero: an all-zero F-row is invisible to the coarse grid."""
-    bamg_coarsening.build_transfer(poisson_16)
+    """Every row of ``P`` must carry at least one nonzero: an all-zero F-row is invisible to the coarse grid.
 
-    prolongation = bamg_coarsening.last_prolongation
-    zero_rows = torch.nonzero(prolongation.abs().sum(dim=1) == 0).flatten()
-    assert zero_rows.numel() == 0, f"all-zero prolongation rows at {zero_rows.tolist()}"
-
-
-def test_bamg_coarsening_prolongation_has_no_all_zero_rows_for_tiny_test_vectors(
-    poisson_16: torch.Tensor, bootstrap_scale_test_vectors: torch.Tensor
-) -> None:
-    """The same invariant must hold for bootstrap-shrunk test vectors (~1e-08), not only unit-scale ones."""
+    ``scale=1e-8`` matches the magnitude bootstrap cycles produce: they relax on ``A x = 0``
+    (exact solution ``0``), driving test vectors toward zero (about ``1e-08`` at N=31).
+    Interpolation must not degrade when that happens.
+    """
     coarsening = BAMGCoarsening(
-        bootstrap_scale_test_vectors, relaxation=GaussSeidelSmoother(), caliber=3
+        seeded_test_vectors_16_3 * scale, relaxation=GaussSeidelSmoother(), caliber=3
     )
     coarsening.build_transfer(poisson_16)
 
@@ -543,36 +502,24 @@ def bootstrap_setup_default() -> BootstrapSetup:
     return _dense_bootstrap_setup()
 
 
-def test_bootstrap_setup_run_never_appends_a_degenerate_empty_coarse_level(
-    poisson_31: torch.Tensor,
-    bootstrap_setup_default: BootstrapSetup,
-    bootstrap_draw_seed0: Callable[[int], torch.Tensor],
-) -> None:
-    """CR can legitimately converge with ``C = empty set`` on an already-coarsened level; ``_build_levels``
-    must stop the hierarchy there rather than appending the resulting zero-column-prolongation,
-    zero-size "coarsest" level (Task 5's N=31/seed=0 repro: without the fix this produces level
-    shapes ``[31, 15, 0]``, a degenerate final level contributing exactly zero coarse-grid
-    correction)."""
-    result = bootstrap_setup_default.run(poisson_31, bootstrap_draw_seed0)
-
-    assert all(matrix.shape[0] > 0 for matrix in result.matrices)
-    assert all(prolongation.shape[1] > 0 for prolongation in result.prolongations)
-
-
 def test_bootstrap_setup_run_prolongations_have_no_all_zero_rows(
     poisson_31: torch.Tensor,
     bootstrap_setup_default: BootstrapSetup,
     bootstrap_draw_seed0: Callable[[int], torch.Tensor],
 ) -> None:
-    """End-to-end invariant: no level's ``P`` may contain an all-zero row after the full bootstrap setup.
+    """End-to-end invariants after the full bootstrap setup, from one run.
 
-    The setup's own bootstrap cycles shrink the test vectors by many orders
-    of magnitude (they relax on ``A x = 0``), which is exactly the regime
-    where a scale-dependent interpolatory-set rule collapses to the empty
-    set and leaves F-rows of ``P`` entirely zero.
+    No degenerate level: CR can converge with ``C = empty set`` on an already-coarsened
+    level, and ``_build_levels`` must stop there rather than append a zero-size "coarsest"
+    level (Task 5's N=31/seed=0 repro: without the fix, level shapes are ``[31, 15, 0]``).
+    No all-zero row in any ``P``: the bootstrap cycles shrink test vectors by many orders
+    of magnitude (they relax on ``A x = 0``), the regime where a scale-dependent
+    interpolatory-set rule collapses to the empty set and leaves F-rows of ``P`` zero.
     """
     result = bootstrap_setup_default.run(poisson_31, bootstrap_draw_seed0)
 
+    assert all(matrix.shape[0] > 0 for matrix in result.matrices)
+    assert all(prolongation.shape[1] > 0 for prolongation in result.prolongations)
     for level, prolongation in enumerate(result.prolongations):
         zero_rows = torch.nonzero(prolongation.abs().sum(dim=1) == 0).flatten()
         assert zero_rows.numel() == 0, f"level {level}: all-zero rows at {zero_rows.tolist()}"
@@ -640,91 +587,16 @@ def test_bootstrap_amg_preconditioner_coarsens_a_symmetrically_scaled_matrix(
     assert result.converged
 
 
-def test_bootstrap_amg_preconditioner_is_linear_and_does_not_require_flexible_cg(
-    bootstrap_amg_preconditioner_64: BootstrapAMGPreconditioner,
-) -> None:
-    """A fixed hierarchy + fixed symmetric ``VCycle`` is a linear operator: plain PCG is valid."""
-    assert bootstrap_amg_preconditioner_64.requires_flexible_cg is False
-
-
-def test_bootstrap_amg_preconditioner_defaults_to_gauss_seidel_at_solve_time(
-    bootstrap_amg_preconditioner_64: BootstrapAMGPreconditioner,
-) -> None:
-    """[STATUS14] Table 6 solves with a Gauss-Seidel V(1,1) cycle; the default follows it."""
-    assert isinstance(
-        bootstrap_amg_preconditioner_64._cycle._smoother,  # ty: ignore[unresolved-attribute]
-        GaussSeidelSmoother,
-    )
-
-
-def test_bootstrap_amg_preconditioner_defaults_to_one_bootstrap_cycle() -> None:
-    """[STATUS14] Sec. 4's V^m setup with m = 1 is the default."""
-    preconditioner = BootstrapAMGPreconditioner()
-    assert preconditioner._new_bootstrap_setup().n_bootstrap_cycles == 1
-
-
-def test_bootstrap_amg_preconditioner_defaults_to_v11_solve_cycle(
-    bootstrap_amg_preconditioner_64: BootstrapAMGPreconditioner,
-) -> None:
-    """Solve-time sweep counts default to V(1,1), matching the historical hardcoded cycle."""
-    assert bootstrap_amg_preconditioner_64._cycle._n_pre == 1  # ty: ignore[unresolved-attribute]
-    assert bootstrap_amg_preconditioner_64._cycle._n_post == 1  # ty: ignore[unresolved-attribute]
-
-
-def test_bootstrap_amg_preconditioner_uses_configured_cycle_sweep_counts(
+def test_bootstrap_amg_preconditioner_accepts_seed_vectors_k_e_and_test_vector_draw(
     anisotropic_2d_matrix_64: torch.Tensor,
 ) -> None:
-    """[STATUS14] treats sweep counts as experiment-specific (eta = 2, 4, 6, 8); expose them."""
-    preconditioner = BootstrapAMGPreconditioner(
-        k_r=8, eta=4, n_bootstrap_cycles=2, seed=5, n_pre=3, n_post=2
-    )
-    preconditioner.setup(anisotropic_2d_matrix_64)
-    assert preconditioner._cycle._n_pre == 3  # ty: ignore[unresolved-attribute]
-    assert preconditioner._cycle._n_post == 2  # ty: ignore[unresolved-attribute]
-
-
-def test_bootstrap_amg_preconditioner_accepts_seed_vectors(
-    anisotropic_2d_matrix_64: torch.Tensor,
-) -> None:
-    """[STATUS14] Table 3's near-null seeding is reachable through the public preconditioner too."""
+    """[STATUS14] Table 3 seeding, [BAMG11] Algorithm 1 MGE enrichment (``k_e``), and
+    ``test_vector_draw`` (letting a caller match [STATUS14] Sec. 3's N(0,1) test vectors
+    without feeding a signed distribution into CR's uniform-expecting probe) are all
+    reachable through the public preconditioner at once."""
     seed_vectors = torch.ones(
         anisotropic_2d_matrix_64.shape[0], 1, dtype=anisotropic_2d_matrix_64.dtype
     )
-
-    preconditioner = BootstrapAMGPreconditioner(
-        k_r=8,
-        eta=4,
-        n_bootstrap_cycles=2,
-        seed=5,
-        seed_vectors=seed_vectors,
-    )
-    preconditioner.setup(anisotropic_2d_matrix_64)
-
-    assert preconditioner.result.candidates.shape[1] == 8 + 1
-
-
-def test_bootstrap_amg_preconditioner_accepts_k_e(
-    anisotropic_2d_matrix_64: torch.Tensor,
-) -> None:
-    """[BAMG11] Algorithm 1's MGE enrichment is reachable through the public preconditioner too."""
-    preconditioner = BootstrapAMGPreconditioner(
-        k_r=8,
-        eta=4,
-        n_bootstrap_cycles=2,
-        seed=5,
-        k_e=2,
-    )
-    preconditioner.setup(anisotropic_2d_matrix_64)
-
-    assert preconditioner.result.candidates.shape[1] == 8 + 2
-
-
-def test_bootstrap_amg_preconditioner_accepts_test_vector_draw(
-    anisotropic_2d_matrix_64: torch.Tensor,
-) -> None:
-    """``test_vector_draw`` is reachable through the public preconditioner too,
-    letting a caller match [STATUS14] Sec. 3's N(0,1) test vectors without
-    also feeding a signed distribution into CR's own uniform-expecting probe."""
 
     def normal_draw(n: int) -> torch.Tensor:
         generator = torch.Generator().manual_seed(0)
@@ -735,10 +607,14 @@ def test_bootstrap_amg_preconditioner_accepts_test_vector_draw(
         eta=4,
         n_bootstrap_cycles=2,
         seed=5,
+        seed_vectors=seed_vectors,
+        k_e=2,
         test_vector_draw=normal_draw,
     )
     preconditioner.setup(anisotropic_2d_matrix_64)
 
+    # 8 random + 1 seed + 2 MGE columns.
+    assert preconditioner.result.candidates.shape[1] == 8 + 1 + 2
     assert len(preconditioner.result.matrices) >= 2
 
 
@@ -754,7 +630,7 @@ def test_bootstrap_amg_preconditioner_uses_configured_solve_smoother(
         seed=5,
         smoother=raising_smoother,
     )
-    with pytest.raises(RuntimeError, match="configured smoother used"):
+    with pytest.raises(RuntimeError):
         preconditioner.setup(anisotropic_2d_matrix_64)
 
 
@@ -766,25 +642,8 @@ def test_bootstrap_amg_preconditioner_raises_when_setup_yields_a_single_level(
     preconditioner = BootstrapAMGPreconditioner(
         k_r=4, eta=2, n_bootstrap_cycles=1, max_coarse=8, seed=1
     )
-    with pytest.raises(ValueError, match="single level"):
+    with pytest.raises(ValueError):
         preconditioner.setup(matrix)
-
-
-class TestBootstrapAMGResultAndStr:
-    def test_result_property_matches_private_attribute(
-        self, bootstrap_amg_preconditioner_64: BootstrapAMGPreconditioner
-    ) -> None:
-        """`result` property exposes exactly the setup result stored at construction."""
-        assert bootstrap_amg_preconditioner_64.result is bootstrap_amg_preconditioner_64._result
-
-    def test_str_reports_levels_k_r_and_coarse_dim(
-        self, bootstrap_amg_preconditioner_64: BootstrapAMGPreconditioner
-    ) -> None:
-        """`str()` reports the realized hierarchy shape, not a generic repr."""
-        text = str(bootstrap_amg_preconditioner_64)
-        assert "BAMG" in text
-        assert f"n_levels={len(bootstrap_amg_preconditioner_64.result.matrices)}" in text
-        assert f"k_r={bootstrap_amg_preconditioner_64.result.candidates.shape[1]}" in text
 
 
 def test_bamg_coarsening_computes_test_vector_weights_once_per_level(

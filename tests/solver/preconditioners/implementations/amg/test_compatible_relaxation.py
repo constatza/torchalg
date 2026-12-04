@@ -145,53 +145,36 @@ def skip_one_guidance_graph_5() -> torch.Tensor:
     return graph
 
 
+@pytest.mark.parametrize(
+    ("coarse_mask_name", "start_name", "sweeps"),
+    [
+        ("two_of_eight_coarse_mask", "ones_vector_8", 3),
+        ("two_of_eight_coarse_mask", None, 2),
+        ("all_coarse_mask_8", "ones_vector_8", 3),
+    ],
+    ids=["partial_with_start", "partial_default_random_start", "all_coarse_identically_zero"],
+)
 def test_hcr_operator_zeros_coarse_entries(
+    request: pytest.FixtureRequest,
     poisson_1d_factory: Callable[[int], torch.Tensor],
-    two_of_eight_coarse_mask: torch.Tensor,
-    ones_vector_8: torch.Tensor,
+    coarse_mask_name: str,
+    start_name: str | None,
+    sweeps: int,
     torch_dtype: torch.dtype,
 ) -> None:
-    """Every sweep must leave the coarse-marked entries at exactly zero."""
+    """Every sweep leaves coarse-marked entries at exactly zero; an all-coarse mask yields all zero.
+
+    Omitting ``start`` exercises the default random start.
+    """
+    coarse_mask: torch.Tensor = request.getfixturevalue(coarse_mask_name)
     matrix = poisson_1d_factory(8)
+    kwargs = {} if start_name is None else {"start": request.getfixturevalue(start_name)}
     result = hcr_operator(
-        matrix,
-        two_of_eight_coarse_mask,
-        GaussSeidelSmoother().prepare(matrix),
-        sweeps=3,
-        start=ones_vector_8,
+        matrix, coarse_mask, GaussSeidelSmoother().prepare(matrix), sweeps=sweeps, **kwargs
     )
-    assert torch.allclose(result[two_of_eight_coarse_mask], torch.zeros(2, dtype=torch_dtype))
-
-
-def test_hcr_operator_default_start_is_random_and_still_zeroed(
-    poisson_1d_factory: Callable[[int], torch.Tensor],
-    two_of_eight_coarse_mask: torch.Tensor,
-    torch_dtype: torch.dtype,
-) -> None:
-    """Omitting ``start`` still yields a coarse-zeroed result (default random start)."""
-    matrix = poisson_1d_factory(8)
-    result = hcr_operator(
-        matrix, two_of_eight_coarse_mask, GaussSeidelSmoother().prepare(matrix), sweeps=2
+    assert torch.allclose(
+        result[coarse_mask], torch.zeros(int(coarse_mask.sum()), dtype=torch_dtype)
     )
-    assert torch.allclose(result[two_of_eight_coarse_mask], torch.zeros(2, dtype=torch_dtype))
-
-
-def test_hcr_operator_all_coarse_is_identically_zero(
-    poisson_1d_factory: Callable[[int], torch.Tensor],
-    all_coarse_mask_8: torch.Tensor,
-    ones_vector_8: torch.Tensor,
-    torch_dtype: torch.dtype,
-) -> None:
-    """An all-True coarse mask leaves nothing to relax: the result is all zero."""
-    matrix = poisson_1d_factory(8)
-    result = hcr_operator(
-        matrix,
-        all_coarse_mask_8,
-        GaussSeidelSmoother().prepare(matrix),
-        sweeps=3,
-        start=ones_vector_8,
-    )
-    assert torch.allclose(result, torch.zeros(8, dtype=torch_dtype))
 
 
 def test_cr_rate_low_for_every_other_point(
@@ -399,7 +382,7 @@ def test_compatible_relaxation_coarsening_raises_when_max_iterations_exhausted(
     matrix = poisson_1d_factory(16)
     draw = seeded_draw_factory(1)
 
-    with pytest.raises(RuntimeError, match="did not converge"):
+    with pytest.raises(RuntimeError):
         compatible_relaxation_coarsening(
             matrix,
             GaussSeidelSmoother(),

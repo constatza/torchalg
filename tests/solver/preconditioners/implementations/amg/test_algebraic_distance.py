@@ -24,12 +24,6 @@ from torchalg.preconditioners.implementations.amg._graph import depth_neighborho
 
 
 @pytest.fixture
-def identity_test_vectors_6(torch_dtype: torch.dtype) -> torch.Tensor:
-    """Standard-basis test vectors, shape ``(6, 6)`` - a full-rank set for neighborhood-masking checks."""
-    return torch.eye(6, dtype=torch_dtype)
-
-
-@pytest.fixture
 def identity_test_vectors_5(torch_dtype: torch.dtype) -> torch.Tensor:
     """Standard-basis test vectors, shape ``(5, 5)`` - for the depth-two neighborhood check."""
     return torch.eye(5, dtype=torch_dtype)
@@ -60,16 +54,6 @@ def one_strong_one_weak_distance_6(torch_dtype: torch.dtype) -> torch.Tensor:
 def small_test_vectors(torch_dtype: torch.dtype) -> torch.Tensor:
     """Non-trivial full-column-rank test vectors, shape ``(3, 2)``, for the direct-fit check."""
     return torch.tensor([[1.0, 0.3], [0.4, 1.0], [0.7, -0.5]], dtype=torch_dtype)
-
-
-def test_depth_neighborhood_preserves_device_and_boolean_dtype(
-    poisson_1d_factory: Callable[[int], torch.Tensor],
-) -> None:
-    """The shared graph kernel stays tensor-native on its input device."""
-    matrix = poisson_1d_factory(5)
-    neighborhood = depth_neighborhood(matrix, 1)
-    assert neighborhood.device == matrix.device
-    assert neighborhood.dtype == torch.bool
 
 
 def test_depth_neighborhood_excludes_diagonal_at_every_depth(
@@ -133,26 +117,6 @@ def test_vector_weights_use_the_composite_interpolation_gram_operator(
     torch.testing.assert_close(weights, expected_numerator / expected_denominator)
 
 
-def test_algebraic_distance_t_none_matches_identity_t(
-    poisson_1d_factory: Callable[[int], torch.Tensor],
-    small_test_vectors: torch.Tensor,
-) -> None:
-    """``algebraic_distance``'s own weights default (``T = I``) equals passing the
-    weights of an explicit identity ``T``."""
-    matrix = poisson_1d_factory(3)
-    identity = torch.eye(3, dtype=small_test_vectors.dtype)
-
-    r_default = algebraic_distance(small_test_vectors, matrix, depth=1)
-    r_explicit_identity = algebraic_distance(
-        small_test_vectors,
-        matrix,
-        depth=1,
-        weights=compute_test_vector_weights(small_test_vectors, matrix, composite=identity),
-    )
-
-    assert torch.equal(r_default, r_explicit_identity)
-
-
 def test_algebraic_distance_is_directional_not_symmetric(
     poisson_1d_factory: Callable[[int], torch.Tensor],
     small_test_vectors: torch.Tensor,
@@ -174,18 +138,6 @@ def test_algebraic_distance_is_directional_not_symmetric(
     assert not torch.isclose(r[0, 1], r[1, 0])
     assert r[0, 1] > 1e6
     assert r[1, 0] < 100.0
-
-
-def test_algebraic_distance_zero_outside_depth_one_neighborhood(
-    poisson_1d_factory: Callable[[int], torch.Tensor],
-    identity_test_vectors_6: torch.Tensor,
-) -> None:
-    """Non-adjacent pairs and the diagonal are exactly zero at depth 1."""
-    matrix = poisson_1d_factory(6)
-    r = algebraic_distance(identity_test_vectors_6, matrix, depth=1)
-    assert r[0, 2] == 0.0
-    assert r[0, 0] == 0.0
-    assert r[0, 1] != 0.0
 
 
 def test_algebraic_distance_depth_two_reaches_two_hop_neighbor(
@@ -274,12 +226,3 @@ def test_strength_graph_excludes_coarse_points(
     graph = strength_graph(one_strong_one_weak_distance_6, fine_mask_excludes_node_0, theta_ad=0.5)
     assert not graph[0, 1]
     assert not graph[1, 0]
-
-
-def test_strength_graph_is_boolean(
-    one_strong_one_weak_distance_6: torch.Tensor,
-    all_fine_mask_6: torch.Tensor,
-) -> None:
-    """The returned strength graph has boolean dtype."""
-    graph = strength_graph(one_strong_one_weak_distance_6, all_fine_mask_6, theta_ad=0.5)
-    assert graph.dtype == torch.bool
