@@ -325,7 +325,7 @@ path = "torchalg.preconditioners.implementations.pod.variants"
 depends_on = ["torchalg.multigrid", "torchalg.preconditioners.base", "torchalg.preconditioners.implementations.amg", "torchalg.preconditioners.implementations.amg.amg", "torchalg.preconditioners.implementations.amg.cycle", "torchalg.preconditioners.implementations.amg.smoothers", "torchalg.preconditioners.implementations.pod.coarsening", "torchalg.utils.spans"]
 [[modules]]
 path = "torchalg.preconditioners.implementations.pod"
-depends_on = ["torchalg.preconditioners.implementations.pod.coarsening", "torchalg.preconditioners.implementations.pod.variants", "torchalg.preconditioners.implementations.pod.weighting", "torchalg.utils.pod_basis"]
+depends_on = ["torchalg._native_pcg", "torchalg.batched_cg", "torchalg.models.execution", "torchalg.preconditioners.base", "torchalg.preconditioners.implementations.pod.coarsening", "torchalg.preconditioners.implementations.pod.variants", "torchalg.preconditioners.implementations.pod.weighting", "torchalg.utils.grad_mode", "torchalg.utils.native", "torchalg.utils.pod_basis", "torchalg.utils.spans"]
 
 # Remaining concrete implementations share one bounded domain. Fine-grained
 # AMG/POD rules above override this umbrella where dependency direction matters.

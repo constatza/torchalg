@@ -8,7 +8,7 @@ The solver layer is split into explicit dependency boundaries:
 - `_rust` is the compiled extension (crate `native/`, built by maturin), a leaf
   that imports nothing from `torchalg`. Its kernels: the PCG loop (`pcg`), the
   batched PCG loop on row-major `(n, k)` blocks (`pcg_block`,
-  `pcg_block_trace`), IC(0) and ILU(0) factorizations (CSR and dense),
+  `pcg_block_trace`), damped block subspace iteration (`damped_block`), IC(0) and ILU(0) factorizations (CSR and dense),
   triangular solves, symmetric Gauss-Seidel, Arnoldi, the AMG setup kernels
   (strength of connection, standard and strength aggregation, BootCMatch
   matching, independent sets, level schedules, smoothed prolongation,

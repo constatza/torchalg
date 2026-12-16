@@ -201,7 +201,7 @@ DOCUMENTED: list[Documented] = [
         "multigrid_composite",
         "multigrid_apply",
     ),
-    *_entries(f"{_NATIVE}._pcg", V, "pcg", "pcg_block", "pcg_block_trace"),
+    *_entries(f"{_NATIVE}._pcg", V, "pcg", "pcg_block", "pcg_block_trace", "damped_block"),
     # --- Sparse preconditioners.
     *_entries(_SPARSE_PATTERN, K, "structural_index", "build_lookup", "lookup", "row_pointer"),
     *_entries(f"{_SPARSE}._ic0_pattern", K, "IC0Pattern", "analyze_ic0"),

@@ -27,6 +27,13 @@ Public API:
         - smoothed_pod_preconditioner: ``B_TL``, the symmetrized multiplicative composite of a
           whole preconditioner ``M`` and the coarse-only correction (``M, C, M``).
 
+    Snapshot generators (``.generators``; the damped iteration runs natively on float64 CPU CSR):
+        - SmoothedOperator: a matrix paired with the preconditioner set up on it.
+        - damped_subspace_iteration: ``E <- E - M A E`` on seeded Gaussian blocks, pooled over
+          problems, returned as a ``TrialSpan`` for a Ritz selection.
+        - pcg_error_snapshots: errors ``z - x_k`` of batched PCG solves, pooled over problems,
+          returned as ``Snapshots`` for ``fit_pod``.
+
     Core (for custom wiring, e.g. via AMGPreconditioner directly):
         - PODCoarseningStrategy: Built from a fitted ``CoarseBasis`` ``Phi_r``; projects a
           strided or sparse-CSR fine-grid matrix onto it. Satisfies the
@@ -66,6 +73,7 @@ References:
 from torchalg.utils.pod_basis import BasisRoute, fit_pod
 
 from .coarsening import PODCoarseningStrategy
+from .generators import SmoothedOperator, damped_subspace_iteration, pcg_error_snapshots
 from .variants import (
     coarse_only_pod_preconditioner,
     pod2g_preconditioner,
@@ -88,6 +96,10 @@ __all__ = [
     "pod2g_preconditioner",
     "coarse_only_pod_preconditioner",
     "smoothed_pod_preconditioner",
+    # Generators
+    "SmoothedOperator",
+    "damped_subspace_iteration",
+    "pcg_error_snapshots",
     # Core
     "PODCoarseningStrategy",
     "BasisRoute",

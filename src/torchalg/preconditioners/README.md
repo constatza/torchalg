@@ -62,6 +62,19 @@ definite when `||I - M A||_A < 1`. `setup(A)` sets `M` up too. On float64 CPU CS
 components compile and one extension call applies `B_TL`; an `M` with no native form refuses
 (`NativeLoopUnavailable`) rather than run a torch loop.
 
+`pod.generators` holds the torch snapshot generators, each over a non-empty sequence of
+`SmoothedOperator(matrix, preconditioner)` problems of one size and dtype (the preconditioner must
+be set up; that it was set up on this matrix is the caller's contract). `damped_subspace_iteration`
+runs `E <- E - M A E` on a seeded Gaussian `(n, width)` block per problem, a thin QR every
+`qr_every` sweeps and at the end, pools the blocks and returns the SVD-route `TrialSpan` for a Ritz
+selection. On the native contract (float64 CPU CSR) the damping runs in one extension call,
+`native.damped_block` (`native/src/pcg/damped.rs`): the block CSR product and native apply of
+`pcg_block` plus faer's thin QR on the same schedule; a preconditioner with no native form
+refuses (`NativeLoopUnavailable`), and only operators off the contract (dense, non-CPU, float32)
+run the torch loop, which is also the test oracle. The native path needs `width <= n`.
+`pcg_error_snapshots` returns the rows `z - x_steps` of batched PCG solves of `A x = A z`
+(default `LoopPolicy.AUTO`, no torch fallback) as `Snapshots`. Problem `i` is seeded `seed + i`.
+
 The snapshots are the caller's: the benchmark recipes (CG errors, Jacobi probes,
 converged solutions) live in `benchmarks/algorithms/snapshots.py`. Row scaling of a
 given block stays with `Snapshots.scaled(row_scales)` and `pod.weighting`.

@@ -12,6 +12,17 @@ import numpy as np
 import pytest
 import torch
 
+from torchalg.preconditioners.base import Identity, Linearity, Preconditioner
+from torchalg.preconditioners.implementations import JacobiPreconditioner
+from torchalg.preconditioners.implementations.callable import CallablePreconditioner
+from torchalg.preconditioners.implementations.pod import smoothed_pod_preconditioner
+from torchalg.preconditioners.implementations.pod.generators import SmoothedOperator
+from torchalg.sparse.preconditioners.amg.variants import vcycle_amg
+from torchalg.sparse.preconditioners.ic0 import IC0Preconditioner
+from torchalg.sparse.preconditioners.ilu import ILUPreconditioner
+from torchalg.sparse.preconditioners.jacobi import JacobiPreconditioner as SparseJacobi
+from torchalg.utils.spans import CoarseBasis
+
 TANG_SIZE = 60
 TANG_RANK = 5
 TANG_SEED = 0
@@ -185,3 +196,127 @@ def low_mode_problem() -> LowModeProblem:
         [torch.sin(j * torch.pi * grid) for j in range(1, LOW_MODE_COUNT + 1)], dim=1
     )
     return LowModeProblem(matrix, modes / torch.linalg.vector_norm(modes, dim=0))
+
+
+GENERATOR_GRID = 8
+"""Side of the 2-D Laplacian grid behind the snapshot-generator problems (``n = 64``)."""
+GENERATOR_WIDTH = 6
+"""Columns per problem of the damped iteration."""
+GENERATOR_SWEEPS = 12
+"""Damping sweeps of the damped iteration."""
+GENERATOR_COUNT = 5
+"""Random vectors per problem of the PCG error snapshots."""
+GENERATOR_STEPS = 4
+"""PCG iterations of the PCG error snapshots."""
+GENERATOR_SEED = 7
+"""Base seed of both generators."""
+SMALL_SIZE = 4
+"""Side of the tiny matrix that mismatches the generator problems' size."""
+
+
+def _grid_laplacian(side: int) -> torch.Tensor:
+    """Dense float64 5-point Laplacian on a ``side x side`` grid."""
+    line = 2 * torch.eye(side, dtype=torch.float64)
+    line -= torch.diag(torch.ones(side - 1, dtype=torch.float64), 1)
+    line -= torch.diag(torch.ones(side - 1, dtype=torch.float64), -1)
+    eye = torch.eye(side, dtype=torch.float64)
+    return torch.kron(line, eye) + torch.kron(eye, line)
+
+
+@pytest.fixture
+def generator_matrix() -> torch.Tensor:
+    """Dense 2-D Laplacian, ``(64, 64)``."""
+    return _grid_laplacian(GENERATOR_GRID)
+
+
+@pytest.fixture
+def generator_matrix_shifted(generator_matrix: torch.Tensor) -> torch.Tensor:
+    """A second SPD problem of the same size: the Laplacian plus a diagonal shift."""
+    return generator_matrix + 0.5 * torch.eye(generator_matrix.shape[0], dtype=torch.float64)
+
+
+@pytest.fixture
+def smoothed_dense(generator_matrix: torch.Tensor) -> SmoothedOperator:
+    """Dense Laplacian with its Jacobi preconditioner."""
+    return SmoothedOperator(generator_matrix, JacobiPreconditioner().setup(generator_matrix))
+
+
+@pytest.fixture
+def smoothed_csr(generator_matrix: torch.Tensor) -> SmoothedOperator:
+    """CSR twin of ``smoothed_dense``."""
+    csr = generator_matrix.to_sparse_csr()
+    return SmoothedOperator(csr, SparseJacobi().setup(csr))
+
+
+@pytest.fixture
+def smoothed_shifted(generator_matrix_shifted: torch.Tensor) -> SmoothedOperator:
+    """Second dense problem for the pooling tests."""
+    return SmoothedOperator(
+        generator_matrix_shifted, JacobiPreconditioner().setup(generator_matrix_shifted)
+    )
+
+
+GENERATOR_COARSE_RANK = 4
+"""Columns of the random coarse basis behind the composite generator problem."""
+
+
+def _generator_composite(csr: torch.Tensor) -> Preconditioner:
+    """``B_TL`` (an SA V-cycle smoother around a random rank-4 coarse correction) on ``csr``."""
+    generator = torch.Generator().manual_seed(GENERATOR_SEED)
+    basis = torch.randn(csr.shape[0], GENERATOR_COARSE_RANK, dtype=csr.dtype, generator=generator)
+    relaxation = vcycle_amg(n_levels=2, n_pre=1, n_post=1)
+    return smoothed_pod_preconditioner(relaxation, CoarseBasis(basis)).setup(csr)
+
+
+_NATIVE_PRECONDITIONERS = {
+    "identity": lambda csr: Identity().setup(csr),
+    "jacobi": lambda csr: SparseJacobi().setup(csr),
+    "ic0": lambda csr: IC0Preconditioner().setup(csr),
+    "ilu": lambda csr: ILUPreconditioner().setup(csr),
+    "amg": lambda csr: vcycle_amg(n_levels=2, n_pre=1, n_post=1).setup(csr),
+    "composite": _generator_composite,
+}
+
+
+@pytest.fixture(params=sorted(_NATIVE_PRECONDITIONERS))
+def smoothed_native(
+    request: pytest.FixtureRequest, generator_matrix: torch.Tensor
+) -> SmoothedOperator:
+    """The CSR Laplacian with each preconditioner the native damped loop applies itself."""
+    csr = generator_matrix.to_sparse_csr()
+    return SmoothedOperator(csr, _NATIVE_PRECONDITIONERS[request.param](csr))
+
+
+@pytest.fixture
+def smoothed_unexportable(generator_matrix: torch.Tensor) -> SmoothedOperator:
+    """The CSR Laplacian with a preconditioner that has no native export."""
+    csr = generator_matrix.to_sparse_csr()
+    callable_m = CallablePreconditioner(lambda r: r, Linearity.LINEAR).setup()
+    return SmoothedOperator(csr, callable_m)
+
+
+@pytest.fixture
+def smoothed_small() -> SmoothedOperator:
+    """A ``SMALL_SIZE`` diagonal problem, of a different size than the generator problems."""
+    small = torch.eye(SMALL_SIZE, dtype=torch.float64) * 2
+    return SmoothedOperator(small, JacobiPreconditioner().setup(small))
+
+
+@pytest.fixture
+def smoothed_float32(smoothed_dense: SmoothedOperator) -> SmoothedOperator:
+    """The dense generator problem in float32, of a different dtype."""
+    matrix = smoothed_dense.matrix.float()
+    return SmoothedOperator(matrix, JacobiPreconditioner().setup(matrix))
+
+
+@pytest.fixture
+def non_square_matrix() -> torch.Tensor:
+    """A 3 x 4 matrix."""
+    return torch.ones(3, 4, dtype=torch.float64)
+
+
+@pytest.fixture
+def smoothed_requires_grad(smoothed_dense: SmoothedOperator) -> SmoothedOperator:
+    """The dense generator problem whose matrix requires grad."""
+    matrix = smoothed_dense.matrix.clone().requires_grad_()
+    return SmoothedOperator(matrix, smoothed_dense.preconditioner)

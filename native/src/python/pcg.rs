@@ -7,8 +7,8 @@ use crate::csr::check;
 use crate::error::NativeError;
 use crate::par::install;
 use crate::pcg::{
-    BlockScratch, Deflation, PcgOptions, Preconditioner, Run, Status, Tolerance, pcg as run_pcg,
-    pcg_block as run_block,
+    BlockScratch, Deflation, PcgOptions, Preconditioner, Run, Status, Tolerance,
+    damped_block as run_damped, pcg as run_pcg, pcg_block as run_block,
 };
 use ndarray::Array3;
 use numpy::{
@@ -232,6 +232,37 @@ fn pcg_block<'py>(
     Ok(shaped2(py, (rows, columns), x)?)
 }
 
+/// Damped block subspace iteration on the C-contiguous float64 `(n, w)` block `start`:
+/// `sweeps` sweeps `E <- E - M (A E)` with a thin QR after every `qr_every` sweeps and once
+/// at the end, on the shared pool of `threads` threads. Returns the orthonormal `(n, w)`
+/// block.
+///
+/// Raises `ValueError` on a CSR violation, a width, sweep count or QR period below 1, a
+/// width above the rows, an operand of the wrong length or zero threads.
+#[pyfunction]
+fn damped_block<'py>(
+    matrix: CsrArg<'py>,
+    start: PyReadonlyArray2<'py, f64>,
+    preconditioner: Option<PreconditionerArg<'py>>,
+    sweeps: usize,
+    qr_every: usize,
+    threads: usize,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let py = start.py();
+    let threads = super::threads(threads)?;
+    let (rows, columns) = (start.shape()[0], start.shape()[1]);
+    let entries = block("start", &start)?;
+    let preconditioner = preconditioner_of(preconditioner.as_ref())?;
+    let e = matrix.with_view(|a| {
+        Ok(py.detach(|| {
+            install(threads, || {
+                run_damped(a, entries, columns, &preconditioner, sweeps, qr_every)
+            })
+        })?)
+    })?;
+    Ok(shaped2(py, (rows, columns), e)?)
+}
+
 /// The residual and iterate histories of a block trace.
 type Trace<'py> = (Bound<'py, PyArray3<f64>>, Bound<'py, PyArray3<f64>>);
 
@@ -300,5 +331,6 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PcgScratch>()?;
     m.add_function(wrap_pyfunction!(pcg, m)?)?;
     m.add_function(wrap_pyfunction!(pcg_block, m)?)?;
+    m.add_function(wrap_pyfunction!(damped_block, m)?)?;
     m.add_function(wrap_pyfunction!(pcg_block_trace, m)?)
 }

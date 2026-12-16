@@ -18,14 +18,12 @@ pub(super) enum BlockStage<'a> {
 }
 
 impl BlockStage<'_> {
-    /// `w = M r` and `(r, w)` per column into `rw`, computed now.
-    fn apply(
+    /// `w = M r` on the `k` columns of the block, nothing else.
+    pub(super) fn precondition(
         &mut self,
         r: &[f64],
         w: &mut [f64],
         k: usize,
-        partials: &mut [f64],
-        rw: &mut [f64],
     ) -> Result<(), NativeError> {
         match self {
             BlockStage::Ahead { m, .. } => {
@@ -37,6 +35,19 @@ impl BlockStage<'_> {
             }
             BlockStage::Direct(direct) => direct.apply_block(r, w, k)?,
         }
+        Ok(())
+    }
+
+    /// `w = M r` and `(r, w)` per column into `rw`, computed now.
+    fn apply(
+        &mut self,
+        r: &[f64],
+        w: &mut [f64],
+        k: usize,
+        partials: &mut [f64],
+        rw: &mut [f64],
+    ) -> Result<(), NativeError> {
+        self.precondition(r, w, k)?;
         block_pass(
             (Block(r, k), Block(&*w, k)),
             k,

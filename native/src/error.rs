@@ -94,6 +94,26 @@ pub enum NativeError {
         /// Array name.
         what: &'static str,
     },
+    /// A count that must be at least `minimum` is smaller.
+    #[error("{what} must be at least {minimum}, got {got}")]
+    BelowMinimum {
+        /// Count name.
+        what: &'static str,
+        /// Smallest accepted value.
+        minimum: usize,
+        /// The rejected value.
+        got: usize,
+    },
+    /// A count that must be at most `maximum` is larger.
+    #[error("{what} must be at most {maximum}, got {got}")]
+    AboveMaximum {
+        /// Count name.
+        what: &'static str,
+        /// Largest accepted value.
+        maximum: usize,
+        /// The rejected value.
+        got: usize,
+    },
     /// An array is not contiguous in memory.
     #[error("{what} is not contiguous")]
     NotContiguous {

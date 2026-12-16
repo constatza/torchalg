@@ -49,10 +49,12 @@
 #![forbid(unsafe_code)]
 
 mod block;
+mod damped;
 mod deflation;
 
 use block::BlockStage;
 pub use block::{BlockScratch, pcg_block};
+pub use damped::damped_block;
 pub use deflation::Deflation;
 use deflation::Projector;
 
@@ -1227,6 +1229,7 @@ mod tests {
         block.iter().skip(j).step_by(k).copied().collect()
     }
 
+    // TODO: reduce walltime or remove; runs over 60 s in a debug build, once per feature set.
     #[test]
     fn block_columns_equal_single_column_runs_bitwise() {
         // Several chunks only at one width: the large case is the slow one.

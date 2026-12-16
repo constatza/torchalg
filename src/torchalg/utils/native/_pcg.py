@@ -339,3 +339,65 @@ def pcg_block_trace(
         torch.get_num_threads(),
     )
     return torch.from_numpy(residuals), torch.from_numpy(iterates)
+
+
+def damped_block(
+    matrix: torch.Tensor,
+    start: torch.Tensor,
+    preconditioner: PcgPreconditioner,
+    sweeps: int,
+    qr_every: int,
+) -> torch.Tensor:
+    """Damped block subspace iteration ``E <- E - M (A E)`` with a thin QR between chunks, whole.
+
+    Runs ``sweeps`` sweeps on ``start``, re-orthonormalising by a thin QR after every
+    ``qr_every`` sweeps (the last chunk may be shorter) and once at the end. The product and
+    the preconditioner apply are those of ``pcg_block``; the QR is faer's Householder QR, so
+    the columns equal LAPACK's up to sign. Runs on the extension's pool of
+    ``torch.get_num_threads()`` threads.
+
+    Cost:
+        ``W = T (2 z w + n w + W_M w) + ceil(T / qr_every) 4 n w^2``,
+        ``Q = T (z (V + w) + 4 V n w + Q_M) + ceil(T / qr_every) 4 V n w``,
+        ``D = T (ceil(log2 m) + 2 + D_M) + ceil(T / qr_every) 4 n w^2``, ``L = 1``,
+        ``S = 0``, for ``T = sweeps`` sweeps, ``w`` columns, ``z = nnz(A)``, ``m`` the longest
+        row and ``W_M``, ``Q_M``, ``D_M`` the cost of one preconditioner apply to one column.
+        Per sweep: the product ``Y = A E`` (``2 z w``), the apply ``M Y`` and the update
+        ``E -= M Y`` (``n w``); per QR the Householder factorisation and the explicit thin
+        ``Q`` (about ``4 n w^2``). The sweeps read ``A`` and the preconditioner's matrices
+        once per block, as ``pcg_block`` does.
+
+        Complexity: ``O(T (z + n) w + (T / qr_every) n w^2)`` time plus the preconditioner,
+        ``O(n w)`` workspace (three blocks, allocated once; each QR allocates inside faer).
+
+        Roofline: the sweeps are as memory-bound as ``pcg_block`` and rise with ``w``; the
+        QR is compute-bound for ``w`` of a few dozen.
+
+        Work-depth: as ``pcg_block`` within a sweep, the ``T`` sweeps are the chain. Each QR
+        runs sequentially (faer ``Par::Seq``, built without rayon), so its depth equals its
+        work, about ``4 n w^2``, not ``w`` steps.
+
+    Args:
+        matrix: float64 CPU CSR system matrix with int32 or int64 indices.
+        start: float64 C-contiguous start block, shape ``(n, w)``, ``w <= n``.
+        preconditioner: The preconditioner ``M``.
+        sweeps: Damping sweeps, ``>= 1``.
+        qr_every: Sweeps between QR passes, ``>= 1``.
+
+    Returns:
+        torch.Tensor: The orthonormal ``(n, w)`` block.
+
+    Raises:
+        ValueError: If the CSR is invalid, ``w`` or a count is below 1, ``w > n``, or an
+            operand has the wrong length.
+    """
+    return torch.from_numpy(
+        _rust.damped_block(
+            _csr(matrix),
+            _view(start),
+            _pcg_preconditioner_arg(preconditioner),
+            sweeps,
+            qr_every,
+            torch.get_num_threads(),
+        )
+    )

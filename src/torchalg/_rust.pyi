@@ -363,6 +363,16 @@ def pcg_block(
 ) -> F64:
     """Return the ``(n, k)`` iterate after exactly ``iterations`` batched PCG steps from zero on the C-contiguous block ``b``, reusing ``scratch``'s blocks. Raises ``RuntimeError`` if another call holds ``scratch``."""
 
+def damped_block(
+    matrix: CsrArg,
+    start: F64,
+    preconditioner: PcgPreconditionerArg,
+    sweeps: int,
+    qr_every: int,
+    threads: int,
+) -> F64:
+    """Return the orthonormal ``(n, w)`` block of ``sweeps`` sweeps ``E <- E - M (A E)`` on the C-contiguous block ``start``, with a thin QR after every ``qr_every`` sweeps and at the end."""
+
 def pcg_block_trace(
     matrix: CsrArg,
     b: F64,

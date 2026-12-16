@@ -73,6 +73,8 @@ impl From<NativeError> for PyErr {
             NativeError::Allocation { .. } => PyMemoryError::new_err(e.to_string()),
             NativeError::Length { .. }
             | NativeError::Empty { .. }
+            | NativeError::BelowMinimum { .. }
+            | NativeError::AboveMaximum { .. }
             | NativeError::NegativeIndex { .. }
             | NativeError::RowPointer { .. }
             | NativeError::Column { .. }
