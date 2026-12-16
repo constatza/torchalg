@@ -48,10 +48,13 @@ def compact_csr_indices(matrix: torch.Tensor) -> torch.Tensor:
 @tensor_memo
 def _narrowed(matrix: torch.Tensor) -> torch.Tensor:
     # Same structure as the valid input; checking it would add O(nnz) to the setup.
+    # ``values()`` is a view whose ``_base`` is ``matrix``: kept in the memo entry it would
+    # pin its own key, so the entry's finalizer never runs and every narrowed matrix leaks.
+    # ``detach()`` shares the storage and the version counter without that base reference.
     return torch.sparse_csr_tensor(
         matrix.crow_indices().to(torch.int32),
         matrix.col_indices().to(torch.int32),
-        matrix.values(),
+        matrix.values().detach(),
         matrix.shape,
         check_invariants=False,
     )

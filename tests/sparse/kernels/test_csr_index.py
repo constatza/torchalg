@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import gc
+import weakref
+
 import pytest
 import torch
 
@@ -74,3 +77,12 @@ class TestNarrowOnce:
         assert torch.equal(before.crow_indices(), after.crow_indices())
         assert torch.equal(before.col_indices(), after.col_indices())
         assert torch.equal(before.values(), after.values())
+
+    def test_memo_entry_does_not_keep_the_matrix_alive(self, poisson_2d_csr: torch.Tensor) -> None:
+        matrix = poisson_2d_csr.clone()
+        reference = weakref.ref(matrix)
+        compact_csr_indices(matrix)
+        del matrix
+        gc.collect()
+
+        assert reference() is None
