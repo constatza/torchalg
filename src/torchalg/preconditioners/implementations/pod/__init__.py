@@ -24,17 +24,17 @@ Public API:
           solve-time relaxation strategies.
 
     Core (for custom wiring, e.g. via AMGPreconditioner directly):
-        - PODCoarseningStrategy: Built from a fitted basis ``Phi_r``; projects a
+        - PODCoarseningStrategy: Built from a fitted ``CoarseBasis`` ``Phi_r``; projects a
           strided or sparse-CSR fine-grid matrix onto it. Satisfies the
           ``CoarseningStrategy`` protocol and has no unfitted state.
-        - compute_pod_basis: Pure function fitting the truncated POD basis
-          (snapshot method) from a snapshot ensemble, with an optional
-          per-snapshot ``row_scales`` for weighted POD and an optional SPD
-          ``inner_product`` for energy-weighted POD.
+        - fit_pod: Pure function fitting the truncated POD basis (snapshot method) from a
+          validated ``Snapshots`` ensemble; a weighted covariance is ``Snapshots.scaled(row_scales)``
+          and a ``WeightedInnerProduct`` method gives energy-weighted POD.
 
-    Snapshot weighting (``.weighting``, for the ``row_scales`` argument):
+    Snapshot weighting (``.weighting``, the scales for ``Snapshots.scaled``):
         - power_norm_scales: Row scale interpolating between raw and
-          L2/A-normalized snapshots.
+          L2/A-normalized snapshots; ``norm`` is ``L2Norm()`` or ``EnergyNorm(WeightedInnerProduct(matrix))``
+          (``RowNorm``).
         - smoother_persistence_scales: Row scale by how well each snapshot
           survives weighted-Jacobi damping.
         - l2_row_norms / energy_row_norms: The underlying per-row norms.
@@ -59,11 +59,14 @@ References:
       arXiv:2207.02543, 2022).
 """
 
-from torchalg.utils.pod_basis import BasisRoute, compute_pod_basis
+from torchalg.utils.pod_basis import BasisRoute, fit_pod
 
 from .coarsening import PODCoarseningStrategy
 from .variants import pod2g_preconditioner
 from .weighting import (
+    EnergyNorm,
+    L2Norm,
+    RowNorm,
     apply_jacobi_damping,
     apply_jacobi_damping_trajectory,
     energy_row_norms,
@@ -78,12 +81,15 @@ __all__ = [
     # Core
     "PODCoarseningStrategy",
     "BasisRoute",
-    "compute_pod_basis",
+    "fit_pod",
     # Weighting
     "apply_jacobi_damping",
     "apply_jacobi_damping_trajectory",
     "energy_row_norms",
     "l2_row_norms",
+    "EnergyNorm",
+    "L2Norm",
+    "RowNorm",
     "power_norm_scales",
     "smoother_persistence_scales",
 ]

@@ -17,6 +17,8 @@ from torchalg.placement import (
 from torchalg.preconditioners.base import Identity, Placement
 from torchalg.preconditioners.implementations.amg.amg import AMGPreconditioner
 from torchalg.preconditioners.implementations.pod.variants import pod2g_preconditioner
+from torchalg.utils.pod_basis import BasisRoute, FixedRank, fit_pod
+from torchalg.utils.spans import Snapshots
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -66,7 +68,7 @@ def pod2g(test_seed: int) -> AMGPreconditioner:
     snapshots = torch.randn(
         POD_SNAPSHOTS, LATTICE_SIDE**3, generator=generator, dtype=torch.float64
     )
-    return pod2g_preconditioner(snapshots, rank=POD_RANK)
+    return pod2g_preconditioner(fit_pod(Snapshots(snapshots), FixedRank(POD_RANK), BasisRoute.SVD))
 
 
 @pytest.fixture

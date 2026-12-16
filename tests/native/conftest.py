@@ -21,7 +21,8 @@ from torchalg.preconditioners.base import MatrixSetupPreconditioner
 from torchalg.preconditioners.implementations.pod import PODCoarseningStrategy
 from torchalg.sparse.preconditioners.amg.coarse_solve import dense_lu_coarse_solver
 from torchalg.sparse.preconditioners.amg.smoothers import resolve_jacobi_default
-from torchalg.utils.pod_basis import compute_pod_basis
+from torchalg.utils.pod_basis import BasisRoute, FixedRank, fit_pod
+from torchalg.utils.spans import CoarseBasis, Snapshots
 
 
 @pytest.fixture
@@ -278,17 +279,17 @@ type Pod2gBuild = Callable[..., AMGPreconditioner]
 
 
 @pytest.fixture
-def pod_basis(grid_csr: torch.Tensor) -> torch.Tensor:
+def pod_basis(grid_csr: torch.Tensor) -> CoarseBasis:
     """POD basis of seeded snapshots; parity needs a dense basis, not a good one."""
     generator = torch.Generator().manual_seed(11)
     snapshots = torch.randn(
         _POD_SNAPSHOTS, grid_csr.shape[0], generator=generator, dtype=torch.float64
     )
-    return compute_pod_basis(snapshots, _POD_RANK)
+    return fit_pod(Snapshots(snapshots), FixedRank(_POD_RANK), BasisRoute.SVD)
 
 
 @pytest.fixture
-def pod2g(pod_basis: torch.Tensor) -> Pod2gBuild:
+def pod2g(pod_basis: CoarseBasis) -> Pod2gBuild:
     """Builds a hand-built POD-2G ``AMGPreconditioner`` on a matrix, as the benchmark registry.
 
     No preset and no ``export``: the shared cycle must compile it by itself. The smoother

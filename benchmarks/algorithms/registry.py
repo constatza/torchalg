@@ -40,11 +40,7 @@ from torchalg.preconditioners.implementations._masked_factorization import dense
 from torchalg.preconditioners.implementations.amg import vcycle_amg
 from torchalg.preconditioners.implementations.amg.bootcmatch import BootCMatchPreconditioner
 from torchalg.preconditioners.implementations.amg.smoothers import GaussSeidelSmoother
-from torchalg.preconditioners.implementations.pod import (
-    BasisRoute,
-    PODCoarseningStrategy,
-    compute_pod_basis,
-)
+from torchalg.preconditioners.implementations.pod import PODCoarseningStrategy
 from torchalg.sparse.preconditioners.amg.adaptive import (
     AdaptiveSAPreconditioner as SparseAdaptiveSAPreconditioner,
 )
@@ -69,6 +65,8 @@ from torchalg.sparse.preconditioners.ilu import ILUPreconditioner as SparseILUPr
 from torchalg.sparse.preconditioners.jacobi import (
     JacobiPreconditioner as SparseJacobiPreconditioner,
 )
+from torchalg.utils.pod_basis import BasisRoute, FixedRank, fit_pod
+from torchalg.utils.spans import Snapshots
 
 ALGORITHM_SEED = 0
 """Seed handed to every randomized preconditioner so hierarchies are reproducible."""
@@ -192,7 +190,7 @@ def _fixed_cap(iterations: int) -> Callable[[int], int]:
 def _pod_amg(problem: Problem) -> AMGPreconditioner:
     return AMGPreconditioner(
         coarsening=PODCoarseningStrategy(
-            compute_pod_basis(problem.snapshots, POD_RANK, route=BasisRoute.SVD)
+            fit_pod(Snapshots(problem.snapshots), FixedRank(POD_RANK), BasisRoute.SVD)
         ),
         cycle=VCycle(
             resolve_jacobi_default(None, None),
@@ -388,7 +386,9 @@ REGISTRY: tuple[PreconditionerSpec, ...] = (
     PreconditionerSpec(
         "pod2g",
         Tree.DENSE,
-        lambda p: pod2g_preconditioner(p.snapshots, rank=POD_RANK, route=BasisRoute.SVD),
+        lambda p: pod2g_preconditioner(
+            fit_pod(Snapshots(p.snapshots), FixedRank(POD_RANK), BasisRoute.SVD)
+        ),
         _sqrt_cap(12),
         max_n=DENSE_AMG_CAP,
         cap_reason=DENSE_AMG_REASON,

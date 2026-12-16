@@ -146,9 +146,10 @@ DOCUMENTED: list[Documented] = [
         K,
         "BasisRoute",
         "_gram_basis",
-        "compute_pod_basis",
-        "compute_ritz_basis",
+        "fit_pod",
+        "span_of",
     ),
+    *_entries(f"{_UTILS}.span_selection", K, "select_ritz"),
     *_entries(
         f"{_UTILS}.ls_interpolation",
         K,

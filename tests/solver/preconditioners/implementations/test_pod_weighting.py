@@ -5,17 +5,18 @@ the POD-2G snapshot-metrics design in ``dl-experiments``: row-scaling a snapshot
 before an ordinary Euclidean SVD reproduces a weighted covariance
 ``sum_k scale_k^2 e_k e_k^T`` without changing the SVD's inner product, so
 these functions only ever compute a length-``n_samples`` scale vector -
-``compute_pod_basis``'s ``row_scales`` parameter (see ``test_pod.py``) is
+``Snapshots.scaled`` (see ``test_pod.py``) is
 what actually applies it.
 """
 
 from __future__ import annotations
 
-import pytest
 import torch
 
 from torchalg.preconditioners.implementations.amg.smoothers import JacobiSmoother
 from torchalg.preconditioners.implementations.pod.weighting import (
+    EnergyNorm,
+    L2Norm,
     apply_jacobi_damping,
     apply_jacobi_damping_trajectory,
     energy_row_norms,
@@ -23,6 +24,7 @@ from torchalg.preconditioners.implementations.pod.weighting import (
     power_norm_scales,
     smoother_persistence_scales,
 )
+from torchalg.utils.pod_basis import WeightedInnerProduct
 
 # ---------------------------------------------------------------------------
 # l2_row_norms / energy_row_norms
@@ -61,16 +63,18 @@ class TestPowerNormScales:
         torch.testing.assert_close(scales, torch.ones_like(scales))
 
     def test_beta_one_l2_gives_full_normalization(self, poisson_snapshots: torch.Tensor) -> None:
-        """``metric='l2', beta=1`` scale must equal ``1/||e_k||_2``."""
-        scales = power_norm_scales(poisson_snapshots, metric="l2", beta=1.0)
+        """``L2Norm(), beta=1`` scale must equal ``1/||e_k||_2``."""
+        scales = power_norm_scales(poisson_snapshots, norm=L2Norm(), beta=1.0)
         expected = 1.0 / l2_row_norms(poisson_snapshots)
         torch.testing.assert_close(scales, expected)
 
     def test_beta_one_energy_gives_energy_normalization(
         self, poisson_1d: torch.Tensor, poisson_snapshots: torch.Tensor
     ) -> None:
-        """``metric='energy', beta=1`` scale must equal ``1/||e_k||_A``."""
-        scales = power_norm_scales(poisson_snapshots, matrix=poisson_1d, metric="energy", beta=1.0)
+        """``EnergyNorm(A), beta=1`` scale must equal ``1/||e_k||_A``."""
+        scales = power_norm_scales(
+            poisson_snapshots, norm=EnergyNorm(WeightedInnerProduct(poisson_1d)), beta=1.0
+        )
         expected = 1.0 / energy_row_norms(poisson_snapshots, poisson_1d)
         torch.testing.assert_close(scales, expected, atol=1e-6, rtol=1e-6)
 
@@ -87,10 +91,27 @@ class TestPowerNormScales:
         assert torch.all(partial < raw)
         assert torch.all(partial > full)
 
-    def test_metric_energy_without_matrix_raises(self, poisson_snapshots: torch.Tensor) -> None:
-        """``metric='energy'`` needs the system matrix - omitting it is a usage error."""
-        with pytest.raises(ValueError):
-            power_norm_scales(poisson_snapshots, metric="energy", beta=1.0)
+    def test_default_norm_is_l2(self, poisson_snapshots: torch.Tensor) -> None:
+        """Omitting ``norm`` scales by the Euclidean norm."""
+        torch.testing.assert_close(
+            power_norm_scales(poisson_snapshots, beta=0.5),
+            power_norm_scales(poisson_snapshots, norm=L2Norm(), beta=0.5),
+        )
+
+    def test_norms_reproduce_the_row_norm_powers(
+        self, poisson_1d: torch.Tensor, poisson_snapshots: torch.Tensor
+    ) -> None:
+        """``L2Norm`` and ``EnergyNorm`` give ``||e_k||^(-beta)`` for the norm they name."""
+        torch.testing.assert_close(
+            power_norm_scales(poisson_snapshots, norm=L2Norm(), beta=0.5),
+            l2_row_norms(poisson_snapshots).pow(-0.5),
+        )
+        torch.testing.assert_close(
+            power_norm_scales(
+                poisson_snapshots, norm=EnergyNorm(WeightedInnerProduct(poisson_1d)), beta=0.5
+            ),
+            energy_row_norms(poisson_snapshots, poisson_1d).pow(-0.5),
+        )
 
     def test_zero_row_does_not_produce_inf(self, snapshots_with_zero_row: torch.Tensor) -> None:
         """A zero snapshot must be clamped, not divide-by-zero into inf/nan."""

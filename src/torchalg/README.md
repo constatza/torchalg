@@ -100,17 +100,38 @@ Laplacian plus a random diagonal, random `Z`, `k = 5`, damping `1 / rho` exactly
 | 1    | 9.562                   | 9.560                 |
 | 2    | 5.069                   | 5.069                 |
 
-torchalg holds no snapshot generator: every POD entry point (`compute_pod_basis`,
-`compute_ritz_basis`, `pod2g_preconditioner`) takes a snapshot block `S` (Ritz also the
+torchalg holds no snapshot generator: every POD entry point (`fit_pod`, `span_of`,
+`select_ritz`) takes a `Snapshots` block `S` (`select_ritz` a `TrialSpan` and the
 matrix `A`), and
-`Deflation` and `PODCoarseningStrategy` take a basis `Z`. Which matrix, right-hand
+`Deflation`, `PODCoarseningStrategy` and `pod2g_preconditioner` take a basis `Z`
+(`CoarseBasis` for the last two). Which matrix, right-hand
 sides or probes the data come from is the caller's choice; the benchmark recipes (CG
 errors, Jacobi probes, converged solutions, sparse CSR only) live in
 `benchmarks/algorithms/snapshots.py`.
 
 `utils/pod_basis.py` converts its public arguments once into closed types: `rank` into
 `FixedRank | EnergyFraction`, and `inner_product` plus `route` into
-`BasisRoute | WeightedInnerProduct`. The internals match both exhaustively.
+`BasisRoute | WeightedInnerProduct` (the weight validates its layout and squareness at
+construction; `fit_pod` checks its shape against the snapshots' dofs). The internals match both
+exhaustively.
+
+`utils/spans.py` holds the validated tensor types of the typed API, each checked once at
+construction: `Snapshots` (finite, non-zero strided `(N, n)` rows, autograd refused),
+`TrialSpan` (a full-column-rank, not necessarily orthonormal basis; dependent columns raise,
+and the span holds nothing else because the Gram factor depends on the Ritz metric) and
+`CoarseBasis` (`(n, r)`, `1 <= r <= n`, finite, autograd refused; the only coarse-space type POD
+coarsening will accept). `Snapshots.scaled(row_scales)` returns a new validated ensemble.
+Callers pass a `RankSpec` (`FixedRank | EnergyFraction`) and a `BasisMethod`
+(`BasisRoute | WeightedInnerProduct`) directly; nothing converts them.
+`pod_basis.fit_pod(snapshots, rank, method)` returns a `CoarseBasis`;
+`pod_basis.span_of(snapshots, route, cutoff)` takes a `TrialRoute` (`SVD | GRAM`) and returns a
+`TrialSpan`, where `cutoff` is `RouteFloor() | SigmaRatio(ratio)`. `utils/span_selection.py`
+`select_ritz(span, A, rank, metric)` (`rank` a `FixedRank`) solves the generalised
+Rayleigh-Ritz problem `H y = mu G y` with the pencil `(H, G)` of the metric, so a
+non-orthonormal trial basis gives an exact `Z^T A Z` diagonal. One floor,
+`gram_min_sigma_ratio(snapshots) = sqrt(45 sqrt(K) eps)`, `K = max(N, n)`, guards the Gram
+routes of both the POD fit and the Ritz trial span: the two-grid correction depends only on `span(Phi)`, whose error scales with
+`eps * lambda_1 / gap(lambda_r, lambda_{r+1})`, a property of the cut rather than the route.
 
 `BatchedPCGSolver` (`batched_cg.py`) runs PCG on the `k` columns of a
 right-hand-side block `B` of shape `(n, k)` against one matrix: one

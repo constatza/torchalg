@@ -31,6 +31,8 @@ from torchalg.preconditioners.implementations.pod.weighting import (
     apply_jacobi_damping,
     smoother_persistence_scales,
 )
+from torchalg.utils.pod_basis import BasisRoute, FixedRank, fit_pod
+from torchalg.utils.spans import Snapshots
 
 
 @pytest.fixture
@@ -235,12 +237,11 @@ class TestPresets:
         snapshots = torch.randn(
             5, 64, generator=torch.Generator().manual_seed(4), dtype=torch_dtype
         )
-        with pytest.raises(TypeError):
-            pod2g_preconditioner(snapshots, rank=3, omega=0.67)  # ty: ignore[unknown-argument]
+        basis = fit_pod(Snapshots(snapshots), FixedRank(3), BasisRoute.SVD)
         residual = torch.ones(64, dtype=torch_dtype)
-        explicit = pod2g_preconditioner(snapshots, rank=3, smoother_omega=0.67)
+        explicit = pod2g_preconditioner(basis, smoother=JacobiSmoother(0.67))
         explicit.setup(poisson_matrix)
-        default = pod2g_preconditioner(snapshots, rank=3)
+        default = pod2g_preconditioner(basis)
         default.setup(poisson_matrix)
         assert not torch.allclose(explicit.apply(residual), default.apply(residual))
 

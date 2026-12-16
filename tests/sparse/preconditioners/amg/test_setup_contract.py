@@ -18,7 +18,7 @@ import torch
 
 from torchalg.multigrid import AMGPreconditioner, VCycle
 from torchalg.preconditioners.base import MatrixSetupPreconditioner
-from torchalg.preconditioners.implementations.pod import PODCoarseningStrategy, compute_pod_basis
+from torchalg.preconditioners.implementations.pod import PODCoarseningStrategy
 from torchalg.sparse.kernels import triangular as triangular_kernel
 from torchalg.sparse.preconditioners.amg import smoothers
 from torchalg.sparse.preconditioners.amg._gauss_seidel import SweepProducts
@@ -32,6 +32,8 @@ from torchalg.sparse.preconditioners.amg.coarse_solve import dense_lu_coarse_sol
 from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelSmoother, JacobiSmoother
 from torchalg.sparse.preconditioners.amg.transfer import SparseTransferOperator
 from torchalg.sparse.preconditioners.amg.variants import vcycle_amg, wcycle_amg
+from torchalg.utils.pod_basis import BasisRoute, FixedRank, fit_pod
+from torchalg.utils.spans import Snapshots
 
 _SPECTRAL_NAME = "approximate_spectral_radius"
 _POD_RANK = 5
@@ -64,7 +66,9 @@ def pod_snapshots_large(poisson_1d_large_dense: torch.Tensor, test_seed: int) ->
 
 def _pod2g(matrix: torch.Tensor, snapshots: torch.Tensor) -> AMGPreconditioner:
     return AMGPreconditioner(
-        coarsening=PODCoarseningStrategy(compute_pod_basis(snapshots, _POD_RANK)),
+        coarsening=PODCoarseningStrategy(
+            fit_pod(Snapshots(snapshots), FixedRank(_POD_RANK), BasisRoute.SVD)
+        ),
         cycle=VCycle(JacobiSmoother(), coarse_solver_factory=dense_lu_coarse_solver),
         n_levels=2,
         linear=True,

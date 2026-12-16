@@ -1,7 +1,7 @@
 """POD snapshot recipes for the benchmarks: CG errors, Jacobi-damped probes, solutions.
 
 Data generation is benchmark-side: ``torchalg`` takes a snapshot block and builds a basis
-from it (``compute_pod_basis``, ``compute_ritz_basis``), and never decides where the data
+from it (``fit_pod``, ``span_of`` and ``select_ritz``), and never decides where the data
 comes from. Every recipe here takes a sparse CSR matrix.
 
 - ``cg_error_snapshots``: ``samples`` probes ``z ~ N(0, I)`` drawn from ``seed``; each is

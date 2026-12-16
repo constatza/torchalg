@@ -6,15 +6,15 @@ import torch
 from torch import nn
 
 from torchalg.utils.dense_transfer import DenseTransferOperator
-from torchalg.utils.grad_mode import reject_autograd
+from torchalg.utils.spans import CoarseBasis
 
 
 class PODCoarseningStrategy(nn.Module):
     """Coarsening onto a fitted POD basis (POD-2G), for dense or sparse-CSR matrices.
 
-    Built from an already fitted basis ``Phi_r`` (see ``compute_pod_basis``), so an
+    Built from an already fitted ``CoarseBasis`` ``Phi_r`` (see ``fit_pod``), so an
     instance is always ready: there is no unfitted state, and ``rank`` is always the
-    basis column count. Fitting is the pure function ``compute_pod_basis``; this class
+    basis column count. Fitting is the pure function ``fit_pod``; this class
     only projects a fine-grid matrix onto the basis.
 
     Subclasses ``nn.Module`` (one buffer, no learnable parameters) purely so the basis
@@ -28,7 +28,7 @@ class PODCoarseningStrategy(nn.Module):
     SpMM for CSR). That is why POD has no sparse sibling, unlike aggregation, whose
     prolongation and coarse matrix are themselves sparse.
 
-        >>> strategy = PODCoarseningStrategy(compute_pod_basis(snapshots, rank=10))
+        >>> strategy = PODCoarseningStrategy(fit_pod(Snapshots(s), FixedRank(10), BasisRoute.SVD))
         >>> a_coarse, transfer = strategy.build_transfer(A)  # A strided or CSR
 
     Cost:
@@ -49,10 +49,7 @@ class PODCoarseningStrategy(nn.Module):
         small share of the cycle, but about half of a sparse-level cycle at ``r`` in the tens.
 
     Args:
-        basis (torch.Tensor): Fitted basis ``Phi_r``, shape ``(n_dofs, r)``, strided.
-
-    Raises:
-        ValueError: If ``basis`` is not a strided 2-D tensor with at least one column.
+        basis (CoarseBasis): Fitted basis ``Phi_r``, shape ``(n_dofs, r)``.
 
     References:
         - Nikolopoulos, S., Kalogeris, I., Papadopoulos, V., & Stavroulakis, G.
@@ -63,24 +60,16 @@ class PODCoarseningStrategy(nn.Module):
 
     """
 
-    def __init__(self, basis: torch.Tensor) -> None:
-        """Hold the fitted basis as a buffer.
+    def __init__(self, basis: CoarseBasis) -> None:
+        """Hold the fitted basis and register its tensor as a buffer.
 
         Args:
-            basis (torch.Tensor): Fitted basis ``Phi_r``, shape ``(n_dofs, r)``, strided.
-
-        Raises:
-            ValueError: If ``basis`` is not a strided 2-D tensor with at least one column.
+            basis (CoarseBasis): Fitted basis ``Phi_r``, shape ``(n_dofs, r)``. It is already
+                validated (finite, autograd-free), so nothing is checked again here.
         """
-        reject_autograd(basis)
-        if basis.layout != torch.strided or basis.ndim != 2 or basis.shape[1] < 1:
-            raise ValueError(
-                "basis must be a strided (n_dofs, r) tensor with r >= 1, got layout "
-                f"{basis.layout} and shape {tuple(basis.shape)}"
-            )
         nn.Module.__init__(self)
         self._basis: torch.Tensor
-        self.register_buffer("_basis", basis)
+        self.register_buffer("_basis", basis.basis)
 
     @property
     def basis(self) -> torch.Tensor:

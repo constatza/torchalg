@@ -14,11 +14,14 @@ from torchalg.preconditioners.implementations.amg import (
     BootstrapAMGPreconditioner,
     GaussSeidelSmoother,
     JacobiSmoother,
+    MultigridSmoother,
     vcycle_amg,
     wcycle_amg,
 )
 from torchalg.preconditioners.implementations.amg.bootcmatch import BootCMatchPreconditioner
 from torchalg.preconditioners.implementations.pod.variants import pod2g_preconditioner
+from torchalg.utils.pod_basis import BasisRoute, FixedRank, fit_pod
+from torchalg.utils.spans import Snapshots
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -54,13 +57,19 @@ class TestSmootherPlacement:
         assert cycle_class(smoother).placement is expected
 
 
+def _pod2g(smoother: MultigridSmoother | None, snapshots: torch.Tensor) -> Preconditioner:
+    """POD-2G on ``snapshots``; ``None`` leaves the preset's default smoother."""
+    basis = fit_pod(Snapshots(snapshots), FixedRank(POD_RANK), BasisRoute.SVD)
+    if smoother is None:
+        return pod2g_preconditioner(basis)
+    return pod2g_preconditioner(basis, smoother=smoother)
+
+
 # Each entry builds a preset around ``smoother``; ``None`` leaves the preset's default.
 _PRESET_FACTORIES: dict[str, Callable[..., Preconditioner]] = {
     "vcycle_amg": lambda smoother, snapshots: vcycle_amg(smoother=smoother),
     "wcycle_amg": lambda smoother, snapshots: wcycle_amg(smoother=smoother),
-    "pod2g": lambda smoother, snapshots: pod2g_preconditioner(
-        snapshots, POD_RANK, smoother=smoother
-    ),
+    "pod2g": _pod2g,
     "adaptive_sa": lambda smoother, snapshots: AdaptiveSAPreconditioner(smoother=smoother),
     "bootstrap": lambda smoother, snapshots: BootstrapAMGPreconditioner(smoother=smoother),
     "bootcmatch": lambda smoother, snapshots: BootCMatchPreconditioner(smoother=smoother),

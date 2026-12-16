@@ -1,14 +1,14 @@
 """Per-snapshot row-scaling schemes for weighted POD.
 
 Scaling snapshot *rows* before an ordinary Euclidean SVD (see
-``compute_pod_basis``'s ``row_scales`` parameter) reproduces a weighted
+``Snapshots.scaled``) reproduces a weighted
 covariance ``sum_k scale_k^2 e_k e_k^T`` without ever changing the SVD's
 inner product - unlike normalizing a snapshot's own magnitude (which merely
 rescales that row uniformly and does not preferentially amplify any of its
 components), *choosing* the per-row scale as a function of the snapshot (or
 of the snapshot and the system matrix) really does change which directions
 the resulting basis favors. Every function here returns only that length
-``(n_samples,)`` scale vector; applying it is `compute_pod_basis`'s job.
+``(n_samples,)`` scale vector; applying it is ``Snapshots.scaled``'s job.
 
 References:
     - Nikolopoulos, S., Kalogeris, I., Papadopoulos, V., & Stavroulakis, G.
@@ -20,11 +20,13 @@ References:
 
 from __future__ import annotations
 
-from typing import Literal
+from dataclasses import dataclass
+from typing import assert_never
 
 import torch
 
 from torchalg.utils.energy import energy_dot
+from torchalg.utils.pod_basis import WeightedInnerProduct
 
 from ..amg._test_vectors import apply_jacobi_damping, apply_jacobi_damping_trajectory
 
@@ -33,6 +35,9 @@ __all__ = [
     "apply_jacobi_damping_trajectory",
     "energy_row_norms",
     "l2_row_norms",
+    "EnergyNorm",
+    "L2Norm",
+    "RowNorm",
     "power_norm_scales",
     "smoother_persistence_scales",
 ]
@@ -92,11 +97,34 @@ def energy_row_norms(snapshots: torch.Tensor, matrix: torch.Tensor) -> torch.Ten
     return energy_dot(snapshots, snapshots, matrix).clamp_min(0.0).sqrt()
 
 
+@dataclass(frozen=True, slots=True)
+class L2Norm:
+    """Scale by the Euclidean norm ``||e_k||_2`` of each snapshot."""
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class EnergyNorm:
+    """Scale by the energy norm ``||e_k||_A`` of each snapshot.
+
+    Attributes:
+        weight (WeightedInnerProduct): The SPD system matrix ``A``, shape ``(n_dofs, n_dofs)``,
+            validated once as a weighted inner product.
+    """
+
+    weight: WeightedInnerProduct
+
+
+type RowNorm = L2Norm | EnergyNorm
+"""The norm ``power_norm_scales`` divides each snapshot by."""
+
+DEFAULT_ROW_NORM: RowNorm = L2Norm()
+"""``L2Norm`` carries no data, so one shared instance is safe as a default argument."""
+
+
 def power_norm_scales(
     snapshots: torch.Tensor,
     *,
-    matrix: torch.Tensor | None = None,
-    metric: Literal["l2", "energy"] = "l2",
+    norm: RowNorm = DEFAULT_ROW_NORM,
     beta: float = 1.0,
 ) -> torch.Tensor:
     """Row scale ``||e_k||^(-beta)``, interpolating between raw and fully normalized.
@@ -113,7 +141,7 @@ def power_norm_scales(
         Breakdown: ``beta = 0`` is a fill, with no flops, ``V s`` bytes written, depth 1 and one
         launch.
 
-        Complexity: ``O(s n)`` time for ``l2``, ``O(s n^2)`` for ``energy``; ``O(s)``
+        Complexity: ``O(s n)`` time for ``L2Norm``, ``O(s n^2)`` for ``EnergyNorm``; ``O(s)``
         memory.
 
         Roofline: that of the chosen norm (memory-bound for small ``s``).
@@ -122,28 +150,23 @@ def power_norm_scales(
 
     Args:
         snapshots (torch.Tensor): Snapshot ensemble, shape (n_samples, n_dofs).
-        matrix (torch.Tensor | None): SPD system matrix, required when
-            ``metric="energy"``.
-        metric (Literal["l2", "energy"]): Which norm to scale by.
+        norm (RowNorm): ``L2Norm()`` or ``EnergyNorm(WeightedInnerProduct(matrix))``.
         beta (float): Normalization exponent; 0 disables scaling entirely,
             1 fully normalizes.
 
     Returns:
         torch.Tensor: Shape (n_samples,), per-row scale factor.
-
-    Raises:
-        ValueError: If ``metric="energy"`` and ``matrix`` is not given.
     """
     if beta == 0.0:
         return torch.ones(snapshots.shape[0], dtype=snapshots.dtype, device=snapshots.device)
 
-    match metric:
-        case "l2":
+    match norm:
+        case L2Norm():
             norms = l2_row_norms(snapshots)
-        case "energy":
-            if matrix is None:
-                raise ValueError("power_norm_scales: metric='energy' requires the system matrix.")
-            norms = energy_row_norms(snapshots, matrix)
+        case EnergyNorm(weight=weight):
+            norms = energy_row_norms(snapshots, weight.weight)
+        case _:
+            assert_never(norm)
 
     return norms.clamp_min(_NEAR_ZERO_NORM_TOL).pow(-beta)
 

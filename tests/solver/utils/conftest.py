@@ -14,7 +14,8 @@ import pytest
 import torch
 
 from torchalg.utils import pod_basis as pod_basis_module
-from torchalg.utils.pod_basis import compute_pod_basis
+from torchalg.utils.pod_basis import BasisRoute, FixedRank, fit_pod
+from torchalg.utils.spans import Snapshots
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -101,7 +102,7 @@ def pod_basis(poisson_snapshots: torch.Tensor) -> torch.Tensor:
     Returns:
         torch.Tensor: Phi_r, shape (20, 10).
     """
-    return compute_pod_basis(poisson_snapshots, rank=10)
+    return fit_pod(Snapshots(poisson_snapshots), FixedRank(10), BasisRoute.SVD).basis
 
 
 @pytest.fixture
@@ -366,7 +367,7 @@ def pod_route_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
         return call
 
-    for name in ("_svd_basis", "_gram_basis", "_gram_unorthogonalized_ritz_basis", "_cholesky_qr"):
+    for name in ("_svd_basis", "_gram_basis", "_gram_trial_basis", "_cholesky_qr"):
         real = getattr(pod_basis_module, name)
         monkeypatch.setattr(pod_basis_module, name, recording(name, real))
     return calls
@@ -730,3 +731,264 @@ def int64_csr_laplacian() -> torch.Tensor:
         - torch.diag(torch.ones(n - 1, dtype=torch.float64), -1)
     )
     return dense.to_sparse_csr()
+
+
+# =============================================================================
+# typed span API fixtures (spans / span_selection / fit_pod / span_of)
+# =============================================================================
+
+SPAN_DOFS = 20
+"""Dofs of the dense span fixtures; equal to ``pod_poisson_1d``'s size."""
+SPAN_TRIAL_WIDTH = 5
+"""Columns of the partial-span fixtures."""
+SPAN_RANK = 3
+"""Ritz vectors kept in the span-selection tests."""
+
+
+@pytest.fixture(
+    params=["one_dim", "empty", "nan", "inf", "all_zero", "integer", "sparse_csr"],
+)
+def invalid_snapshot_rows(request: pytest.FixtureRequest) -> torch.Tensor:
+    """One tensor per way ``Snapshots`` must refuse its rows."""
+    rows = torch.ones(4, 6, dtype=torch.float64)
+    match request.param:
+        case "one_dim":
+            return torch.ones(6, dtype=torch.float64)
+        case "empty":
+            return torch.empty(0, 6, dtype=torch.float64)
+        case "nan":
+            rows[1, 2] = float("nan")
+            return rows
+        case "inf":
+            rows[1, 2] = float("inf")
+            return rows
+        case "all_zero":
+            return torch.zeros(4, 6, dtype=torch.float64)
+        case "integer":
+            return torch.ones(4, 6, dtype=torch.int64)
+        case _:
+            return rows.to_sparse_csr()
+
+
+@pytest.fixture
+def grad_snapshot_rows() -> torch.Tensor:
+    """Snapshot rows that require grad."""
+    return torch.ones(4, 6, dtype=torch.float64, requires_grad=True)
+
+
+@pytest.fixture
+def grad_basis() -> torch.Tensor:
+    """A tall ``(SPAN_DOFS, SPAN_TRIAL_WIDTH)`` basis that requires grad."""
+    return torch.ones(SPAN_DOFS, SPAN_TRIAL_WIDTH, dtype=torch.float64, requires_grad=True)
+
+
+@pytest.fixture
+def grad_square_weight() -> torch.Tensor:
+    """A square weight matrix that requires grad."""
+    return torch.eye(SPAN_DOFS, dtype=torch.float64, requires_grad=True)
+
+
+@pytest.fixture
+def integer_weight() -> torch.Tensor:
+    """A square integer matrix: not a floating-point weight."""
+    return torch.eye(SPAN_DOFS, dtype=torch.int64)
+
+
+@pytest.fixture(params=["wrong_length", "all_zero", "nan"])
+def invalid_row_scales(
+    request: pytest.FixtureRequest, poisson_snapshots: torch.Tensor
+) -> torch.Tensor:
+    """Row scales ``Snapshots.scaled`` must refuse: wrong length, or a result that is invalid."""
+    n_samples = poisson_snapshots.shape[0]
+    match request.param:
+        case "wrong_length":
+            return torch.ones(n_samples + 1, dtype=poisson_snapshots.dtype)
+        case "all_zero":
+            return torch.zeros(n_samples, dtype=poisson_snapshots.dtype)
+        case _:
+            scales = torch.ones(n_samples, dtype=poisson_snapshots.dtype)
+            scales[2] = float("nan")
+            return scales
+
+
+@pytest.fixture
+def float32_row_scales(snapshot_row_scales: torch.Tensor) -> torch.Tensor:
+    """``snapshot_row_scales`` in float32: ``Snapshots.scaled`` casts to the rows' dtype."""
+    return snapshot_row_scales.float()
+
+
+@pytest.fixture
+def unit_snapshots() -> torch.Tensor:
+    """One snapshot of one dof: ``K = max(N, n) = 1``."""
+    return torch.ones(1, 1, dtype=torch.float64)
+
+
+LARGE_DOFS = 50176
+"""Dof count of the ``lap2d-n50176`` benchmark target (``224 ** 2``)."""
+
+
+@pytest.fixture
+def large_snapshots() -> torch.Tensor:
+    """One snapshot of ``LARGE_DOFS`` dofs: ``K = LARGE_DOFS``."""
+    return torch.ones(1, LARGE_DOFS, dtype=torch.float64)
+
+
+@pytest.fixture
+def two_mode_snapshots_2e7(
+    snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+) -> torch.Tensor:
+    """Two snapshots of 200 dofs with ``sigma_2 / sigma_1 = 2e-7``: above ``1e-7`` (the floor at
+    ``K = 1``) but below the floor at ``K = 200`` (3.8e-7)."""
+    return snapshots_with_spectrum([1.0, 2e-7], 2)
+
+
+@pytest.fixture
+def orthonormal_columns(test_seed: int) -> torch.Tensor:
+    """Seeded ``(20, 5)`` matrix with orthonormal columns."""
+    generator = torch.Generator().manual_seed(test_seed)
+    q, _ = torch.linalg.qr(
+        torch.randn(SPAN_DOFS, SPAN_TRIAL_WIDTH, dtype=torch.float64, generator=generator)
+    )
+    return q
+
+
+@pytest.fixture
+def dependent_columns(orthonormal_columns: torch.Tensor) -> torch.Tensor:
+    """``orthonormal_columns`` with the last column replaced by a copy of the second."""
+    basis = orthonormal_columns.clone()
+    basis[:, -1] = basis[:, 1]
+    return basis
+
+
+@pytest.fixture(params=["one_dim", "empty", "sparse_csr"])
+def invalid_basis_layout(request: pytest.FixtureRequest) -> torch.Tensor:
+    """A basis that is not a non-empty strided 2-D tensor."""
+    match request.param:
+        case "one_dim":
+            return torch.ones(SPAN_DOFS, dtype=torch.float64)
+        case "empty":
+            return torch.empty(SPAN_DOFS, 0, dtype=torch.float64)
+        case _:
+            return torch.eye(SPAN_DOFS, dtype=torch.float64).to_sparse_csr()
+
+
+@pytest.fixture
+def wide_basis() -> torch.Tensor:
+    """More columns than rows: ``(3, 5)``."""
+    return torch.ones(3, SPAN_TRIAL_WIDTH, dtype=torch.float64)
+
+
+@pytest.fixture(params=[(0, 0, float("nan")), (0, -1, float("inf"))], ids=["nan-first", "inf-last"])
+def nonfinite_basis(
+    orthonormal_columns: torch.Tensor, request: pytest.FixtureRequest
+) -> torch.Tensor:
+    """``orthonormal_columns`` with one NaN in the first column or one Inf in the last."""
+    row, column, value = request.param
+    basis = orthonormal_columns.clone()
+    basis[row, column] = value
+    return basis
+
+
+@pytest.fixture
+def two_mode_snapshots_1e5(
+    snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+) -> torch.Tensor:
+    """Two snapshots with ``sigma_2 / sigma_1 = 1e-5``: the old POD Gram guard refused them."""
+    return snapshots_with_spectrum([1.0, 1e-5], 2)
+
+
+@pytest.fixture
+def two_mode_snapshots_1e8(
+    snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+) -> torch.Tensor:
+    """Two snapshots with ``sigma_2 / sigma_1 = 1e-8``: below the Gram floor."""
+    return snapshots_with_spectrum([1.0, 1e-8], 2)
+
+
+@pytest.fixture
+def mild_row_scales(mild_snapshots: torch.Tensor) -> torch.Tensor:
+    """Distinct positive row scales for ``mild_snapshots``."""
+    return torch.linspace(0.5, 2.0, mild_snapshots.shape[0], dtype=mild_snapshots.dtype)
+
+
+@pytest.fixture
+def full_span_basis(test_seed: int) -> torch.Tensor:
+    """Seeded orthonormal ``(20, 20)`` basis of the whole space."""
+    generator = torch.Generator().manual_seed(test_seed)
+    q, _ = torch.linalg.qr(
+        torch.randn(SPAN_DOFS, SPAN_DOFS, dtype=torch.float64, generator=generator)
+    )
+    return q
+
+
+@pytest.fixture
+def skewed_full_span_basis(full_span_basis: torch.Tensor, test_seed: int) -> torch.Tensor:
+    """``full_span_basis`` times a seeded invertible upper-triangular matrix: same span, columns
+    deliberately neither orthonormal nor equally scaled."""
+    generator = torch.Generator().manual_seed(test_seed + 1)
+    upper = 0.2 * torch.triu(
+        torch.randn(SPAN_DOFS, SPAN_DOFS, dtype=torch.float64, generator=generator), diagonal=1
+    )
+    upper.diagonal().copy_(torch.linspace(0.5, 3.0, SPAN_DOFS, dtype=torch.float64))
+    return full_span_basis @ upper
+
+
+@pytest.fixture
+def lowest_eigenvectors(pod_poisson_1d: torch.Tensor) -> torch.Tensor:
+    """The ``SPAN_RANK`` smallest eigenvectors of ``pod_poisson_1d`` from a dense ``eigh``."""
+    _, vectors = torch.linalg.eigh(pod_poisson_1d)
+    return vectors[:, :SPAN_RANK]
+
+
+MILD_SAMPLES = 40
+"""Snapshot count of the well-conditioned Gram fixtures (their dofs are 200)."""
+
+
+@pytest.fixture
+def mild_spectrum() -> list[float]:
+    """Geometric singular values ``0.8**i``: the Gram route's accuracy bound holds."""
+    return [0.8**i for i in range(MILD_SAMPLES)]
+
+
+@pytest.fixture
+def mild_snapshots(
+    snapshots_with_spectrum: Callable[[list[float], int], torch.Tensor],
+    mild_spectrum: list[float],
+) -> torch.Tensor:
+    """``MILD_SAMPLES`` snapshots of ``mild_spectrum``."""
+    return snapshots_with_spectrum(mild_spectrum, MILD_SAMPLES)
+
+
+@pytest.fixture
+def mild_singular_values(mild_snapshots: torch.Tensor) -> torch.Tensor:
+    """Singular values of ``mild_snapshots`` from a dense thin SVD (the POD oracle)."""
+    return torch.linalg.svdvals(mild_snapshots)
+
+
+@pytest.fixture
+def mild_right_vectors(mild_snapshots: torch.Tensor) -> torch.Tensor:
+    """Right singular vectors of ``mild_snapshots`` as columns, shape ``(n, k)`` (dense SVD)."""
+    return torch.linalg.svd(mild_snapshots, full_matrices=False).Vh.mT.contiguous()
+
+
+@pytest.fixture
+def scaled_poisson_right_vectors(
+    poisson_snapshots: torch.Tensor, snapshot_row_scales: torch.Tensor
+) -> torch.Tensor:
+    """Right singular vectors of the row-scaled ``poisson_snapshots`` (dense SVD oracle)."""
+    scaled = poisson_snapshots * snapshot_row_scales.unsqueeze(-1)
+    return torch.linalg.svd(scaled, full_matrices=False).Vh.mT.contiguous()
+
+
+@pytest.fixture
+def poisson_ritz_oracle(
+    poisson_snapshots: torch.Tensor, pod_poisson_1d: torch.Tensor
+) -> torch.Tensor:
+    """The 3 smallest Ritz vectors of ``pod_poisson_1d`` on span(``poisson_snapshots``).
+
+    Independent of the routes: the span basis is a dense QR of ``S^T`` and the Ritz problem a
+    dense ``eigh`` of ``Q^T A Q``.
+    """
+    q, _ = torch.linalg.qr(poisson_snapshots.mT)
+    _, vectors = torch.linalg.eigh(q.mT @ pod_poisson_1d @ q)
+    return q @ vectors[:, :3]

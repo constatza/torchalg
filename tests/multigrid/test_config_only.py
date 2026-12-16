@@ -25,7 +25,7 @@ from torchalg.preconditioners.implementations.amg import (
     JacobiSmoother,
     vcycle_amg,
 )
-from torchalg.preconditioners.implementations.pod import PODCoarseningStrategy, compute_pod_basis
+from torchalg.preconditioners.implementations.pod import PODCoarseningStrategy
 from torchalg.sparse.preconditioners.amg.adaptive import (
     AdaptiveSAPreconditioner as SparseAdaptiveSAPreconditioner,
 )
@@ -37,6 +37,8 @@ from torchalg.sparse.preconditioners.amg.smoothers import (
     resolve_jacobi_default as sparse_resolve_jacobi_default,
 )
 from torchalg.sparse.preconditioners.amg.variants import vcycle_amg as sparse_vcycle_amg
+from torchalg.utils.pod_basis import BasisRoute, FixedRank, fit_pod
+from torchalg.utils.spans import Snapshots
 
 GRID_SIDE = 12
 STRENGTH_THETA = 0.0
@@ -48,12 +50,14 @@ type Config = Callable[[torch.Tensor], MatrixSetupPreconditioner]
 
 
 def _dense_pod(snapshots: torch.Tensor) -> MatrixSetupPreconditioner:
-    return pod2g_preconditioner(snapshots, rank=POD_RANK)
+    return pod2g_preconditioner(fit_pod(Snapshots(snapshots), FixedRank(POD_RANK), BasisRoute.SVD))
 
 
 def _sparse_pod(snapshots: torch.Tensor) -> MatrixSetupPreconditioner:
     return AMGPreconditioner(
-        coarsening=PODCoarseningStrategy(compute_pod_basis(snapshots, POD_RANK)),
+        coarsening=PODCoarseningStrategy(
+            fit_pod(Snapshots(snapshots), FixedRank(POD_RANK), BasisRoute.SVD)
+        ),
         cycle=VCycle(
             sparse_resolve_jacobi_default(None, None),
             n_pre=2,

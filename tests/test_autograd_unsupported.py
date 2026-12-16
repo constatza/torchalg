@@ -16,7 +16,9 @@ from torchalg.multigrid import AMGPreconditioner, Compiled, PreparedHierarchy, R
 from torchalg.preconditioners.implementations.pod import PODCoarseningStrategy
 from torchalg.sparse.preconditioners.amg.variants import vcycle_amg
 from torchalg.sparse.preconditioners.jacobi import JacobiPreconditioner
-from torchalg.utils.pod_basis import compute_pod_basis, compute_ritz_basis
+from torchalg.utils.pod_basis import BasisRoute, FixedRank, fit_pod
+from torchalg.utils.span_selection import Euclidean, select_ritz
+from torchalg.utils.spans import CoarseBasis, Snapshots, TrialSpan
 from torchalg.utils.spectral import approximate_spectral_radius
 
 _SIDE = 6
@@ -67,7 +69,14 @@ def tracked_snapshots(snapshots: torch.Tensor) -> torch.Tensor:
 @pytest.fixture
 def tracked_basis(snapshots: torch.Tensor) -> torch.Tensor:
     """A POD basis requiring grad."""
-    return compute_pod_basis(snapshots, _RANK).clone().requires_grad_()
+    basis = fit_pod(Snapshots(snapshots), FixedRank(_RANK), BasisRoute.SVD).basis
+    return basis.clone().requires_grad_()
+
+
+@pytest.fixture
+def rhs_basis(rhs: torch.Tensor) -> torch.Tensor:
+    """A one-column POD basis of ``rhs``."""
+    return fit_pod(Snapshots(rhs[None]), FixedRank(1), BasisRoute.SVD).basis
 
 
 type Call = Callable[[], object]
@@ -80,6 +89,7 @@ def solve_calls(
     tracked_matrix: torch.Tensor,
     tracked_rhs: torch.Tensor,
     tracked_basis: torch.Tensor,
+    rhs_basis: torch.Tensor,
 ) -> dict[str, Call]:
     """Every solve entry point, each given one tracked operand ."""
     block = torch.stack([rhs, rhs], dim=1)
@@ -94,17 +104,17 @@ def solve_calls(
             matrix, rhs, deflation=Deflation.build(matrix, tracked_basis)
         ),
         "deflated-matrix": lambda: deflated_pcg(
-            tracked_matrix, rhs, deflation=Deflation.build(matrix, compute_pod_basis(rhs[None], 1))
+            tracked_matrix, rhs, deflation=Deflation.build(matrix, rhs_basis)
         ),
         "deflated-rhs": lambda: deflated_pcg(
             matrix,
             tracked_rhs,
-            deflation=Deflation.build(matrix, compute_pod_basis(rhs[None], 1)),
+            deflation=Deflation.build(matrix, rhs_basis),
         ),
         "deflated-x0": lambda: deflated_pcg(
             matrix,
             rhs,
-            deflation=Deflation.build(matrix, compute_pod_basis(rhs[None], 1)),
+            deflation=Deflation.build(matrix, rhs_basis),
             x0=tracked_rhs,
         ),
         "batched-solve": lambda: BatchedPCGSolver().solve(tracked_matrix, block, iterations=2),
@@ -144,14 +154,19 @@ def test_preconditioner_setup_raises(tracked_matrix: torch.Tensor) -> None:
 
 
 def test_pod_inputs_raise(
-    matrix: torch.Tensor, tracked_snapshots: torch.Tensor, tracked_basis: torch.Tensor
+    snapshots: torch.Tensor,
+    tracked_matrix: torch.Tensor,
+    tracked_snapshots: torch.Tensor,
+    tracked_basis: torch.Tensor,
 ) -> None:
     with pytest.raises(AutogradUnsupported):
-        compute_pod_basis(tracked_snapshots, _RANK)
+        Snapshots(tracked_snapshots)
     with pytest.raises(AutogradUnsupported):
-        compute_ritz_basis(tracked_snapshots, matrix, _RANK)
+        TrialSpan(tracked_snapshots.mT)
     with pytest.raises(AutogradUnsupported):
-        PODCoarseningStrategy(tracked_basis)
+        select_ritz(TrialSpan(snapshots.mT), tracked_matrix, FixedRank(_RANK), Euclidean())
+    with pytest.raises(AutogradUnsupported):
+        PODCoarseningStrategy(CoarseBasis(tracked_basis))
 
 
 def test_spectral_radius_raises(tracked_matrix: torch.Tensor) -> None:

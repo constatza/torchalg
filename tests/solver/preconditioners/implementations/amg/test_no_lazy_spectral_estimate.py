@@ -22,6 +22,8 @@ from torchalg.preconditioners.implementations.amg import (
 from torchalg.preconditioners.implementations.amg.bootcmatch import BootCMatchPreconditioner
 from torchalg.preconditioners.implementations.pod import pod2g_preconditioner
 from torchalg.utils import spectral
+from torchalg.utils.pod_basis import BasisRoute, FixedRank, fit_pod
+from torchalg.utils.spans import Snapshots
 
 POISSON_SIZE = 64
 POD_RANK = 3
@@ -56,7 +58,7 @@ def _pod(matrix: torch.Tensor) -> MatrixSetupPreconditioner:
         generator=torch.Generator().manual_seed(4),
         dtype=matrix.dtype,
     )
-    return pod2g_preconditioner(snapshots, rank=POD_RANK)
+    return pod2g_preconditioner(fit_pod(Snapshots(snapshots), FixedRank(POD_RANK), BasisRoute.SVD))
 
 
 PRESETS: dict[str, PresetBuilder] = {

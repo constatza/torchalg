@@ -18,8 +18,11 @@ import pytest
 import torch
 
 from torchalg.preconditioners.base import Placement, PreconditionerContext
-from torchalg.preconditioners.implementations.pod import compute_pod_basis
+from torchalg.preconditioners.implementations.amg import AMGPreconditioner, JacobiSmoother, VCycle
+from torchalg.preconditioners.implementations.pod import PODCoarseningStrategy
 from torchalg.preconditioners.ports import PredictorPort
+from torchalg.utils.pod_basis import BasisRoute, FixedRank, fit_pod
+from torchalg.utils.spans import CoarseBasis, Snapshots
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -435,7 +438,45 @@ def pod_basis(poisson_snapshots: torch.Tensor) -> torch.Tensor:
     Returns:
         torch.Tensor: Phi_r, shape (20, 10).
     """
-    return compute_pod_basis(poisson_snapshots, rank=10)
+    return fit_pod(Snapshots(poisson_snapshots), FixedRank(10), BasisRoute.SVD).basis
+
+
+@pytest.fixture
+def pod_coarse_basis(pod_basis: torch.Tensor) -> CoarseBasis:
+    """``pod_basis`` wrapped as the validated ``CoarseBasis`` the POD coarsening takes."""
+    return CoarseBasis(pod_basis)
+
+
+@pytest.fixture
+def pod2g_reference(pod_coarse_basis: CoarseBasis, poisson_1d: torch.Tensor) -> AMGPreconditioner:
+    """POD-2G wired by hand from ``AMGPreconditioner`` parts, set up on ``poisson_1d``.
+
+    The expected result for ``pod2g_preconditioner(pod_coarse_basis)``: same basis, weighted
+    Jacobi with the spectral damping, two pre- and two post-smoothing steps, two levels.
+    """
+    return AMGPreconditioner(
+        coarsening=PODCoarseningStrategy(pod_coarse_basis),
+        cycle=VCycle(JacobiSmoother(), n_pre=2, n_post=2),
+        n_levels=2,
+        linear=True,
+    ).setup(poisson_1d)
+
+
+@pytest.fixture
+def dense_svd_pod2g_reference(
+    poisson_snapshots: torch.Tensor, poisson_1d: torch.Tensor
+) -> AMGPreconditioner:
+    """POD-2G wired by hand from the leading 10 right singular vectors of a dense SVD.
+
+    Independent of ``fit_pod``: the basis is ``torch.linalg.svd`` of ``poisson_snapshots``.
+    """
+    _, _, vh = torch.linalg.svd(poisson_snapshots, full_matrices=False)
+    return AMGPreconditioner(
+        coarsening=PODCoarseningStrategy(CoarseBasis(vh[:10].mT.contiguous())),
+        cycle=VCycle(JacobiSmoother(), n_pre=2, n_post=2),
+        n_levels=2,
+        linear=True,
+    ).setup(poisson_1d)
 
 
 @pytest.fixture
@@ -514,24 +555,6 @@ def poisson_1d_any_layout(request: pytest.FixtureRequest, poisson_1d: torch.Tens
         torch.Tensor: ``poisson_1d`` in the requested layout.
     """
     return poisson_1d if request.param == "strided" else poisson_1d.to_sparse_csr()
-
-
-@pytest.fixture(params=["one_dimensional", "no_columns", "sparse_csr"])
-def invalid_pod_basis(request: pytest.FixtureRequest, pod_basis: torch.Tensor) -> torch.Tensor:
-    """A tensor ``PODCoarseningStrategy`` must reject as a basis.
-
-    Args:
-        request: Parametrization request carrying the defect name.
-        pod_basis: Valid (20, 10) POD basis fixture.
-
-    Returns:
-        torch.Tensor: A 1-D column, a (20, 0) basis, or a sparse-CSR basis.
-    """
-    if request.param == "one_dimensional":
-        return pod_basis[:, 0]
-    if request.param == "no_columns":
-        return pod_basis[:, :0]
-    return pod_basis.to_sparse_csr()
 
 
 @pytest.fixture

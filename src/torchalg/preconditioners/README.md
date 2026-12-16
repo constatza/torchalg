@@ -37,32 +37,36 @@ loading (`PredictorAdapter`) is the caller's job. Ownership follows from that:
 the caller releases the predictor, and the preconditioner never calls
 `cleanup()`, so a predictor can be shared by several preconditioners.
 
-`PODCoarseningStrategy(basis)` is built from an already fitted basis, so an
-instance has no unfitted state: fitting is the pure function
-`compute_pod_basis`, and `rank` is the basis column count. The basis is a
+`PODCoarseningStrategy(basis)` takes a `CoarseBasis` (`torchalg.utils.spans`, validated
+once at construction), so an instance has no unfitted state: fitting is the pure function
+`fit_pod`, and `rank` is the basis column count. The basis is a
 registered buffer, so a checkpointed strategy is rebuilt with
-`PODCoarseningStrategy(torch.empty(n_dofs, rank))` plus `load_state_dict`,
+`PODCoarseningStrategy(CoarseBasis(torch.zeros(n_dofs, rank)))` plus `load_state_dict`,
 without recomputing the SVD. One class serves dense and sparse-CSR matrices:
 the basis, the coarse matrix `Phi^T (A Phi)` and the transfer are dense
 whatever the layout of `A`, so there is no sparse POD sibling.
-`pod2g_preconditioner` takes `snapshots` and fits the basis internally.
+`pod2g_preconditioner(basis, *, smoother, n_pre, n_post)` takes a fitted `CoarseBasis` and
+is always two-level; it does not fit.
 
 The snapshots are the caller's: the benchmark recipes (CG errors, Jacobi probes,
 converged solutions) live in `benchmarks/algorithms/snapshots.py`. Row scaling of a
-given block stays with `compute_pod_basis(row_scales=...)` and `pod.weighting`.
+given block stays with `Snapshots.scaled(row_scales)` and `pod.weighting`.
 
-`utils.pod_basis.compute_ritz_basis(snapshots, A, rank, route=..., min_sigma_ratio=...)` is
-the Ritz alternative to the POD fit. Its trial space is the leading orthonormal directions of
-span(S) with `sigma_i / sigma_1 > min_sigma_ratio`, computed by one `BasisRoute`, never a mix.
-`BasisRoute.SVD` (the default) takes them from the thin SVD with floor `max(N, n) eps`.
-`BasisRoute.GRAM` takes them from the Gram eigenvectors, back-projected and re-orthonormalised
-by one Cholesky-QR pass, with floor `1e-7`; below the floor the Gram eigenvalues are rounding
-noise. `BasisRoute.GRAM_UNORTHOGONALIZED` takes the same directions with no Cholesky-QR pass,
-so they have full column rank but are not orthonormal (Gram deviation `eps / q`, measured
-`1.8e-3` at the floor on the graded set); same floor. A cutoff below a route's floor, or at or
-above 1, is refused. `None` takes the floor.
-It takes `eigh(Q^T A Q)` and maps the `rank` eigenvectors of smallest Ritz value back,
-`Z = Q Y_c` (orthonormal, `Z^T A Z` diagonal); `rank` above the trial dimension is refused. POD keeps the directions of largest snapshot
+`span_selection.select_ritz(span_of(snapshots, route, cutoff), A, FixedRank(r), Euclidean())` is
+the Ritz alternative to the POD fit. Its trial space is the leading directions of
+span(S) with `sigma_i / sigma_1 > cutoff`, computed by one `TrialRoute`, never a mix.
+`TrialRoute.SVD` takes them from the thin SVD with floor `max(N, n) eps`; the columns are
+orthonormal. `TrialRoute.GRAM` takes them from the Gram eigenvectors, back-projected, with no
+Cholesky-QR pass (`select_ritz` absorbs the Gram matrix of the trial basis, so one would be
+redundant), with floor `gram_min_sigma_ratio(snapshots) = sqrt(45 sqrt(K) eps)`, `K = max(N, n)`
+(the same floor guards the POD Gram routes); below it the Gram eigenvalues are rounding
+noise. The columns have full column rank but are not orthonormal (Gram deviation `eps / q`,
+measured `1.8e-3` at the floor on the graded set). A cutoff below a route's floor, or at or
+above 1, is refused. `RouteFloor()` takes the floor.
+It solves `H y = mu G y` with `H = Q^T A Q` and `G = Q^T Q = R^T R` (the pencil comes from the
+metric): `eigh(R^-T H R^-1)` gives `V`, and the `rank` eigenvectors of smallest Ritz value map back,
+`Z = Q R^-1 V_c` (orthonormal, `Z^T A Z` diagonal); `rank` above the trial dimension is
+refused. POD keeps the directions of largest snapshot
 energy; Ritz keeps the snapshot-space approximations of the lowest modes of `A`. When the
 snapshots resolve the whole space it returns the exact smallest eigenvectors. Either basis
 feeds `PODCoarseningStrategy` or `deflation.Deflation`.
@@ -82,15 +86,15 @@ GEMM (`2 nnz r + 2 n r^2` flops); the symmetric half saves 23% of the flops
 but measured slower (15 launches against 2), so it needs a triangular-output
 GEMM kernel first.
 
-`compute_pod_basis` takes an optional `row_scales`
-(shape `(n_samples,)`), multiplied into each snapshot row before the SVD.
+`Snapshots.scaled(row_scales)` (shape `(n_samples,)`) multiplies each snapshot row by its scale
+before `fit_pod`; the result is validated again (zero or NaN scales raise).
 Because row scaling only touches the sample axis, `snapshots'^T snapshots' =
 sum_k row_scales_k^2 e_k e_k^T` - a weighted covariance - without ever
 changing the SVD's (Euclidean) inner product or requiring a
 back-transform of the returned basis. `pod.weighting` computes that vector
 for three schemes: `power_norm_scales` (row scale `||e_k||^(-beta)`, `beta=0`
-raw / `beta=1` fully normalized / in between interpolates, `metric="l2"` or
-`"energy"`), `smoother_persistence_scales` (row scale by how much of a snapshot's
+raw / `beta=1` fully normalized / in between interpolates; `norm=L2Norm()` or
+`EnergyNorm(WeightedInnerProduct(matrix))`), `smoother_persistence_scales` (row scale by how much of a snapshot's
 norm survives `steps` weighted-Jacobi sweeps - directions the smoother
 already handles well contribute little), and the `apply_jacobi_damping`
 helper both build on top of (also usable directly by snapshot-generation
@@ -416,9 +420,10 @@ level just refitted and shares the other levels and the coarsest inverse), and
 
 All preset solve cycles accept a `smoother` strategy. `vcycle_amg`,
 `wcycle_amg` and `pod2g_preconditioner` default to weighted Jacobi
-(`(4/3) / rho` for the SA presets, `1 / rho` for POD); supplying both a custom
-smoother and `smoother_omega` is rejected because the damping belongs only to
-the Jacobi default. `AdaptiveSAPreconditioner` (PyAMG's `prepostsmoother`) and
+(`(4/3) / rho` for the SA presets, `1 / rho` for POD); for `vcycle_amg` and
+`wcycle_amg`, supplying both a custom smoother and `smoother_omega` is rejected because
+the damping belongs only to the Jacobi default. `pod2g_preconditioner` has no
+`smoother_omega`: pass `JacobiSmoother(omega)` as `smoother`. `AdaptiveSAPreconditioner` (PyAMG's `prepostsmoother`) and
 `BootstrapAMGPreconditioner` (the solve cycle of [STATUS14] Table 6) default to
 symmetric Gauss-Seidel and have no `smoother_omega`. In both
 adaptive SA and BAMG, this solve-time choice is deliberately isolated from

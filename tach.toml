@@ -40,8 +40,14 @@ depends_on = ["torchalg.execution", "torchalg.models.execution", "torchalg.utils
 path = "torchalg.utils.theta_search"
 depends_on = []
 [[modules]]
+path = "torchalg.utils.spans"
+depends_on = ["torchalg.utils.grad_mode"]
+[[modules]]
+path = "torchalg.utils.span_selection"
+depends_on = ["torchalg.utils.grad_mode", "torchalg.utils.pod_basis", "torchalg.utils.spans", "torchalg.utils.validation"]
+[[modules]]
 path = "torchalg.utils.pod_basis"
-depends_on = ["torchalg.utils.grad_mode", "torchalg.utils.validation"]
+depends_on = ["torchalg.utils.grad_mode", "torchalg.utils.spans", "torchalg.utils.validation"]
 [[modules]]
 path = "torchalg.utils.dense_transfer"
 depends_on = ["torchalg.utils.device"]
@@ -310,13 +316,13 @@ depends_on = ["torchalg.multigrid", "torchalg.preconditioners.base", "torchalg.p
 # POD is an AMG client; AMG may never depend on POD.
 [[modules]]
 path = "torchalg.preconditioners.implementations.pod.coarsening"
-depends_on = ["torchalg.utils.dense_transfer", "torchalg.utils.grad_mode"]
+depends_on = ["torchalg.utils.dense_transfer", "torchalg.utils.spans"]
 [[modules]]
 path = "torchalg.preconditioners.implementations.pod.weighting"
-depends_on = ["torchalg.preconditioners.implementations.amg._test_vectors", "torchalg.utils.energy"]
+depends_on = ["torchalg.preconditioners.implementations.amg._test_vectors", "torchalg.utils.energy", "torchalg.utils.pod_basis"]
 [[modules]]
 path = "torchalg.preconditioners.implementations.pod.variants"
-depends_on = ["torchalg.preconditioners.implementations.amg.amg", "torchalg.preconditioners.implementations.amg.cycle", "torchalg.preconditioners.implementations.amg.smoothers", "torchalg.preconditioners.implementations.pod.coarsening", "torchalg.utils.pod_basis"]
+depends_on = ["torchalg.preconditioners.implementations.amg", "torchalg.preconditioners.implementations.amg.amg", "torchalg.preconditioners.implementations.amg.cycle", "torchalg.preconditioners.implementations.amg.smoothers", "torchalg.preconditioners.implementations.pod.coarsening", "torchalg.utils.spans"]
 [[modules]]
 path = "torchalg.preconditioners.implementations.pod"
 depends_on = ["torchalg.preconditioners.implementations.pod.coarsening", "torchalg.preconditioners.implementations.pod.variants", "torchalg.preconditioners.implementations.pod.weighting", "torchalg.utils.pod_basis"]

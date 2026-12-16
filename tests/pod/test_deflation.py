@@ -23,7 +23,9 @@ from torchalg.preconditioners.implementations.amg.cycle import VCycle
 from torchalg.preconditioners.implementations.amg.smoothers import JacobiSmoother
 from torchalg.preconditioners.implementations.pod import PODCoarseningStrategy
 from torchalg.sparse.preconditioners.amg.smoothers import JacobiSmoother as SparseJacobiSmoother
-from torchalg.utils.pod_basis import compute_ritz_basis
+from torchalg.utils.pod_basis import FixedRank, RouteFloor, TrialRoute, span_of
+from torchalg.utils.span_selection import Euclidean, select_ritz
+from torchalg.utils.spans import CoarseBasis, Snapshots
 
 SOLVE_RTOL = 1e-10
 DEFLATED_COMPONENT_BOUND = 1e-12
@@ -130,9 +132,12 @@ class TestDeflation:
         self, low_mode_problem: LowModeProblem
     ) -> None:
         """The Ritz projection ``Q^T A Q`` of the lowest modes passes the same symmetry test."""
-        basis = compute_ritz_basis(
-            low_mode_problem.basis.mT.contiguous(), low_mode_problem.matrix, LOW_MODE_COUNT
+        span = span_of(
+            Snapshots(low_mode_problem.basis.mT.contiguous()), TrialRoute.SVD, RouteFloor()
         )
+        basis = select_ritz(
+            span, low_mode_problem.matrix, FixedRank(LOW_MODE_COUNT), Euclidean()
+        ).basis
         assert basis.shape == low_mode_problem.basis.shape
 
     def test_non_spd_matrix_raises_linalg_error(
@@ -370,7 +375,7 @@ class TestTangSpectra:
         damping = 1.0 / tang_problem.rho
         orthonormal_basis, _ = torch.linalg.qr(tang_problem.basis)
         pod2g = AMGPreconditioner(
-            coarsening=PODCoarseningStrategy(orthonormal_basis.contiguous()),
+            coarsening=PODCoarseningStrategy(CoarseBasis(orthonormal_basis.contiguous())),
             cycle=VCycle(JacobiSmoother(damping), n_pre=nu, n_post=nu),
         ).setup(matrix)
         smoother = RelaxationPreconditioner(JacobiSmoother(damping), 2 * nu).setup(matrix)
