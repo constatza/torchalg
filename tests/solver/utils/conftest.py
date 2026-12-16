@@ -13,6 +13,12 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 
+from torchalg.multigrid.amg import AMGPreconditioner
+from torchalg.preconditioners.base import Linearity, Preconditioner
+from torchalg.preconditioners.implementations.amg.variants import vcycle_amg
+from torchalg.preconditioners.implementations.callable import CallablePreconditioner
+from torchalg.preconditioners.implementations.jacobi import JacobiPreconditioner
+from torchalg.preconditioners.implementations.linear_operator import LinearOperatorPreconditioner
 from torchalg.utils import pod_basis as pod_basis_module
 from torchalg.utils.pod_basis import BasisRoute, FixedRank, fit_pod
 from torchalg.utils.spans import Snapshots
@@ -992,3 +998,174 @@ def poisson_ritz_oracle(
     q, _ = torch.linalg.qr(poisson_snapshots.mT)
     _, vectors = torch.linalg.eigh(q.mT @ pod_poisson_1d @ q)
     return q @ vectors[:, :3]
+
+
+# =============================================================================
+# Ritz metric fixtures (span_selection: Diagonal / Preconditioned)
+# =============================================================================
+
+JACOBI_OMEGA = 2.0 / 3.0
+"""Damping of the Jacobi smoother whose metric ``D / omega`` the D-Ritz tests use."""
+
+
+@pytest.fixture
+def variable_poisson_1d(test_seed: int) -> torch.Tensor:
+    """Dense 20x20 1D diffusion matrix with seeded coefficients ``k_i`` in ``[1, 10]``.
+
+    ``A_ii = k_i + k_{i+1}``, ``A_{i,i+1} = -k_{i+1}``: SPD with a varying diagonal, so the
+    eigenvectors of ``D^-1 A`` differ from those of ``A`` (they coincide for the constant
+    ``pod_poisson_1d``).
+    """
+    generator = torch.Generator().manual_seed(test_seed)
+    k = 1.0 + 9.0 * torch.rand(SPAN_DOFS + 1, dtype=torch.float64, generator=generator)
+    off_diagonal = -k[1:-1]
+    return torch.diag(k[:-1] + k[1:]) + torch.diag(off_diagonal, 1) + torch.diag(off_diagonal, -1)
+
+
+@pytest.fixture
+def jacobi_metric_diagonal(variable_poisson_1d: torch.Tensor) -> torch.Tensor:
+    """``D / omega`` of ``variable_poisson_1d``: the damped-Jacobi smoother's diagonal."""
+    return variable_poisson_1d.diagonal() / JACOBI_OMEGA
+
+
+@pytest.fixture
+def diagonal_ritz_oracle(
+    variable_poisson_1d: torch.Tensor, jacobi_metric_diagonal: torch.Tensor
+) -> torch.Tensor:
+    """The ``SPAN_RANK`` smallest eigenvectors of ``D^-1 A`` from a dense symmetric ``eigh``.
+
+    ``D^-1/2 A D^-1/2 = V L V^T``, so the eigenvectors of ``D^-1 A`` are ``D^-1/2 V``; no
+    Cholesky pencil is involved.
+    """
+    inverse_root = jacobi_metric_diagonal.rsqrt()
+    scaled = inverse_root.unsqueeze(-1) * variable_poisson_1d * inverse_root
+    _, vectors = torch.linalg.eigh(scaled)
+    return inverse_root.unsqueeze(-1) * vectors[:, :SPAN_RANK]
+
+
+@pytest.fixture
+def dense_spd_preconditioner_matrix(test_seed: int) -> torch.Tensor:
+    """Seeded dense SPD ``(20, 20)`` matrix ``B B^T / 20 + I / 10``: a non-diagonal ``M``."""
+    generator = torch.Generator().manual_seed(test_seed + 2)
+    b = torch.randn(SPAN_DOFS, SPAN_DOFS, dtype=torch.float64, generator=generator)
+    return b @ b.mT / SPAN_DOFS + 0.1 * torch.eye(SPAN_DOFS, dtype=torch.float64)
+
+
+@pytest.fixture
+def dense_spd_preconditioner(
+    dense_spd_preconditioner_matrix: torch.Tensor,
+) -> LinearOperatorPreconditioner:
+    """``dense_spd_preconditioner_matrix`` as a set-up preconditioner with a block ``apply``."""
+    matrix = dense_spd_preconditioner_matrix
+    return LinearOperatorPreconditioner(lambda block: matrix @ block).setup()
+
+
+@pytest.fixture
+def preconditioned_ritz_oracle(
+    dense_spd_preconditioner_matrix: torch.Tensor, variable_poisson_1d: torch.Tensor
+) -> torch.Tensor:
+    """The ``SPAN_RANK`` eigenvectors of ``M A`` with the smallest eigenvalues (dense ``eig``).
+
+    ``M A`` is similar to the SPD ``A^1/2 M A^1/2``, so its eigenvalues are real and positive and
+    the real parts of a general ``eig`` are exact to rounding.
+    """
+    values, vectors = torch.linalg.eig(dense_spd_preconditioner_matrix @ variable_poisson_1d)
+    order = torch.argsort(values.real)[:SPAN_RANK]
+    return vectors[:, order].real.contiguous()
+
+
+@pytest.fixture
+def asymmetric_preconditioner(dense_spd_preconditioner_matrix: torch.Tensor) -> Preconditioner:
+    """``dense_spd_preconditioner_matrix`` plus a skew part: a linear but non-symmetric ``M``."""
+    skew = torch.triu(torch.ones(SPAN_DOFS, SPAN_DOFS, dtype=torch.float64), diagonal=1)
+    matrix = dense_spd_preconditioner_matrix + skew - skew.mT
+    return LinearOperatorPreconditioner(lambda block: matrix @ block).setup()
+
+
+@pytest.fixture
+def jacobi_preconditioner(variable_poisson_1d: torch.Tensor) -> JacobiPreconditioner:
+    """Jacobi ``M = D^-1`` set up on ``variable_poisson_1d``."""
+    return JacobiPreconditioner().setup(variable_poisson_1d)
+
+
+@pytest.fixture
+def unready_preconditioner() -> JacobiPreconditioner:
+    """A Jacobi preconditioner that was never set up."""
+    return JacobiPreconditioner()
+
+
+@pytest.fixture
+def nonlinear_preconditioner() -> CallablePreconditioner:
+    """A set-up preconditioner declared non-linear: it requires flexible CG."""
+    return CallablePreconditioner(lambda block: block, Linearity.NONLINEAR).setup()
+
+
+@pytest.fixture
+def laplacian_2d_vcycle(laplacian_2d: torch.Tensor) -> AMGPreconditioner:
+    """Two-level SA-AMG V-cycle (symmetric Jacobi smoothing) set up on ``laplacian_2d``."""
+    return vcycle_amg(n_levels=2).setup(laplacian_2d)
+
+
+@pytest.fixture(
+    params=[0.0, -1.0, float("nan"), float("inf")], ids=["zero", "negative", "nan", "inf"]
+)
+def invalid_metric_diagonal(request: pytest.FixtureRequest) -> torch.Tensor:
+    """A length-``SPAN_DOFS`` diagonal with one entry that is not finite and positive."""
+    diagonal = torch.ones(SPAN_DOFS, dtype=torch.float64)
+    diagonal[3] = request.param
+    return diagonal
+
+
+@pytest.fixture(params=["two_dim", "empty", "integer", "sparse"])
+def invalid_metric_diagonal_layout(request: pytest.FixtureRequest) -> torch.Tensor:
+    """A diagonal that is not a non-empty strided floating-point vector."""
+    match request.param:
+        case "two_dim":
+            return torch.ones(SPAN_DOFS, 1, dtype=torch.float64)
+        case "empty":
+            return torch.empty(0, dtype=torch.float64)
+        case "integer":
+            return torch.ones(SPAN_DOFS, dtype=torch.int64)
+        case _:
+            return torch.ones(SPAN_DOFS, dtype=torch.float64).to_sparse()
+
+
+@pytest.fixture
+def short_metric_diagonal() -> torch.Tensor:
+    """A positive diagonal one entry shorter than ``SPAN_DOFS``."""
+    return torch.ones(SPAN_DOFS - 1, dtype=torch.float64)
+
+
+@pytest.fixture
+def grad_metric_diagonal() -> torch.Tensor:
+    """A positive diagonal that requires grad."""
+    return torch.ones(SPAN_DOFS, dtype=torch.float64, requires_grad=True)
+
+
+@pytest.fixture
+def float32_orthonormal_columns(orthonormal_columns: torch.Tensor) -> torch.Tensor:
+    """``orthonormal_columns`` in float32."""
+    return orthonormal_columns.float()
+
+
+@pytest.fixture
+def neumann_laplacian_1d() -> torch.Tensor:
+    """Dense 20x20 1D Neumann Laplacian: singular, with the constant vector as its null space."""
+    off_diagonal = -torch.ones(SPAN_DOFS - 1, dtype=torch.float64)
+    diagonal = torch.full((SPAN_DOFS,), 2.0, dtype=torch.float64)
+    diagonal[0] = diagonal[-1] = 1.0
+    return torch.diag(diagonal) + torch.diag(off_diagonal, 1) + torch.diag(off_diagonal, -1)
+
+
+@pytest.fixture
+def constant_column() -> torch.Tensor:
+    """The normalised constant vector as a ``(SPAN_DOFS, 1)`` basis."""
+    return torch.full((SPAN_DOFS, 1), SPAN_DOFS**-0.5, dtype=torch.float64)
+
+
+@pytest.fixture
+def float32_underflowing_diagonal() -> torch.Tensor:
+    """A float64 diagonal, positive, whose entry ``1e-50`` underflows to 0 in float32."""
+    diagonal = torch.ones(SPAN_DOFS, dtype=torch.float64)
+    diagonal[4] = 1e-50
+    return diagonal

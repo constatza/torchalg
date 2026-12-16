@@ -63,13 +63,31 @@ redundant), with floor `gram_min_sigma_ratio(snapshots) = sqrt(45 sqrt(K) eps)`,
 noise. The columns have full column rank but are not orthonormal (Gram deviation `eps / q`,
 measured `1.8e-3` at the floor on the graded set). A cutoff below a route's floor, or at or
 above 1, is refused. `RouteFloor()` takes the floor.
-It solves `H y = mu G y` with `H = Q^T A Q` and `G = Q^T Q = R^T R` (the pencil comes from the
-metric): `eigh(R^-T H R^-1)` gives `V`, and the `rank` eigenvectors of smallest Ritz value map back,
-`Z = Q R^-1 V_c` (orthonormal, `Z^T A Z` diagonal); `rank` above the trial dimension is
-refused. POD keeps the directions of largest snapshot
-energy; Ritz keeps the snapshot-space approximations of the lowest modes of `A`. When the
-snapshots resolve the whole space it returns the exact smallest eigenvectors. Either basis
+It solves `H y = mu G y` with the pencil of the metric, `G = R^T R`: `eigh(R^-T H R^-1)` gives
+`V`, and the `rank` eigenvectors of smallest Ritz value map back, `Z = Q R^-1 V_c`
+(`Z^T G Z = I`, `Z^T H Z` diagonal); `rank` above the trial dimension, or a `G` that is not
+positive definite on the span, is refused. For `Euclidean`, `H = Q^T A Q` and `G = Q^T Q`, so
+`Z` is orthonormal. POD keeps the directions of largest snapshot energy; Ritz keeps the
+snapshot-space approximations of the lowest modes of `A` (of `D^-1 A` or `M A` under the other
+metrics). When the snapshots resolve the whole space it returns the exact smallest
+eigenvectors. Either basis
 feeds `PODCoarseningStrategy` or `deflation.Deflation`.
+
+The metric is a closed sum `RitzMetric = Euclidean | Diagonal(d) | Preconditioned(M)`; only the
+pencil changes. `Diagonal(d)` (`d` finite and positive, checked at construction) poses
+`Q^T A Q y = mu Q^T D Q y`, the low modes of `D^-1 A`: with `D = diag(A) / omega` these are
+the modes the damped-Jacobi smoother leaves to the coarse space, which Euclidean Ritz ignores.
+The two-grid identity of Falgout and Vassilevski makes them optimal when
+`omega lambda_max(diag(A)^-1 A) <= 1` (`omega = 2/3` on a Laplacian; at `omega = 1` the
+checkerboard mode belongs in the optimal space too). `Preconditioned(M)` (`M` set up and
+fixed linear, checked at construction) poses `(AQ)^T M (AQ) y = mu Q^T A Q y`, the low modes of
+`M A`, with one block apply of `M` on `A Q`. That is an approximation: the identity makes the
+low modes of `M_bar A`, `M_bar = 2M - M A M` for a symmetric `M`, optimal; both share
+eigenvectors with `mu_bar = 1 - (1 - mu)^2`, so the `r` lowest agree when
+`mu_r <= 2 - mu_max` (every `mu <= 1` suffices); convergence `||I - M A||_A < 1` alone gives
+only `0 < mu < 2` and does not. `M.apply` must return the span's dtype and device.
+`select_ritz` checks the symmetry of `M` on `W = A Q` entry by entry, against
+`16 eps (||w_i|| ||M w_j|| + ||w_j|| ||M w_i||)`, and refuses an asymmetric `M`.
 
 The unweighted POD fit takes one `route`, never a mix: `BasisRoute.SVD` (default),
 `BasisRoute.GRAM`, or `BasisRoute.GRAM_UNORTHOGONALIZED`. The Gram routes eigendecompose the

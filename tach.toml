@@ -44,7 +44,7 @@ path = "torchalg.utils.spans"
 depends_on = ["torchalg.utils.grad_mode"]
 [[modules]]
 path = "torchalg.utils.span_selection"
-depends_on = ["torchalg.utils.grad_mode", "torchalg.utils.pod_basis", "torchalg.utils.spans", "torchalg.utils.validation"]
+depends_on = ["torchalg.preconditioners.base", "torchalg.utils.grad_mode", "torchalg.utils.pod_basis", "torchalg.utils.spans", "torchalg.utils.validation"]
 [[modules]]
 path = "torchalg.utils.pod_basis"
 depends_on = ["torchalg.utils.grad_mode", "torchalg.utils.spans", "torchalg.utils.validation"]

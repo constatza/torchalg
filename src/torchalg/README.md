@@ -126,9 +126,11 @@ Callers pass a `RankSpec` (`FixedRank | EnergyFraction`) and a `BasisMethod`
 `pod_basis.fit_pod(snapshots, rank, method)` returns a `CoarseBasis`;
 `pod_basis.span_of(snapshots, route, cutoff)` takes a `TrialRoute` (`SVD | GRAM`) and returns a
 `TrialSpan`, where `cutoff` is `RouteFloor() | SigmaRatio(ratio)`. `utils/span_selection.py`
-`select_ritz(span, A, rank, metric)` (`rank` a `FixedRank`) solves the generalised
+`select_ritz(span, A, rank, metric)` (`rank` a `FixedRank`, `metric` a
+`RitzMetric = Euclidean | Diagonal(d) | Preconditioned(M)`) solves the generalised
 Rayleigh-Ritz problem `H y = mu G y` with the pencil `(H, G)` of the metric, so a
-non-orthonormal trial basis gives an exact `Z^T A Z` diagonal. One floor,
+non-orthonormal trial basis gives an exact `Z^T H Z` diagonal. `utils.span_selection` depends
+on `preconditioners.base` only, for the `Preconditioner` type of `Preconditioned(M)`. One floor,
 `gram_min_sigma_ratio(snapshots) = sqrt(45 sqrt(K) eps)`, `K = max(N, n)`, guards the Gram
 routes of both the POD fit and the Ritz trial span: the two-grid correction depends only on `span(Phi)`, whose error scales with
 `eps * lambda_1 / gap(lambda_r, lambda_{r+1})`, a property of the cut rather than the route.
