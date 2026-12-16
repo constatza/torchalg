@@ -58,10 +58,6 @@ class BasisRoute(StrEnum):
     GRAM_UNORTHOGONALIZED = "gram_unorthogonalized"
 
 
-DEFAULT_BASIS_ROUTE = BasisRoute.SVD
-"""Route used when a caller names none. A timing study sets the final default; change it here."""
-
-
 @dataclass(frozen=True, slots=True)
 class FixedRank:
     """Keep exactly ``count`` modes."""
