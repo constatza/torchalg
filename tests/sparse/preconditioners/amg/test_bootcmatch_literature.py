@@ -25,6 +25,7 @@ from torchalg.multigrid.coarse_solve import (
     pseudo_inverse_coarse_solver,
 )
 from torchalg.multigrid.hierarchy import MultigridHierarchy
+from torchalg.multigrid.multiplicative import CompositeOrder
 from torchalg.preconditioners.implementations.amg.bootcmatch import (
     BootCMatchPreconditioner as DenseBootCMatch,
 )
@@ -53,7 +54,6 @@ from torchalg.utils.bootcmatch_options import (
     TOMS2018_KRYLOV,
     CoarseBound,
     CoarseSizeRule,
-    CompositeOrder,
     MatchingWeights,
 )
 from torchalg.utils.dense_transfer import DenseTransferOperator

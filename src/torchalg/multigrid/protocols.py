@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 if TYPE_CHECKING:
     import torch
 
-    from torchalg.preconditioners.base import Placement
+    from torchalg.preconditioners.base import Placement, PreconditionerContext
 
     from .hierarchy import CycleShape, DecidedForm, MultigridHierarchy, PreparedHierarchy
 
@@ -285,4 +285,35 @@ class MultigridCycle(Protocol):
         Returns:
             torch.Tensor: Approximate solution vector on the finest grid.
         """
+        ...
+
+
+class ExposesCycleForm(Protocol):
+    """A preconditioner that binds a matrix and says how its apply runs, for a composite to join.
+
+    ``AMGPreconditioner`` and ``BootCMatchPreconditioner`` are this shape: a composite sets
+    each one up on its matrix, reads ``cycle_form()`` to decide whether the whole composite
+    compiles, and applies it when the composite runs on torch. A native composite compiles
+    only single-hierarchy cycles, so on the native contract a ``BootCMatchPreconditioner`` or
+    another composite makes it ``Refused``. Kept apart from ``Preconditioner``
+    so a stand-in needs only these four members.
+    """
+
+    @property
+    def requires_flexible_cg(self) -> bool:
+        """Whether the preconditioner is nonlinear, so a fixed composite cannot hold it."""
+        ...
+
+    def setup(self, matrix: torch.Tensor, context: PreconditionerContext | None = None) -> object:
+        """Bind ``matrix`` and build the state ``apply`` and ``cycle_form`` read."""
+        ...
+
+    def apply(
+        self, residual: torch.Tensor, context: PreconditionerContext | None = None
+    ) -> torch.Tensor:
+        """The correction ``B r`` of one application."""
+        ...
+
+    def cycle_form(self) -> DecidedForm:
+        """How ``apply`` runs: ``Compiled``, ``TorchCycle`` or ``Refused``."""
         ...

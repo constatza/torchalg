@@ -22,6 +22,10 @@ Public API:
         - pod2g_preconditioner: POD-2G bundled with VCycle + JacobiSmoother by
           default; accepts any MultigridSmoother for paper-aligned GS or other
           solve-time relaxation strategies.
+        - coarse_only_pod_preconditioner: the same cycle with no smoothing, so ``apply`` is
+          the Galerkin projection ``Phi (Phi^T A Phi)^-1 Phi^T r``; takes no smoother.
+        - smoothed_pod_preconditioner: ``B_TL``, the symmetrized multiplicative composite of a
+          whole preconditioner ``M`` and the coarse-only correction (``M, C, M``).
 
     Core (for custom wiring, e.g. via AMGPreconditioner directly):
         - PODCoarseningStrategy: Built from a fitted ``CoarseBasis`` ``Phi_r``; projects a
@@ -62,7 +66,11 @@ References:
 from torchalg.utils.pod_basis import BasisRoute, fit_pod
 
 from .coarsening import PODCoarseningStrategy
-from .variants import pod2g_preconditioner
+from .variants import (
+    coarse_only_pod_preconditioner,
+    pod2g_preconditioner,
+    smoothed_pod_preconditioner,
+)
 from .weighting import (
     EnergyNorm,
     L2Norm,
@@ -78,6 +86,8 @@ from .weighting import (
 __all__ = [
     # Preset
     "pod2g_preconditioner",
+    "coarse_only_pod_preconditioner",
+    "smoothed_pod_preconditioner",
     # Core
     "PODCoarseningStrategy",
     "BasisRoute",

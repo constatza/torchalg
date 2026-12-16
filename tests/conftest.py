@@ -36,6 +36,7 @@ from tests.support.pyamg_reference import (
     parity_problem as build_parity_problem,
 )
 from torchalg.sparse.preconditioners.amg._jacobi_omega import _seeded_draw
+from torchalg.utils.spans import CoarseBasis
 from torchalg.utils.tentative import ScalarTentative
 
 if TYPE_CHECKING:
@@ -469,4 +470,40 @@ def elasticity_2d() -> tuple[torch.Tensor, torch.Tensor]:
             check_invariants=False,
         ),
         torch.from_numpy(modes).double(),
+    )
+
+
+COARSE_GRID_SIDE = 12
+"""Side of the square grid of the coarse-space problem: ``n = 144`` unknowns."""
+COARSE_RANK = 8
+"""Columns of the coarse basis: the lowest eigenvectors of the coarse-space problem."""
+
+
+@pytest.fixture
+def coarse_laplacian_dense(
+    anisotropic_2d_factory: Callable[[int, float], torch.Tensor],
+) -> torch.Tensor:
+    """Dense float64 5-point Laplacian on the ``COARSE_GRID_SIDE`` square grid (SPD)."""
+    return anisotropic_2d_factory(COARSE_GRID_SIDE, 1.0)
+
+
+@pytest.fixture
+def coarse_laplacian_csr(coarse_laplacian_dense: torch.Tensor) -> torch.Tensor:
+    """``coarse_laplacian_dense`` as float64 CPU CSR: the native contract."""
+    return coarse_laplacian_dense.to_sparse_csr()
+
+
+@pytest.fixture
+def coarse_basis(coarse_laplacian_dense: torch.Tensor) -> CoarseBasis:
+    """The ``COARSE_RANK`` lowest eigenvectors of the Laplacian as a validated coarse basis."""
+    _, vectors = torch.linalg.eigh(coarse_laplacian_dense)
+    return CoarseBasis(vectors[:, :COARSE_RANK].contiguous())
+
+
+@pytest.fixture
+def coarse_residual(coarse_laplacian_dense: torch.Tensor, test_seed: int) -> torch.Tensor:
+    """Seeded residual vector of the coarse-space problem."""
+    generator = torch.Generator().manual_seed(test_seed)
+    return torch.randn(
+        coarse_laplacian_dense.shape[0], dtype=coarse_laplacian_dense.dtype, generator=generator
     )

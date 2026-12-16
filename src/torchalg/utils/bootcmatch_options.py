@@ -23,7 +23,6 @@ __all__ = [
     "UNBOUNDED",
     "CoarseBound",
     "CoarseSizeRule",
-    "CompositeOrder",
     "KrylovSettings",
     "MatchingWeights",
     "SolveCycle",
@@ -180,17 +179,3 @@ TOMS_MAX_LEVELS = 40
 
 TOMS2018_KRYLOV = KrylovSettings(fcg_window=1, rtol=1e-6, maxiter=1000)
 """TOMS Section 7: FCG(1) (Notay 2000), ``||r||_2 / ||r_0||_2 <= 1e-6``, at most 1000."""
-
-
-class CompositeOrder(Enum):
-    """Order in which a composite applies its ``r`` hierarchies ``B_0 .. B_{r-1}``.
-
-    Attributes:
-        MULTIPLICATIVE: ``B_0, ..., B_{r-1}``, one pass.
-        SYMMETRIZED: ``B_0, ..., B_{r-1}, ..., B_0`` (TOMS Section 7.3, reference
-            ``solver_type = 1``): symmetric when every cycle is, at ``r - 1`` extra cycles.
-            Equal to ``MULTIPLICATIVE`` for one hierarchy.
-    """
-
-    MULTIPLICATIVE = auto()
-    SYMMETRIZED = auto()

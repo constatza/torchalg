@@ -331,6 +331,29 @@ matrix-dependent one-off computation and returns the object that sweeps, so
   torch cycle (jump n = 100k: 0.531 against 0.425 s).
   As aSA's solve smoother (three candidates) it took the same steps everywhere and
   solved 10-45 % slower.
+- `multigrid.multiplicative.MultiplicativeComposite(components, order)` is a fixed linear preconditioner
+  over already-built preconditioners that expose `cycle_form()` (`multigrid.protocols.ExposesCycleForm`,
+  for instance `AMGPreconditioner`). It deep copies the components, so it owns them and one
+  component given to two composites is two states. On the native contract each component must
+  compile to a single-hierarchy cycle (an SA V-cycle, a coarse-only POD projection): a
+  `BootCMatchPreconditioner` or another composite compiles to a composite handle, which
+  `compile_native_composite` refuses (it takes `native.Multigrid` handles only), so such a
+  component makes `apply` raise `NativeLoopUnavailable`. `setup(A)` clears the bound state, sets every
+  component up on `A` and decides the form with `multigrid.multiplicative.composite_form`, compiling
+  through `compile_composite` and the read-only device registry `COMPOSITE_EXPORT_BY_DEVICE` (filled by
+  `register_composite_export`; the AMG package `__init__` registers `"cpu"` ->
+  `_native_cycle.compile_native_composite`, a device with none is `Refused`) when all components are
+  `Compiled`; a failure part way leaves the composite not ready. `BootCMatchPreconditioner` compiles
+  through the same `compile_composite`. `apply` is the compiled composite, else `multiplicative_sweep`
+  over the components' `apply`. A `Refused` component refuses the whole composite, and `apply` on a
+  float64 CPU residual then raises `NativeLoopUnavailable` (`NO_EXPORT`): the torch sweep is no
+  fallback on the native contract. Construction refuses an empty tuple and any component that
+  requires flexible CG. It sits in the tree-neutral `multigrid` package so dense and sparse
+  preconditioners (a coarse-only POD projection after an AMG) combine through the registry. It is an
+  `nn.Module` like `BootCMatchComposite`: the matrix is a buffer, `nn.Module` components are
+  submodules, a device or dtype move decides the form again over the moved components, and a
+  pickle load does the same (`__setstate__`). Its `placement` is `SEQUENTIAL_SWEEP` when any
+  component's is, else `SPMV_BOUND`.
 - Every `VCycle` and `WCycle` decides its `CycleForm` once, at `prepare`, however it was
   built: `vcycle_amg`, `wcycle_amg`, the prebuilt presets' `_presets.prebuilt_cycle`
   (adaptive SA, bootstrap AMG, BootCMatch), POD two-grid, or a hand-built

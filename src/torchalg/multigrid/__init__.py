@@ -61,11 +61,13 @@ from .hierarchy import (
     build_hierarchy,
     prepare_hierarchy,
 )
+from .multiplicative import CompositeOrder, MultiplicativeComposite
 from .protocols import (
     BuildsHierarchy,
     CoarseningStrategy,
     CompiledCycle,
     CompilesCycle,
+    ExposesCycleForm,
     MultigridBlockSmoother,
     MultigridCycle,
     MultigridSmoother,
@@ -90,6 +92,9 @@ __all__ = [
     "WGamma",
     "CompiledCycle",
     "CompilesCycle",
+    "CompositeOrder",
+    "ExposesCycleForm",
+    "MultiplicativeComposite",
     "export_registered",
     "keep_torch_cycle",
     "register_cycle_export",

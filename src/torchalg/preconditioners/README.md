@@ -46,7 +46,21 @@ without recomputing the SVD. One class serves dense and sparse-CSR matrices:
 the basis, the coarse matrix `Phi^T (A Phi)` and the transfer are dense
 whatever the layout of `A`, so there is no sparse POD sibling.
 `pod2g_preconditioner(basis, *, smoother, n_pre, n_post)` takes a fitted `CoarseBasis` and
-is always two-level; it does not fit.
+is always two-level; it does not fit. `coarse_only_pod_preconditioner(basis)` is the same cycle
+with `n_pre = n_post = 0`: `apply` is the Galerkin projection `Phi (Phi^T A Phi)^-1 Phi^T r`, the
+coarse correction a multiplicative composite runs between two smoothing cycles. It takes no
+smoother: the sweeps never run, so the cycle binds the level matrix with a zero damped diagonal
+inverse (`PreparedJacobi`, the form the native compiler takes; dense and CSR alike, no
+spectral estimate). A zero-step pre-smooth from the zero guess is the zero vector on the torch
+`PreparedJacobi.smooth_from_zero` and on the native Jacobi smoother alike, so a float64 CPU CSR
+matrix compiles to a `NativeCycle` and any other layout runs the torch cycle with the same result.
+`smoothed_pod_preconditioner(relaxation, basis)` builds `B_TL`, the two-level method whose
+smoother is a whole preconditioner `M`: the symmetrized `MultiplicativeComposite` of `M` and the
+coarse-only correction `C`, visited `M, C, M` (error propagator
+`(I - M A)(I - C A)(I - M A)`). A symmetric `M` gives a symmetric `B_TL`; it is positive
+definite when `||I - M A||_A < 1`. `setup(A)` sets `M` up too. On float64 CPU CSR both
+components compile and one extension call applies `B_TL`; an `M` with no native form refuses
+(`NativeLoopUnavailable`) rather than run a torch loop.
 
 The snapshots are the caller's: the benchmark recipes (CG errors, Jacobi probes,
 converged solutions) live in `benchmarks/algorithms/snapshots.py`. Row scaling of a
@@ -677,7 +691,13 @@ the bootstrap's own cycle); the dense tree has no native export, the sparse subc
 composite's `cycle_form` and `native_pcg_preconditioner`. It runs
 `multigrid.bootcmatch_setup.BootCMatchSetup`: hierarchies built by compatible weighted
 matching, composed multiplicatively until the measured rate meets `rho_desired`, and
-applied in symmetrized order (`B_0 .. B_{r-1} .. B_0`). Its
+applied in symmetrized order (`B_0 .. B_{r-1} .. B_0`). The order (`CompositeOrder`), the torch
+sweep (`multiplicative_sweep`) and the decision of the composite's native form from its
+hierarchies' forms (`composite_form`) live in `multigrid.multiplicative`; the same sweep over
+preconditioners the caller built (`multigrid.multiplicative.MultiplicativeComposite`, compiled through the device registry
+`COMPOSITE_EXPORT_BY_DEVICE`, for instance an AMG followed by `coarse_only_pod_preconditioner`;
+on the native contract every component must compile to a single-hierarchy cycle, so a
+`BootCMatchPreconditioner` is no component) is described in `torchalg/sparse/README.md`. Its
 defaults follow D'Ambra, Filippone and Vassilevski (ACM TOMS 44(4), 2018, Section 7) and
 their reference drivers: the first hierarchy is seeded with the constant vector (a random
 seed left lap2d at 76-211 PCG iterations), each level composes `matching_sweeps = 2`

@@ -14,10 +14,10 @@ from typing import TYPE_CHECKING
 
 from torchalg.multigrid.bootcmatch_composite import BootCMatchBackend, BootCMatchComposite
 from torchalg.multigrid.coarse_solve import lu_coarse_solver
+from torchalg.multigrid.multiplicative import CompositeOrder
 from torchalg.utils.bootcmatch_options import (
     TOMS_MAX_LEVELS,
     CoarseSizeRule,
-    CompositeOrder,
     MatchingWeights,
     SolveCycle,
 )

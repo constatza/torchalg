@@ -11,7 +11,8 @@ Jacobi default, ``dense_lu_coarse_solver`` coarse solver) in place of
 the dense tree's equivalents.
 
 On the native contract the composite compiles once every hierarchy has (``cycle_form``
-``Compiled(NativeCycle)`` over the composite handle, ``_native_cycle.compile_native_composite``): one extension
+``Compiled(NativeCycle)`` over the composite handle, compiled through
+``multiplicative.COMPOSITE_EXPORT_BY_DEVICE`` like every composite): one extension
 call sweeps the cycles in ``composite_order``, so PCG and the batched loop apply it
 natively. One hierarchy that is ``Refused`` (a user smoother with no native form)
 refuses the whole composite, never a half-native one; off the contract the torch
@@ -20,13 +21,12 @@ composite runs.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, assert_never
+from typing import TYPE_CHECKING
 
 from torchalg.multigrid import PreparedHierarchy, keep_torch_cycle
 from torchalg.multigrid.bootcmatch_composite import (
     BootCMatchBackend,
     BootCMatchComposite,
-    application_order,
 )
 from torchalg.multigrid.cycle import compiled_for, cycle_export
 from torchalg.multigrid.hierarchy import (
@@ -37,18 +37,17 @@ from torchalg.multigrid.hierarchy import (
     TorchCycle,
     Undecided,
 )
+from torchalg.multigrid.multiplicative import CompositeOrder, compile_composite, composite_form
 from torchalg.multigrid.protocols import CompilesCycle
 from torchalg.preconditioners.base import PreconditionerContext, PreconditionerNotReadyError
 from torchalg.utils import native
 from torchalg.utils.bootcmatch_options import (
     TOMS_MAX_LEVELS,
     CoarseSizeRule,
-    CompositeOrder,
     MatchingWeights,
     SolveCycle,
 )
 
-from ._native_cycle import compile_native_composite
 from ._presets import prebuilt_cycle, seeded_draw
 from .bootcmatch_coarsening import BootCMatchCoarsening
 from .coarse_solve import dense_lu_coarse_solver
@@ -60,7 +59,7 @@ if TYPE_CHECKING:
     import torch
 
     from torchalg.multigrid.coarse_solve import CoarseSolverFactory
-    from torchalg.multigrid.protocols import CompiledCycle, MultigridSmoother
+    from torchalg.multigrid.protocols import MultigridSmoother
 
 __all__ = ["BootCMatchPreconditioner", "toms2018_preconditioner"]
 
@@ -235,22 +234,11 @@ class BootCMatchPreconditioner(BootCMatchComposite):
         if not isinstance(self._cycle, CompilesCycle):
             return Refused()
         forms = [self._cycle.form(hierarchy) for hierarchy in self._hierarchies]
-        compiled: list[CompiledCycle] = []
-        torch_form: TorchCycle | None = None
-        for form in forms:
-            match form:
-                case Refused():
-                    return Refused()
-                case Compiled(cycle=cycle):
-                    compiled.append(cycle)
-                case TorchCycle():
-                    torch_form = torch_form or form
-                case unreachable:
-                    assert_never(unreachable)
-        if torch_form is not None:
-            return torch_form
-        order = application_order(tuple(range(len(forms))), self._composite_order)
-        return compile_native_composite(self._matrix, compiled, order)
+        return composite_form(
+            forms,
+            self._composite_order,
+            lambda cycles, order: compile_composite(self._matrix, cycles, order),
+        )
 
     def __setstate__(self, state: dict[str, object]) -> None:
         """Restore a pickled preconditioner and let its cycle decide each loaded form again.

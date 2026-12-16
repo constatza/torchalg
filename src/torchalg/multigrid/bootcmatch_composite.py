@@ -36,7 +36,6 @@ from torchalg.preconditioners.base import MatrixSetupPreconditioner, Preconditio
 from torchalg.utils.bootcmatch_options import (
     CoarseBound,
     CoarseSizeRule,
-    CompositeOrder,
     MatchingWeights,
     SolveCycle,
 )
@@ -45,6 +44,7 @@ from torchalg.utils.device import moved_to
 from .bootcmatch_setup import BootCMatchSetup
 from .cycle import CycleExport, KCycle, export_registered
 from .hierarchy import PreparedHierarchy
+from .multiplicative import CompositeOrder, multiplicative_sweep
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -350,10 +350,8 @@ class BootCMatchComposite(MatrixSetupPreconditioner, nn.Module):
             torch.Tensor: Approximate solution to ``A z = r`` from sweeping
             every cycle of the composite order once, multiplicative-Schwarz style.
         """
-        x = torch.zeros_like(residual)
-        for hierarchy in application_order(self._hierarchies, self._composite_order):
-            x = x + self._cycle.apply(hierarchy, residual - self._matrix @ x)
-        return x
+        applies = [partial(self._cycle.apply, hierarchy) for hierarchy in self._hierarchies]
+        return multiplicative_sweep(self._matrix, applies, self._composite_order, residual)
 
     def __str__(self) -> str:
         """Human-readable structural summary.
@@ -396,20 +394,3 @@ def _build_cycle(
             return KCycle(
                 smoother, n_pre, n_post, coarse_solver_factory=coarse_solver, export=export
             )
-
-
-def application_order[T](hierarchies: tuple[T, ...], order: CompositeOrder) -> tuple[T, ...]:
-    """The hierarchies (or their indices) in the order one composite application visits them.
-
-    Args:
-        hierarchies (tuple[T, ...]): ``B_0, ..., B_{r-1}``.
-        order (CompositeOrder): Composite order.
-
-    Returns:
-        tuple[T, ...]: ``B_0 .. B_{r-1}``, or ``B_0 .. B_{r-1} .. B_0``.
-    """
-    match order:
-        case CompositeOrder.MULTIPLICATIVE:
-            return hierarchies
-        case CompositeOrder.SYMMETRIZED:
-            return hierarchies + hierarchies[-2::-1]
