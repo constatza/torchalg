@@ -6,8 +6,9 @@ import torch
 
 from torchalg.multigrid.jacobi import PreparedJacobi
 from torchalg.multigrid.multiplicative import CompositeOrder, MultiplicativeComposite
-from torchalg.multigrid.protocols import ExposesCycleForm
+from torchalg.multigrid.protocols import ExposesCycleForm, PreparedSmoother
 from torchalg.preconditioners.base import Placement
+from torchalg.sparse.preconditioners.amg.smoothers import JacobiSmoother as SparseJacobiSmoother
 from torchalg.utils.spans import CoarseBasis
 
 from ..amg.amg import AMGPreconditioner
@@ -16,10 +17,40 @@ from ..amg.protocols import MultigridSmoother
 from ..amg.smoothers import JacobiSmoother
 from .coarsening import PODCoarseningStrategy
 
-DEFAULT_SMOOTHER: MultigridSmoother = JacobiSmoother()
-"""Weighted Jacobi with the spectral damping ``1 / rho(D^-1 A)``. A smoother holds only
-its configuration (``prepare`` returns a separate ``PreparedSmoother`` per matrix), so one
-shared instance carries no state between presets."""
+
+class _LayoutJacobiSmoother:
+    """Weighted Jacobi with the spectral damping ``1 / rho(D^-1 A)`` for a dense or a sparse-CSR level.
+
+    A POD basis is dense whatever the fine matrix's layout, so one preset serves both, but
+    the dense and the sparse ``JacobiSmoother`` each prepare one layout only (the dense one
+    reads ``torch.diagonal``, which a CSR tensor lacks). ``prepare`` hands the level to the
+    one that matches its layout.
+    """
+
+    placement = Placement.SPMV_BOUND
+
+    def __init__(self) -> None:
+        self._dense = JacobiSmoother()
+        self._sparse = SparseJacobiSmoother()
+
+    def prepare(self, A: torch.Tensor) -> PreparedSmoother:
+        """Prepare weighted Jacobi for ``A`` in its own layout.
+
+        Args:
+            A (torch.Tensor): Level matrix, dense or sparse CSR.
+
+        Returns:
+            PreparedSmoother: The dense or sparse Jacobi bound to ``A``.
+        """
+        if A.layout == torch.sparse_csr:
+            return self._sparse.prepare(A)
+        return self._dense.prepare(A)
+
+
+DEFAULT_SMOOTHER: MultigridSmoother = _LayoutJacobiSmoother()
+"""Weighted Jacobi with the spectral damping ``1 / rho(D^-1 A)``, dense or sparse CSR by the
+level's layout. A smoother holds only its configuration (``prepare`` returns a separate
+``PreparedSmoother`` per matrix), so one shared instance carries no state between presets."""
 
 N_LEVELS = 2
 """POD-2G is a two-grid method: the fine level and the one POD coarse level."""

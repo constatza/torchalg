@@ -46,7 +46,10 @@ without recomputing the SVD. One class serves dense and sparse-CSR matrices:
 the basis, the coarse matrix `Phi^T (A Phi)` and the transfer are dense
 whatever the layout of `A`, so there is no sparse POD sibling.
 `pod2g_preconditioner(basis, *, smoother, n_pre, n_post)` takes a fitted `CoarseBasis` and
-is always two-level; it does not fit. `coarse_only_pod_preconditioner(basis)` is the same cycle
+is always two-level; it does not fit. Its default smoother, weighted Jacobi with damping
+`1 / rho(D^-1 A)`, prepares the dense or the sparse-CSR `JacobiSmoother` by the layout of
+`A`, so the preset sets up on either layout; a `smoother` passed in must itself prepare the
+layout of `A`. `coarse_only_pod_preconditioner(basis)` is the same cycle
 with `n_pre = n_post = 0`: `apply` is the Galerkin projection `Phi (Phi^T A Phi)^-1 Phi^T r`, the
 coarse correction a multiplicative composite runs between two smoothing cycles. It takes no
 smoother: the sweeps never run, so the cycle binds the level matrix with a zero damped diagonal

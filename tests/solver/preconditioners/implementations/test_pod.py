@@ -113,15 +113,16 @@ class TestPOD2GPreconditioner:
         with pytest.raises(RuntimeError):
             precond.setup(poisson_1d)
 
-    def test_matches_hand_wired_amg(
+    def test_matches_hand_wired_amg_for_either_layout(
         self,
-        poisson_1d: torch.Tensor,
+        poisson_1d_any_layout: torch.Tensor,
         poisson_rhs: torch.Tensor,
         pod_coarse_basis: CoarseBasis,
         pod2g_reference: AMGPreconditioner,
     ) -> None:
-        """The preset applies like ``AMGPreconditioner`` built from the same parts."""
-        precond = pod2g_preconditioner(pod_coarse_basis).setup(poisson_1d)
+        """The preset applies like ``AMGPreconditioner`` built from the same parts, on a strided
+        or a CSR ``A``: the default smoother prepares either layout."""
+        precond = pod2g_preconditioner(pod_coarse_basis).setup(poisson_1d_any_layout)
 
         torch.testing.assert_close(
             precond.apply(poisson_rhs), pod2g_reference.apply(poisson_rhs), rtol=1e-12, atol=1e-12
