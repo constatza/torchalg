@@ -182,7 +182,8 @@ def damped_subspace_iteration(
             for index, problem in enumerate(problems)
         ]
         pooled = torch.cat(blocks, dim=1)
-        return span_of(Snapshots(pooled.T.contiguous()), TrialRoute.SVD, RouteFloor())
+    # Outside inference_mode, so the returned span is an ordinary tensor that accepts in-place writes and autograd.
+    return span_of(Snapshots(pooled.T.contiguous().clone()), TrialRoute.SVD, RouteFloor())
 
 
 def pcg_error_snapshots(
@@ -220,4 +221,6 @@ def pcg_error_snapshots(
                 problem.matrix, problem.matrix @ z, iterations=steps
             )
             rows.append((z - x).T)
-        return Snapshots(torch.cat(rows, dim=0).contiguous())
+        pooled = torch.cat(rows, dim=0).contiguous()
+    # Cloned outside inference_mode: the snapshots are an ordinary tensor, not an inference tensor.
+    return Snapshots(pooled.clone())

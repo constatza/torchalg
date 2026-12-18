@@ -74,6 +74,16 @@ def test_damped_deterministic(smoothed_dense: SmoothedOperator) -> None:
     assert not torch.allclose(_projector(first.basis), _projector(other.basis))
 
 
+def test_outputs_are_ordinary_tensors(smoothed_dense: SmoothedOperator) -> None:
+    """An inference tensor would refuse in-place writes and autograd downstream."""
+    span = _damped([smoothed_dense])
+    snapshots = pcg_error_snapshots(
+        [smoothed_dense], GENERATOR_COUNT, GENERATOR_STEPS, GENERATOR_SEED
+    )
+    assert not span.basis.is_inference()
+    assert not snapshots.rows.is_inference()
+
+
 def test_damped_matches_hand_loop(smoothed_dense: SmoothedOperator) -> None:
     span = _damped([smoothed_dense])
     expected = _hand_loop(smoothed_dense, GENERATOR_SEED, qr_every=3)
