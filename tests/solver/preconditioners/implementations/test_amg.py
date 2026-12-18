@@ -412,6 +412,13 @@ def float32_block(float32_k_cycle_amg: AMGPreconditioner) -> torch.Tensor:
     return torch.rand(40, _BLOCK_COLUMNS, generator=generator, dtype=torch.float32)
 
 
+BLOCK_COLUMN_RTOL = 1e-5
+BLOCK_COLUMN_ATOL = 1e-5
+"""A block apply sums in a different order than a single-column apply (GEMM against GEMV), so
+float32 columns differ by a few rounding steps that depend on the CPU's BLAS kernel; the
+default float32 tolerance (1.3e-6) failed on a CI runner at 1.5e-6."""
+
+
 class TestKCycleBlock:
     def test_torch_block_apply_matches_column_applies(
         self, float32_k_cycle_amg: AMGPreconditioner, float32_block: torch.Tensor
@@ -421,7 +428,10 @@ class TestKCycleBlock:
         assert got.shape == float32_block.shape
         for j in range(_BLOCK_COLUMNS):
             torch.testing.assert_close(
-                got[:, j], float32_k_cycle_amg.apply(float32_block[:, j].contiguous())
+                got[:, j],
+                float32_k_cycle_amg.apply(float32_block[:, j].contiguous()),
+                rtol=BLOCK_COLUMN_RTOL,
+                atol=BLOCK_COLUMN_ATOL,
             )
 
 

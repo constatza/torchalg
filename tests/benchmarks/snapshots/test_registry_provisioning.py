@@ -113,7 +113,7 @@ def test_only_registry_imports_snapshots() -> None:
     offenders = sorted(
         str(p.relative_to(REPO_ROOT))
         for p in scanned
-        if p not in ALLOWED and _imports_snapshots(p.read_text())
+        if p not in ALLOWED and _imports_snapshots(p.read_text(encoding="utf-8"))
     )
     assert offenders == []
 
