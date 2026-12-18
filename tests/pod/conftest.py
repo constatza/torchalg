@@ -6,6 +6,7 @@ deflation / coarse basis and the exact Jacobi damping ``1 / rho(D^-1 A)``.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -361,3 +362,41 @@ def local_construction() -> list[SmoothedOperator]:
 def local_held_out() -> list[torch.Tensor]:
     """Anisotropic matrices of the family that no fit saw."""
     return [anisotropic_matrix(ratio) for ratio in LOCAL_HELD_OUT_RATIOS]
+
+
+LOCAL_WIDE_CANDIDATES = 8
+"""Candidate columns of the wide fit: more than an aggregate of the family has dofs."""
+
+
+@pytest.fixture
+def seeded_vector() -> Callable[[int, torch.dtype, int], torch.Tensor]:
+    """Factory of reproducible standard-normal vectors: ``(length, dtype, seed)``."""
+
+    def make(length: int, dtype: torch.dtype, seed: int) -> torch.Tensor:
+        return torch.randn(length, dtype=dtype, generator=torch.Generator().manual_seed(seed))
+
+    return make
+
+
+@pytest.fixture
+def constant_span() -> torch.Tensor:
+    """A learned span that is constant on every aggregate: no learned direction exists."""
+    return torch.ones(LOCAL_GRID**2, 1, dtype=torch.float64) / LOCAL_GRID
+
+
+@pytest.fixture
+def wide_span() -> torch.Tensor:
+    """Orthonormal random span of ``LOCAL_WIDE_CANDIDATES`` columns, wider than an aggregate."""
+    noise = torch.randn(
+        LOCAL_GRID**2,
+        LOCAL_WIDE_CANDIDATES,
+        dtype=torch.float64,
+        generator=torch.Generator().manual_seed(0),
+    )
+    return torch.linalg.qr(noise).Q
+
+
+@pytest.fixture
+def nan_span(wide_span: torch.Tensor) -> torch.Tensor:
+    """A span with a non-finite entry."""
+    return wide_span * torch.nan

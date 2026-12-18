@@ -10,7 +10,9 @@ family the hierarchy is built with no further learning:
    aggregates of the finer level, so one aggregate's dofs never split);
 2. per aggregate, the normalised constant plus the leading left singular vectors of the other
    candidates restricted to the aggregate and projected off the constant, those above the
-   ``Floor``; at most ``MAX_LEARNED_PER_AGGREGATE``; a variable count per aggregate;
+   ``Floor`` and above the rounding-noise guard of the dtype; at most
+   ``MAX_LEARNED_PER_AGGREGATE`` and at most one fewer than the aggregate's dof count (the
+   constant already spans one dimension of it); a variable count per aggregate;
 3. one weighted-Jacobi smoothing of the tentative prolongator, then the Galerkin product;
 4. the next level's candidates are the coarse coefficients ``Q^T B`` of this level's.
 
@@ -24,7 +26,7 @@ coarsening serves any number of held-out matrices in any order.
 
 Public API:
     - ``Floor``: ``RelativeFloor(eta)`` or ``NoFloor()``, the SVD cut-off of the learned
-      directions.
+      directions; both also cut at the dtype's rounding noise (``_noise_level``).
     - ``LocalProlongatorFit`` and ``fit_local_prolongator``: the immutable fitted candidates
       and the fit from construction members.
     - ``pooled_ritz_candidates``: the span, ``r`` Ritz vectors per member.
@@ -65,14 +67,13 @@ from torchalg.sparse.preconditioners.amg.transfer import SparseTransferOperator
 from torchalg.utils.grad_mode import reject_autograd
 from torchalg.utils.pod_basis import FixedRank, RouteFloor, TrialRoute, span_of
 from torchalg.utils.span_selection import Preconditioned, select_ritz
+from torchalg.utils.spans import Snapshots
+from torchalg.utils.tentative import require_coarse_node
 
 from .generators import SmoothedOperator, pcg_error_snapshots
 
 MAX_LEARNED_PER_AGGREGATE = 4
 """Learned directions kept per aggregate besides the constant."""
-
-RANK_TOLERANCE = 1e-12
-"""``NoFloor`` drops singular values below this fraction of the largest one: rounding noise."""
 
 DEFAULT_SNAPSHOTS_PER_MEMBER = 64
 """PCG error vectors drawn per construction member."""
@@ -88,10 +89,13 @@ _MINIMUM_COUNT = 1
 
 @dataclass(frozen=True, slots=True)
 class RelativeFloor:
-    """Keep a learned direction whose singular value exceeds ``eta`` times the largest one.
+    """Keep a learned direction whose singular value is at least ``eta`` times the largest one.
 
     The largest is taken over every aggregate of the level, so ``eta`` is one number for the
     level: aggregates whose learned part is small lose it, which keeps the coarse level small.
+    The comparison is ``>=``, so ``eta = 1`` keeps exactly the dominant direction (and any tie
+    with it). A direction below the rounding noise of the dtype is dropped whatever ``eta``
+    (see ``NoFloor``).
 
     Attributes:
         eta (float): Fraction in ``(0, 1]``; ``1`` keeps only the dominant direction.
@@ -110,7 +114,15 @@ class RelativeFloor:
 
 @dataclass(frozen=True, slots=True)
 class NoFloor:
-    """Keep every learned direction (up to ``MAX_LEARNED_PER_AGGREGATE``) that is not rounding noise."""
+    """Keep every learned direction (up to ``MAX_LEARNED_PER_AGGREGATE``) that is not rounding noise.
+
+    Noise is a singular value below ``eps * s * ||B_a||_F`` of its aggregate ``a``, with ``eps``
+    the dtype's machine epsilon, ``s`` the level's largest aggregate size and ``B_a`` the
+    aggregate's candidate block; without that guard a ``float32`` matrix keeps rounding
+    residue as directions and the coarse level grows past the fine one. An aggregate of ``s_a``
+    dofs keeps at most ``s_a - 1`` learned directions: with the constant they would otherwise
+    exceed its dimension.
+    """
 
 
 Floor = RelativeFloor | NoFloor
@@ -176,15 +188,17 @@ def pooled_ritz_candidates(
 
     Per member: PCG error snapshots ``z - x_k`` under that member's preconditioner, their SVD
     trial span, and the ``ritz_per_member`` lowest Ritz vectors of ``M A`` on it
-    (``Preconditioned`` metric). The members' vectors are pooled and orthonormalised by a thin
-    QR. Member ``i`` draws its snapshots with seed ``seed + i``.
+    (``Preconditioned`` metric). The members' vectors are pooled and orthonormalised by the
+    SVD trial route at its rounding floor, so members that overlap (a duplicate member, nearly
+    equal matrices) add no invented direction: the result has fewer columns than
+    ``len(operators) * ritz_per_member`` then. Member ``i`` draws its snapshots with seed ``seed + i``.
 
     Cost:
         ``p`` members, ``n`` rows, ``z = nnz(A)``, ``c`` snapshots, ``k`` PCG steps, ``t = min(c, n)`` the
         trial dimension and ``r`` Ritz vectors per member: per member the PCG solves
         (``pcg_error_snapshots``), the SVD of the ``c x n`` snapshots and ``select_ritz`` on
-        ``t`` trial vectors; the pooled QR adds ``2 n (p r)^2``. ``W = p (W_pcg + 4 n c^2 + W_ritz) +
-        2 n p^2 r^2``, ``Q = O(p n c V)``, ``D = p (D_pcg + O(c^3))``, ``L = O(p k)`` and ``S = O(p)``.
+        ``t`` trial vectors; the pooled SVD adds ``O(n (p r)^2)``. ``W = p (W_pcg + 4 n c^2 + W_ritz) +
+        O(n p^2 r^2)``, ``Q = O(p n c V)``, ``D = p (D_pcg + O(c^3))``, ``L = O(p k)`` and ``S = O(p)``.
 
         Complexity: ``O(p (k z c + n c^2))`` time, ``O(n c + n p r)`` memory (one member's
         snapshots at a time).
@@ -203,7 +217,8 @@ def pooled_ritz_candidates(
         seed (int): Base seed.
 
     Returns:
-        torch.Tensor: Orthonormal columns, shape ``(n, len(operators) * ritz_per_member)``.
+        torch.Tensor: Orthonormal columns, shape ``(n, k)`` with ``k <= len(operators) *
+        ritz_per_member``, ``k`` smaller only when the members' vectors are linearly dependent.
 
     Raises:
         ValueError: If ``operators`` is empty, an integer is ``< 1`` or ``ritz_per_member``
@@ -212,7 +227,7 @@ def pooled_ritz_candidates(
     _require_at_least_one("ritz_per_member", ritz_per_member)
     if not operators:
         raise ValueError("operators must not be empty")
-    columns = [
+    members = [
         select_ritz(
             span_of(
                 pcg_error_snapshots([operator], snapshots_per_member, cg_steps, seed + index),
@@ -225,7 +240,13 @@ def pooled_ritz_candidates(
         ).basis
         for index, operator in enumerate(operators)
     ]
-    return torch.linalg.qr(torch.cat(columns, dim=1)).Q.contiguous()
+    return _orthonormal_pool(members)
+
+
+def _orthonormal_pool(members: list[torch.Tensor]) -> torch.Tensor:
+    """Orthonormal basis of the span of the members' columns; dependent columns add nothing."""
+    pooled = Snapshots(torch.cat(members, dim=1).T.contiguous())
+    return span_of(pooled, TrialRoute.SVD, RouteFloor()).basis.contiguous()
 
 
 def fit_local_prolongator(
@@ -295,13 +316,20 @@ class _LevelState:
 
 
 def _threshold(floor: Floor, largest: torch.Tensor) -> torch.Tensor:
+    """The floor's own cut-off on singular values, ``0`` for ``NoFloor``."""
     match floor:
         case RelativeFloor(eta=eta):
             return eta * largest
         case NoFloor():
-            return RANK_TOLERANCE * largest
+            return torch.zeros_like(largest)
         case _:
             assert_never(floor)
+
+
+def _noise_level(block: torch.Tensor, largest_aggregate: int) -> torch.Tensor:
+    """Per-aggregate singular-value rounding noise ``eps * s * ||B_a||_F``, shape ``(a, 1)``."""
+    scale = torch.linalg.matrix_norm(block, ord="fro")
+    return torch.finfo(block.dtype).eps * largest_aggregate * scale.unsqueeze(1)
 
 
 def _node_graph(A: torch.Tensor, node_of: torch.Tensor, n_nodes: int) -> torch.Tensor:
@@ -336,11 +364,10 @@ def _select_local(
     Raises:
         ValueError: If every node is isolated.
     """
+    require_coarse_node(aggregate)
     n_dofs, n_candidates = candidates.shape
     order = torch.argsort(aggregate, stable=True)
     order = order[aggregate[order] >= 0]
-    if order.numel() == 0:
-        raise ValueError("no strong connection at this level: every node is isolated")
     owner = aggregate[order]
     counts = torch.bincount(owner)
     n_aggregates, largest_aggregate = counts.numel(), int(counts.max())
@@ -354,7 +381,11 @@ def _select_local(
     rest = block[:, :, 1:] - constant.unsqueeze(2) * (constant.unsqueeze(1) @ block[:, :, 1:])
     directions, singular, _ = torch.linalg.svd(rest, full_matrices=False)
     kept = min(MAX_LEARNED_PER_AGGREGATE, singular.shape[1])
-    learned = singular[:, :kept] > _threshold(floor, singular[:, 0].max())
+    cut = torch.maximum(
+        _threshold(floor, singular[:, 0].max()), _noise_level(block, largest_aggregate)
+    )
+    rank = torch.arange(kept, device=order.device)
+    learned = (singular[:, :kept] >= cut) & (rank < (counts - 1).unsqueeze(1))
     keep = torch.cat([torch.ones_like(learned[:, :1]), learned], dim=1)
     basis = torch.cat([constant.unsqueeze(2), directions[:, :, :kept]], dim=2)
     column = torch.full(keep.shape, -1, dtype=torch.long, device=keep.device)
