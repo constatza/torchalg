@@ -65,6 +65,23 @@ definite when `||I - M A||_A < 1`. `setup(A)` sets `M` up too. On float64 CPU CS
 components compile and one extension call applies `B_TL`; an `M` with no native form refuses
 (`NativeLoopUnavailable`) rather than run a torch loop.
 
+`pod.local_prolongator` is the sparse CSR learned local prolongator: smoothed aggregation whose
+per-aggregate tentative columns are the normalised constant plus the leading left singular vectors
+of a *fitted* span restricted to the aggregate (projected off the constant, at most four, those above
+a `Floor`), at every level, then one weighted-Jacobi smoothing and the Galerkin product; the next
+level's candidates are `Q^T B`. `fit_local_prolongator(operators, ritz_per_member, floor, theta)`
+fits the immutable `LocalProlongatorFit` once per matrix family: per construction member the PCG
+error snapshots (`pcg_error_snapshots`), their SVD trial span and `ritz_per_member` lowest Ritz
+vectors of `M A` (`select_ritz` with `Preconditioned`), pooled and QR-orthonormalised
+(`pooled_ritz_candidates`). `Floor` is the closed set `RelativeFloor(eta)` (keep a direction above
+`eta` times the largest singular value of the level) or `NoFloor()` (drop only rounding noise).
+`LocalProlongatorCoarsening(fit)` is a pure `CoarseningStrategy` and `BuildsHierarchy`: it keeps
+no state between levels or matrices, so one instance serves any number of held-out CSR matrices of
+the fit's size; `local_prolongator_amg(fit, n_levels)` wires it into a V-cycle as `vcycle_amg` does.
+The per-aggregate SVD is a batched problem of `m = 1 + (candidate columns)` columns, so no
+randomized SVD is built while `m` stays in the tens. The coarse level is wider than SA's (more than
+one column per aggregate), so operator complexity exceeds SA's at equal aggregation.
+
 `pod.generators` holds the torch snapshot generators, each over a non-empty sequence of
 `SmoothedOperator(matrix, preconditioner)` problems of one size and dtype (the preconditioner must
 be set up; that it was set up on this matrix is the caller's contract). `damped_subspace_iteration`

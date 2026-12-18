@@ -320,3 +320,44 @@ def smoothed_requires_grad(smoothed_dense: SmoothedOperator) -> SmoothedOperator
     """The dense generator problem whose matrix requires grad."""
     matrix = smoothed_dense.matrix.clone().requires_grad_()
     return SmoothedOperator(matrix, smoothed_dense.preconditioner)
+
+
+LOCAL_GRID = 24
+"""Side of the anisotropic grid behind the local-prolongator family (``n = 576``)."""
+LOCAL_THETA = 0.08
+"""Strength threshold of the family's SA smoother and of the learned prolongator."""
+LOCAL_CONSTRUCTION_RATIOS = (1e-2, 3e-2, 1e-1)
+"""Weak-direction coefficient of each construction member."""
+LOCAL_HELD_OUT_RATIOS = (2e-2, 6e-2)
+"""Weak-direction coefficient of each held-out member, between the construction ones."""
+LOCAL_SNAPSHOTS = 8
+"""PCG error vectors per construction member."""
+LOCAL_CG_STEPS = 4
+"""PCG iterations of each snapshot."""
+
+
+def anisotropic_matrix(ratio: float) -> torch.Tensor:
+    """CSR 5-point operator ``-u_xx - ratio u_yy`` on a ``LOCAL_GRID`` square, Dirichlet."""
+    line = 2 * torch.eye(LOCAL_GRID, dtype=torch.float64)
+    line -= torch.diag(torch.ones(LOCAL_GRID - 1, dtype=torch.float64), 1)
+    line -= torch.diag(torch.ones(LOCAL_GRID - 1, dtype=torch.float64), -1)
+    eye = torch.eye(LOCAL_GRID, dtype=torch.float64)
+    return (torch.kron(line, eye) + ratio * torch.kron(eye, line)).to_sparse_csr()
+
+
+@pytest.fixture
+def local_construction() -> list[SmoothedOperator]:
+    """Anisotropic members, each with the SA V-cycle set up on it."""
+    members = []
+    for ratio in LOCAL_CONSTRUCTION_RATIOS:
+        matrix = anisotropic_matrix(ratio)
+        members.append(
+            SmoothedOperator(matrix, vcycle_amg(theta=LOCAL_THETA, n_levels=3).setup(matrix))
+        )
+    return members
+
+
+@pytest.fixture
+def local_held_out() -> list[torch.Tensor]:
+    """Anisotropic matrices of the family that no fit saw."""
+    return [anisotropic_matrix(ratio) for ratio in LOCAL_HELD_OUT_RATIOS]

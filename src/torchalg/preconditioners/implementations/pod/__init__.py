@@ -34,6 +34,15 @@ Public API:
         - pcg_error_snapshots: errors ``z - x_k`` of batched PCG solves, pooled over problems,
           returned as ``Snapshots`` for ``fit_pod``.
 
+    Learned local prolongator (``.local_prolongator``; sparse CSR, a held-out matrix of a family):
+        - fit_local_prolongator: fits the immutable ``LocalProlongatorFit`` (pooled Ritz span of
+          PCG error snapshots, a ``Floor``, the strength threshold) on construction members.
+        - pooled_ritz_candidates: the span alone, ``r`` Ritz vectors per member.
+        - RelativeFloor / NoFloor: the ``Floor`` sum type, the per-aggregate SVD cut-off.
+        - LocalProlongatorCoarsening: SA whose per-aggregate tentative prolongator is the
+          constant plus the fitted span's local SVD, at every level; a pure ``CoarseningStrategy``.
+        - local_prolongator_amg: the V-cycle preset on that coarsening.
+
     Core (for custom wiring, e.g. via AMGPreconditioner directly):
         - PODCoarseningStrategy: Built from a fitted ``CoarseBasis`` ``Phi_r``; projects a
           strided or sparse-CSR fine-grid matrix onto it. Satisfies the
@@ -74,6 +83,16 @@ from torchalg.utils.pod_basis import BasisRoute, fit_pod
 
 from .coarsening import PODCoarseningStrategy
 from .generators import SmoothedOperator, damped_subspace_iteration, pcg_error_snapshots
+from .local_prolongator import (
+    Floor,
+    LocalProlongatorCoarsening,
+    LocalProlongatorFit,
+    NoFloor,
+    RelativeFloor,
+    fit_local_prolongator,
+    local_prolongator_amg,
+    pooled_ritz_candidates,
+)
 from .variants import (
     coarse_only_pod_preconditioner,
     pod2g_preconditioner,
@@ -100,6 +119,15 @@ __all__ = [
     "SmoothedOperator",
     "damped_subspace_iteration",
     "pcg_error_snapshots",
+    # Learned local prolongator
+    "Floor",
+    "LocalProlongatorCoarsening",
+    "LocalProlongatorFit",
+    "NoFloor",
+    "RelativeFloor",
+    "fit_local_prolongator",
+    "local_prolongator_amg",
+    "pooled_ritz_candidates",
     # Core
     "PODCoarseningStrategy",
     "BasisRoute",

@@ -300,6 +300,9 @@ DOCUMENTED: list[Documented] = [
     # --- Dense AMG and POD.
     _entry(f"{_DENSE}.pod.coarsening", "PODCoarseningStrategy", C),
     _entry(f"{_DENSE}.pod.coarsening", "PODCoarseningStrategy.build_transfer", C),
+    _entry(f"{_DENSE}.pod.local_prolongator", "LocalProlongatorCoarsening.build_transfer", C),
+    _entry(f"{_DENSE}.pod.local_prolongator", "LocalProlongatorCoarsening.build_hierarchy", C),
+    _entry(f"{_DENSE}.pod.local_prolongator", "local_prolongator_amg", P, SETUP_AND_APPLY),
     *_entries(
         f"{_DENSE_AMG}._aggregation",
         K,
