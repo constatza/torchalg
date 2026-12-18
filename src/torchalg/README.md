@@ -100,20 +100,13 @@ Laplacian plus a random diagonal, random `Z`, `k = 5`, damping `1 / rho` exactly
 | 1    | 9.562                   | 9.560                 |
 | 2    | 5.069                   | 5.069                 |
 
-torchalg holds no snapshot generator: every POD entry point (`fit_pod`, `span_of`,
-`select_ritz`) takes a `Snapshots` block `S` (`select_ritz` a `TrialSpan` and the
-matrix `A`), and
+Every POD entry point (`fit_pod`, `span_of`, `select_ritz`) takes a `Snapshots` block `S`
+(`select_ritz` a `TrialSpan` and the matrix `A`), and
 `Deflation`, `PODCoarseningStrategy` and `pod2g_preconditioner` take a basis `Z`
-(`CoarseBasis` for the last two). Which matrix, right-hand
-sides or probes the data come from is the caller's choice; the benchmark recipes (CG
-errors, Jacobi probes, converged solutions, sparse CSR only) live in
-`benchmarks/algorithms/snapshots.py`.
-
-`utils/pod_basis.py` converts its public arguments once into closed types: `rank` into
-`FixedRank | EnergyFraction`, and `inner_product` plus `route` into
-`BasisRoute | WeightedInnerProduct` (the weight validates its layout and squareness at
-construction; `fit_pod` checks its shape against the snapshots' dofs). The internals match both
-exhaustively.
+(`CoarseBasis` for the last two). `pod.generators` supplies two snapshot sources,
+`damped_subspace_iteration` (a smoother-damped trial span) and `pcg_error_snapshots` (batched PCG
+errors); which matrix and probes they run on is the caller's choice. The remaining recipes (Jacobi
+probes, converged solutions, sparse CSR only) live in `benchmarks/algorithms/snapshots.py`.
 
 `utils/spans.py` holds the validated tensor types of the typed API, each checked once at
 construction: `Snapshots` (finite, non-zero strided `(N, n)` rows, autograd refused),

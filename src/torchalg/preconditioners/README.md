@@ -119,16 +119,16 @@ only `0 < mu < 2` and does not. `M.apply` must return the span's dtype and devic
 `select_ritz` checks the symmetry of `M` on `W = A Q` entry by entry, against
 `16 eps (||w_i|| ||M w_j|| + ||w_j|| ||M w_i||)`, and refuses an asymmetric `M`.
 
-The unweighted POD fit takes one `route`, never a mix: `BasisRoute.SVD` (default),
-`BasisRoute.GRAM`, or `BasisRoute.GRAM_UNORTHOGONALIZED`. The Gram routes eigendecompose the
-smaller Gram matrix (`S S^T` when `n_samples <= n_dofs`, else `S^T S`) and project back
-through `S`: about 2 times fewer flops and 3 times shallower than the thin SVD, which computes
-all `min(n_samples, n_dofs)` triplets. `GRAM` then applies one Cholesky-QR pass (orthonormal
-to about `eps`); `GRAM_UNORTHOGONALIZED` skips it and is the cheapest. Squared conditioning
-limits both: they raise `ValueError` (naming `BasisRoute.SVD`) unless the smallest selected
-`sigma_r^2 / sigma_1^2` exceeds `eps / 1e-10`, and they are always refused in float32. None
-falls back to the SVD. All routes span the same subspace and select the same mode count. The
-weighted (`inner_product`) fit already works in the snapshot subspace and ignores `route`.
+`fit_pod(snapshots, rank, method)` takes `method` explicitly, either `BasisRoute` (the unweighted
+fit: `SVD`, `GRAM` or `GRAM_UNORTHOGONALIZED`) or a `WeightedInnerProduct`, never a mix. The Gram
+routes eigendecompose the smaller Gram matrix (`S S^T` when `n_samples <= n_dofs`, else `S^T S`)
+and project back through `S`: about 2 times fewer flops and 3 times shallower than the thin SVD,
+which computes all `min(n_samples, n_dofs)` triplets. `GRAM` then applies one Cholesky-QR pass
+(orthonormal to about `eps`); `GRAM_UNORTHOGONALIZED` skips it and is the cheapest. Squared
+conditioning limits both: they raise `ValueError` unless `gram_min_sigma_ratio(snapshots)**2`
+(`45 sqrt(K) eps`) clears the smallest selected `sigma_r^2 / sigma_1^2`, and they are always
+refused where `eps < 1e-10` (float32). All routes span the same subspace and select the same mode
+count. The weighted fit already works in the snapshot subspace and has no route.
 `PODCoarseningStrategy.build_transfer` forms `Phi^T (A Phi)` as a full
 GEMM (`2 nnz r + 2 n r^2` flops); the symmetric half saves 23% of the flops
 but measured slower (15 launches against 2), so it needs a triangular-output
@@ -147,8 +147,8 @@ norm survives `steps` weighted-Jacobi sweeps - directions the smoother
 already handles well contribute little), and the `apply_jacobi_damping`
 helper both build on top of (also usable directly by snapshot-generation
 code that wants "algebraically smooth" probe vectors, reusing
-`JacobiSmoother` rather than a second Jacobi-map implementation). `None`
-(default) is the original unweighted behavior, unchanged.
+`JacobiSmoother` rather than a second Jacobi-map implementation). Unscaled `Snapshots`
+are the unweighted fit.
 
 `amg.hierarchy.build_hierarchy(matrix, coarsening, n_levels)` is the pure
 function `AMGPreconditioner` uses to build its levels, so setup code can build
