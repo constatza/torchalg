@@ -1,0 +1,72 @@
+"""Fixtures for ``benchmarks.baseline_audit``: a toy config written under ``tmp_path``."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+OUTPUT_NAME = "audit.jsonl"
+TOY_CONFIG = f"""
+[run]
+output = "{OUTPUT_NAME}"
+threads = 1
+rtol = 1e-8
+maxiter = 500
+setup_repeats = 1
+solve_repeats = 1
+rhs_seed = 424242
+coarsest_max_rows = 200
+sizes_kdofs = [1]
+member_seeds = [100]
+n_pre = 2
+n_post = 2
+
+[asa]
+theta = 0.08
+omega = 1.3333333333333333
+candidate_iters = 5
+num_candidates = [2]
+
+[pyamg]
+sa_smoother = "jacobi"
+asa_smoother = "gauss_seidel"
+jacobi_omega = 0.6666666666666666
+
+[[families]]
+kind = "rotated_anisotropy"
+theta = 0.08
+eps = 1e-3
+angle_deg = [20.0, 40.0]
+arms = ["sa", "asa", "pyamg_sa"]
+
+[[families]]
+kind = "plane_strain_discs"
+theta = 0.08
+discs = 3
+modulus_log10 = [2.0, 3.0]
+poisson_ratio = 0.3
+layout_seed = 7
+radius_frac = 0.05
+arms = ["sa_rbm"]
+
+[profile]
+enabled = true
+family = "rotated_anisotropy"
+size_kdofs = 1
+num_candidates = 2
+member_seed = 100
+repeats = 1
+"""
+
+
+@pytest.fixture
+def toy_config_path(tmp_path: Path) -> Path:
+    path = tmp_path / "audit.toml"
+    path.write_text(TOY_CONFIG, encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def toy_output_path(tmp_path: Path) -> Path:
+    return tmp_path / OUTPUT_NAME

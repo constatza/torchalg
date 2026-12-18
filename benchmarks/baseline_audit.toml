@@ -1,0 +1,54 @@
+# Baseline audit (plan S1): torchalg SA / adaptive SA against PyAMG, equal settings.
+# Run: uv run python -m benchmarks.baseline_audit benchmarks/baseline_audit.toml
+# Held-out members only (seeds 100-104). Run alone on the machine, with `threads` cores free.
+
+[run]
+output = "baseline_audit.jsonl"  # appended; relative paths resolve beside this file
+threads = 4
+rtol = 1e-8
+maxiter = 2000
+setup_repeats = 3                # median of 3 fresh setups
+solve_repeats = 3                # median of 3 solves
+rhs_seed = 424242                # seeded Gaussian right-hand side, zero start vector
+coarsest_max_rows = 800
+sizes_kdofs = [16, 32, 64]
+member_seeds = [100, 101, 102, 103, 104]
+n_pre = 2                        # V(2,2)
+n_post = 2
+
+[asa]
+theta = 0.08
+omega = 1.3333333333333333       # nominal weight; torchalg and PyAMG divide it by rho(D^-1 A) per level
+candidate_iters = 5
+num_candidates = [1, 2, 4]
+
+[pyamg]
+sa_smoother = "jacobi"           # mirrors torchalg sa (weighted Jacobi)
+asa_smoother = "gauss_seidel"    # mirrors torchalg asa (symmetric Gauss-Seidel)
+jacobi_omega = 0.6666666666666666  # about (4/3) / rho(D^-1 A), rho about 2 for these operators
+
+[[families]]
+kind = "rotated_anisotropy"
+theta = 0.08                     # tuned SA strength threshold
+eps = 1e-3
+angle_deg = [20.0, 40.0]
+arms = ["sa", "asa", "pyamg_sa", "pyamg_asa"]
+
+[[families]]
+kind = "plane_strain_discs"
+theta = 0.08
+discs = 12
+modulus_log10 = [2.0, 3.0]
+poisson_ratio = 0.3
+layout_seed = 7
+radius_frac = 0.05
+arms = ["sa", "sa_rbm", "asa", "pyamg_sa", "pyamg_sa_rbm", "pyamg_asa"]
+
+# Per-stage time breakdown of the torchalg aSA setup, recorded after the headline numbers.
+[profile]
+enabled = true
+family = "rotated_anisotropy"
+size_kdofs = 64
+num_candidates = 4
+member_seed = 100
+repeats = 3
