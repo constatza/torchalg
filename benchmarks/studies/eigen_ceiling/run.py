@@ -11,7 +11,7 @@ budget, the ceiling's reach the study reports.
 
 Usage::
 
-    python -m benchmarks.eigen_ceiling --count 16 --budget 600 --sizes 1000 8000 27000
+    python -m benchmarks.studies.eigen_ceiling.run --count 16 --budget 600 --sizes 1000 8000 27000
 
 prints one JSON object (rows of ``n``, method, seconds and relative residual, and the
 largest ``n`` reached) with the machine record of ``benchmarks.execution``. The process

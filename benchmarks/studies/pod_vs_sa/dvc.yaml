@@ -1,0 +1,13 @@
+# Regenerate the report figures from the DVC-tracked study records:
+# dvc repro benchmarks/studies/pod_vs_sa/dvc.yaml
+stages:
+  pod_vs_sa_figures:
+    wdir: ../../..
+    cmd: uv run python -m benchmarks.studies.pod_vs_sa.figures
+    deps:
+      - benchmarks/studies/pod_vs_sa/figures.py
+      - benchmarks/studies/pod_vs_sa/data
+      - benchmarks/studies/baseline_audit/data/baseline_audit.jsonl
+      - benchmarks/studies/route_a/data/ladder.jsonl
+    outs:
+      - benchmarks/studies/pod_vs_sa/figures

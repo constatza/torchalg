@@ -1,4 +1,4 @@
-"""Fixtures for ``benchmarks.baseline_audit``: a toy config written under ``tmp_path``."""
+"""Fixtures for ``benchmarks.studies.baseline_audit.run``: a toy config written under ``tmp_path``."""
 
 from __future__ import annotations
 

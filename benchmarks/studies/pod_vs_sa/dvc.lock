@@ -1,0 +1,28 @@
+schema: '2.0'
+stages:
+  pod_vs_sa_figures:
+    cmd: uv run python -m benchmarks.studies.pod_vs_sa.figures
+    deps:
+    - path: benchmarks/studies/baseline_audit/data/baseline_audit.jsonl
+      hash: md5
+      md5: dc9447374306ca20409717e29de23561
+      size: 151472
+    - path: benchmarks/studies/pod_vs_sa/data
+      hash: md5
+      md5: 5219d26f5a22dc0f0fcc310b81c16baa.dir
+      size: 1051831
+      nfiles: 8
+    - path: benchmarks/studies/pod_vs_sa/figures.py
+      hash: md5
+      md5: 7d921b8c20a3dda25f05d8d2c349e1a1
+      size: 19891
+    - path: benchmarks/studies/route_a/data/ladder.jsonl
+      hash: md5
+      md5: 009b0500710feaebba2f4f58d945c73f
+      size: 41517
+    outs:
+    - path: benchmarks/studies/pod_vs_sa/figures
+      hash: md5
+      md5: 767f836e35745612f7dcadb94b46cd13.dir
+      size: 912138
+      nfiles: 7

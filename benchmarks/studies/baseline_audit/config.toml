@@ -1,9 +1,9 @@
 # Baseline audit (plan S1): torchalg SA / adaptive SA against PyAMG, equal settings.
-# Run: uv run python -m benchmarks.baseline_audit benchmarks/baseline_audit.toml
+# Run: uv run python -m benchmarks.studies.baseline_audit.run benchmarks/studies/baseline_audit/config.toml
 # Held-out members only (seeds 100-104). Run alone on the machine, with `threads` cores free.
 
 [run]
-output = "baseline_audit.jsonl"  # appended; relative paths resolve beside this file
+output = "data/baseline_audit.jsonl"  # appended; relative paths resolve beside this file
 threads = 4
 rtol = 1e-8
 maxiter = 2000

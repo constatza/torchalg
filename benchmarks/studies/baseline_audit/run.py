@@ -3,8 +3,8 @@
 Usage (any platform, no POSIX-only calls)::
 
     uv sync --dev --group benchmark       # pyamg, psutil, scipy; pyamg is also in the dev group
-    uv run python -m benchmarks.baseline_audit benchmarks/baseline_audit.toml
-    uv run python -m benchmarks.baseline_audit --help
+    uv run python -m benchmarks.studies.baseline_audit.run benchmarks/studies/baseline_audit/config.toml
+    uv run python -m benchmarks.studies.baseline_audit.run --help
 
 The TOML config drives everything: ``[run]`` (output path, threads, tolerance, repeats, sizes in
 thousands of dofs, held-out member seeds, V-cycle sweeps), ``[asa]`` (theta, nominal prolongation
@@ -1154,12 +1154,12 @@ def header_record(config: AuditConfig) -> Record:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="python -m benchmarks.baseline_audit",
+        prog="python -m benchmarks.studies.baseline_audit.run",
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
-        "config", type=Path, help="TOML config (see benchmarks/baseline_audit.toml)"
+        "config", type=Path, help="TOML config (see benchmarks/studies/baseline_audit/config.toml)"
     )
     args = parser.parse_args(argv)
     config = load_config(args.config)

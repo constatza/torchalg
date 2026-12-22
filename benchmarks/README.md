@@ -218,37 +218,25 @@ them, and rows are scaled per pair by `||e_k||^-power` (default unit l2, as in
 7, CG `stop = 20`, Jacobi `stop = 10`, the rows match `neuralls` to `1.7e-16` (Jacobi
 bitwise).
 
-## Exact-eigenvector ceiling
+## Studies
 
-`eigen_ceiling.py` computes the `c` smallest eigenvectors of a benchmark matrix, the
-oracle coarse or deflation space every data-driven basis is measured against (a reference
-line, not a competitor): dense `eigh` up to `n = 4096`, `torch.lobpcg` on the CSR matrix
-beyond (tolerance `1e-8`). Each row's residual is the relative residual
-`||r_i|| / (||v_i|| (||A||_est + |theta_i|))`, the quantity `torch.lobpcg` stops on (not
-the absolute `||r_i||`, which is `||A||` times larger); a LOBPCG run that hits its
-iteration cap before converging raises `RuntimeError`. `python -m benchmarks.eigen_ceiling --count C --budget S
---sizes N1 N2 ...` climbs the ladder until one size takes longer than `S` seconds and
-prints the rows and the largest `n` reached as JSON, with the `benchmarks.execution`
-machine record; `TORCHALG_BENCH_THREADS` must be set.
+`studies/` holds one directory per study: its code, a `README.md`, and the records it wrote
+under `data/` (and `figures/` where it draws any). Git ignores `data/` and `figures/`; DVC
+tracks them, so the repository carries only their `.dvc` pointers and `dvc.lock` hashes.
+DVC is in the `data` dependency group (`uv sync --group data`):
 
-Reach on box3d, `c = 16`, 300 s per size, 4 threads pinned to cpus `0-3` (Ryzen 5 5600X,
-`TORCHALG_BENCH_THREADS=4 TORCHALG_BENCH_CPUS=0-3 uv run python -m benchmarks.eigen_ceiling
---family box3d --count 16 --budget 300 --sizes ...`): the largest `n` within budget is
-`512 000` (LOBPCG, 203 s); `729 000` took 309 s. Times grow about as `n^1.5`:
+- after a study rewrites its records, `uv run dvc add benchmarks/studies/<name>/data` and
+  commit the changed `data.dvc`;
+- `uv run dvc repro benchmarks/studies/pod_vs_sa/dvc.yaml` redraws the POD versus SA
+  figures when a record or the plotting script changed, and does nothing otherwise;
+- `uv run dvc push` / `uv run dvc pull` move the records once a remote is configured.
 
-| `n` | method | seconds |
-|---|---|---|
-| 1 000 | eigh | 0.06 |
-| 8 000 | lobpcg | 0.22 |
-| 27 000 | lobpcg | 1.5 |
-| 64 000 | lobpcg | 6.8 |
-| 125 000 | lobpcg | 23-26 |
-| 216 000 | lobpcg | 53 |
-| 343 000 | lobpcg | 115 |
-| 512 000 | lobpcg | 203 |
-| 729 000 | lobpcg | 309 (over budget) |
-
-The `box3d` `n = 27 000` case takes 1.5 s; the ceiling was not measured at `lap2d` `n = 40 000`.
+| Study | What it measures |
+|---|---|
+| [`baseline_audit`](studies/baseline_audit/README.md) | plan 09 S1: torchalg SA and adaptive SA against PyAMG at equal settings |
+| [`eigen_ceiling`](studies/eigen_ceiling/README.md) | the exact-eigenvector ceiling every data-driven basis is measured against |
+| [`route_a`](studies/route_a/README.md) | SA-PCG against the smoothed POD two-level preconditioner `B_TL` on the elasticity ladder |
+| [`pod_vs_sa`](studies/pod_vs_sa/README.md) | the POD-2G / learned local prolongator / SA report and its figures |
 
 ## Throughput studies
 

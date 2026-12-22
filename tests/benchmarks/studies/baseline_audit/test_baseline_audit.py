@@ -6,8 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
-
-from benchmarks.baseline_audit import ConfigError, load_config, main, parse_config
+from benchmarks.studies.baseline_audit.run import ConfigError, load_config, main, parse_config
 
 pytest.importorskip("pyamg")
 

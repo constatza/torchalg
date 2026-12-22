@@ -5,8 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 from benchmarks.cases import lap2d_case
-
-from benchmarks.eigen_ceiling import LOBPCG_TOLERANCE, climb, exact_eigenvector_basis
+from benchmarks.studies.eigen_ceiling.run import LOBPCG_TOLERANCE, climb, exact_eigenvector_basis
 
 LOBPCG_SUBSPACE_TOLERANCE = 1e-6
 """LOBPCG stops at a residual tolerance, so its subspace matches eigh to about that."""
