@@ -39,13 +39,21 @@ Public API:
           type, each generator's parameters; ``trial_span`` draws one problem's span from one.
 
     Learned local prolongator (``.local_prolongator``; sparse CSR, a held-out matrix of a family):
-        - fit_local_prolongator: fits the immutable ``LocalProlongatorFit`` (pooled Ritz span of
+        - PerMatrixFit / FrozenFit: the ``LocalProlongatorFit`` sum type. The first holds the
+          span and aggregates every matrix; the second holds the aggregates and tentative
+          prolongators (``FrozenLevel``) of a reference matrix, with its depth and stop reason.
+        - fit_local_prolongator: fits the immutable ``PerMatrixFit`` (pooled Ritz span of
           a ``SnapshotSource``, a ``Floor``, the strength threshold) on construction members.
+        - fit_frozen_prolongator: fits the ``FrozenFit`` on the members' mean matrix
+          (``mean_member_matrix``, ``MemberPatternMismatchError`` with a ``PatternMismatch``
+          when the members share no pattern; ``freeze_local_prolongator`` on any reference).
         - pooled_ritz_candidates: the span alone, ``r`` Ritz vectors per member.
         - RelativeFloor / NoFloor: the ``Floor`` sum type, the per-aggregate SVD cut-off.
         - LocalProlongatorCoarsening: SA whose per-aggregate tentative prolongator is the
-          constant plus the fitted span's local SVD, at every level; a pure ``CoarseningStrategy``.
-        - local_prolongator_amg: the V-cycle preset on that coarsening.
+          constant plus the fitted span's local SVD, at every level; a pure ``CoarseningStrategy``
+          of either fit.
+        - local_prolongator_amg / frozen_prolongator_amg: the V-cycle presets on that
+          coarsening; the frozen one takes no depth.
 
     Core (for custom wiring, e.g. via AMGPreconditioner directly):
         - PODCoarseningStrategy: Built from a fitted ``CoarseBasis`` ``Phi_r``; projects a
@@ -99,12 +107,21 @@ from .generators import (
 )
 from .local_prolongator import (
     Floor,
+    FrozenFit,
+    FrozenLevel,
     LocalProlongatorCoarsening,
     LocalProlongatorFit,
+    MemberPatternMismatchError,
     NoFloor,
+    PatternMismatch,
+    PerMatrixFit,
     RelativeFloor,
+    fit_frozen_prolongator,
     fit_local_prolongator,
+    freeze_local_prolongator,
+    frozen_prolongator_amg,
     local_prolongator_amg,
+    mean_member_matrix,
     pooled_ritz_candidates,
 )
 from .variants import (
@@ -141,12 +158,21 @@ __all__ = [
     "trial_span",
     # Learned local prolongator
     "Floor",
+    "FrozenFit",
+    "FrozenLevel",
     "LocalProlongatorCoarsening",
     "LocalProlongatorFit",
+    "MemberPatternMismatchError",
     "NoFloor",
+    "PatternMismatch",
+    "PerMatrixFit",
     "RelativeFloor",
+    "fit_frozen_prolongator",
     "fit_local_prolongator",
+    "freeze_local_prolongator",
+    "frozen_prolongator_amg",
     "local_prolongator_amg",
+    "mean_member_matrix",
     "pooled_ritz_candidates",
     # Core
     "PODCoarseningStrategy",

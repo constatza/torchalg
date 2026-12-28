@@ -303,6 +303,7 @@ DOCUMENTED: list[Documented] = [
     _entry(f"{_DENSE}.pod.local_prolongator", "LocalProlongatorCoarsening.build_transfer", C),
     _entry(f"{_DENSE}.pod.local_prolongator", "LocalProlongatorCoarsening.build_hierarchy", C),
     _entry(f"{_DENSE}.pod.local_prolongator", "local_prolongator_amg", P, SETUP_AND_APPLY),
+    _entry(f"{_DENSE}.pod.local_prolongator", "frozen_prolongator_amg", P, SETUP_AND_APPLY),
     *_entries(
         f"{_DENSE_AMG}._aggregation",
         K,

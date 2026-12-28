@@ -10,8 +10,11 @@ relative threshold, one Jacobi smoothing of the prolongator, applied recursively
 same way. Both compute their vectors on the matrix being solved. Here the vectors are fitted
 once on the construction members of a matrix family (``pooled_ritz_candidates``: per member a
 trial span drawn from a ``SnapshotSource`` and its lowest Ritz vectors, pooled over the
-members) and reused unchanged on every other member. On a held-out matrix of the family the
-hierarchy is built with no further learning:
+members) and reused unchanged on every other member. A fit is one of two variants
+(``LocalProlongatorFit``), which differ in what is left to do on a held-out matrix.
+
+``PerMatrixFit`` keeps the span. On a held-out matrix the hierarchy is built with no further
+learning:
 
 1. aggregate the level (strength threshold ``theta``; from the second level on, the graph of
    aggregates of the finer level, so one aggregate's dofs never split);
@@ -27,19 +30,43 @@ The aggregate-local SVD is of an ``s x m`` block with ``s`` the aggregate size a
 candidate count, so it is a batched ``m x m`` Gram-sized problem: no randomized SVD is needed
 while ``m`` stays in the tens.
 
-The fitted data are an immutable ``LocalProlongatorFit``; ``LocalProlongatorCoarsening`` applies
-it to a matrix as a pure function and keeps no state between matrices or levels, so one
-coarsening serves any number of held-out matrices in any order.
+``FrozenFit`` keeps no span. Steps 1, 2 and 4 run once, offline, on a reference matrix (the
+entrywise mean of the construction members, ``mean_member_matrix``), and the fit stores each
+level's aggregates and tentative prolongator ``P0``, the depth rule they were built under and
+why that coarsening stopped. On a held-out matrix only step 3 runs: every stored ``P0`` is
+smoothed with the current level matrix and the Galerkin product is formed. No aggregation and
+no SVD is paid per matrix, the level sizes are the same on every member, and the result is
+``O(nnz(P0))`` per level, one entry per dof, instead of the dense ``n x m`` span. This online
+stage is what Trilinos MueLu calls tentative-prolongator reuse (reuse type ``tP``): keep the
+aggregates and the tentative prolongator, redo the prolongator smoothing and the Galerkin
+products.
+
+The fit of either variant materialises the pooled dense span (``n x m`` with ``m`` at most
+members times Ritz vectors per member): the per-aggregate SVD is taken of the span
+orthonormalised over all members, which needs the members' cross Gram matrix and so every
+member's vectors at once. At ``n = 10^6`` and ``m = 8 * 16 = 128`` that is ``1.0`` GB in
+float64, about ``3`` GB at the peak of the pooling SVD (the span, its transposed copy and the
+factor); the level-1 padded aggregate blocks add ``8 n (1 + m) s_max / s_mean`` bytes. A
+``FrozenFit`` drops all of it when the fit returns; a ``PerMatrixFit`` holds the span for
+every setup.
+
+The fitted data are immutable; ``LocalProlongatorCoarsening`` applies a fit to a matrix as a
+pure function and keeps no state between matrices or levels, so one coarsening serves any
+number of held-out matrices in any order.
 
 Public API:
     - ``Floor``: ``RelativeFloor(eta)`` or ``NoFloor()``, the SVD cut-off of the learned
       directions; both also cut at the dtype's rounding noise (``_noise_level``).
-    - ``LocalProlongatorFit`` and ``fit_local_prolongator``: the immutable fitted candidates
-      and the fit from construction members.
+    - ``LocalProlongatorFit``: the closed union ``PerMatrixFit | FrozenFit``.
+    - ``fit_local_prolongator``: the ``PerMatrixFit`` from construction members.
+    - ``fit_frozen_prolongator``: the ``FrozenFit`` from construction members, through
+      ``mean_member_matrix`` and ``freeze_local_prolongator``.
+    - ``MemberPatternMismatchError``: construction members that have no entrywise mean.
     - ``pooled_ritz_candidates``: the span, ``r`` Ritz vectors per member of the trial span
       its ``SnapshotSource`` draws.
     - ``LocalProlongatorCoarsening``: the ``CoarseningStrategy`` (and ``BuildsHierarchy``).
-    - ``local_prolongator_amg``: the preset, a V-cycle on that coarsening.
+    - ``local_prolongator_amg`` and ``frozen_prolongator_amg``: the presets, a V-cycle on that
+      coarsening; the frozen one takes no depth, its fit holds it.
 
 References:
     - Chow, E. (2006). An aggregation multilevel method using smooth error vectors. SIAM J.
@@ -51,12 +78,17 @@ References:
       317-346 (candidates computed on the matrix, restricted and orthonormalised per aggregate).
     - Vanek, P., Mandel, J., & Brezina, M. (1996). Algebraic multigrid by smoothed aggregation
       for second and fourth order elliptic problems. Computing, 56(3), 179-196.
+    - Berger-Vergiat, L., Glusa, C. A., Hu, J. J., Mayr, M., Prokopenko, A., Siefert, C. M.,
+      Tuminaro, R. S., & Wiesner, T. A. (2019). MueLu User's Guide. Sandia report
+      SAND2019-0537, reuse options (``reuse: type = tP``: the tentative prolongator is kept, the smoothed
+      prolongator and the coarse matrices are rebuilt).
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import assert_never
 
 import torch
@@ -147,8 +179,8 @@ def _require_at_least_one(name: str, value: int) -> None:
 
 
 @dataclass(frozen=True, slots=True, eq=False)
-class LocalProlongatorFit:
-    """What is learned once per family: the candidate span and how it is cut and aggregated.
+class PerMatrixFit:
+    """The candidate span and how it is cut and aggregated on every matrix it is applied to.
 
     Attributes:
         candidates (torch.Tensor): Learned directions ``U``, shape ``(n_dofs, m)`` with
@@ -186,6 +218,162 @@ class LocalProlongatorFit:
             int: Rows of ``candidates``.
         """
         return self.candidates.shape[0]
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class FrozenLevel:
+    """One level of a frozen hierarchy: what coarsening the reference matrix decided there.
+
+    Attributes:
+        aggregate (torch.Tensor): Aggregate of every dof of the level, shape ``(n_l,)``,
+            ``-1`` for a dof of an isolated node.
+        tentative (torch.Tensor): Tentative prolongator ``P0``, sparse CSR of shape
+            ``(n_l, n_{l+1})`` with at most one entry per row, orthonormal columns.
+
+    Raises:
+        ValueError: If ``tentative`` is not sparse CSR or ``aggregate`` does not have one
+            entry per row of it.
+        AutogradUnsupported: If ``tentative`` is tracked by autograd.
+    """
+
+    aggregate: torch.Tensor
+    tentative: torch.Tensor
+
+    def __post_init__(self) -> None:
+        """Validate the pair once; setups trust it."""
+        reject_autograd(self.tentative)
+        if self.tentative.layout != torch.sparse_csr:
+            raise ValueError(f"tentative must be sparse CSR, got {self.tentative.layout}")
+        if self.aggregate.shape != (self.tentative.shape[0],):
+            raise ValueError(
+                f"aggregate must have one entry per row of tentative "
+                f"({self.tentative.shape[0]}), got {tuple(self.aggregate.shape)}"
+            )
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class FrozenFit:
+    """Aggregates and tentative prolongators fixed on a reference matrix, for every level.
+
+    Holds no candidate span: a setup only smooths each ``tentative`` with its level matrix and
+    forms the Galerkin product, so every matrix gets the level sizes of the reference.
+
+    Attributes:
+        levels (tuple[FrozenLevel, ...]): One entry per coarsened level, finest first, at
+            least one; the columns of each ``tentative`` are the rows of the next.
+        depth (HierarchyDepth): The depth rule the reference matrix was coarsened under.
+        stop (CoarseningStop): Why that coarsening ended below the last of ``levels``.
+
+    Raises:
+        ValueError: If ``levels`` is empty or two consecutive levels do not chain.
+    """
+
+    levels: tuple[FrozenLevel, ...]
+    depth: HierarchyDepth
+    stop: CoarseningStop
+
+    def __post_init__(self) -> None:
+        """Validate the chain of levels once."""
+        if not self.levels:
+            raise ValueError("a frozen fit needs at least one coarsened level")
+        for fine, coarse in zip(self.levels, self.levels[1:], strict=False):
+            if fine.tentative.shape[1] != coarse.tentative.shape[0]:
+                raise ValueError(
+                    f"levels do not chain: {fine.tentative.shape[1]} columns feed "
+                    f"{coarse.tentative.shape[0]} rows"
+                )
+
+    @property
+    def n_dofs(self) -> int:
+        """Rows of the matrices this fit applies to.
+
+        Returns:
+            int: Rows of the finest ``tentative``.
+        """
+        return self.levels[0].tentative.shape[0]
+
+
+type LocalProlongatorFit = PerMatrixFit | FrozenFit
+"""What is learned once per family: a closed set, applied exhaustively by the coarsening."""
+
+
+class PatternMismatch(StrEnum):
+    """How a construction member differs from the first one."""
+
+    SIZE = "size"
+    """Another shape."""
+    SPARSITY = "sparsity"
+    """The same shape, other stored positions."""
+
+
+class MemberPatternMismatchError(ValueError):
+    """Construction members have no entrywise mean: one differs in size or stored positions.
+
+    Attributes:
+        member (int): Position of the first differing member among the given ones.
+        mismatch (PatternMismatch): How it differs from member 0.
+    """
+
+    def __init__(self, member: int, mismatch: PatternMismatch) -> None:
+        """Record which member differs and how.
+
+        Args:
+            member (int): Position of the differing member.
+            mismatch (PatternMismatch): How it differs from member 0.
+        """
+        super().__init__(f"construction member {member} differs from member 0 in {mismatch}")
+        self.member = member
+        self.mismatch = mismatch
+
+
+def mean_member_matrix(matrices: Sequence[torch.Tensor]) -> torch.Tensor:
+    """Entrywise mean of sparse CSR matrices that share one sparsity pattern.
+
+    The reference matrix a ``FrozenFit`` is aggregated on. A mean over differing patterns
+    would be a matrix of none of the members' graphs, so it is refused instead of unioned.
+
+    Cost:
+        ``p`` matrices of ``z`` stored entries: ``W = p z`` (the sum and one scaling),
+        ``I = O(p (n + z))`` (the pattern comparisons), ``Q = O(p z (V + w))``,
+        ``D = ceil(log2 p)``, ``L = O(p)`` and ``S = 2 (p - 1)`` (one read per comparison).
+
+        Complexity: ``O(p z)`` time, ``O(p z)`` memory (the stacked values).
+
+        Roofline: memory-bound, below 1 flop per byte.
+
+        Work-depth: the entries are independent.
+
+    Args:
+        matrices (Sequence[torch.Tensor]): Non-empty, each sparse CSR.
+
+    Returns:
+        torch.Tensor: Sparse CSR with the shared pattern and the mean values.
+
+    Raises:
+        ValueError: If ``matrices`` is empty or one is not sparse CSR.
+        MemberPatternMismatchError: If a matrix differs from the first in shape or pattern.
+    """
+    if not matrices:
+        raise ValueError("matrices must not be empty")
+    first = matrices[0]
+    for index, matrix in enumerate(matrices):
+        if matrix.layout != torch.sparse_csr:
+            raise ValueError(f"member {index} must be sparse CSR, got {matrix.layout}")
+        if matrix.shape != first.shape:
+            raise MemberPatternMismatchError(index, PatternMismatch.SIZE)
+        if not (
+            torch.equal(matrix.crow_indices(), first.crow_indices())
+            and torch.equal(matrix.col_indices(), first.col_indices())
+        ):
+            raise MemberPatternMismatchError(index, PatternMismatch.SPARSITY)
+    values = torch.stack([matrix.values() for matrix in matrices]).mean(dim=0)
+    return torch.sparse_csr_tensor(
+        first.crow_indices(),
+        first.col_indices(),
+        values,
+        size=tuple(first.shape),
+        check_invariants=False,
+    )
 
 
 def pooled_ritz_candidates(
@@ -269,7 +457,7 @@ def fit_local_prolongator(
     theta: float,
     *,
     seed: int,
-) -> LocalProlongatorFit:
+) -> PerMatrixFit:
     """Fit the learned span on the construction members of a family.
 
     Cost:
@@ -292,12 +480,12 @@ def fit_local_prolongator(
         seed (int): Base seed.
 
     Returns:
-        LocalProlongatorFit: The immutable fit, applied by ``LocalProlongatorCoarsening``.
+        PerMatrixFit: The immutable fit, applied by ``LocalProlongatorCoarsening``.
 
     Raises:
-        ValueError: As ``pooled_ritz_candidates`` and ``LocalProlongatorFit``.
+        ValueError: As ``pooled_ritz_candidates`` and ``PerMatrixFit``.
     """
-    return LocalProlongatorFit(
+    return PerMatrixFit(
         pooled_ritz_candidates(operators, source, ritz_per_member, seed=seed), floor, theta
     )
 
@@ -415,80 +603,249 @@ def _select_local(
     return tentative, _LevelState(coarse_candidates, node_of, n_aggregates)
 
 
+def _require_matrix(A: torch.Tensor, n_dofs: int) -> None:
+    """Refuse a matrix a fit of ``n_dofs`` rows cannot be applied to.
+
+    Raises:
+        ValueError: If ``A`` is not a sparse CSR matrix of shape ``(n_dofs, n_dofs)``.
+    """
+    if A.layout != torch.sparse_csr or A.shape != (n_dofs, n_dofs):
+        raise ValueError(
+            f"matrix must be sparse CSR of shape ({n_dofs}, {n_dofs}), "
+            f"got {A.layout} {tuple(A.shape)}"
+        )
+
+
+def _fine_state(A: torch.Tensor, fit: PerMatrixFit) -> _LevelState:
+    """The finest level's candidates ``[1, U]`` and the identity node map for ``A``."""
+    _require_matrix(A, fit.n_dofs)
+    learned = fit.candidates.to(device=A.device, dtype=A.dtype)
+    constant = torch.ones(A.shape[0], 1, dtype=A.dtype, device=A.device)
+    return _LevelState(
+        torch.cat([constant, learned], dim=1),
+        torch.arange(A.shape[0], device=A.device),
+        A.shape[0],
+    )
+
+
+def _smoothed_level(
+    A: torch.Tensor, tentative: torch.Tensor
+) -> tuple[torch.Tensor, SparseTransferOperator]:
+    """The part of a level that depends on the matrix values: smooth ``P0``, then Galerkin."""
+    omega = jacobi_omega(A, PROLONGATION_NOMINAL, None)
+    prolongation = sparse_smoothed_prolongation(A, tentative, omega)
+    return form_sparse_sparse(prolongation, A), SparseTransferOperator(prolongation)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _BuiltLevel:
+    """One level coarsened from a span: its coarse matrix and transfer, and what it decided."""
+
+    coarse_matrix: torch.Tensor
+    transfer: SparseTransferOperator
+    decided: FrozenLevel
+    coarse_state: _LevelState
+
+
+def _build_level(A: torch.Tensor, state: _LevelState, fit: PerMatrixFit) -> _BuiltLevel:
+    aggregate = _node_aggregate(A, state.node_of, fit.theta)
+    tentative, coarse_state = _select_local(aggregate, state.candidates, fit.floor)
+    coarse_matrix, transfer = _smoothed_level(A, tentative)
+    return _BuiltLevel(coarse_matrix, transfer, FrozenLevel(aggregate, tentative), coarse_state)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _Coarsened:
+    """A matrix coarsened from a span under a depth rule, level by level."""
+
+    matrices: list[torch.Tensor]
+    transfers: list[SparseTransferOperator]
+    decided: list[FrozenLevel]
+    stop: CoarseningStop
+
+
+def _coarsen(matrix: torch.Tensor, fit: PerMatrixFit, depth: HierarchyDepth) -> _Coarsened:
+    """Coarsen ``matrix`` until ``depth`` is satisfied, each level on its finer one's candidates.
+
+    Raises:
+        ValueError: If ``matrix`` is not sparse CSR of the fit's size, or a level that the
+            depth rule does not excuse has no strong connection.
+    """
+    state = _fine_state(matrix, fit)
+    matrices, transfers, decided = [matrix], [], []
+    while coarsens_further(depth, len(matrices), matrices[-1].shape[0]):
+        try:
+            built = _build_level(matrices[-1], state, fit)
+        except NoCoarseNodeError:
+            if ends_without_coarse_node(depth, len(matrices)):
+                stop = CoarseningStop.NO_STRONG_CONNECTION
+                break
+            raise
+        if is_stalled(depth, state.n_nodes, built.coarse_state.n_nodes):
+            stop = CoarseningStop.STALLED
+            break
+        state = built.coarse_state
+        matrices.append(built.coarse_matrix)
+        transfers.append(built.transfer)
+        decided.append(built.decided)
+    else:
+        stop = depth_met(depth, len(matrices), matrices[-1].shape[0])
+    return _Coarsened(matrices, transfers, decided, stop)
+
+
+def _resmoothed(matrix: torch.Tensor, fit: FrozenFit) -> MultigridHierarchy:
+    """The frozen levels on ``matrix``: per level one prolongator smoothing and Galerkin product."""
+    _require_matrix(matrix, fit.n_dofs)
+    matrices, transfers = [matrix], []
+    for level in fit.levels:
+        tentative = level.tentative.to(device=matrix.device, dtype=matrix.dtype)
+        coarse_matrix, transfer = _smoothed_level(matrices[-1], tentative)
+        matrices.append(coarse_matrix)
+        transfers.append(transfer)
+    return assemble_hierarchy(matrices, transfers, stop=fit.stop)
+
+
+def freeze_local_prolongator(
+    fit: PerMatrixFit, reference: torch.Tensor, depth: HierarchyDepth
+) -> FrozenFit:
+    """Fix the aggregates and tentative prolongators of ``fit`` on one reference matrix.
+
+    Runs the per-matrix coarsening once on ``reference`` and keeps what it decided at every
+    level; the span is not kept. On ``reference`` itself the frozen fit gives the hierarchy
+    of ``fit``.
+
+    Cost:
+        That of ``LocalProlongatorCoarsening.build_hierarchy`` for a ``PerMatrixFit`` on
+        ``reference``: ``W = sum_l W_bt,l``, ``Q = sum_l Q_bt,l``, ``D = sum_l D_bt,l``,
+        ``L = sum_l L_bt,l`` and ``S = sum_l S_bt,l``.
+
+        Complexity: ``O(C_op z_0 (1 + 15 P_a) + n_0 m^2)`` time; the result holds
+        ``O(sum_l n_l)`` entries (one per dof and level, and the aggregate ids).
+
+        Roofline: as ``LocalProlongatorCoarsening.build_transfer``.
+
+        Work-depth: levels build one after another.
+
+    Args:
+        fit (PerMatrixFit): The fitted span with its floor and strength threshold.
+        reference (torch.Tensor): Sparse CSR matrix of the fit's size the family is
+            represented by, the mean of the construction members in
+            ``fit_frozen_prolongator``.
+        depth (HierarchyDepth): When coarsening of ``reference`` stops.
+
+    Returns:
+        FrozenFit: The levels, ``depth`` and why the coarsening stopped.
+
+    Raises:
+        ValueError: If ``reference`` is not sparse CSR of the fit's size, a level has no
+            strong connection, or ``depth`` asks for no coarse level on ``reference``.
+    """
+    coarsened = _coarsen(reference, fit, depth)
+    return FrozenFit(tuple(coarsened.decided), depth, coarsened.stop)
+
+
+def fit_frozen_prolongator(
+    operators: Sequence[SmoothedOperator],
+    source: SnapshotSource,
+    ritz_per_member: int,
+    floor: Floor,
+    theta: float,
+    depth: HierarchyDepth,
+    *,
+    seed: int,
+) -> FrozenFit:
+    """Fit the frozen hierarchy of a family on the mean of its construction members.
+
+    Three named steps: the span (``fit_local_prolongator``), the reference matrix
+    (``mean_member_matrix`` of the members' matrices) and the coarsening of the reference
+    with that span (``freeze_local_prolongator``). The pattern check comes first, so members
+    without a mean are refused before any snapshot is drawn.
+
+    Cost:
+        ``fit_local_prolongator``, ``mean_member_matrix`` and ``freeze_local_prolongator``
+        one after another: ``W = W_span + p z + W_freeze``, ``Q = Q_span + O(p z (V + w)) + Q_freeze``,
+        ``D = D_span + D_freeze``, ``L = L_span + O(p) + L_freeze`` and
+        ``S = S_span + 2 (p - 1) + S_freeze``.
+
+        Complexity: ``O(p (k z t + n t^2) + C_op z + n m^2)`` time, ``O(n t + n p r)`` memory
+        during the fit (the dense span); the result holds ``O(sum_l n_l)`` entries.
+
+        Roofline: as ``pooled_ritz_candidates``.
+
+        Work-depth: as ``pooled_ritz_candidates``, then the levels one after another.
+
+    Args:
+        operators (Sequence[SmoothedOperator]): Non-empty construction members, each a matrix
+            with its preconditioner set up; all matrices of one sparsity pattern.
+        source (SnapshotSource): Where each member's trial span comes from.
+        ritz_per_member (int): Ritz vectors per member, ``>= 1``.
+        floor (Floor): Cut-off of the learned directions per aggregate.
+        theta (float): Strength-of-connection threshold in ``(0, 1)``.
+        depth (HierarchyDepth): When coarsening of the reference matrix stops; every setup
+            of the fit has that depth.
+        seed (int): Base seed.
+
+    Returns:
+        FrozenFit: The immutable fit, applied by ``LocalProlongatorCoarsening``.
+
+    Raises:
+        MemberPatternMismatchError: If the members' matrices differ in size or sparsity.
+        ValueError: As ``fit_local_prolongator`` and ``freeze_local_prolongator``.
+    """
+    reference = mean_member_matrix([operator.matrix for operator in operators])
+    span = fit_local_prolongator(operators, source, ritz_per_member, floor, theta, seed=seed)
+    return freeze_local_prolongator(span, reference, depth)
+
+
 class LocalProlongatorCoarsening:
     """SA coarsening with a learned per-aggregate tentative prolongator at every level.
 
     Built from an already fitted ``LocalProlongatorFit``, so an instance is always ready and
     never changes: ``build_hierarchy`` and ``build_transfer`` are pure functions of the matrix
-    and the fit. Sparse CSR matrices only, of the fit's size; the fit's span lives on the
-    matrix's device and dtype for the build.
+    and the fit. Sparse CSR matrices only, of the fit's size; the fit's data live on the
+    matrix's device and dtype for the build. A ``PerMatrixFit`` aggregates and cuts its span
+    on every matrix; a ``FrozenFit`` only smooths its stored tentative prolongators.
 
     Satisfies ``CoarseningStrategy`` and ``BuildsHierarchy``: ``AMGPreconditioner`` calls
     ``build_hierarchy``, which threads each level's candidates to the next.
 
         >>> source = DampedSubspace(width=26, sweeps=10, qr_every=5)
-        >>> fit = fit_local_prolongator(members, source, 16, RelativeFloor(0.3), 0.08, seed=0)
-        >>> amg = local_prolongator_amg(fit, CoarseSizeLimit(max_coarse=800))
+        >>> depth = CoarseSizeLimit(max_coarse=800)
+        >>> fit = fit_frozen_prolongator(
+        ...     members, source, 16, RelativeFloor(0.3), 0.08, depth, seed=0
+        ... )
+        >>> amg = frozen_prolongator_amg(fit)
         >>> amg.setup(A_held_out)
 
     Args:
-        fit (LocalProlongatorFit): The family's fitted candidates.
+        fit (LocalProlongatorFit): The family's fit, of either variant.
     """
 
     def __init__(self, fit: LocalProlongatorFit) -> None:
         """Hold the fit.
 
         Args:
-            fit (LocalProlongatorFit): The family's fitted candidates.
+            fit (LocalProlongatorFit): The family's fit, of either variant.
         """
         self._fit = fit
 
     @property
     def fit(self) -> LocalProlongatorFit:
-        """The fitted candidates.
+        """The fit.
 
         Returns:
             LocalProlongatorFit: The fit passed at construction.
         """
         return self._fit
 
-    def _fine_state(self, A: torch.Tensor) -> _LevelState:
-        """The finest level's candidates ``[1, U]`` and the identity node map for ``A``.
-
-        Raises:
-            ValueError: If ``A`` is not a sparse CSR matrix of the fit's size.
-        """
-        if A.layout != torch.sparse_csr or A.shape != (self._fit.n_dofs, self._fit.n_dofs):
-            raise ValueError(
-                f"matrix must be sparse CSR of shape ({self._fit.n_dofs}, {self._fit.n_dofs}), "
-                f"got {A.layout} {tuple(A.shape)}"
-            )
-        learned = self._fit.candidates.to(device=A.device, dtype=A.dtype)
-        constant = torch.ones(A.shape[0], 1, dtype=A.dtype, device=A.device)
-        return _LevelState(
-            torch.cat([constant, learned], dim=1),
-            torch.arange(A.shape[0], device=A.device),
-            A.shape[0],
-        )
-
-    def _build_level(
-        self, A: torch.Tensor, state: _LevelState
-    ) -> tuple[torch.Tensor, SparseTransferOperator, _LevelState]:
-        aggregate = _node_aggregate(A, state.node_of, self._fit.theta)
-        tentative, coarse_state = _select_local(aggregate, state.candidates, self._fit.floor)
-        omega = jacobi_omega(A, PROLONGATION_NOMINAL, None)
-        prolongation = sparse_smoothed_prolongation(A, tentative, omega)
-        return (
-            form_sparse_sparse(prolongation, A),
-            SparseTransferOperator(prolongation),
-            coarse_state,
-        )
-
     def build_transfer(self, A: torch.Tensor) -> tuple[torch.Tensor, SparseTransferOperator]:
         """Build one coarse level of ``A`` as the finest level.
 
+        A ``FrozenFit`` smooths its stored finest ``P0`` and forms the Galerkin product: of the
+        Cost below only ``2 z + W_arn + W_gal`` remains, with no aggregation and no SVD.
+
         Cost:
-            One coarse level, setup only. ``n`` rows, ``z = nnz(A)``, ``z_S`` strong entries, ``m``
+            A ``PerMatrixFit``, one coarse level, setup only. ``n`` rows, ``z = nnz(A)``, ``z_S`` strong entries, ``m``
             candidate columns (the constant included), ``a`` aggregates of at most ``s`` dofs,
             ``P_a`` Arnoldi passes of 15 steps (1 to 2; 0 with a fixed damping or a memo hit),
             ``W_gal`` the Galerkin product's work and ``W_arn`` the Arnoldi passes':
@@ -523,11 +880,24 @@ class LocalProlongatorCoarsening:
             ValueError: If ``A`` is not sparse CSR of the fit's size or has no strong
                 connection.
         """
-        coarse_matrix, transfer, _ = self._build_level(A, self._fine_state(A))
-        return coarse_matrix, transfer
+        match self._fit:
+            case PerMatrixFit() as fit:
+                built = _build_level(A, _fine_state(A, fit), fit)
+                return built.coarse_matrix, built.transfer
+            case FrozenFit(levels=levels) as fit:
+                _require_matrix(A, fit.n_dofs)
+                return _smoothed_level(A, levels[0].tentative.to(device=A.device, dtype=A.dtype))
+            case _:
+                assert_never(self._fit)
 
     def build_hierarchy(self, matrix: torch.Tensor, depth: HierarchyDepth) -> MultigridHierarchy:
-        """Build levels until ``depth`` is satisfied, each against its finer level's candidates.
+        """Build the hierarchy of ``matrix`` as the fit's variant prescribes.
+
+        A ``PerMatrixFit`` builds levels until ``depth`` is satisfied, each against its finer
+        level's candidates. A ``FrozenFit`` rebuilds exactly its stored levels, whose depth was
+        decided on the reference matrix, so ``depth`` must be the fit's own: the hierarchy
+        has the reference's level sizes and stop reason on every matrix, and only the
+        smoothing and Galerkin terms of the Cost below are paid.
 
         Cost:
             ``N - 1`` levels, each ``build_transfer`` at its size: ``W = sum_l W_bt,l``,
@@ -548,51 +918,70 @@ class LocalProlongatorCoarsening:
         Args:
             matrix (torch.Tensor): Finest matrix, sparse CSR of the fit's size.
             depth (HierarchyDepth): When coarsening stops: a level count, or a row limit on
-                the coarsest matrix.
+                the coarsest matrix. For a ``FrozenFit``, the fit's ``depth``.
 
         Returns:
             MultigridHierarchy: The unprepared hierarchy.
 
         Raises:
-            ValueError: If ``matrix`` is not sparse CSR of the fit's size, or a level has no
-                strong connection.
+            ValueError: If ``matrix`` is not sparse CSR of the fit's size, a level has no
+                strong connection, or ``depth`` is not the ``FrozenFit``'s own.
         """
-        state = self._fine_state(matrix)
-        matrices, transfers = [matrix], []
-        while coarsens_further(depth, len(matrices), matrices[-1].shape[0]):
-            try:
-                coarse_matrix, transfer, coarse_state = self._build_level(matrices[-1], state)
-            except NoCoarseNodeError:
-                if ends_without_coarse_node(depth, len(matrices)):
-                    stop = CoarseningStop.NO_STRONG_CONNECTION
-                    break
-                raise
-            if is_stalled(depth, state.n_nodes, coarse_state.n_nodes):
-                stop = CoarseningStop.STALLED
-                break
-            state = coarse_state
-            matrices.append(coarse_matrix)
-            transfers.append(transfer)
-        else:
-            stop = depth_met(depth, len(matrices), matrices[-1].shape[0])
-        return assemble_hierarchy(matrices, transfers, stop=stop)
+        match self._fit:
+            case PerMatrixFit() as fit:
+                coarsened = _coarsen(matrix, fit, depth)
+                return assemble_hierarchy(
+                    coarsened.matrices, coarsened.transfers, stop=coarsened.stop
+                )
+            case FrozenFit() as fit:
+                if depth != fit.depth:
+                    raise ValueError(
+                        f"a frozen fit rebuilds the depth it was fitted with ({fit.depth}), "
+                        f"got {depth}"
+                    )
+                return _resmoothed(matrix, fit)
+            case _:
+                assert_never(self._fit)
 
     def __str__(self) -> str:
         """Human-readable structural summary.
 
         Returns:
-            str: ``"LocalProlongator(m=<columns>, floor=<floor>, theta=<theta>)"``.
+            str: ``"LocalProlongator(m=<columns>, floor=<floor>, theta=<theta>)"`` for a
+            ``PerMatrixFit``, ``"FrozenLocalProlongator(rows=<rows per level>)"`` for a
+            ``FrozenFit``.
         """
-        return (
-            f"LocalProlongator(m={self._fit.candidates.shape[1]}, "
-            f"floor={self._fit.floor}, theta={self._fit.theta})"
-        )
+        match self._fit:
+            case PerMatrixFit(candidates=candidates, floor=floor, theta=theta):
+                return f"LocalProlongator(m={candidates.shape[1]}, floor={floor}, theta={theta})"
+            case FrozenFit(levels=levels):
+                rows = [levels[0].tentative.shape[0], *(lv.tentative.shape[1] for lv in levels)]
+                return f"FrozenLocalProlongator(rows={rows})"
+            case _:
+                assert_never(self._fit)
+
+
+def _vcycle_on(
+    fit: LocalProlongatorFit, depth: HierarchyDepth, n_pre: int, n_post: int
+) -> AMGPreconditioner:
+    """V-cycle wired as ``vcycle_amg``: spectral Jacobi damping, dense LU on the coarsest level."""
+    return AMGPreconditioner(
+        coarsening=LocalProlongatorCoarsening(fit),
+        cycle=VCycle(
+            resolve_jacobi_default(None, None, SMOOTHING_NOMINAL),
+            n_pre=n_pre,
+            n_post=n_post,
+            coarse_solver_factory=dense_lu_coarse_solver,
+        ),
+        depth=depth,
+        linear=True,
+    )
 
 
 def local_prolongator_amg(
-    fit: LocalProlongatorFit, depth: CoarseSizeLimit, n_pre: int = 2, n_post: int = 2
+    fit: PerMatrixFit, depth: CoarseSizeLimit, n_pre: int = 2, n_post: int = 2
 ) -> AMGPreconditioner:
-    """Sparse AMG V-cycle on a learned local prolongator, weighted-Jacobi smoothing.
+    """Sparse AMG V-cycle on a per-matrix learned local prolongator, weighted-Jacobi smoothing.
 
     Wired as ``vcycle_amg`` is, with ``LocalProlongatorCoarsening`` in place of the aggregation:
     spectral Jacobi damping, a dense LU on the coarsest level.
@@ -624,7 +1013,7 @@ def local_prolongator_amg(
             Work-depth: one dependent chain through the levels.
 
     Args:
-        fit (LocalProlongatorFit): The family's fitted candidates.
+        fit (PerMatrixFit): The family's fitted candidates.
         depth (CoarseSizeLimit): Coarsen until the coarsest matrix has at most
             ``depth.max_coarse`` rows (``depth.max_levels`` caps the level count). The learned
             levels are wider than SA's, so the same limit gives a deeper hierarchy.
@@ -634,14 +1023,50 @@ def local_prolongator_amg(
     Returns:
         AMGPreconditioner: Call ``.setup(A)`` with a sparse CSR matrix of the fit's size.
     """
-    return AMGPreconditioner(
-        coarsening=LocalProlongatorCoarsening(fit),
-        cycle=VCycle(
-            resolve_jacobi_default(None, None, SMOOTHING_NOMINAL),
-            n_pre=n_pre,
-            n_post=n_post,
-            coarse_solver_factory=dense_lu_coarse_solver,
-        ),
-        depth=depth,
-        linear=True,
-    )
+    return _vcycle_on(fit, depth, n_pre, n_post)
+
+
+def frozen_prolongator_amg(fit: FrozenFit, n_pre: int = 2, n_post: int = 2) -> AMGPreconditioner:
+    """Sparse AMG V-cycle on a frozen learned local prolongator, weighted-Jacobi smoothing.
+
+    The cycle of ``local_prolongator_amg``. It takes no depth: the fit's levels were decided
+    on its reference matrix, and every setup rebuilds exactly those.
+
+    Cost:
+        Setup (``AMGPreconditioner.setup``):
+            Per stored level the Arnoldi estimate of the damping, the smoothing product
+            ``A P0`` and the Galerkin product, then one ``JacobiSmoother.prepare`` per level
+            and the densified coarsest LU; no aggregation and no SVD:
+            ``W = sum_l (2 z_l + W_arn,l + W_gal,l + z_l + 3 n_l) + 2c^3 / 3``,
+            ``Q = sum_l O(z_l (V + w)) + 2Vc^2``, ``D = sum_l P_a 120 (ceil(log2 n_l) + 1) + c``,
+            ``L = sum_l (O(P_a) + 19) + 2`` and ``S = sum_l P_a + 1``, with ``c`` the coarsest
+            order and ``P_a`` the Arnoldi passes of a level (1 to 2).
+
+            Complexity: ``O(C_op z_0 (1 + 15 P_a) + c^3)`` time, ``O(C_op z_0 + c^2)`` memory.
+
+            Roofline: ``sum W / sum Q`` below 1 flop per byte except the dense LU.
+
+            Work-depth: the Arnoldi recurrence per level and the LU chain bound ``W / D``;
+            no host-sequential aggregation.
+        Apply, per call with ``k`` columns, one V-cycle (``VCycle``'s Cost):
+            As ``local_prolongator_amg``:
+            ``W = sum_l [2(a + b) z_l + 3(a + b) n_l + 4 p_l] k + 2c^2 k``,
+            ``Q = sum_l [(a + b) z_l (V + w) + 2 p_l (V + w) + 9 (a + b) V n_l k] + V c^2``,
+            ``D = sum_l (a + b + 3)(ceil(log2 m_l) + 4) + 2c``, ``L = sum_l [4(a + b) + 2] + 1``
+            and ``S = 0``.
+
+            Complexity: ``O(C_op z_0 (a + b) k + c^2 k)`` time, ``O(C_g n_0 k)`` workspace.
+
+            Roofline: about 0.15 flops per byte, memory-bound.
+
+            Work-depth: one dependent chain through the levels.
+
+    Args:
+        fit (FrozenFit): The family's frozen levels with their depth.
+        n_pre (int): Pre-smoothing sweeps.
+        n_post (int): Post-smoothing sweeps.
+
+    Returns:
+        AMGPreconditioner: Call ``.setup(A)`` with a sparse CSR matrix of the fit's size.
+    """
+    return _vcycle_on(fit, fit.depth, n_pre, n_post)

@@ -21,6 +21,7 @@ n_pre = 2                        # V(2,2)
 n_post = 2
 
 [family]
+kind = "rotated_anisotropy"
 theta = 0.08                     # tuned SA strength threshold, every arm
 eps = 1e-3
 angle_deg = [20.0, 40.0]
@@ -37,9 +38,31 @@ num_candidates = [2, 4]
 trial_sweeps = [1, 2]            # V(s, s) trial cycles, one arm per value
 seed = 0
 
-# POD-SA arms: one per snapshot source and Ritz count; 8 members pool to 8 * ritz columns.
+# POD-SA arms: one per hierarchy variant, snapshot source and Ritz count; 8 members pool to
+# 8 * ritz columns. "frozen" fixes aggregates and tentative prolongators on the mean
+# construction matrix; "per_matrix" aggregates every member.
+[[pod_sa]]
+name = "pod-sa frozen damped r16"
+hierarchy = "frozen"
+source = "damped_subspace"
+width = 26
+sweeps = 10
+qr_every = 5
+ritz_per_member = 16
+eta = 0.3
+
+[[pod_sa]]
+name = "pod-sa frozen plain-cg r16"
+hierarchy = "frozen"
+source = "plain_cg_errors"
+steps = 10
+snapshots_per_member = 64
+ritz_per_member = 16
+eta = 0.3
+
 [[pod_sa]]
 name = "pod-sa damped r16"
+hierarchy = "per_matrix"
 source = "damped_subspace"
 width = 26                       # 16 Ritz vectors plus 10 oversampling columns
 sweeps = 10
@@ -49,6 +72,7 @@ eta = 0.3
 
 [[pod_sa]]
 name = "pod-sa plain-cg r16"
+hierarchy = "per_matrix"
 source = "plain_cg_errors"
 steps = 10
 snapshots_per_member = 64
@@ -57,6 +81,7 @@ eta = 0.3
 
 [[pod_sa]]
 name = "pod-sa pcg r2"
+hierarchy = "per_matrix"
 source = "preconditioned_cg_errors"
 steps = 10
 snapshots_per_member = 64
@@ -65,6 +90,7 @@ eta = 0.3
 
 [[pod_sa]]
 name = "pod-sa pcg r16"
+hierarchy = "per_matrix"
 source = "preconditioned_cg_errors"
 steps = 10
 snapshots_per_member = 64

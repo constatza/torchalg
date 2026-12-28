@@ -1,0 +1,52 @@
+# Arm gate on plane-strain elasticity (stiff discs, nu 0.3): the frozen POD-SA arm of
+# arm_gate.toml against POD-CG, SA and adaptive SA with 2 candidates, to record how its
+# iteration count moves from 16k to 64k dofs. Held-out members only.
+# Run: uv run python -m benchmarks.studies.pod_vs_sa.arm_gate benchmarks/studies/pod_vs_sa/arm_gate_elasticity.toml
+
+[run]
+output = "data/arm_gate_elasticity.jsonl"   # appended; relative paths resolve beside this file
+threads = 4
+rtol = 1e-8
+maxiter = 2000
+setup_repeats = 3
+solve_repeats = 3
+rhs_seed = 424242
+coarsest_max_rows = 800
+max_levels = 10
+sizes_kdofs = [16, 64]
+construction_seeds = [0, 1, 2, 3, 4, 5, 6, 7]
+held_out_seeds = [100, 101, 102, 103, 104]
+fit_seed = 0
+n_pre = 2
+n_post = 2
+
+[family]
+kind = "plane_strain_discs"
+theta = 0.08
+discs = 12
+modulus_log10 = [2.0, 3.0]       # disc moduli 10**U(2, 3) per member, background 1
+poisson_ratio = 0.3
+layout_seed = 7                  # one disc layout for the family
+radius_frac = 0.05
+
+[pod_cg]
+rank = 100
+steps = 10
+snapshots_per_member = 64
+
+[asa]
+omega = 1.3333333333333333
+candidate_iters = 5
+num_candidates = [2]
+trial_sweeps = [1]
+seed = 0
+
+[[pod_sa]]
+name = "pod-sa frozen damped r16"
+hierarchy = "frozen"
+source = "damped_subspace"
+width = 26
+sweeps = 10
+qr_every = 5
+ritz_per_member = 16
+eta = 0.3

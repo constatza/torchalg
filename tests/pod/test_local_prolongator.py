@@ -13,8 +13,8 @@ from torchalg.multigrid.depth import LevelCount
 from torchalg.preconditioners.implementations.pod import (
     DampedSubspace,
     LocalProlongatorCoarsening,
-    LocalProlongatorFit,
     NoFloor,
+    PerMatrixFit,
     PlainCGErrors,
     PreconditionedCGErrors,
     RelativeFloor,
@@ -22,13 +22,11 @@ from torchalg.preconditioners.implementations.pod import (
     SnapshotSource,
     cg_error_snapshots,
     fit_local_prolongator,
+    freeze_local_prolongator,
     local_prolongator_amg,
     pooled_ritz_candidates,
 )
-from torchalg.preconditioners.implementations.pod.local_prolongator import (
-    _node_aggregate,
-    _orthonormal_pool,
-)
+from torchalg.preconditioners.implementations.pod.local_prolongator import _orthonormal_pool
 from torchalg.sparse.preconditioners.amg.aggregation import sparse_strong_aggregation
 
 from .conftest import LOCAL_CG_STEPS, LOCAL_SEED, LOCAL_SNAPSHOTS, LOCAL_SOURCES, LOCAL_THETA
@@ -47,7 +45,7 @@ CG_MATCH_ATOL = 1e-10
 
 
 @pytest.fixture
-def fit(local_construction: list[SmoothedOperator]) -> LocalProlongatorFit:
+def fit(local_construction: list[SmoothedOperator]) -> PerMatrixFit:
     """Fit on the construction members with the relative floor ``0.3``."""
     return fit_local_prolongator(
         local_construction,
@@ -157,7 +155,7 @@ def _level_matrices(strategy: LocalProlongatorCoarsening, matrix: torch.Tensor) 
 
 
 def test_fit_is_the_orthonormal_pooled_span(
-    fit: LocalProlongatorFit, local_construction: list[SmoothedOperator]
+    fit: PerMatrixFit, local_construction: list[SmoothedOperator]
 ) -> None:
     span = fit.candidates
     n = local_construction[0].matrix.shape[0]
@@ -168,7 +166,7 @@ def test_fit_is_the_orthonormal_pooled_span(
 
 
 def test_held_out_hierarchy_has_galerkin_levels_wider_than_sa(
-    fit: LocalProlongatorFit, local_held_out: list[torch.Tensor], seeded_vector: Vector
+    fit: PerMatrixFit, local_held_out: list[torch.Tensor], seeded_vector: Vector
 ) -> None:
     matrix = local_held_out[0]
     hierarchy = LocalProlongatorCoarsening(fit).build_hierarchy(matrix, LevelCount(N_LEVELS))
@@ -186,14 +184,14 @@ def test_held_out_hierarchy_has_galerkin_levels_wider_than_sa(
         atol=GALERKIN_ATOL,
         rtol=0,
     )
-    keep_all = LocalProlongatorCoarsening(LocalProlongatorFit(fit.candidates, NoFloor(), fit.theta))
+    keep_all = LocalProlongatorCoarsening(PerMatrixFit(fit.candidates, NoFloor(), fit.theta))
     assert (
         keep_all.build_hierarchy(matrix, LevelCount(N_LEVELS)).levels[1].matrix.shape[0] >= sizes[1]
     )
 
 
 def test_build_is_deterministic(
-    fit: LocalProlongatorFit,
+    fit: PerMatrixFit,
     local_construction: list[SmoothedOperator],
     local_held_out: list[torch.Tensor],
 ) -> None:
@@ -213,7 +211,7 @@ def test_build_is_deterministic(
 
 
 def test_held_out_matrices_leak_no_state(
-    fit: LocalProlongatorFit, local_held_out: list[torch.Tensor]
+    fit: PerMatrixFit, local_held_out: list[torch.Tensor]
 ) -> None:
     shared = LocalProlongatorCoarsening(fit)
     first_alone = _level_matrices(LocalProlongatorCoarsening(fit), local_held_out[0])
@@ -231,7 +229,7 @@ def test_held_out_matrices_leak_no_state(
 
 
 def test_refusals(
-    fit: LocalProlongatorFit,
+    fit: PerMatrixFit,
     nan_span: torch.Tensor,
     local_construction: list[SmoothedOperator],
     local_held_out: list[torch.Tensor],
@@ -241,9 +239,9 @@ def test_refusals(
     with pytest.raises(ValueError, match=r"eta"):
         RelativeFloor(0.0)
     with pytest.raises(ValueError, match=r"theta"):
-        LocalProlongatorFit(fit.candidates, NoFloor(), 1.0)
+        PerMatrixFit(fit.candidates, NoFloor(), 1.0)
     with pytest.raises(ValueError, match=r"finite"):
-        LocalProlongatorFit(nan_span, NoFloor(), LOCAL_THETA)
+        PerMatrixFit(nan_span, NoFloor(), LOCAL_THETA)
     with pytest.raises(ValueError, match=r"sparse CSR"):
         strategy.build_hierarchy(matrix.to_dense(), LevelCount(N_LEVELS))
     with pytest.raises(ValueError, match=r"sparse CSR"):
@@ -254,7 +252,7 @@ def test_refusals(
         pooled_ritz_candidates([], LOCAL_SOURCES["pcg"], 1, seed=LOCAL_SEED)
 
 
-def _sizes(fit: LocalProlongatorFit, matrix: torch.Tensor) -> list[int]:
+def _sizes(fit: PerMatrixFit, matrix: torch.Tensor) -> list[int]:
     hierarchy = LocalProlongatorCoarsening(fit).build_hierarchy(matrix, LevelCount(N_LEVELS))
     return [level.matrix.shape[0] for level in hierarchy.levels]
 
@@ -262,13 +260,13 @@ def _sizes(fit: LocalProlongatorFit, matrix: torch.Tensor) -> list[int]:
 @pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
 @pytest.mark.parametrize("floor", [NoFloor(), RelativeFloor(0.3)])
 def test_every_floor_and_dtype_never_grows_a_level(
-    fit: LocalProlongatorFit,
+    fit: PerMatrixFit,
     local_held_out: list[torch.Tensor],
     dtype: torch.dtype,
     floor: NoFloor | RelativeFloor,
 ) -> None:
     matrix = local_held_out[0].to(dtype)
-    sizes = _sizes(LocalProlongatorFit(fit.candidates, floor, fit.theta), matrix)
+    sizes = _sizes(PerMatrixFit(fit.candidates, floor, fit.theta), matrix)
     assert sizes == sorted(sizes, reverse=True)
 
 
@@ -278,29 +276,30 @@ def test_a_span_constant_on_every_aggregate_adds_no_direction(
 ) -> None:
     matrix = local_held_out[0]
     n_aggregates = int(sparse_strong_aggregation(matrix, LOCAL_THETA).max()) + 1
-    sizes = _sizes(LocalProlongatorFit(constant_span, floor, LOCAL_THETA), matrix)
+    sizes = _sizes(PerMatrixFit(constant_span, floor, LOCAL_THETA), matrix)
     assert sizes[1] == n_aggregates
 
 
 def test_aggregates_smaller_than_the_candidate_count_keep_fewer_directions(
     wide_span: torch.Tensor, local_held_out: list[torch.Tensor]
 ) -> None:
-    sizes = _sizes(LocalProlongatorFit(wide_span, NoFloor(), LOCAL_THETA), local_held_out[0])
+    sizes = _sizes(PerMatrixFit(wide_span, NoFloor(), LOCAL_THETA), local_held_out[0])
     assert sizes == sorted(sizes, reverse=True)
 
 
 def test_dofs_of_one_node_share_an_aggregate_from_the_second_level_on(
-    fit: LocalProlongatorFit, local_held_out: list[torch.Tensor]
+    fit: PerMatrixFit, local_held_out: list[torch.Tensor]
 ) -> None:
-    strategy = LocalProlongatorCoarsening(fit)
-    matrix = local_held_out[0]
-    state = strategy._fine_state(matrix)
-    matrix, _, state = strategy._build_level(matrix, state)
-    aggregate = _node_aggregate(matrix, state.node_of, fit.theta)
-    nodes_with_several_dofs = torch.bincount(state.node_of) > 1
-    assert bool(nodes_with_several_dofs.any())
-    for node in range(int(state.node_of.max()) + 1):
-        assert aggregate[state.node_of == node].unique().numel() == 1
+    fine, coarse = freeze_local_prolongator(fit, local_held_out[0], LevelCount(N_LEVELS)).levels
+    tentative = fine.tentative
+    rows = torch.repeat_interleave(
+        torch.arange(tentative.shape[0]), tentative.crow_indices().diff()
+    )
+    node_of = torch.empty(tentative.shape[1], dtype=torch.long)
+    node_of[tentative.col_indices()] = fine.aggregate[rows]
+    assert bool((torch.bincount(node_of) > 1).any())
+    for node in range(int(node_of.max()) + 1):
+        assert coarse.aggregate[node_of == node].unique().numel() == 1
 
 
 def test_pooling_overlapping_members_adds_no_direction(wide_span: torch.Tensor) -> None:
@@ -313,11 +312,11 @@ def test_pooling_overlapping_members_adds_no_direction(wide_span: torch.Tensor) 
 
 
 def test_relative_floor_one_keeps_the_dominant_direction(
-    fit: LocalProlongatorFit, local_held_out: list[torch.Tensor]
+    fit: PerMatrixFit, local_held_out: list[torch.Tensor]
 ) -> None:
     matrix = local_held_out[0]
     n_aggregates = int(sparse_strong_aggregation(matrix, LOCAL_THETA).max()) + 1
     assert (
-        _sizes(LocalProlongatorFit(fit.candidates, RelativeFloor(1.0), fit.theta), matrix)[1]
+        _sizes(PerMatrixFit(fit.candidates, RelativeFloor(1.0), fit.theta), matrix)[1]
         > n_aggregates
     )

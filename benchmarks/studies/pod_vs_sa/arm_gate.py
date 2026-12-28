@@ -1,11 +1,15 @@
 """Arm gate: the configured POD-SA arm is the measured arm.
 
-Runs, on held-out members of the rotated-anisotropy family, through the packaged API only:
+Runs, on held-out members of one parametric family (``[family] kind``: rotated anisotropy or
+plane-strain elasticity with stiff discs), through the packaged API only:
 
 - ``pod-cg``: the global POD two-grid preconditioner (``pod2g_preconditioner``) on plain CG
   error snapshots of the construction members, the reference arm;
-- one ``pod-sa`` arm per ``[[pod_sa]]`` table: ``fit_local_prolongator`` with that table's
-  ``SnapshotSource`` and Ritz count, then ``local_prolongator_amg``;
+- one ``pod-sa`` arm per ``[[pod_sa]]`` table, with that table's ``SnapshotSource`` and Ritz
+  count: ``hierarchy = "per_matrix"`` is ``fit_local_prolongator`` then
+  ``local_prolongator_amg`` (every member is aggregated), ``hierarchy = "frozen"`` is
+  ``fit_frozen_prolongator`` then ``frozen_prolongator_amg`` (aggregates and tentative
+  prolongators fixed on the mean construction matrix, each member only re-smoothed);
 - ``sa``: smoothed aggregation on the constant (``vcycle_amg``);
 - ``asa``: adaptive SA, one arm per candidate count and trial-sweep count.
 
@@ -28,9 +32,11 @@ import statistics
 import tomllib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
+from enum import StrEnum
 from functools import partial
 from pathlib import Path
 from time import perf_counter
+from typing import assert_never
 
 import numpy as np
 import torch
@@ -41,9 +47,13 @@ from benchmarks.studies.baseline_audit.run import (
     JsonValue,
     Record,
     anisotropy_side,
+    disc_labels,
+    disc_moduli,
+    elasticity_side,
     emit,
     median_ms,
     numpy_stream_draw,
+    plane_strain_discs_system,
     q1_anisotropic,
     release,
     rhs_for,
@@ -55,14 +65,15 @@ from torchalg.multigrid import AMGPreconditioner
 from torchalg.multigrid.depth import CoarseSizeLimit
 from torchalg.preconditioners.implementations.pod import (
     DampedSubspace,
-    LocalProlongatorFit,
     PlainCGErrors,
     PreconditionedCGErrors,
     RelativeFloor,
     SmoothedOperator,
     SnapshotSource,
     cg_error_snapshots,
+    fit_frozen_prolongator,
     fit_local_prolongator,
+    frozen_prolongator_amg,
     local_prolongator_amg,
     pod2g_preconditioner,
 )
@@ -96,12 +107,41 @@ class RunSettings:
 
 
 @dataclass(frozen=True, slots=True)
-class Family:
+class RotatedAnisotropy:
     """Q1 rotated anisotropy, ``K = R diag(1, eps) R^T``, angle ``U(lo, hi)`` per member seed."""
 
     theta: float
     eps: float
     angle_deg: tuple[float, float]
+
+
+@dataclass(frozen=True, slots=True)
+class PlaneStrainDiscs:
+    """Plane-strain Q1 square, left edge clamped, stiff discs of modulus ``10**U(lo, hi)``.
+
+    The disc layout is one per family (``layout_seed``); a member seed draws the moduli, so
+    every member has the same sparsity pattern.
+    """
+
+    theta: float
+    discs: int
+    modulus_log10: tuple[float, float]
+    poisson_ratio: float
+    layout_seed: int
+    radius_frac: float
+
+
+type Family = RotatedAnisotropy | PlaneStrainDiscs
+"""The parametric families of the gate; ``theta`` is the strength threshold of every arm."""
+
+
+class Hierarchy(StrEnum):
+    """Which fit variant a POD-SA arm uses."""
+
+    PER_MATRIX = "per_matrix"
+    """Aggregates and local SVDs on every member (``PerMatrixFit``)."""
+    FROZEN = "frozen"
+    """Aggregates and tentative prolongators of the mean construction matrix (``FrozenFit``)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +157,7 @@ class PodSa:
     """One learned-local-prolongator arm."""
 
     name: str
+    hierarchy: Hierarchy
     source: SnapshotSource
     ritz_per_member: int
     floor: RelativeFloor
@@ -191,9 +232,43 @@ def _pod_sa(table: Mapping[str, object]) -> PodSa:
     name = table.get("name")
     if not isinstance(name, str):
         raise ConfigError(f"pod_sa.name must be a string, got {name!r}")
+    hierarchy = table.get("hierarchy")
+    if hierarchy not in tuple(Hierarchy):
+        raise ConfigError(f"pod_sa.hierarchy must be one of {[*Hierarchy]}, got {hierarchy!r}")
     return PodSa(
-        name, _source(table), _int(table, "ritz_per_member"), RelativeFloor(_float(table, "eta"))
+        name,
+        Hierarchy(hierarchy),
+        _source(table),
+        _int(table, "ritz_per_member"),
+        RelativeFloor(_float(table, "eta")),
     )
+
+
+def _pair(table: Mapping[str, object], key: str) -> tuple[float, float]:
+    value = table.get(key)
+    if not isinstance(value, list) or len(value) != 2:
+        raise ConfigError(f"family.{key} must be [low, high]")
+    return float(value[0]), float(value[1])
+
+
+def _family(table: Mapping[str, object]) -> Family:
+    kind = table.get("kind")
+    match kind:
+        case "rotated_anisotropy":
+            return RotatedAnisotropy(
+                _float(table, "theta"), _float(table, "eps"), _pair(table, "angle_deg")
+            )
+        case "plane_strain_discs":
+            return PlaneStrainDiscs(
+                _float(table, "theta"),
+                _int(table, "discs"),
+                _pair(table, "modulus_log10"),
+                _float(table, "poisson_ratio"),
+                _int(table, "layout_seed"),
+                _float(table, "radius_frac"),
+            )
+        case _:
+            raise ConfigError(f"unknown family kind {kind!r}")
 
 
 def parse_config(raw: Mapping[str, object], base_dir: Path) -> GateConfig:
@@ -214,9 +289,6 @@ def parse_config(raw: Mapping[str, object], base_dir: Path) -> GateConfig:
     output = run.get("output")
     if not isinstance(output, str):
         raise ConfigError(f"run.output must be a string, got {output!r}")
-    angle = family.get("angle_deg")
-    if not isinstance(angle, list) or len(angle) != 2:
-        raise ConfigError("family.angle_deg must be [low, high]")
     arms = raw.get("pod_sa")
     if not isinstance(arms, list) or not arms:
         raise ConfigError("at least one [[pod_sa]] table is required")
@@ -239,9 +311,7 @@ def parse_config(raw: Mapping[str, object], base_dir: Path) -> GateConfig:
             n_pre=_int(run, "n_pre"),
             n_post=_int(run, "n_post"),
         ),
-        family=Family(
-            _float(family, "theta"), _float(family, "eps"), (float(angle[0]), float(angle[1]))
-        ),
+        family=_family(family),
         pod_cg=PodCg(
             _int(pod_cg, "rank"),
             PlainCGErrors(_int(pod_cg, "steps"), _int(pod_cg, "snapshots_per_member")),
@@ -266,13 +336,28 @@ class Member:
 
 
 def members(family: Family, size_kdofs: int, seeds: Sequence[int]) -> list[Member]:
-    """The members of ``seeds`` at one size, each with its own seeded angle."""
-    side = anisotropy_side(size_kdofs)
-    built = []
-    for seed in seeds:
-        angle = np.deg2rad(np.random.default_rng(seed).uniform(*family.angle_deg))
-        built.append(Member(seed, to_torch_csr(q1_anisotropic(side, family.eps, float(angle)))))
-    return built
+    """The members of ``seeds`` at one size, each drawn from its own seed."""
+    match family:
+        case RotatedAnisotropy(eps=eps, angle_deg=angle_deg):
+            side = anisotropy_side(size_kdofs)
+            angles = [
+                float(np.deg2rad(np.random.default_rng(seed).uniform(*angle_deg))) for seed in seeds
+            ]
+            return [
+                Member(seed, to_torch_csr(q1_anisotropic(side, eps, angle)))
+                for seed, angle in zip(seeds, angles, strict=True)
+            ]
+        case PlaneStrainDiscs():
+            side = elasticity_side(size_kdofs)
+            labels = disc_labels(side, family.discs, family.layout_seed, family.radius_frac)
+            built = []
+            for seed in seeds:
+                moduli = disc_moduli(labels, family.modulus_log10, seed)
+                matrix, _ = plane_strain_discs_system(side, moduli, family.poisson_ratio)
+                built.append(Member(seed, to_torch_csr(matrix)))
+            return built
+        case _:
+            assert_never(family)
 
 
 @dataclass(frozen=True, slots=True)
@@ -289,7 +374,8 @@ class Fitted:
 
     arm: Arm
     offline_ms: float
-    span_columns: int
+    fitted: Record
+    """What the fit holds: the span width, or the frozen level rows and their stop."""
 
 
 def _timed[T](build: Callable[[], T]) -> tuple[T, float]:
@@ -350,15 +436,15 @@ def fit_pod_cg(config: GateConfig, construction: Sequence[Member]) -> Fitted:
 
     basis, offline_ms = _timed(fit)
     make = partial(pod2g_preconditioner, basis, n_pre=run.n_pre, n_post=run.n_post)
-    return Fitted(Arm("pod-cg", make), offline_ms, basis.basis.shape[1])
+    return Fitted(Arm("pod-cg", make), offline_ms, {"span_columns": basis.basis.shape[1]})
 
 
 def fit_pod_sa(config: GateConfig, arm: PodSa, construction: Sequence[Member]) -> Fitted:
     """Fit one POD-SA arm: SA set up on every construction member, then the packaged fit."""
     run, theta = config.run, config.family.theta
 
-    def fit() -> LocalProlongatorFit:
-        operators = [
+    def operators() -> list[SmoothedOperator]:
+        return [
             SmoothedOperator(
                 member.matrix,
                 vcycle_amg(theta=theta, depth=run.depth, n_pre=run.n_pre, n_post=run.n_post).setup(
@@ -367,13 +453,45 @@ def fit_pod_sa(config: GateConfig, arm: PodSa, construction: Sequence[Member]) -
             )
             for member in construction
         ]
-        return fit_local_prolongator(
-            operators, arm.source, arm.ritz_per_member, arm.floor, theta, seed=run.fit_seed
-        )
 
-    fitted, offline_ms = _timed(fit)
-    make = partial(local_prolongator_amg, fitted, run.depth, n_pre=run.n_pre, n_post=run.n_post)
-    return Fitted(Arm(arm.name, make), offline_ms, fitted.candidates.shape[1])
+    match arm.hierarchy:
+        case Hierarchy.PER_MATRIX:
+            span, offline_ms = _timed(
+                lambda: fit_local_prolongator(
+                    operators(),
+                    arm.source,
+                    arm.ritz_per_member,
+                    arm.floor,
+                    theta,
+                    seed=run.fit_seed,
+                )
+            )
+            make = partial(
+                local_prolongator_amg, span, run.depth, n_pre=run.n_pre, n_post=run.n_post
+            )
+            return Fitted(
+                Arm(arm.name, make), offline_ms, {"span_columns": span.candidates.shape[1]}
+            )
+        case Hierarchy.FROZEN:
+            frozen, offline_ms = _timed(
+                lambda: fit_frozen_prolongator(
+                    operators(),
+                    arm.source,
+                    arm.ritz_per_member,
+                    arm.floor,
+                    theta,
+                    run.depth,
+                    seed=run.fit_seed,
+                )
+            )
+            make = partial(frozen_prolongator_amg, frozen, n_pre=run.n_pre, n_post=run.n_post)
+            fitted: Record = {
+                "frozen_rows": [level.tentative.shape[1] for level in frozen.levels],
+                "fit_stop": frozen.stop.value,
+            }
+            return Fitted(Arm(arm.name, make), offline_ms, fitted)
+        case _:
+            assert_never(arm.hierarchy)
 
 
 def measure(arm: Arm, member: Member, run: RunSettings) -> Record:
@@ -440,10 +558,7 @@ def run_gate(config: GateConfig) -> None:
         fits += [partial(fit_pod_sa, config, arm, construction) for arm in config.pod_sa]
         for fit in fits:
             fitted = fit()
-            offline: Record = {
-                "offline_ms": fitted.offline_ms,
-                "span_columns": fitted.span_columns,
-            }
+            offline: Record = {"offline_ms": fitted.offline_ms} | fitted.fitted
             emit(run.output, {"kind": "fit", "size_kdofs": size, "arm": fitted.arm.name} | offline)
             run_arm(config, size, fitted.arm, held_out, offline)
             del fitted

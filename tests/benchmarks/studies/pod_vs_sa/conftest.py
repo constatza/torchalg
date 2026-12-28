@@ -26,7 +26,12 @@ def gate_document() -> dict[str, object]:
             "n_pre": 2,
             "n_post": 2,
         },
-        "family": {"theta": 0.08, "eps": 1e-3, "angle_deg": [20.0, 40.0]},
+        "family": {
+            "kind": "rotated_anisotropy",
+            "theta": 0.08,
+            "eps": 1e-3,
+            "angle_deg": [20.0, 40.0],
+        },
         "pod_cg": {"rank": 4, "steps": 3, "snapshots_per_member": 6},
         "asa": {
             "omega": 4 / 3,
@@ -38,6 +43,7 @@ def gate_document() -> dict[str, object]:
         "pod_sa": [
             {
                 "name": "damped",
+                "hierarchy": "frozen",
                 "source": "damped_subspace",
                 "width": 6,
                 "sweeps": 4,
@@ -47,6 +53,7 @@ def gate_document() -> dict[str, object]:
             },
             {
                 "name": "plain",
+                "hierarchy": "per_matrix",
                 "source": "plain_cg_errors",
                 "steps": 3,
                 "snapshots_per_member": 6,
@@ -55,6 +62,7 @@ def gate_document() -> dict[str, object]:
             },
             {
                 "name": "pcg",
+                "hierarchy": "per_matrix",
                 "source": "preconditioned_cg_errors",
                 "steps": 3,
                 "snapshots_per_member": 6,

@@ -73,8 +73,24 @@ level's candidates are `Q^T B`. That per-aggregate construction is Chow's aggreg
 method on smooth error vectors (SIAM J. Sci. Comput. 27(5), 2006) and the localisation of adaptive
 SA (Brezina et al. 2004, 2005), which compute their vectors on the matrix being solved; here the
 vectors are fitted once on the construction members of a matrix family and reused on the others.
+A fit is the closed union `LocalProlongatorFit = PerMatrixFit | FrozenFit`, and the variant decides
+what a held-out matrix still pays. `PerMatrixFit` holds the span: every matrix is aggregated and
+gets its own local SVDs. `FrozenFit` holds no span but, per level, the aggregates and the tentative
+prolongator `P0` (`FrozenLevel`) of one reference matrix, the depth rule they were built under and
+why that coarsening stopped; a setup only smooths each stored `P0` with its level matrix and forms
+the Galerkin product, so every member has the reference's level sizes and stop reason. Trilinos
+MueLu calls that online stage tentative-prolongator reuse (`reuse: type = tP`).
+`fit_frozen_prolongator(operators, source, ritz_per_member, floor, theta, depth, seed=...)` is three
+named steps: the span, `mean_member_matrix` (the entrywise mean of the construction matrices;
+members of another size or sparsity pattern are a `MemberPatternMismatchError` carrying the member
+and a `PatternMismatch`, since their mean would be a matrix of no member's graph) and
+`freeze_local_prolongator(fit, reference, depth)`, which coarsens the reference and drops the span.
+Both fits materialise the pooled dense `n x m` span while they run (1.0 GB at `n = 10^6`,
+`m = 128`, float64; about three times that at the peak of the pooling SVD): the local SVDs are of
+the span orthonormalised over all members, which needs every member's vectors at once. A frozen fit
+then keeps one entry per dof and level.
 `fit_local_prolongator(operators, source, ritz_per_member, floor, theta, seed=...)` fits the
-immutable `LocalProlongatorFit` in two stages per construction member: `source` draws a trial span
+immutable `PerMatrixFit` in two stages per construction member: `source` draws a trial span
 (`trial_span`), then the `ritz_per_member` lowest Ritz vectors of `M A` on it are kept
 (`select_ritz` with `Preconditioned`); the members' vectors are pooled and orthonormalised
 (`pooled_ritz_candidates`). `SnapshotSource` is the closed set `PlainCGErrors(steps,
@@ -87,7 +103,10 @@ seed has no default. `Floor` is the closed set `RelativeFloor(eta)` (keep a dire
 `eta` times the largest singular value of the level) or `NoFloor()` (drop only rounding noise).
 `LocalProlongatorCoarsening(fit)` is a pure `CoarseningStrategy` and `BuildsHierarchy`: it keeps
 no state between levels or matrices, so one instance serves any number of held-out CSR matrices of
-the fit's size; `local_prolongator_amg(fit, depth)` wires it into a V-cycle as `vcycle_amg` does.
+the fit's size, matching the fit's variant exhaustively. `local_prolongator_amg(fit, depth)` wires a
+`PerMatrixFit` into a V-cycle as `vcycle_amg` does; `frozen_prolongator_amg(fit)` does the same for a
+`FrozenFit` and takes no depth, because the fit's levels were decided on its reference matrix
+(`build_hierarchy` refuses any other depth than the fit's).
 The per-aggregate SVD is a batched problem of `m = 1 + (candidate columns)` columns, so no
 randomized SVD is built while `m` stays in the tens. The coarse level is wider than SA's (more than
 one column per aggregate), so operator complexity exceeds SA's at equal aggregation.
