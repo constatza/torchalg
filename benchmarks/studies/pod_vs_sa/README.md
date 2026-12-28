@@ -16,19 +16,27 @@ route A figure is online only (setup plus solve, no snapshot generation).
 ## Arm gate
 
 `arm_gate.py` checks that a configured POD-SA arm is the measured arm. Through the packaged API
-only, on held-out members of the rotated-anisotropy family, it runs POD-CG (the global POD
-two-grid on plain CG errors) first, then `fit_local_prolongator` once per `[[pod_sa]]` table of
-`arm_gate.toml` (one `SnapshotSource` and Ritz count each), SA and adaptive SA:
+only, on held-out members of one family (`[family] kind`), it runs POD-CG (the global POD
+two-grid on plain CG errors) first, then one fit per `[[pod_sa]]` table (one `SnapshotSource`
+and Ritz count each), SA and adaptive SA. A table's `hierarchy` chooses the fit variant:
+`"frozen"` is `fit_frozen_prolongator` and `frozen_prolongator_amg` (aggregates and tentative
+prolongators fixed on the mean construction matrix, each member only re-smoothed),
+`"per_matrix"` is `fit_local_prolongator` and `local_prolongator_amg` (every member
+aggregated). `arm_gate.toml` is rotated anisotropy with both variants; `arm_gate_elasticity.toml`
+is plane-strain elasticity with stiff discs and the frozen damped arm:
 
 ```
 systemd-run --user --scope -p MemoryMax=6G -p MemorySwapMax=0 taskset -c 0-3 \
   uv run python -m benchmarks.studies.pod_vs_sa.arm_gate benchmarks/studies/pod_vs_sa/arm_gate.toml
 ```
 
-It appends to `data/arm_gate.jsonl`: a `header` with the config, one `fit` record per fitted arm
-and size (offline wall time and span width, never charged to a member), one `arm` record per
+It appends to the config's `run.output` (`data/arm_gate.jsonl`, `data/arm_gate_elasticity.jsonl`):
+a `header` with the config, one `fit` record per fitted arm and size (offline wall time and the
+span width, or for a frozen arm its level rows and stop reason; never charged to a member), one
+`arm` record per
 arm and held-out member (iterations, median setup and solve time, level rows, operator
 complexity, why coarsening stopped) and a final `peak` record with the peak resident memory.
 Every multilevel arm coarsens under the one `CoarseSizeLimit` of `[run]` at every size. Run it
-alone, append the exit code to `data/arm_gate_runs.log` (137 is out of memory), then
+alone, append the exit code and the machine load to `data/arm_gate_runs.log` (137 is out of
+memory), then
 `uv run dvc add benchmarks/studies/pod_vs_sa/data`.

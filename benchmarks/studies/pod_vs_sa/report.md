@@ -21,8 +21,10 @@ come from `figures.py` in this folder (command at the end).
 - **Two corrections to the plans:**
   1. The torchalg 0.5.0 operator is slower online than the prototype that plan 09 quotes. At
      64k it takes 777–957 ms, against 287–318 ms for the prototype, with equal iterations. The
-     reason: the packaged code aggregates and runs the per-aggregate SVD on every held-out
-     member, while the prototype fitted `P0` once offline on the family's mean matrix.
+     reason: that code aggregates and runs the per-aggregate SVD on every held-out member,
+     while the prototype fitted `P0` once offline on the family's mean matrix. Both are now
+     library variants (`PerMatrixFit`, `FrozenFit`); "Frozen against per-matrix" below
+     measures them side by side.
   2. Plan 09 says torchalg aSA iterations match PyAMG "at every k". That holds on rotated
      anisotropy, within ±2 per member. It fails on elasticity with 4 candidates: torchalg
      needs 83–98 iterations at 64k, PyAMG 35–65.
@@ -41,7 +43,7 @@ use V(2,2) cycles with a coarsest level of at most 800 rows, unless stated other
 | **POD-2G** (Nikolopoulos et al. 2024) | Two-grid. Coarse space `Φ` (n × r, dense) = the leading POD modes of solution snapshots pooled over the training members. Coarse operator `ΦᵀAΦ` (r × r, dense LU). Weighted-Jacobi 2/2 smoothing. Snapshot types: **POD-CG** uses plain-CG error iterates on `Ay = 0`; **POD-JP** uses Jacobi probes `s = Jᵏ z`. | snapshots + SVD or Gram eigensolver |
 | **Ritz-2G** | POD-2G, but `Φ` holds `D`-weighted Ritz vectors of the snapshot span, not its POD modes. | same as POD-2G |
 | **B_TL** (smoothed POD two-level, `smoothed_pod_preconditioner`) | A whole SA V-cycle `M` is the smoother of a rank-`r` POD coarse space `Φ`. One apply visits `M`, then the coarse correction `C = Φ(ΦᵀAΦ)⁻¹Φᵀ`, then `M` again; error propagator `(I − MA)(I − CA)(I − MA)`, symmetric, so PCG applies. Each PCG iteration costs two V-cycles plus `O(n r)` for the dense correction. | snapshots + Ritz fit of `Φ` |
-| **Learned local prolongator, offline `P0`** (prototype `routeb.py`) | SA whose tentative columns per aggregate are the constant plus the local singular vectors of a learned span (next section). Aggregates and `P0` are fitted once on the family's mean training matrix. A held-out member pays only prolongator smoothing, Galerkin products and smoothers. | Ritz spans + fit |
+| **Learned local prolongator, offline `P0`** (prototype `routeb.py`; in the library `fit_frozen_prolongator`, `FrozenFit`) | SA whose tentative columns per aggregate are the constant plus the local singular vectors of a learned span (next section). Aggregates and `P0` are fitted once on the family's mean training matrix. A held-out member pays only prolongator smoothing, Galerkin products and smoothers. | Ritz spans + fit |
 | **Learned local prolongator, torchalg 0.5.0** (`local_prolongator_amg`) | The same candidates. Aggregation and the per-aggregate SVD run on each held-out matrix: no stored aggregates, no state between matrices. | Ritz spans |
 | **`fixed-inf` control** | The offline aggregates with SA's constant only (floor η = ∞). Separates the effect of reusing aggregates from that of the learned vectors. | aggregation |
 | **SA-Morley** (oracle) | SA fed the exact plate near-null space (Morley interpolants of `{1, x, y}`). It is a ceiling, not a competitor. | none |
@@ -272,21 +274,106 @@ iterations and complexities are exact.
 - **The 11–16 and 11–17 of section 3's prototype are a different arm.** They come from the
   prototype's `lsa-fixed`: aggregates and `P0` fitted once on the mean construction matrix and
   reused for every member. With the same span the prototype's per-member aggregation gave
-  11–20 and 12–20, which the packaged operator reproduces (12–21 and 12–22 here; the member
-  seeds and the pooling differ from the prototype's). The packaged method has no stored
-  aggregates, so it cannot give the `lsa-fixed` numbers with any source.
+  11–20 and 12–20, which the per-matrix operator reproduces (12–21 and 12–22 here; the member
+  seeds and the pooling differ from the prototype's). The frozen arm is the next section.
 - **Against aSA with 2 candidates** (the same level-1 size): the damped arm needs as many or
   fewer iterations at a lower online time at 64k; aSA with 4 candidates needs 5–12 iterations
   at an operator complexity of 5.5–7.8.
 - **POD-CG at rank 100** needs 256–277 and 627–657 iterations: a fixed-rank global basis does
   not hold its iteration count as `n` grows.
 
+### Frozen against per-matrix hierarchy
+
+`arm_gate.py` at `d5592bc`, same family and settings, run twice. A POD-SA arm's `hierarchy` is one of two
+fit variants of the library:
+
+- **per-matrix** (`fit_local_prolongator`, `PerMatrixFit`): the fit keeps the span; every
+  held-out member is aggregated and gets its own per-aggregate SVDs.
+- **frozen** (`fit_frozen_prolongator`, `FrozenFit`): the fit aggregates the entrywise mean of
+  the construction matrices once and keeps, per level, the aggregates and the tentative
+  prolongator `P0`; a held-out member only gets each `P0` smoothed with its own level matrix
+  and the Galerkin products. This is the prototype's `lsa-fixed`, and what Trilinos MueLu
+  calls tentative-prolongator reuse (`tP`).
+
+Min–max over the 5 held-out members; offline is the one fit per size (SA setup of the 8
+construction members, the span, and for the frozen arms the coarsening of the mean matrix),
+never charged to a member. Iterations, level rows and complexities are equal in both runs.
+The machine was shared with other projects' jobs during both (12 hardware threads, the gate
+on 4), so the times are upper bounds and compare within one size only: the 16k rows are from
+the second run (load average 5 at its start, rising to 17), the 64k rows from the first (load
+average 12 to 28), which inflated them 3 to 6 times against the `2ea350f` record for the arms
+both have. The second run's 64k part ran under a load of 20 to 25 and is not quoted.
+
+| Arm | Size | its | offline s | setup ms | solve ms | `C_op` | level rows |
+|---|---|---|---|---|---|---|---|
+| frozen, damped block r16 | 16k | 11–16 | 1.5 | 57–65 | 9–13 | 2.87 | 16384, 5283, 1180, 260 |
+| per-matrix, damped block r16 | 16k | 12–21 | 1.2 | 182–228 | 9–16 | 2.63–3.45 | varies, 3939–5283 at level 1 |
+| frozen, plain CG errors r16 | 16k | 13–16 | 1.4 | 81–104 | 12–16 | 3.67 | 16384, 6097, 1656, 268 |
+| per-matrix, plain CG errors r16 | 16k | 14–23 | 1.2 | 232–288 | 13–21 | 3.34–3.53 | varies |
+| SA, constant only | 16k | 26–58 | – | 28–97 | 12–23 | 1.27–1.35 | varies |
+| frozen, damped block r16 | 64k | 12–18 | 15.8 | 528–686 | 164–246 | 2.89 | 65536, 21361, 4451, 852, 189 |
+| per-matrix, damped block r16 | 64k | 12–22 | 18.0 | 1939–5608 | 144–354 | 2.49–2.83 | varies, 14346–21361 at level 1 |
+| frozen, plain CG errors r16 | 64k | 19–22 | 21.9 | 788–1398 | 341–451 | 3.85 | 65536, 24764, 6716, 1002, 144 |
+| per-matrix, plain CG errors r16 | 64k | 20–29 | 29.9 | 3895–19496 | 280–608 | 3.23–3.60 | varies |
+| SA, constant only | 64k | 33–74 | – | 732–1562 | 394–695 | 1.29–1.40 | varies |
+
+Every hierarchy stopped on the size limit. A frozen arm has one hierarchy shape for the whole
+family (the reference's), so its level rows and `C_op` are one number per size.
+
+- **The frozen damped arm is the prototype's arm.** 11–16 at 16k, as the prototype. At 64k
+  it gives 12–18 against the prototype's 11–17, for two measured reasons. First, the depth
+  rule: the frozen level 3 has 852 rows, above the limit of 800, so `CoarseSizeLimit` adds a
+  fifth level where the prototype stopped at four; at four levels (`LevelCount(4)`) the same
+  fit gives 12, 11, 18, 16, 12 instead of 12, 13, 18, 16, 12. Second, the draw of the damped
+  block: at four levels the fit seeds 0, 1, 2, 3 give 11–18, 11–17, 11–17 and 11–17, and
+  seeds 2 and 3 give the prototype's 11, 11, 17, 15, 11 member by member. The right-hand side
+  is not a cause: the prototype's one gives the same counts.
+- **Frozen needs no more iterations than per-matrix, and fewer on the hard members.** The
+  per-matrix arm coarsens members 102 and 103 to a smaller level 1 (14346 rows against 21361
+  at 64k) and pays 19–22 iterations there; the frozen arm keeps the reference's 21361 rows on
+  every member and needs 16–18.
+- **Online setup is about 3× lower than per-matrix** (57–65 ms against 182–228 ms at 16k;
+  528–686 ms against 1939–5608 ms at 64k under load), since aggregation and the
+  per-aggregate SVDs are gone; it stays above SA's setup because the coarse levels are about
+  twice as wide. Setup plus solve at 16k is 66–78 ms against SA's 42–109 ms. The prototype's
+  quiet-machine figures at 64k were about 200 ms against 800 ms (SA 89 ms). A quiet re-run of
+  the 64k rows is open.
+- **Offline, the frozen fit costs what the per-matrix fit does** plus one coarsening of the
+  mean matrix; both are dominated by the members' SA setups and spans, and the difference
+  between the two rows of a pair here is machine noise. Both materialise the pooled dense span
+  (`n × 128` here; 1.0 GB at `n = 10^6` in float64, about 3 GB at the peak of the pooling
+  SVD). The frozen fit drops it and keeps one entry per dof and level.
+
+### The frozen damped arm on elasticity
+
+`arm_gate.py` with `arm_gate_elasticity.toml` at `d5592bc`: plane-strain elasticity, ν 0.3, 12
+stiff discs of modulus `10^U(2, 3)`, given only the matrix (scalar aggregation), 8
+construction and 5 held-out members, the anisotropy gate's arm unchanged (damped block of
+width 26, 10 sweeps, 16 Ritz vectors per member, η 0.3, `θ` 0.08, the same depth rule).
+Iterations, min–max over the held-out members; the machine was shared, so no time is quoted.
+
+| Arm | 16k its | 64k its | `C_op` | level rows at 64k |
+|---|---|---|---|---|
+| POD-SA frozen, damped block r16 | 136–152 | 165–183 | 1.47, 1.43 | 65160, 7360, 1631, 347 |
+| aSA, 2 candidates, trial V(1,1) | 141–155 | 358–402 | 1.30, 1.31 | 65160, 7390, 1032, 188 |
+| SA, constant only | 698–765 | 1387–1540 | 1.07 | 65160, 3695, 510 |
+| POD-CG, rank 100 | 1343–1430 | not converged in 2000 | 1.03, 1.02 | 65160, 100 |
+
+- The frozen arm's count grows by about 1.2× from 16k to 64k, where aSA with 2 candidates
+  (the same level-1 size) grows 2.6× and SA 2×. It is not flat, and it is far from SA with
+  the rigid-body modes (15–17, section 5).
+- Against section 5's learned arm (2 Ritz vectors per member, 3 columns per aggregate, floor
+  10⁻⁶: 68–75 at 16k, 191–209 at 64k) this arm is worse at 16k and better at 64k. They are
+  different configurations: here η 0.3 cuts the level-1 space to about 2 columns per
+  aggregate out of a 128-column span.
+
 ## Open
 
 - S3, the family comparison in dl-experiments, is blocked: the compute machine needs the VPN.
-- torchalg 0.5.0 runs the per-aggregate SVD on every member. Storing the fitted aggregates
-  and `P0` as the prototype did would bring it back to 287–318 ms at 64k. That would still be
-  slower than SA.
+- The 64k rows of the frozen-against-per-matrix table were measured under load; they need a
+  quiet re-run (`arm_gate.toml`). The prototype's 287–318 ms online at 64k is the figure to check.
+- The frozen fit still builds the pooled dense span while it runs. Avoiding it needs the local
+  SVD without the cross-member orthonormalisation, which gives another `P0`; not tried.
 - The torchalg vs PyAMG aSA elasticity gap at 4 candidates.
 - Route A ladder files are uncommitted: `benchmarks/studies/route_a/`,
   `tests/benchmarks/studies/route_a/` and the `benchmarks/README.md` edit.
@@ -304,7 +391,8 @@ Every record is in `data/` of this folder or of the study that wrote it, tracked
 | 5 | `data/elast_16_32.txt`, `data/elast_64.txt` | stdout logs of parametric scratch runs |
 | 6 | `../baseline_audit/data/baseline_audit.jsonl` | `benchmarks/studies/baseline_audit` |
 | 7 | `../route_a/data/ladder.jsonl` | `benchmarks/studies/route_a` |
-| arm gate table | `data/arm_gate.jsonl`, `data/arm_gate_runs.log` | `arm_gate.py` with `arm_gate.toml` |
+| arm gate tables | `data/arm_gate.jsonl` (one run per `header` record: `2ea350f`, then `d5592bc` twice with the frozen arms), `data/arm_gate_runs.log` | `arm_gate.py` with `arm_gate.toml` |
+| frozen arm on elasticity | `data/arm_gate_elasticity.jsonl`, `data/arm_gate_runs.log` | `arm_gate.py` with `arm_gate_elasticity.toml` |
 
 ```
 uv run dvc repro benchmarks/studies/pod_vs_sa/dvc.yaml
