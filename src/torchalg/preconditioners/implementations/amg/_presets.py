@@ -28,7 +28,7 @@ from collections.abc import Callable
 
 import torch
 
-from torchalg.multigrid import CycleExport, export_registered
+from torchalg.multigrid import DEFAULT_TRIAL_SWEEPS, CycleExport, TrialSweeps, export_registered
 from torchalg.multigrid.coarse_solve import CoarseSolverFactory, pseudo_inverse_coarse_solver
 
 from .cycle import VCycle
@@ -39,15 +39,31 @@ from .transfer import DenseTransferOperator
 GS_SETUP_SMOOTHER = GaussSeidelSmoother()
 """Smoother of ``GS_SETUP_CYCLE``, for setup stages that prepare a replaced level themselves."""
 
-GS_SETUP_CYCLE = VCycle(
-    GS_SETUP_SMOOTHER, n_pre=1, n_post=1, coarse_solver_factory=pseudo_inverse_coarse_solver
-)
-"""GS V(1,1) cycle used only inside adaptive/bootstrap hierarchy setup.
 
-PyAMG's adaptive candidate construction and [BAMG11]'s test-vector
-improvement require the algorithm-specific GS relaxation. Public solve-time
-cycles are built separately so changing their smoother cannot perturb setup.
-"""
+def gs_setup_cycle(sweeps: TrialSweeps) -> VCycle:
+    """GS V(``sweeps``) cycle used only inside adaptive/bootstrap hierarchy setup.
+
+    PyAMG's adaptive candidate construction and [BAMG11]'s test-vector
+    improvement require the algorithm-specific GS relaxation. Public solve-time
+    cycles are built separately so changing their smoother cannot perturb setup.
+
+    Args:
+        sweeps (TrialSweeps): Pre- and post-smoothing sweeps.
+
+    Returns:
+        VCycle: GS V(``sweeps.pre``, ``sweeps.post``) over ``GS_SETUP_SMOOTHER`` with a
+            pseudo-inverse coarse solve.
+    """
+    return VCycle(
+        GS_SETUP_SMOOTHER,
+        n_pre=sweeps.pre,
+        n_post=sweeps.post,
+        coarse_solver_factory=pseudo_inverse_coarse_solver,
+    )
+
+
+GS_SETUP_CYCLE = gs_setup_cycle(DEFAULT_TRIAL_SWEEPS)
+"""The V(1,1) setup cycle: bootstrap AMG's, and adaptive SA's at its default sweeps."""
 
 
 def prebuilt_cycle(

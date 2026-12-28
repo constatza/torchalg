@@ -86,6 +86,7 @@ from .protocols import (
     MultigridSmoother,
     TransferOperator,
 )
+from .sweeps import DEFAULT_TRIAL_SWEEPS, TrialSweeps
 
 __all__ = [
     "AMGPreconditioner",
@@ -143,6 +144,8 @@ __all__ = [
     "hierarchy_facts",
     "LevelCount",
     "TWO_GRID",
+    "DEFAULT_TRIAL_SWEEPS",
+    "TrialSweeps",
     "coarsens_further",
     "ends_without_coarse_node",
     "is_stalled",

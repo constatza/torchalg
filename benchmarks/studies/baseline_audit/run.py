@@ -8,7 +8,7 @@ Usage (any platform, no POSIX-only calls)::
 
 The TOML config drives everything: ``[run]`` (output path, threads, tolerance, repeats, sizes in
 thousands of dofs, held-out member seeds, V-cycle sweeps), ``[asa]`` (theta, nominal prolongation
-weight ``omega`` which torchalg divides by ``rho(D^-1 A)`` per level, candidate counts),
+weight ``omega`` which torchalg divides by ``rho(D^-1 A)`` per level, candidate counts, trial-cycle sweeps),
 ``[pyamg]`` (smoothers matching the torchalg arms), ``[[families]]`` (``kind`` is
 ``rotated_anisotropy`` or ``plane_strain_discs``, each with its tuned SA ``theta`` and ``arms``)
 and an optional ``[profile]`` section (``enabled = true``) that adds a per-stage time breakdown
@@ -33,11 +33,12 @@ block size is the candidate count), ``pyamg_sa``, ``pyamg_sa_rbm`` (2x2 block ro
 ``[pyamg]`` smoother choices mirror.
 
 Adaptive arms: PyAMG's ``prepostsmoother`` sets both the trial cycles that develop the candidates
-and the solve cycle, while torchalg develops candidates with a fixed V(1,1) cycle and takes the
-solve sweeps apart. ``pyamg_asa`` is therefore set up with ``ASA_SETUP_SWEEPS`` sweeps and given
-the V(n_pre, n_post) solve smoothers afterwards, inside its timed setup; with V(2,2) trial cycles
-it would get better candidates than the torchalg arm is allowed to build (at 64k elasticity
-dofs and four candidates about 40 instead of 72 iterations). Both adaptive arms read the same
+and the solve cycle, while torchalg takes the trial sweeps (``trial_sweeps``) apart from the solve
+sweeps. Every adaptive cell runs once per ``[asa] trial_sweeps`` value ``s``: ``asa`` with
+``TrialSweeps(s, s)``, ``pyamg_asa`` set up with ``s`` sweeps and given the V(n_pre, n_post)
+solve smoothers afterwards, inside its timed setup, so the two develop their candidates with
+equal trial cycles (at 64k elasticity dofs and four candidates V(2,2) trial cycles give about
+40 iterations against 72 for V(1,1)). Both adaptive arms read the same
 seeded uniform stream (``ASA_SEED``) in the same order, so they start from identical vectors.
 
 Residual run-to-run differences come from the machine; run alone, with ``threads`` cores free.
@@ -57,11 +58,12 @@ import sys
 import threading
 import tomllib
 import warnings
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from functools import partial
+from itertools import product
 from pathlib import Path
 from time import perf_counter
 from types import ModuleType
@@ -74,7 +76,7 @@ import torch
 
 from benchmarks.harness import require_release_build
 from torchalg import pcg
-from torchalg.multigrid import AMGPreconditioner, HierarchyFacts, LevelFacts
+from torchalg.multigrid import AMGPreconditioner, HierarchyFacts, LevelFacts, TrialSweeps
 from torchalg.multigrid.depth import CoarseSizeLimit
 from torchalg.sparse.preconditioners.amg import adaptive as adaptive_module
 from torchalg.sparse.preconditioners.amg.adaptive import AdaptiveSAPreconditioner
@@ -91,8 +93,6 @@ RSS_POLL_S = 0.02
 EXIT_OK = 0
 EXIT_CELL_FAILED = 1
 DEFAULT_RHS_SEED = 424242
-ASA_SETUP_SWEEPS = 1
-"""Sweeps of the trial cycles that develop adaptive candidates: torchalg's are fixed at V(1,1)."""
 ASA_SEED = 0
 """Seed of the uniform stream both adaptive arms draw their start vectors from."""
 DEFAULT_COARSEST_MAX_ROWS = 800
@@ -196,6 +196,7 @@ class AsaSettings:
     omega: float
     candidate_iters: int
     num_candidates: tuple[int, ...]
+    trial_sweeps: tuple[int, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,6 +215,7 @@ class ProfileSettings:
     family: str
     size_kdofs: float
     num_candidates: int
+    trial_sweeps: int
     member_seed: int
     repeats: int
 
@@ -353,6 +355,7 @@ def _profile(raw: Mapping[str, object], families: Sequence[Family]) -> ProfileSe
         _need(section, "family", str, "profile"),
         _positive(section, "size_kdofs", "profile"),
         _positive_int(section, "num_candidates", "profile"),
+        _positive_int(section, "trial_sweeps", "profile"),
         _need(section, "member_seed", int, "profile"),
         _positive_int(section, "repeats", "profile"),
     )
@@ -390,6 +393,7 @@ def parse_config(raw: Mapping[str, object], base_dir: Path) -> AuditConfig:
             omega=_positive(asa, "omega", "asa"),
             candidate_iters=_positive_int(asa, "candidate_iters", "asa"),
             num_candidates=_ints(asa, "num_candidates", "asa"),
+            trial_sweeps=_ints(asa, "trial_sweeps", "asa"),
         ),
         pyamg=PyamgSettings(
             _smoother(pyamg, "sa_smoother", "pyamg"),
@@ -611,6 +615,7 @@ class Cell:
     size_kdofs: float
     arm: Arm
     num_candidates: int | None
+    trial_sweeps: int | None
     member: int
     n: int
     nnz: int
@@ -667,7 +672,9 @@ def numpy_stream_draw(seed: int) -> Callable[[int], torch.Tensor]:
     return lambda n: torch.from_numpy(generator.rand(n))
 
 
-def torch_asa(config: AuditConfig, num_candidates: int) -> AdaptiveSAPreconditioner:
+def torch_asa(
+    config: AuditConfig, num_candidates: int, trial_sweeps: int
+) -> AdaptiveSAPreconditioner:
     """A fresh torchalg adaptive SA arm, reading the seeded stream from its start."""
     return AdaptiveSAPreconditioner(
         num_candidates=num_candidates,
@@ -678,11 +685,17 @@ def torch_asa(config: AuditConfig, num_candidates: int) -> AdaptiveSAPreconditio
         draw=numpy_stream_draw(ASA_SEED),
         n_pre=config.run.n_pre,
         n_post=config.run.n_post,
+        trial_sweeps=TrialSweeps(trial_sweeps, trial_sweeps),
     )
 
 
 def torch_factory(
-    arm: Arm, family: Family, member: Member, config: AuditConfig, num_candidates: int
+    arm: Arm,
+    family: Family,
+    member: Member,
+    config: AuditConfig,
+    num_candidates: int,
+    trial_sweeps: int,
 ) -> Callable[[], AMGPreconditioner]:
     run = config.run
     match arm:
@@ -701,7 +714,7 @@ def torch_factory(
                 dofs_per_node=dofs_per_node,
             )
         case Arm.ASA:
-            return partial(torch_asa, config, num_candidates)
+            return partial(torch_asa, config, num_candidates, trial_sweeps)
         case Arm.PYAMG_SA | Arm.PYAMG_SA_RBM | Arm.PYAMG_ASA:
             raise ValueError(f"{arm} is not a torchalg arm")
 
@@ -748,7 +761,12 @@ def pyamg_smoother(
 
 
 def pyamg_builder(
-    arm: Arm, family: Family, member: Member, config: AuditConfig, num_candidates: int
+    arm: Arm,
+    family: Family,
+    member: Member,
+    config: AuditConfig,
+    num_candidates: int,
+    trial_sweeps: int,
 ) -> Callable[[], PyamgSolver]:
     """Zero-argument PyAMG setup returning the multilevel solver."""
     pyamg_aggregation = importlib.import_module("pyamg.aggregation")
@@ -789,7 +807,7 @@ def pyamg_builder(
                     num_candidates=num_candidates,
                     candidate_iters=config.asa.candidate_iters,
                     strength=strength,
-                    prepostsmoother=pyamg_smoother(kind, ASA_SETUP_SWEEPS, omega, False),
+                    prepostsmoother=pyamg_smoother(kind, trial_sweeps, omega, False),
                     # PyAMG counts coarse nodes, each num_candidates rows of the coarsest matrix.
                     max_coarse=run.coarsest_max_rows // num_candidates,
                     max_levels=MAX_LEVELS,
@@ -945,11 +963,12 @@ def cell_record(cell: Cell, outcome: Measured | Failed, peak_mb: float | None) -
 
 def run_cell(cell: Cell, family: Family, member: Member, config: AuditConfig) -> Measured | Failed:
     candidates = cell.num_candidates or 1
+    sweeps = cell.trial_sweeps or 1
     try:
         if cell.arm.is_pyamg:
-            build = pyamg_builder(cell.arm, family, member, config, candidates)
+            build = pyamg_builder(cell.arm, family, member, config, candidates, sweeps)
             return measure_pyamg(build, member, config)
-        make = torch_factory(cell.arm, family, member, config, candidates)
+        make = torch_factory(cell.arm, family, member, config, candidates, sweeps)
         return measure_torch(make, member, config)
     except Exception as error:  # noqa: BLE001 - a failed cell is data, never silently skipped
         return Failed(f"{type(error).__name__}: {error}"[:300], type(error).__name__)
@@ -958,12 +977,17 @@ def run_cell(cell: Cell, family: Family, member: Member, config: AuditConfig) ->
 def audit_cells(family: Family, size: float, config: AuditConfig) -> Iterator[tuple[Cell, Member]]:
     members = build_members(family, size, config.run.member_seeds)
     for arm in family.arms:
-        counts: tuple[int | None, ...] = config.asa.num_candidates if arm.is_adaptive else (None,)
-        for count in counts:
+        variants: Iterable[tuple[int | None, int | None]] = (
+            product(config.asa.num_candidates, config.asa.trial_sweeps)
+            if arm.is_adaptive
+            else ((None, None),)
+        )
+        for count, sweeps in variants:
             for member in members:
                 n = int(member.matrix.shape[0])
                 nnz = int(member.scipy.nnz)
-                yield Cell(family_kind(family), size, arm, count, member.seed, n, nnz), member
+                kind = family_kind(family)
+                yield Cell(kind, size, arm, count, sweeps, member.seed, n, nnz), member
 
 
 def run_audit(config: AuditConfig) -> int:
@@ -1075,13 +1099,16 @@ def run_profile(config: AuditConfig, family: Family) -> int:
         settings.size_kdofs,
         Arm.ASA,
         settings.num_candidates,
+        settings.trial_sweeps,
         settings.member_seed,
         0,
         0,
     )
     try:
         member = build_members(family, settings.size_kdofs, (settings.member_seed,))[0]
-        make = torch_factory(Arm.ASA, family, member, config, settings.num_candidates)
+        make = torch_factory(
+            Arm.ASA, family, member, config, settings.num_candidates, settings.trial_sweeps
+        )
         runs: list[tuple[float, dict[str, StageTime]]] = []
         for _ in range(settings.repeats):
             release()

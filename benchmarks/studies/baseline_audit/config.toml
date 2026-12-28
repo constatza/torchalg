@@ -21,6 +21,7 @@ theta = 0.08
 omega = 1.3333333333333333       # nominal weight; torchalg and PyAMG divide it by rho(D^-1 A) per level
 candidate_iters = 5
 num_candidates = [1, 2, 4]
+trial_sweeps = [1, 2]            # V(s, s) trial cycles of both adaptive arms, one cell per value
 
 [pyamg]
 sa_smoother = "jacobi"           # mirrors torchalg sa (weighted Jacobi)
@@ -50,5 +51,6 @@ enabled = true
 family = "rotated_anisotropy"
 size_kdofs = 64
 num_candidates = 4
+trial_sweeps = 1
 member_seed = 100
 repeats = 3

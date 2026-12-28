@@ -26,7 +26,14 @@ from collections.abc import Callable
 
 import torch
 
-from torchalg.multigrid import CycleExport, VCycle, export_registered, keep_torch_cycle
+from torchalg.multigrid import (
+    DEFAULT_TRIAL_SWEEPS,
+    CycleExport,
+    TrialSweeps,
+    VCycle,
+    export_registered,
+    keep_torch_cycle,
+)
 from torchalg.multigrid.coarse_solve import CoarseSolverFactory
 from torchalg.multigrid.protocols import MultigridSmoother
 
@@ -35,8 +42,8 @@ from .smoothers import GaussSeidelMemo
 from .transfer import SparseTransferOperator
 
 
-def gs_setup_cycle(stage: GaussSeidelMemo) -> VCycle:
-    """GS V(1,1) cycle used only inside sparse hierarchy setup, bound to one stage.
+def gs_setup_cycle(stage: GaussSeidelMemo, sweeps: TrialSweeps = DEFAULT_TRIAL_SWEEPS) -> VCycle:
+    """GS V(``sweeps``) cycle used only inside sparse hierarchy setup, bound to one stage.
 
     PyAMG's adaptive candidate construction requires the algorithm-specific
     GS relaxation. The cycle's smoother is the setup stage's own
@@ -60,7 +67,7 @@ def gs_setup_cycle(stage: GaussSeidelMemo) -> VCycle:
 
             Work-depth: W/D = 0, trivial.
         Apply, per call with ``k`` columns:
-            one V(1, 1) cycle (``a = b = 1``, Gauss-Seidel sweeps) over ``L_l`` levels (``z_l``,
+            one V(``a``, ``b``) cycle (``a = sweeps.pre``, ``b = sweeps.post``, Gauss-Seidel sweeps) over ``L_l`` levels (``z_l``,
             ``n_l`` the nnz and order of level ``l``, ``p_l`` the nnz of its prolongator, ``C_op = Σ
             z_l / z_0``, ``C_g = Σ n_l / n_0``, ``c`` the coarse order): per level ``a`` pre and
             ``b`` post sweeps, one residual, one restriction, one prolongation and a correction,
@@ -82,14 +89,15 @@ def gs_setup_cycle(stage: GaussSeidelMemo) -> VCycle:
 
     Args:
         stage (GaussSeidelMemo): The stage's Gauss-Seidel memo.
+        sweeps (TrialSweeps): Pre- and post-smoothing sweeps; V(1, 1) by default.
 
     Returns:
-        VCycle: GS V(1,1) with a densifying pseudo-inverse coarse solve.
+        VCycle: GS V(``sweeps.pre``, ``sweeps.post``) with a densifying pseudo-inverse coarse solve.
     """
     return VCycle(
         stage,
-        n_pre=1,
-        n_post=1,
+        n_pre=sweeps.pre,
+        n_post=sweeps.post,
         coarse_solver_factory=dense_pseudo_inverse_coarse_solver,
         export=keep_torch_cycle,
     )

@@ -7,6 +7,7 @@ Conventional Commit history; versions follow [Semantic Versioning](https://semve
 
 ### Features
 
+- **amg:** `AdaptiveSAPreconditioner` and `adaptive_sa_hierarchy` (dense and sparse) take `trial_sweeps: TrialSweeps` (`torchalg.multigrid.sweeps`, positive pre and post counts checked at construction, default V(1, 1) as before), the sweeps of the trial cycles that develop the candidates; the `baseline_audit` study runs both adaptive arms once per `[asa] trial_sweeps` value (1 and 2) with equal trial cycles
 - **amg:** `AMGPreconditioner.hierarchy_facts` is the typed record of a set-up hierarchy (`torchalg.multigrid.facts.HierarchyFacts`): rows and nnz per level, finest first, with `operator_complexity` and `grid_complexity` derived from them; it raises before `setup` as `n_levels` does and is read by the `baseline_audit` and `route_a` studies in place of the private prepared hierarchy
 
 ### Breaking changes

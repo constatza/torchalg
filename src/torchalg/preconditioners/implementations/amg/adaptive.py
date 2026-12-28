@@ -41,7 +41,14 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from torchalg.multigrid import PreparedFineLevel, PreparedHierarchy, PreparedLevels, TorchCycle
+from torchalg.multigrid import (
+    DEFAULT_TRIAL_SWEEPS,
+    PreparedFineLevel,
+    PreparedHierarchy,
+    PreparedLevels,
+    TorchCycle,
+    TrialSweeps,
+)
 from torchalg.multigrid.depth import (
     DEFAULT_COARSE_LIMIT,
     CoarseSizeLimit,
@@ -55,9 +62,9 @@ from torchalg.utils.tentative import fit_candidates
 from ._aggregation import standard_aggregation
 from ._node_strength import node_strength
 from ._presets import (
-    GS_SETUP_CYCLE,
     GS_SETUP_SMOOTHER,
     PrebuiltCoarsening,
+    gs_setup_cycle,
     prebuilt_cycle,
     seeded_draw,
 )
@@ -71,6 +78,7 @@ from .transfer import DenseTransferOperator
 if TYPE_CHECKING:
     from typing import Self
 
+    from .cycle import VCycle
     from .protocols import MultigridSmoother, PreparedSmoother
 
 _SOLVE_TOLERANCE = 1e-20
@@ -108,6 +116,7 @@ class _Params:
     depth: CoarseSizeLimit
     final_candidates: int
     draw: Callable[[int], torch.Tensor]
+    setup_cycle: VCycle
 
     def spectral_radius(self, matrix: torch.Tensor) -> torch.Tensor:
         """Arnoldi estimate of ``rho`` drawing from the shared random stream.
@@ -220,7 +229,7 @@ def _hierarchy_of(levels: list[_Level]) -> MultigridHierarchy:
 
 
 def _prepared_fine(level: _Level) -> PreparedFineLevel:
-    """``level`` bound to the setup cycle's smoother, as ``GS_SETUP_CYCLE.prepare`` binds it.
+    """``level`` bound to the setup cycle's smoother, as the setup cycle's ``prepare`` binds it.
 
     Args:
         level (_Level): Working level whose ``A`` and ``P`` are final for the next trial solve.
@@ -233,17 +242,20 @@ def _prepared_fine(level: _Level) -> PreparedFineLevel:
     )
 
 
-def _solve(hierarchy: PreparedHierarchy, x: torch.Tensor, iterations: int) -> torch.Tensor:
+def _solve(
+    hierarchy: PreparedHierarchy, x: torch.Tensor, iterations: int, cycle: VCycle
+) -> torch.Tensor:
     """PyAMG's ``solve(b=0, x0=x, tol=1e-20, maxiter=iterations)`` with V-cycles.
 
     Uses linearity of the cycle: one cycle from ``x`` on ``A x = 0`` is
     ``x - B (A x)`` with ``B`` the zero-initial-guess cycle.
 
     Args:
-        hierarchy (PreparedHierarchy): Trial hierarchy prepared for ``GS_SETUP_CYCLE``,
+        hierarchy (PreparedHierarchy): Trial hierarchy prepared for ``cycle``,
             at least two levels.
         x (torch.Tensor): Initial guess.
         iterations (int): Maximum number of cycles.
+        cycle (VCycle): The stage's trial cycle.
 
     Returns:
         torch.Tensor: Iterate after the cycles.
@@ -251,7 +263,7 @@ def _solve(hierarchy: PreparedHierarchy, x: torch.Tensor, iterations: int) -> to
     matrix = hierarchy.levels.levels[0].matrix
     residual = matrix @ x
     for _ in range(iterations):
-        x = x - GS_SETUP_CYCLE.apply(hierarchy, residual)
+        x = x - cycle.apply(hierarchy, residual)
         residual = matrix @ x
         if torch.linalg.norm(residual) < _SOLVE_TOLERANCE:
             break
@@ -411,9 +423,9 @@ def _general_setup_stage(levels: list[_Level], params: _Params) -> torch.Tensor:
         return torch.zeros_like(x)
     # One trial hierarchy per candidate: each sub-hierarchy solve below changes only the
     # level it refits, so the other prepared levels and the coarsest inverse are reused.
-    prepared = GS_SETUP_CYCLE.prepare(_hierarchy_of(levels))
+    prepared = params.setup_cycle.prepare(_hierarchy_of(levels))
     prepared_fine = list(prepared.fine)
-    x = _solve(prepared, x, params.candidate_iters)
+    x = _solve(prepared, x, params.candidate_iters, params.setup_cycle)
     for i in range(len(levels) - 2):
         candidates = torch.cat([levels[i].B, x.unsqueeze(1)], dim=1)
         tentative, coarse = fit_candidates(_built(levels[i].aggregate), candidates)
@@ -433,6 +445,7 @@ def _general_setup_stage(levels: list[_Level], params: _Params) -> torch.Tensor:
             PreparedLevels(tuple(prepared_fine[i + 1 :]), prepared.coarsest).exported(TorchCycle()),
             x,
             params.candidate_iters,
+            params.setup_cycle,
         )
         levels[i + 1].B = coarse[:, :-1].clone()
         levels[i + 1].T = bridge
@@ -456,6 +469,7 @@ def adaptive_sa_hierarchy(
     omega: float = 4.0 / 3.0,
     draw: Callable[[int], torch.Tensor] | None = None,
     seed: int = 0,
+    trial_sweeps: TrialSweeps = DEFAULT_TRIAL_SWEEPS,
 ) -> AdaptiveSAResult:
     """Adaptive smoothed aggregation setup (PyAMG's ``adaptive_sa_solver``).
 
@@ -527,6 +541,9 @@ def adaptive_sa_hierarchy(
             (``n -> tensor of length n``) used for every random vector,
             including the spectral-radius starts; seeded torch generator if None.
         seed (int): Seed of the default source.
+        trial_sweeps (TrialSweeps): Pre- and post-smoothing sweeps of the trial cycles that
+            develop every candidate after the first (PyAMG takes them from
+            ``prepostsmoother``); more sweeps cost more setup per candidate.
 
     Returns:
         AdaptiveSAResult: Level matrices, prolongations and candidates.
@@ -540,7 +557,13 @@ def adaptive_sa_hierarchy(
         else max(num_candidates, initial_candidates.shape[1])
     )
     params = _Params(
-        theta, omega, candidate_iters, depth, final_candidates, draw or seeded_draw(seed)
+        theta,
+        omega,
+        candidate_iters,
+        depth,
+        final_candidates,
+        draw or seeded_draw(seed),
+        gs_setup_cycle(trial_sweeps),
     )
     predefined: _Predefined | None = None
     if initial_candidates is None:
@@ -642,6 +665,9 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
             ``(4/3) / rho`` and multicolour Gauss-Seidel).
         n_pre (int): Solve-time pre-smoothing sweeps.
         n_post (int): Solve-time post-smoothing sweeps.
+        trial_sweeps (TrialSweeps): Pre- and post-smoothing sweeps of the setup's trial
+            cycles, V(1, 1) by default; independent of ``n_pre``/``n_post`` (PyAMG's
+            ``prepostsmoother`` sets both at once).
 
     Note (DIP):
         Preset/factory leaf class; unlike ``vcycle_amg`` and
@@ -668,6 +694,7 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
         smoother: MultigridSmoother | None = None,
         n_pre: int = 1,
         n_post: int = 1,
+        trial_sweeps: TrialSweeps = DEFAULT_TRIAL_SWEEPS,
     ) -> None:
         """Store setup hyperparameters; ``setup()`` runs the adaptive algorithm.
 
@@ -687,6 +714,7 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
                 smoother, or ``None`` for symmetric Gauss-Seidel.
             n_pre (int): Solve-time pre-smoothing sweeps.
             n_post (int): Solve-time post-smoothing sweeps.
+            trial_sweeps (TrialSweeps): Sweeps of the setup's trial cycles.
         """
         self._num_candidates = num_candidates
         self._candidate_iters = candidate_iters
@@ -695,6 +723,7 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
         self._omega = omega
         self._initial_candidates = initial_candidates
         self._seed = seed
+        self._trial_sweeps = trial_sweeps
         self._draw = draw
         self._result: AdaptiveSAResult | None = None
         super().__init__(
@@ -733,6 +762,7 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
             theta=self._theta,
             omega=self._omega,
             seed=self._seed,
+            trial_sweeps=self._trial_sweeps,
             draw=self._draw,
         )
         if len(result.matrices) < 2:

@@ -32,6 +32,7 @@ theta = 0.08
 omega = 1.3333333333333333
 candidate_iters = 5
 num_candidates = [2]
+trial_sweeps = [1]
 
 [pyamg]
 sa_smoother = "jacobi"
@@ -60,6 +61,7 @@ enabled = true
 family = "rotated_anisotropy"
 size_kdofs = 1
 num_candidates = 2
+trial_sweeps = 1
 member_seed = 100
 repeats = 1
 """

@@ -61,12 +61,14 @@ from typing import TYPE_CHECKING
 import torch
 
 from torchalg.multigrid import (
+    DEFAULT_TRIAL_SWEEPS,
     AMGPreconditioner,
     MultigridHierarchy,
     PreparedFineLevel,
     PreparedHierarchy,
     PreparedLevels,
     TorchCycle,
+    TrialSweeps,
     assemble_hierarchy,
 )
 from torchalg.multigrid.depth import (
@@ -126,7 +128,7 @@ class _Params:
     ``gauss_seidel`` and ``transfers`` live exactly as long as one
     ``adaptive_sa_hierarchy`` call: they prepare each distinct level matrix and
     each prolongation once, however many relaxation sweeps or trial cycles
-    revisit it. ``setup_cycle`` is the GS V(1,1) cycle prepared through them.
+    revisit it. ``setup_cycle`` is the GS trial cycle prepared through them.
     """
 
     theta: float
@@ -507,6 +509,7 @@ def adaptive_sa_hierarchy(
     omega: float = 4.0 / 3.0,
     draw: Callable[[int], torch.Tensor] | None = None,
     seed: int = 0,
+    trial_sweeps: TrialSweeps = DEFAULT_TRIAL_SWEEPS,
 ) -> AdaptiveSAResult:
     """Adaptive smoothed aggregation setup (PyAMG's ``adaptive_sa_solver``), sparse CSR.
 
@@ -520,7 +523,7 @@ def adaptive_sa_hierarchy(
         order of a dense coarsest block (it grows with the candidate count: coarse nodes times
         candidates so far). Totals, with ``W_SA``, ``D_SA``, ``L_SA`` one smoothed-aggregation build
         of the hierarchy (strength, aggregation, candidate fit, prolongation smoothing and Galerkin
-        product per level) and ``W_V``, ``D_V``, ``L_V`` one GS V(1,1) trial cycle: ``W = 2s sum_l
+        product per level) and ``W_V``, ``D_V``, ``L_V`` one GS trial cycle: ``W = 2s sum_l
         (4z_l + 2n_l) + (q + 1) W_SA + (q - 1)[s(N - 1)(W_V + 2 z_0) + W_c]``, ``D = 2s sum_l
         (lv_f,l + lv_b,l) + (q + 1) D_SA + (q - 1)[s(N - 1) D_V + O(c)]``, ``L = 12 s N + (q + 1)
         L_SA + (q - 1)[s(N - 1)(L_V + 4) + 1]`` (six launches per explicit-product GS iteration;
@@ -534,7 +537,7 @@ def adaptive_sa_hierarchy(
         Breakdown: The first candidate costs ``2s`` symmetric Gauss-Seidel iterations per level
         (down and up), ``W = 2s sum_l (4 z_l + 2 n_l)``, plus one aggregation, prolongation
         smoothing and Galerkin product per level. Each of the ``q - 1`` later candidates runs ``s``
-        GS-smoothed V(1,1) trial cycles on the whole hierarchy and ``s`` more on each of its ``N -
+        GS-smoothed trial cycles on the whole hierarchy and ``s`` more on each of its ``N -
         2`` nested sub-hierarchies, so its work is quadratic in ``N``: ``W = O(s N sum_l (9 z_l + 4
         nnz(P_l)))`` for the cycles, plus one smoothed-aggregation rebuild of the hierarchy (per
         later candidate, and a final one) and one coarsest-level inverse per later candidate (the
@@ -575,6 +578,9 @@ def adaptive_sa_hierarchy(
             (``n -> tensor of length n``) used for every random vector,
             including the spectral-radius starts; seeded torch generator if None.
         seed (int): Seed of the default source.
+        trial_sweeps (TrialSweeps): Pre- and post-smoothing sweeps of the trial cycles that
+            develop every candidate after the first (PyAMG takes them from
+            ``prepostsmoother``); more sweeps cost more setup per candidate.
 
     Returns:
         AdaptiveSAResult: Level matrices, prolongations and candidates.
@@ -597,7 +603,7 @@ def adaptive_sa_hierarchy(
         draw or seeded_draw(seed),
         gauss_seidel=gauss_seidel,
         transfers=TransferOperatorMemo(),
-        setup_cycle=gs_setup_cycle(gauss_seidel),
+        setup_cycle=gs_setup_cycle(gauss_seidel, trial_sweeps),
     )
     predefined: _Predefined | None = None
     if initial_candidates is None:
@@ -698,6 +704,9 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
             ``(4/3) / rho`` and multicolour Gauss-Seidel).
         n_pre (int): Solve-time pre-smoothing sweeps.
         n_post (int): Solve-time post-smoothing sweeps.
+        trial_sweeps (TrialSweeps): Pre- and post-smoothing sweeps of the setup's trial
+            cycles, V(1, 1) by default; independent of ``n_pre``/``n_post`` (PyAMG's
+            ``prepostsmoother`` sets both at once).
 
     References:
         - Brezina et al. (2005), SIAM Review 47(2); PyAMG 5.3.0.
@@ -716,6 +725,7 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
         smoother: MultigridSmoother | None = None,
         n_pre: int = 1,
         n_post: int = 1,
+        trial_sweeps: TrialSweeps = DEFAULT_TRIAL_SWEEPS,
     ) -> None:
         """Store setup hyperparameters; ``setup()`` runs the sparse adaptive algorithm.
 
@@ -735,6 +745,7 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
                 smoother, or ``None`` for symmetric Gauss-Seidel.
             n_pre (int): Solve-time pre-smoothing sweeps.
             n_post (int): Solve-time post-smoothing sweeps.
+            trial_sweeps (TrialSweeps): Sweeps of the setup's trial cycles.
         """
         self._num_candidates = num_candidates
         self._candidate_iters = candidate_iters
@@ -743,6 +754,7 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
         self._omega = omega
         self._initial_candidates = initial_candidates
         self._seed = seed
+        self._trial_sweeps = trial_sweeps
         self._draw = draw
         self._result: AdaptiveSAResult | None = None
         super().__init__(
@@ -781,6 +793,7 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
             theta=self._theta,
             omega=self._omega,
             seed=self._seed,
+            trial_sweeps=self._trial_sweeps,
             draw=self._draw,
         )
         if len(result.matrices) < 2:

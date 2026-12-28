@@ -240,6 +240,12 @@ setup; there is no `smoother_omega`. Other setup defaults follow
 PyAMG (`theta=0`, `omega=4/3`, `candidate_iters=5`, `max_levels=10`); `max_coarse=10`
 counts the rows of the finished coarsest matrix (aggregates times `num_candidates`), where
 PyAMG's counts the aggregates, so PyAMG's stop is `CoarseSizeLimit(10 * num_candidates)`.
+`trial_sweeps=TrialSweeps(pre, post)` (`torchalg.multigrid.sweeps`, positive counts, V(1, 1)
+by default) sets the Gauss-Seidel sweeps of the trial cycles that develop every candidate
+after the first, apart from the solve cycle's `n_pre`/`n_post`; PyAMG's `prepostsmoother`
+sets both at once, so a comparison passes it the trial counts and swaps the solve smoothers
+in afterwards. V(2, 2) trial cycles cost about twice the trial work and cut PCG iterations
+on 64k plane-strain elasticity with four candidates from about 80 to about 50.
 All random vectors (including the spectral-radius starts) come from one
 injectable `draw` source, so a run can replay NumPy's stream and be compared
 with PyAMG number for number. Not ported: `improvement_iters`,
