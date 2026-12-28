@@ -259,7 +259,7 @@ def test_smoothed_operator_rejects_unready_preconditioner(generator_matrix: torc
 
 def _oracle_projector(operator: SmoothedOperator, qr_every: int) -> torch.Tensor:
     """The torch loop's projector from the very start block the native path uses."""
-    block = _gaussian(operator, GENERATOR_WIDTH, GENERATOR_SEED)
+    block = _gaussian(operator.matrix, GENERATOR_WIDTH, GENERATOR_SEED)
     return _projector(_torch_damped_block(operator, block, GENERATOR_SWEEPS, qr_every))
 
 

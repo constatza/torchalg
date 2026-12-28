@@ -203,8 +203,9 @@ Code: `src/torchalg/preconditioners/implementations/pod/local_prolongator.py`.
 
 **Offline, once per family:**
 
-- From each of `M` construction members, take `r` damped Ritz vectors of its PCG-error
-  snapshots (`pooled_ritz_candidates`).
+- From each of `M` construction members, draw a trial span from the fit's `SnapshotSource`
+  (plain CG errors, PCG errors or a damped block) and keep its `r` lowest Ritz vectors of
+  `M A` (`pooled_ritz_candidates`).
 - Pool them with a rank-revealing SVD into `U` (n × m, with m ≈ 16 columns).
 
 **Online, per matrix and per level:**
@@ -218,8 +219,10 @@ Code: `src/torchalg/preconditioners/implementations/pod/local_prolongator.py`.
 3. Smooth `P0` with one Jacobi step, then form the Galerkin product.
 4. The next level's candidates are `QᵀB`.
 
-This is αSA's per-aggregate localisation. The difference: the candidates are learned once
-per family, not searched again for every matrix.
+This is Chow's aggregation multilevel method on smooth error vectors (SIAM J. Sci. Comput.
+27(5), 2006: sample vectors, a truncated SVD per aggregate with a relative threshold, one
+Jacobi smoothing of the prolongator, multilevel), with αSA's per-aggregate localisation. The
+difference: the vectors are fitted once per family, not computed again for every matrix.
 
 **Cost.** Symbols:
 

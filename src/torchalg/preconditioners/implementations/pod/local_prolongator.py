@@ -2,9 +2,16 @@
 
 Smoothed aggregation (SA) builds each aggregate's tentative columns from the near-null-space
 candidates restricted to it. Here the candidates are the constant and a *fitted* span ``U`` of
-slow error directions learned once per matrix family on construction members (pooled Ritz
-vectors of PCG error snapshots, see ``pooled_ritz_candidates``). On a held-out matrix of the
-family the hierarchy is built with no further learning:
+slow error directions, and each aggregate keeps the leading left singular vectors of ``U``
+restricted to it. That construction is Chow's aggregation multilevel method on smooth error
+vectors (2006): sample vectors from relaxation or Lanczos, a truncated SVD per aggregate with a
+relative threshold, one Jacobi smoothing of the prolongator, applied recursively; adaptive SA
+(Brezina et al. 2004, 2005) restricts and orthonormalises its candidates per aggregate the
+same way. Both compute their vectors on the matrix being solved. Here the vectors are fitted
+once on the construction members of a matrix family (``pooled_ritz_candidates``: per member a
+trial span drawn from a ``SnapshotSource`` and its lowest Ritz vectors, pooled over the
+members) and reused unchanged on every other member. On a held-out matrix of the family the
+hierarchy is built with no further learning:
 
 1. aggregate the level (strength threshold ``theta``; from the second level on, the graph of
    aggregates of the finer level, so one aggregate's dofs never split);
@@ -29,16 +36,21 @@ Public API:
       directions; both also cut at the dtype's rounding noise (``_noise_level``).
     - ``LocalProlongatorFit`` and ``fit_local_prolongator``: the immutable fitted candidates
       and the fit from construction members.
-    - ``pooled_ritz_candidates``: the span, ``r`` Ritz vectors per member.
+    - ``pooled_ritz_candidates``: the span, ``r`` Ritz vectors per member of the trial span
+      its ``SnapshotSource`` draws.
     - ``LocalProlongatorCoarsening``: the ``CoarseningStrategy`` (and ``BuildsHierarchy``).
     - ``local_prolongator_amg``: the preset, a V-cycle on that coarsening.
 
 References:
+    - Chow, E. (2006). An aggregation multilevel method using smooth error vectors. SIAM J.
+      Sci. Comput., 27(5), 1727-1741 (sample vectors, per-aggregate truncated SVD with a
+      relative threshold, smoothed prolongator, multilevel).
+    - Brezina, M., Falgout, R., MacLachlan, S., Manteuffel, T., McCormick, S., & Ruge, J.
+      (2004). Adaptive smoothed aggregation (alpha-SA). SIAM J. Sci. Comput., 25(6), 1896-1920;
+      and (2005) Adaptive smoothed aggregation (alpha-SA) multigrid. SIAM Review, 47(2),
+      317-346 (candidates computed on the matrix, restricted and orthonormalised per aggregate).
     - Vanek, P., Mandel, J., & Brezina, M. (1996). Algebraic multigrid by smoothed aggregation
       for second and fourth order elliptic problems. Computing, 56(3), 179-196.
-    - Brezina, M., Falgout, R., MacLachlan, S., Manteuffel, T., McCormick, S., & Ruge, J.
-      (2004). Adaptive smoothed aggregation (alpha-SA). SIAM J. Sci. Comput., 25(6), 1896-1920
-      (per-aggregate restriction of the candidates and local orthonormalisation).
 """
 
 from __future__ import annotations
@@ -79,19 +91,10 @@ from torchalg.utils.span_selection import Preconditioned, select_ritz
 from torchalg.utils.spans import Snapshots
 from torchalg.utils.tentative import NoCoarseNodeError, require_coarse_node
 
-from .generators import SmoothedOperator, pcg_error_snapshots
+from .generators import SmoothedOperator, SnapshotSource, trial_span
 
 MAX_LEARNED_PER_AGGREGATE = 4
 """Learned directions kept per aggregate besides the constant."""
-
-DEFAULT_SNAPSHOTS_PER_MEMBER = 64
-"""PCG error vectors drawn per construction member."""
-
-DEFAULT_CG_STEPS = 10
-"""PCG iterations of each error snapshot."""
-
-DEFAULT_SEED = 0
-"""Base seed of the snapshot generator."""
 
 _MINIMUM_COUNT = 1
 
@@ -187,42 +190,46 @@ class LocalProlongatorFit:
 
 def pooled_ritz_candidates(
     operators: Sequence[SmoothedOperator],
+    source: SnapshotSource,
     ritz_per_member: int,
     *,
-    snapshots_per_member: int = DEFAULT_SNAPSHOTS_PER_MEMBER,
-    cg_steps: int = DEFAULT_CG_STEPS,
-    seed: int = DEFAULT_SEED,
+    seed: int,
 ) -> torch.Tensor:
     """Orthonormal span of ``ritz_per_member`` smoother-aware Ritz vectors of every member.
 
-    Per member: PCG error snapshots ``z - x_k`` under that member's preconditioner, their SVD
-    trial span, and the ``ritz_per_member`` lowest Ritz vectors of ``M A`` on it
-    (``Preconditioned`` metric). The members' vectors are pooled and orthonormalised by the
-    SVD trial route at its rounding floor, so members that overlap (a duplicate member, nearly
-    equal matrices) add no invented direction: the result has fewer columns than
-    ``len(operators) * ritz_per_member`` then. Member ``i`` draws its snapshots with seed ``seed + i``.
+    Two stages per member. The source draws a trial span (``trial_span``): plain CG errors,
+    PCG errors or a damped block. Then the ``ritz_per_member`` lowest Ritz vectors of ``M A``
+    on that span are kept (``Preconditioned`` metric, ``M`` the member's preconditioner),
+    whatever the source: the reduction is a stage of the fit, not of a source, so sources of
+    one trial dimension give spans of one size. The members' vectors are pooled and
+    orthonormalised by the SVD trial route at its rounding floor, so members that overlap (a
+    duplicate member, nearly equal matrices) add no invented direction: the result has fewer
+    columns than ``len(operators) * ritz_per_member`` then. Member ``i`` draws with seed
+    ``seed + i``.
 
     Cost:
-        ``p`` members, ``n`` rows, ``z = nnz(A)``, ``c`` snapshots, ``k`` PCG steps, ``t = min(c, n)`` the
-        trial dimension and ``r`` Ritz vectors per member: per member the PCG solves
-        (``pcg_error_snapshots``), the SVD of the ``c x n`` snapshots and ``select_ritz`` on
-        ``t`` trial vectors; the pooled SVD adds ``O(n (p r)^2)``. ``W = p (W_pcg + 4 n c^2 + W_ritz) +
-        O(n p^2 r^2)``, ``Q = O(p n c V)``, ``D = p (D_pcg + O(c^3))``, ``L = O(p k)`` and ``S = O(p)``.
+        ``p`` members, ``n`` rows, ``z = nnz(A)``, ``t`` the source's trial dimension
+        (``snapshots_per_member`` or ``width``, at most ``n``), ``k`` its steps or sweeps and
+        ``r`` Ritz vectors per member: per member the source's ``k`` block products with ``A``
+        (and applications of ``M`` unless the source is plain CG), the SVD of the ``t x n``
+        block and ``select_ritz`` on ``t`` trial vectors; the pooled SVD adds ``O(n (p r)^2)``.
+        ``W = p (W_source + 4 n t^2 + W_ritz) + O(n p^2 r^2)``, ``Q = O(p n t V)``,
+        ``D = p (D_source + O(t^3))``, ``L = O(p k)`` and ``S = O(p)``.
 
-        Complexity: ``O(p (k z c + n c^2))`` time, ``O(n c + n p r)`` memory (one member's
-        snapshots at a time).
+        Complexity: ``O(p (k z t + n t^2))`` time, ``O(n t + n p r)`` memory (one member's
+        trial span at a time).
 
-        Roofline: the PCG solves are memory-bound, the SVD and the Ritz problem compute-bound.
+        Roofline: the source's products are memory-bound, the SVD and the Ritz problem
+        compute-bound.
 
         Work-depth: members run one after another; each is a short dependent chain.
 
     Args:
         operators (Sequence[SmoothedOperator]): Non-empty construction members, each a matrix
             with its preconditioner set up (``M`` symmetric positive definite).
-        ritz_per_member (int): Ritz vectors kept per member, ``>= 1`` and at most
-            ``snapshots_per_member``.
-        snapshots_per_member (int): Error vectors per member, ``>= 1``.
-        cg_steps (int): PCG iterations of each snapshot, ``>= 1``.
+        source (SnapshotSource): Where each member's trial span comes from.
+        ritz_per_member (int): Ritz vectors kept per member, ``>= 1`` and at most the
+            source's trial dimension.
         seed (int): Base seed.
 
     Returns:
@@ -230,19 +237,15 @@ def pooled_ritz_candidates(
         ritz_per_member``, ``k`` smaller only when the members' vectors are linearly dependent.
 
     Raises:
-        ValueError: If ``operators`` is empty, an integer is ``< 1`` or ``ritz_per_member``
-            exceeds the trial dimension.
+        ValueError: If ``operators`` is empty, ``ritz_per_member`` is ``< 1`` or exceeds the
+            trial dimension.
     """
     _require_at_least_one("ritz_per_member", ritz_per_member)
     if not operators:
         raise ValueError("operators must not be empty")
     members = [
         select_ritz(
-            span_of(
-                pcg_error_snapshots([operator], snapshots_per_member, cg_steps, seed + index),
-                TrialRoute.SVD,
-                RouteFloor(),
-            ),
+            trial_span(operator, source, seed + index),
             operator.matrix,
             FixedRank(ritz_per_member),
             Preconditioned(operator.preconditioner),
@@ -260,13 +263,12 @@ def _orthonormal_pool(members: list[torch.Tensor]) -> torch.Tensor:
 
 def fit_local_prolongator(
     operators: Sequence[SmoothedOperator],
+    source: SnapshotSource,
     ritz_per_member: int,
     floor: Floor,
     theta: float,
     *,
-    snapshots_per_member: int = DEFAULT_SNAPSHOTS_PER_MEMBER,
-    cg_steps: int = DEFAULT_CG_STEPS,
-    seed: int = DEFAULT_SEED,
+    seed: int,
 ) -> LocalProlongatorFit:
     """Fit the learned span on the construction members of a family.
 
@@ -274,7 +276,7 @@ def fit_local_prolongator(
         That of ``pooled_ritz_candidates``: ``W = W_span``, ``Q = Q_span``, ``D = D_span``, ``L = L_span`` and
         ``S = S_span``, the validation of the result adding one finite check, ``2 n p r`` flops.
 
-        Complexity: ``O(p (k z c + n c^2))`` time, ``O(n c + n p r)`` memory.
+        Complexity: ``O(p (k z t + n t^2))`` time, ``O(n t + n p r)`` memory.
 
         Roofline: as ``pooled_ritz_candidates``.
 
@@ -283,11 +285,10 @@ def fit_local_prolongator(
     Args:
         operators (Sequence[SmoothedOperator]): Non-empty construction members, each a matrix
             with its preconditioner set up.
+        source (SnapshotSource): Where each member's trial span comes from.
         ritz_per_member (int): Ritz vectors per member, ``>= 1``.
         floor (Floor): Cut-off of the learned directions per aggregate.
         theta (float): Strength-of-connection threshold in ``(0, 1)``.
-        snapshots_per_member (int): PCG error vectors per member.
-        cg_steps (int): PCG iterations of each snapshot.
         seed (int): Base seed.
 
     Returns:
@@ -297,15 +298,7 @@ def fit_local_prolongator(
         ValueError: As ``pooled_ritz_candidates`` and ``LocalProlongatorFit``.
     """
     return LocalProlongatorFit(
-        pooled_ritz_candidates(
-            operators,
-            ritz_per_member,
-            snapshots_per_member=snapshots_per_member,
-            cg_steps=cg_steps,
-            seed=seed,
-        ),
-        floor,
-        theta,
+        pooled_ritz_candidates(operators, source, ritz_per_member, seed=seed), floor, theta
     )
 
 
@@ -433,7 +426,8 @@ class LocalProlongatorCoarsening:
     Satisfies ``CoarseningStrategy`` and ``BuildsHierarchy``: ``AMGPreconditioner`` calls
     ``build_hierarchy``, which threads each level's candidates to the next.
 
-        >>> fit = fit_local_prolongator(members, 2, RelativeFloor(0.3), theta=0.08)
+        >>> source = DampedSubspace(width=26, sweeps=10, qr_every=5)
+        >>> fit = fit_local_prolongator(members, source, 16, RelativeFloor(0.3), 0.08, seed=0)
         >>> amg = local_prolongator_amg(fit, CoarseSizeLimit(max_coarse=800))
         >>> amg.setup(A_held_out)
 

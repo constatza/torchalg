@@ -12,3 +12,23 @@
 `figures.py` changed (`uv run python -m benchmarks.studies.pod_vs_sa.figures` always
 redraws). Summaries are median and min-max over held-out members, never a mean; time in the
 route A figure is online only (setup plus solve, no snapshot generation).
+
+## Arm gate
+
+`arm_gate.py` checks that a configured POD-SA arm is the measured arm. Through the packaged API
+only, on held-out members of the rotated-anisotropy family, it runs POD-CG (the global POD
+two-grid on plain CG errors) first, then `fit_local_prolongator` once per `[[pod_sa]]` table of
+`arm_gate.toml` (one `SnapshotSource` and Ritz count each), SA and adaptive SA:
+
+```
+systemd-run --user --scope -p MemoryMax=6G -p MemorySwapMax=0 taskset -c 0-3 \
+  uv run python -m benchmarks.studies.pod_vs_sa.arm_gate benchmarks/studies/pod_vs_sa/arm_gate.toml
+```
+
+It appends to `data/arm_gate.jsonl`: a `header` with the config, one `fit` record per fitted arm
+and size (offline wall time and span width, never charged to a member), one `arm` record per
+arm and held-out member (iterations, median setup and solve time, level rows, operator
+complexity, why coarsening stopped) and a final `peak` record with the peak resident memory.
+Every multilevel arm coarsens under the one `CoarseSizeLimit` of `[run]` at every size. Run it
+alone, append the exit code to `data/arm_gate_runs.log` (137 is out of memory), then
+`uv run dvc add benchmarks/studies/pod_vs_sa/data`.

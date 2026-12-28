@@ -69,11 +69,21 @@ components compile and one extension call applies `B_TL`; an `M` with no native 
 per-aggregate tentative columns are the normalised constant plus the leading left singular vectors
 of a *fitted* span restricted to the aggregate (projected off the constant, at most four, those above
 a `Floor`), at every level, then one weighted-Jacobi smoothing and the Galerkin product; the next
-level's candidates are `Q^T B`. `fit_local_prolongator(operators, ritz_per_member, floor, theta)`
-fits the immutable `LocalProlongatorFit` once per matrix family: per construction member the PCG
-error snapshots (`pcg_error_snapshots`), their SVD trial span and `ritz_per_member` lowest Ritz
-vectors of `M A` (`select_ritz` with `Preconditioned`), pooled and QR-orthonormalised
-(`pooled_ritz_candidates`). `Floor` is the closed set `RelativeFloor(eta)` (keep a direction above
+level's candidates are `Q^T B`. That per-aggregate construction is Chow's aggregation multilevel
+method on smooth error vectors (SIAM J. Sci. Comput. 27(5), 2006) and the localisation of adaptive
+SA (Brezina et al. 2004, 2005), which compute their vectors on the matrix being solved; here the
+vectors are fitted once on the construction members of a matrix family and reused on the others.
+`fit_local_prolongator(operators, source, ritz_per_member, floor, theta, seed=...)` fits the
+immutable `LocalProlongatorFit` in two stages per construction member: `source` draws a trial span
+(`trial_span`), then the `ritz_per_member` lowest Ritz vectors of `M A` on it are kept
+(`select_ritz` with `Preconditioned`); the members' vectors are pooled and orthonormalised
+(`pooled_ritz_candidates`). `SnapshotSource` is the closed set `PlainCGErrors(steps,
+snapshots_per_member)` (errors of plain CG on `A x = A z`, equal to the CG iterates on `A y = 0`
+from `y_0 = z`; `cg_error_snapshots`, the matrix alone), `PreconditionedCGErrors(steps,
+snapshots_per_member)` (the same under the member's `M`; `pcg_error_snapshots`) and
+`DampedSubspace(width, sweeps, qr_every)` (a Gaussian block damped by `E <- E - M A E`;
+`damped_subspace_iteration`). The Ritz reduction is a stage of the fit, not of a source, and the
+seed has no default. `Floor` is the closed set `RelativeFloor(eta)` (keep a direction above
 `eta` times the largest singular value of the level) or `NoFloor()` (drop only rounding noise).
 `LocalProlongatorCoarsening(fit)` is a pure `CoarseningStrategy` and `BuildsHierarchy`: it keeps
 no state between levels or matrices, so one instance serves any number of held-out CSR matrices of

@@ -236,7 +236,7 @@ DVC is in the `data` dependency group (`uv sync --group data`):
 | [`baseline_audit`](studies/baseline_audit/README.md) | plan 09 S1: torchalg SA and adaptive SA against PyAMG at equal settings |
 | [`eigen_ceiling`](studies/eigen_ceiling/README.md) | the exact-eigenvector ceiling every data-driven basis is measured against |
 | [`route_a`](studies/route_a/README.md) | SA-PCG against the smoothed POD two-level preconditioner `B_TL` on the elasticity ladder |
-| [`pod_vs_sa`](studies/pod_vs_sa/README.md) | the POD-2G / learned local prolongator / SA report and its figures |
+| [`pod_vs_sa`](studies/pod_vs_sa/README.md) | the POD-2G / learned local prolongator / SA report and its figures, and the arm gate of the learned prolongator's snapshot sources |
 
 ## Throughput studies
 

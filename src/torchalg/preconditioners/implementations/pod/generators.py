@@ -1,13 +1,20 @@
 """Snapshot generators for the POD and Ritz pipeline.
 
-Both generators take a sequence of ``SmoothedOperator`` problems (a matrix with the
-preconditioner set up on it) of one size and dtype, and pool what they produce over the
-problems:
+The generators take a sequence of problems of one size and dtype and pool what they produce
+over the problems. A problem is a ``SmoothedOperator`` (a matrix with the preconditioner set
+up on it), or the matrix alone for the generator that uses no preconditioner:
 
 - ``damped_subspace_iteration``: a block of random vectors damped by ``E <- E - M (A E)``,
   re-orthonormalised by a thin QR, returned as a ``TrialSpan`` for a Ritz selection.
 - ``pcg_error_snapshots``: the error ``z - x_k`` of a batched PCG solve of ``A x = A z`` for
   random ``z``, returned as ``Snapshots`` for ``fit_pod``.
+- ``cg_error_snapshots``: the same error under plain CG, which is the CG iterate on
+  ``A y = 0`` started at ``y_0 = z``; it reads the matrix only.
+
+``SnapshotSource`` is the closed set of these three as parameter records
+(``DampedSubspace``, ``PreconditionedCGErrors``, ``PlainCGErrors``) and ``trial_span`` draws
+one problem's trial span from any of them, so a fit names its source instead of hard-wiring
+one.
 
 Problem ``i`` draws its Gaussian block from ``torch.Generator().manual_seed(seed + i)`` on the
 CPU, then moves it to the matrix device, so one seed reproduces the same vectors on any device.
@@ -28,6 +35,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import assert_never
 
 import torch
 
@@ -78,20 +86,26 @@ def _require_at_least_one(name: str, value: int) -> None:
 
 def _require_compatible(problems: Sequence[SmoothedOperator]) -> None:
     """Refuse an empty sequence or problems that differ in size or dtype."""
-    if not problems:
+    _require_same_size([problem.matrix for problem in problems])
+
+
+def _require_same_size(matrices: Sequence[torch.Tensor]) -> None:
+    """Refuse an empty sequence, a non-square matrix or matrices that differ in size or dtype."""
+    if not matrices:
         raise ValueError("problems must be non-empty")
-    first = problems[0].matrix
-    for index, problem in enumerate(problems):
-        if problem.matrix.shape != first.shape or problem.matrix.dtype != first.dtype:
+    first = matrices[0]
+    if first.ndim != 2 or first.shape[0] != first.shape[1]:
+        raise ValueError(f"matrix must be square, got shape {tuple(first.shape)}")
+    for index, matrix in enumerate(matrices):
+        if matrix.shape != first.shape or matrix.dtype != first.dtype:
             raise ValueError(
-                f"problem {index} has shape {tuple(problem.matrix.shape)} and dtype "
-                f"{problem.matrix.dtype}; expected {tuple(first.shape)} and {first.dtype}"
+                f"problem {index} has shape {tuple(matrix.shape)} and dtype "
+                f"{matrix.dtype}; expected {tuple(first.shape)} and {first.dtype}"
             )
 
 
-def _gaussian(operator: SmoothedOperator, columns: int, seed: int) -> torch.Tensor:
+def _gaussian(matrix: torch.Tensor, columns: int, seed: int) -> torch.Tensor:
     """Seeded ``(n, columns)`` Gaussian block in the matrix dtype and device."""
-    matrix = operator.matrix
     generator = torch.Generator().manual_seed(seed)
     block = torch.randn(matrix.shape[0], columns, dtype=matrix.dtype, generator=generator)
     return block.to(matrix.device)
@@ -125,7 +139,7 @@ def _damped_block(
         NativeLoopUnavailable: The operator is on the native contract but its preconditioner
             has no native export (or its indices do not fit 32 bits).
     """
-    block = _gaussian(operator, width, seed)
+    block = _gaussian(operator.matrix, width, seed)
     # The batched-PCG plan and registry decide native for this different kernel. That is safe
     # because ``parse_contract`` accepts CPU tensors only, and a CPU float64 CSR matrix with an
     # exportable preconditioner is exactly what the native damped loop needs too.
@@ -186,6 +200,29 @@ def damped_subspace_iteration(
     return span_of(Snapshots(pooled.T.contiguous().clone()), TrialRoute.SVD, RouteFloor())
 
 
+def _cg_errors(
+    matrices: Sequence[torch.Tensor],
+    solvers: Sequence[BatchedPCGSolver],
+    count: int,
+    steps: int,
+    seed: int,
+) -> Snapshots:
+    """Errors ``z - x_steps`` of each matrix under its solver, ``count`` rows per matrix."""
+    _require_at_least_one("count", count)
+    _require_at_least_one("steps", steps)
+    reject_autograd(*matrices)
+    # Guards run before inference_mode, which switches grad mode off.
+    with torch.inference_mode():
+        rows: list[torch.Tensor] = []
+        for index, (matrix, solver) in enumerate(zip(matrices, solvers, strict=True)):
+            z = _gaussian(matrix, count, seed + index)
+            x = solver.solve(matrix, matrix @ z, iterations=steps)
+            rows.append((z - x).T)
+        pooled = torch.cat(rows, dim=0).contiguous()
+    # Cloned outside inference_mode: the snapshots are an ordinary tensor, not an inference tensor.
+    return Snapshots(pooled.clone())
+
+
 def pcg_error_snapshots(
     problems: Sequence[SmoothedOperator], count: int, steps: int, seed: int
 ) -> Snapshots:
@@ -209,18 +246,143 @@ def pcg_error_snapshots(
         ValueError: If ``problems`` is empty or mixed in size or dtype, or an integer is ``< 1``.
     """
     _require_compatible(problems)
-    _require_at_least_one("count", count)
-    _require_at_least_one("steps", steps)
-    reject_autograd(*(problem.matrix for problem in problems))
-    # Guards run before inference_mode, which switches grad mode off.
-    with torch.inference_mode():
-        rows: list[torch.Tensor] = []
-        for index, problem in enumerate(problems):
-            z = _gaussian(problem, count, seed + index)
-            x = BatchedPCGSolver(problem.preconditioner).solve(
-                problem.matrix, problem.matrix @ z, iterations=steps
-            )
-            rows.append((z - x).T)
-        pooled = torch.cat(rows, dim=0).contiguous()
-    # Cloned outside inference_mode: the snapshots are an ordinary tensor, not an inference tensor.
-    return Snapshots(pooled.clone())
+    return _cg_errors(
+        [problem.matrix for problem in problems],
+        [BatchedPCGSolver(problem.preconditioner) for problem in problems],
+        count,
+        steps,
+        seed,
+    )
+
+
+def cg_error_snapshots(
+    matrices: Sequence[torch.Tensor], count: int, steps: int, seed: int
+) -> Snapshots:
+    """Errors ``z - x_steps`` of batched plain CG solves of ``A x = A z`` for seeded Gaussian ``z``.
+
+    CG from ``x_0 = 0`` on ``A x = A z`` has the error ``z - x_k``, and that error is the
+    iterate ``y_k`` of CG on the homogeneous system ``A y = 0`` started at ``y_0 = z``: both
+    recurrences share the residual ``A (z - x_k) = -A y_k`` and so every step length. A row is
+    therefore what ``steps`` CG iterations leave of a Gaussian start, computed from the matrix
+    alone. Rows are pooled over the matrices, ``count`` per matrix; matrix ``i`` uses seed
+    ``seed + i``.
+
+    Args:
+        matrices: Non-empty square matrices of one size and dtype, symmetric positive definite.
+        count: Random vectors ``z`` per matrix, ``>= 1``.
+        steps: CG iterations, ``>= 1``.
+        seed: Base seed.
+
+    Returns:
+        Snapshots: Shape ``(count * len(matrices), n)``.
+
+    Raises:
+        AutogradUnsupported: Grad mode is on and a matrix requires grad.
+        ValueError: If ``matrices`` is empty, not square or mixed in size or dtype, or an
+            integer is ``< 1``.
+    """
+    _require_same_size(matrices)
+    return _cg_errors(matrices, [BatchedPCGSolver() for _ in matrices], count, steps, seed)
+
+
+@dataclass(frozen=True, slots=True)
+class PlainCGErrors:
+    """Trial span of plain CG errors: what ``steps`` CG iterations leave of Gaussian starts.
+
+    The source reads the matrix only (``cg_error_snapshots``).
+
+    Attributes:
+        steps: CG iterations of each snapshot, ``>= 1``.
+        snapshots_per_member: Error vectors drawn per problem, ``>= 1``; the trial dimension.
+
+    Raises:
+        ValueError: If an integer is ``< 1``.
+    """
+
+    steps: int
+    snapshots_per_member: int
+
+    def __post_init__(self) -> None:
+        """Validate the counts once."""
+        _require_at_least_one("steps", self.steps)
+        _require_at_least_one("snapshots_per_member", self.snapshots_per_member)
+
+
+@dataclass(frozen=True, slots=True)
+class PreconditionedCGErrors:
+    """Trial span of PCG errors under the problem's preconditioner (``pcg_error_snapshots``).
+
+    Attributes:
+        steps: PCG iterations of each snapshot, ``>= 1``.
+        snapshots_per_member: Error vectors drawn per problem, ``>= 1``; the trial dimension.
+
+    Raises:
+        ValueError: If an integer is ``< 1``.
+    """
+
+    steps: int
+    snapshots_per_member: int
+
+    def __post_init__(self) -> None:
+        """Validate the counts once."""
+        _require_at_least_one("steps", self.steps)
+        _require_at_least_one("snapshots_per_member", self.snapshots_per_member)
+
+
+@dataclass(frozen=True, slots=True)
+class DampedSubspace:
+    """Trial span of a Gaussian block damped by the problem's preconditioner.
+
+    ``E <- E - M (A E)`` for ``sweeps`` sweeps (``damped_subspace_iteration``).
+
+    Attributes:
+        width: Columns of the block, ``>= 1`` and at most the matrix size; the trial dimension.
+        sweeps: Damping sweeps, ``>= 1``.
+        qr_every: Sweeps between two QR passes, ``>= 1``; it only affects rounding.
+
+    Raises:
+        ValueError: If an integer is ``< 1``.
+    """
+
+    width: int
+    sweeps: int
+    qr_every: int
+
+    def __post_init__(self) -> None:
+        """Validate the counts once."""
+        _require_at_least_one("width", self.width)
+        _require_at_least_one("sweeps", self.sweeps)
+        _require_at_least_one("qr_every", self.qr_every)
+
+
+SnapshotSource = PlainCGErrors | PreconditionedCGErrors | DampedSubspace
+"""Where one problem's trial span comes from: a closed set, handled exhaustively."""
+
+
+def trial_span(operator: SmoothedOperator, source: SnapshotSource, seed: int) -> TrialSpan:
+    """One problem's trial span from ``source``, reduced by the SVD route at its own floor.
+
+    Args:
+        operator: The problem. ``PlainCGErrors`` reads its matrix only.
+        source: The snapshot source and its parameters.
+        seed: Seed of the Gaussian draw.
+
+    Returns:
+        TrialSpan: Orthonormal basis of at most the source's trial dimension.
+
+    Raises:
+        AutogradUnsupported: Grad mode is on and the matrix requires grad.
+        ValueError: If a ``DampedSubspace`` is wider than the matrix.
+        NativeLoopUnavailable: A CSR problem's preconditioner has no native export and the
+            source applies it.
+    """
+    match source:
+        case PlainCGErrors(steps=steps, snapshots_per_member=count):
+            snapshots = cg_error_snapshots([operator.matrix], count, steps, seed)
+        case PreconditionedCGErrors(steps=steps, snapshots_per_member=count):
+            snapshots = pcg_error_snapshots([operator], count, steps, seed)
+        case DampedSubspace(width=width, sweeps=sweeps, qr_every=qr_every):
+            return damped_subspace_iteration([operator], width, sweeps, qr_every, seed)
+        case _:
+            assert_never(source)
+    return span_of(snapshots, TrialRoute.SVD, RouteFloor())

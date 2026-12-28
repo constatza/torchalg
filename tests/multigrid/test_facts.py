@@ -13,7 +13,10 @@ from torchalg.preconditioners.base import PreconditionerNotReadyError
 from torchalg.preconditioners.implementations.amg import adaptive as dense_adaptive
 from torchalg.preconditioners.implementations.amg import bootstrap as dense_bootstrap
 from torchalg.preconditioners.implementations.amg import variants as dense_variants
-from torchalg.preconditioners.implementations.pod.generators import SmoothedOperator
+from torchalg.preconditioners.implementations.pod.generators import (
+    PreconditionedCGErrors,
+    SmoothedOperator,
+)
 from torchalg.preconditioners.implementations.pod.local_prolongator import (
     RelativeFloor,
     fit_local_prolongator,
@@ -27,6 +30,8 @@ ROWS = 81
 DEPTH = CoarseSizeLimit(max_coarse=10)
 LOCAL_RITZ_VECTORS = 2
 LOCAL_FLOOR = RelativeFloor(0.3)
+LOCAL_SOURCE = PreconditionedCGErrors(steps=10, snapshots_per_member=64)
+LOCAL_SEED = 0
 THETA = 0.25
 
 Build = Callable[[torch.Tensor], AMGPreconditioner]
@@ -36,7 +41,9 @@ def _local_prolongator(matrix: torch.Tensor) -> AMGPreconditioner:
     smoothed = SmoothedOperator(
         matrix, sparse_variants.vcycle_amg(theta=THETA, depth=DEPTH).setup(matrix)
     )
-    fit = fit_local_prolongator([smoothed], LOCAL_RITZ_VECTORS, LOCAL_FLOOR, THETA)
+    fit = fit_local_prolongator(
+        [smoothed], LOCAL_SOURCE, LOCAL_RITZ_VECTORS, LOCAL_FLOOR, THETA, seed=LOCAL_SEED
+    )
     return local_prolongator_amg(fit, DEPTH)
 
 

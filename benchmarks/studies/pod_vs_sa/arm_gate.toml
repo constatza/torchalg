@@ -1,0 +1,72 @@
+# Arm gate: every POD-SA snapshot source through the packaged fit, against POD-CG, SA and
+# adaptive SA on rotated anisotropy. Held-out members only; offline cost is recorded per fit
+# and never charged to a member.
+# Run: uv run python -m benchmarks.studies.pod_vs_sa.arm_gate benchmarks/studies/pod_vs_sa/arm_gate.toml
+
+[run]
+output = "data/arm_gate.jsonl"   # appended; relative paths resolve beside this file
+threads = 4
+rtol = 1e-8
+maxiter = 2000
+setup_repeats = 3                # median of 3 fresh setups
+solve_repeats = 3                # median of 3 solves after one untimed solve
+rhs_seed = 424242                # seeded Gaussian right-hand side, zero start vector
+coarsest_max_rows = 800          # CoarseSizeLimit(max_coarse) of every multilevel arm, every size
+max_levels = 10
+sizes_kdofs = [16, 64]
+construction_seeds = [0, 1, 2, 3, 4, 5, 6, 7]
+held_out_seeds = [100, 101, 102, 103, 104]
+fit_seed = 0                     # base seed of every snapshot draw; member i uses fit_seed + i
+n_pre = 2                        # V(2,2)
+n_post = 2
+
+[family]
+theta = 0.08                     # tuned SA strength threshold, every arm
+eps = 1e-3
+angle_deg = [20.0, 40.0]
+
+[pod_cg]                         # global POD two-grid on plain CG errors, the reference arm
+rank = 100
+steps = 10
+snapshots_per_member = 64
+
+[asa]
+omega = 1.3333333333333333       # nominal weight, divided by rho(D^-1 A) per level
+candidate_iters = 5
+num_candidates = [2, 4]
+trial_sweeps = [1, 2]            # V(s, s) trial cycles, one arm per value
+seed = 0
+
+# POD-SA arms: one per snapshot source and Ritz count; 8 members pool to 8 * ritz columns.
+[[pod_sa]]
+name = "pod-sa damped r16"
+source = "damped_subspace"
+width = 26                       # 16 Ritz vectors plus 10 oversampling columns
+sweeps = 10
+qr_every = 5
+ritz_per_member = 16
+eta = 0.3
+
+[[pod_sa]]
+name = "pod-sa plain-cg r16"
+source = "plain_cg_errors"
+steps = 10
+snapshots_per_member = 64
+ritz_per_member = 16
+eta = 0.3
+
+[[pod_sa]]
+name = "pod-sa pcg r2"
+source = "preconditioned_cg_errors"
+steps = 10
+snapshots_per_member = 64
+ritz_per_member = 2
+eta = 0.3
+
+[[pod_sa]]
+name = "pod-sa pcg r16"
+source = "preconditioned_cg_errors"
+steps = 10
+snapshots_per_member = 64
+ritz_per_member = 16
+eta = 0.3

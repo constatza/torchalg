@@ -19,7 +19,10 @@ from torchalg.multigrid.depth import (
     LevelCount,
 )
 from torchalg.multigrid.protocols import CoarseningStrategy
-from torchalg.preconditioners.implementations.pod.generators import SmoothedOperator
+from torchalg.preconditioners.implementations.pod.generators import (
+    PreconditionedCGErrors,
+    SmoothedOperator,
+)
 from torchalg.preconditioners.implementations.pod.local_prolongator import (
     LocalProlongatorCoarsening,
     RelativeFloor,
@@ -35,6 +38,9 @@ from torchalg.sparse.preconditioners.amg.variants import vcycle_amg
 from torchalg.utils.tentative import NoCoarseNodeError
 
 THETA = 0.08
+SOURCE = PreconditionedCGErrors(steps=10, snapshots_per_member=64)
+"""Snapshot source of the learned prolongator's fits."""
+SEED = 0
 WEAK_RATIO = 3e-2
 MAX_COARSE = 40
 ADAPTIVE_CANDIDATES = 2
@@ -63,7 +69,7 @@ def _adaptive_rows(matrix: torch.Tensor, depth: CoarseSizeLimit) -> list[int]:
 
 def _local_prolongator_rows(matrix: torch.Tensor, depth: CoarseSizeLimit) -> list[int]:
     smoothed = SmoothedOperator(matrix, vcycle_amg(theta=THETA, depth=depth).setup(matrix))
-    fit = fit_local_prolongator([smoothed], 2, RelativeFloor(0.3), THETA)
+    fit = fit_local_prolongator([smoothed], SOURCE, 2, RelativeFloor(0.3), THETA, seed=SEED)
     hierarchy = LocalProlongatorCoarsening(fit).build_hierarchy(matrix, depth)
     return [level.matrix.shape[0] for level in hierarchy.levels]
 
@@ -145,7 +151,12 @@ def _adaptive(matrix: torch.Tensor, depth: CoarseSizeLimit) -> AMGPreconditioner
 
 def _local_prolongator(matrix: torch.Tensor, depth: CoarseSizeLimit) -> AMGPreconditioner:
     fit = fit_local_prolongator(
-        [SmoothedOperator(matrix, _sa(matrix, depth))], 1, RelativeFloor(0.3), WEAK_THETA
+        [SmoothedOperator(matrix, _sa(matrix, depth))],
+        SOURCE,
+        1,
+        RelativeFloor(0.3),
+        WEAK_THETA,
+        seed=SEED,
     )
     return local_prolongator_amg(fit, depth).setup(matrix)
 

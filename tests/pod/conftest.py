@@ -18,7 +18,13 @@ from torchalg.preconditioners.base import Identity, Linearity, Preconditioner
 from torchalg.preconditioners.implementations import JacobiPreconditioner
 from torchalg.preconditioners.implementations.callable import CallablePreconditioner
 from torchalg.preconditioners.implementations.pod import smoothed_pod_preconditioner
-from torchalg.preconditioners.implementations.pod.generators import SmoothedOperator
+from torchalg.preconditioners.implementations.pod.generators import (
+    DampedSubspace,
+    PlainCGErrors,
+    PreconditionedCGErrors,
+    SmoothedOperator,
+    SnapshotSource,
+)
 from torchalg.sparse.preconditioners.amg.variants import vcycle_amg
 from torchalg.sparse.preconditioners.ic0 import IC0Preconditioner
 from torchalg.sparse.preconditioners.ilu import ILUPreconditioner
@@ -333,9 +339,19 @@ LOCAL_CONSTRUCTION_RATIOS = (1e-2, 3e-2, 1e-1)
 LOCAL_HELD_OUT_RATIOS = (2e-2, 6e-2)
 """Weak-direction coefficient of each held-out member, between the construction ones."""
 LOCAL_SNAPSHOTS = 8
-"""PCG error vectors per construction member."""
+"""Error vectors per construction member, and the width of the damped block."""
 LOCAL_CG_STEPS = 4
-"""PCG iterations of each snapshot."""
+"""CG iterations of each snapshot, and the sweeps of the damped block."""
+LOCAL_QR_EVERY = 2
+"""Sweeps between two QR passes of the damped block."""
+LOCAL_SEED = 0
+"""Base seed of the local-prolongator fits."""
+LOCAL_SOURCES: dict[str, SnapshotSource] = {
+    "plain-cg": PlainCGErrors(LOCAL_CG_STEPS, LOCAL_SNAPSHOTS),
+    "pcg": PreconditionedCGErrors(LOCAL_CG_STEPS, LOCAL_SNAPSHOTS),
+    "damped": DampedSubspace(LOCAL_SNAPSHOTS, LOCAL_CG_STEPS, LOCAL_QR_EVERY),
+}
+"""One source of each kind, all of trial dimension ``LOCAL_SNAPSHOTS``."""
 
 
 def anisotropic_matrix(ratio: float) -> torch.Tensor:
@@ -359,6 +375,12 @@ def local_construction() -> list[SmoothedOperator]:
             )
         )
     return members
+
+
+@pytest.fixture(params=sorted(LOCAL_SOURCES))
+def local_source(request: pytest.FixtureRequest) -> SnapshotSource:
+    """Each snapshot source in turn."""
+    return LOCAL_SOURCES[request.param]
 
 
 @pytest.fixture

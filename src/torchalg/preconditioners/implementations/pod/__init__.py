@@ -33,10 +33,14 @@ Public API:
           problems, returned as a ``TrialSpan`` for a Ritz selection.
         - pcg_error_snapshots: errors ``z - x_k`` of batched PCG solves, pooled over problems,
           returned as ``Snapshots`` for ``fit_pod``.
+        - cg_error_snapshots: the same errors under plain CG (the CG iterates on ``A y = 0``
+          from Gaussian starts), from the matrices alone.
+        - PlainCGErrors / PreconditionedCGErrors / DampedSubspace: the ``SnapshotSource`` sum
+          type, each generator's parameters; ``trial_span`` draws one problem's span from one.
 
     Learned local prolongator (``.local_prolongator``; sparse CSR, a held-out matrix of a family):
         - fit_local_prolongator: fits the immutable ``LocalProlongatorFit`` (pooled Ritz span of
-          PCG error snapshots, a ``Floor``, the strength threshold) on construction members.
+          a ``SnapshotSource``, a ``Floor``, the strength threshold) on construction members.
         - pooled_ritz_candidates: the span alone, ``r`` Ritz vectors per member.
         - RelativeFloor / NoFloor: the ``Floor`` sum type, the per-aggregate SVD cut-off.
         - LocalProlongatorCoarsening: SA whose per-aggregate tentative prolongator is the
@@ -82,7 +86,17 @@ References:
 from torchalg.utils.pod_basis import BasisRoute, fit_pod
 
 from .coarsening import PODCoarseningStrategy
-from .generators import SmoothedOperator, damped_subspace_iteration, pcg_error_snapshots
+from .generators import (
+    DampedSubspace,
+    PlainCGErrors,
+    PreconditionedCGErrors,
+    SmoothedOperator,
+    SnapshotSource,
+    cg_error_snapshots,
+    damped_subspace_iteration,
+    pcg_error_snapshots,
+    trial_span,
+)
 from .local_prolongator import (
     Floor,
     LocalProlongatorCoarsening,
@@ -116,9 +130,15 @@ __all__ = [
     "coarse_only_pod_preconditioner",
     "smoothed_pod_preconditioner",
     # Generators
+    "DampedSubspace",
+    "PlainCGErrors",
+    "PreconditionedCGErrors",
     "SmoothedOperator",
+    "SnapshotSource",
+    "cg_error_snapshots",
     "damped_subspace_iteration",
     "pcg_error_snapshots",
+    "trial_span",
     # Learned local prolongator
     "Floor",
     "LocalProlongatorCoarsening",
