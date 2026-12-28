@@ -355,7 +355,7 @@ class DampedSubspace:
         _require_at_least_one("qr_every", self.qr_every)
 
 
-SnapshotSource = PlainCGErrors | PreconditionedCGErrors | DampedSubspace
+type SnapshotSource = PlainCGErrors | PreconditionedCGErrors | DampedSubspace
 """Where one problem's trial span comes from: a closed set, handled exhaustively."""
 
 

@@ -539,7 +539,8 @@ def _preconditioner_shape(size: CsrSize, preconditioner: Preconditioner) -> Prec
 
 
 def _amg_shape(preconditioner: AMGPreconditioner) -> AMGShape:
-    # No public accessor exposes the prepared levels; the model only reads their sizes.
+    # The traffic model needs the sizes of the transfers too; ``hierarchy_facts`` has only
+    # the level matrices', so the prepared levels are read directly.
     hierarchy = preconditioner._hierarchy
     form = preconditioner.cycle_form()
     if hierarchy is None or not (
