@@ -85,7 +85,7 @@ from torchalg.sparse.preconditioners.amg._jacobi_omega import (
 )
 from torchalg.sparse.preconditioners.amg._node_strength import sparse_node_strength
 from torchalg.sparse.preconditioners.amg._presets import prebuilt_cycle
-from torchalg.sparse.preconditioners.amg.adaptive import adaptive_sa_hierarchy
+from torchalg.sparse.preconditioners.amg.adaptive import AdaptiveSAResult, adaptive_sa_hierarchy
 from torchalg.sparse.preconditioners.amg.aggregation import (
     sparse_smoothed_prolongation,
     sparse_standard_aggregation,
@@ -117,6 +117,9 @@ ADAPTIVE_SEED = 11
 # connection, where the port ends the hierarchy (``CoarseningStop.NO_STRONG_CONNECTION``).
 ADAPTIVE_OPTIONS: dict[str, Any] = {"num_candidates": 3, "max_levels": 3, "max_coarse": 5}
 ADAPTIVE_THETA = 0.25
+FOUR_LEVEL_ROWS = 64
+# 64, 22, 8 and 3 nodes: the level cap ends it above the two-node limit.
+FOUR_LEVEL_OPTIONS: dict[str, Any] = {"num_candidates": 2, "max_levels": 4, "max_coarse": 2}
 
 THETAS = [0.0, 0.25]
 ANISOTROPIC_ONLY = pytest.mark.parametrize(
@@ -433,6 +436,36 @@ CYCLE_SMOOTHERS = [
 ]
 
 
+def _assert_adaptive_hierarchy_matches(
+    result: AdaptiveSAResult, reference: MultilevelSolver, n: int
+) -> list[float]:
+    """Level matrices, prolongations and candidates against PyAMG's; returns the level conditions."""
+    assert len(result.matrices) == len(reference.levels)
+    reference_matrices = [level.A.toarray() for level in reference.levels]
+    conditions = hierarchy_conditions(reference_matrices)
+    for level, (ours, ref) in enumerate(zip(result.matrices, reference_matrices, strict=True)):
+        assert_within_rounding(
+            ours.to_dense().numpy(), ref, n=n, cond=conditions[level], err_msg=f"A[{level}]"
+        )
+    for level, ours in enumerate(result.prolongations):
+        assert_within_rounding(
+            ours.to_dense().numpy(),
+            reference.levels[level].P.toarray(),
+            n=n,
+            cond=conditions[level],
+            c=SPECTRAL_ESTIMATE_ROUNDING_FACTOR,
+            err_msg=f"P[{level}]",
+        )
+    assert_within_rounding(
+        result.candidates.numpy(),
+        reference.levels[0].B,
+        n=n,
+        cond=conditions[0],
+        c=SPECTRAL_ESTIMATE_ROUNDING_FACTOR,
+    )
+    return conditions
+
+
 class TestAdaptiveSmoothedAggregation:
     @pytest.mark.parametrize("pyamg_smoother,smoother", CYCLE_SMOOTHERS)
     def test_hierarchy_candidates_and_cycle_match_pyamg(
@@ -454,40 +487,30 @@ class TestAdaptiveSmoothedAggregation:
             strength=("symmetric", {"theta": ADAPTIVE_THETA}),
             **ADAPTIVE_OPTIONS,
         )
-        assert len(result.matrices) == len(reference.levels)
-        reference_matrices = [level.A.toarray() for level in reference.levels]
-        conditions = hierarchy_conditions(reference_matrices)
         n = aniso_2d_reference_matrix.shape[0]
-        for level, (ours, ref) in enumerate(zip(result.matrices, reference_matrices, strict=True)):
-            assert_within_rounding(
-                ours.to_dense().numpy(),
-                ref,
-                n=n,
-                cond=conditions[level],
-                err_msg=f"A[{level}]",
-            )
-        for level, ours in enumerate(result.prolongations):
-            assert_within_rounding(
-                ours.to_dense().numpy(),
-                reference.levels[level].P.toarray(),
-                n=n,
-                cond=conditions[level],
-                c=SPECTRAL_ESTIMATE_ROUNDING_FACTOR,
-                err_msg=f"P[{level}]",
-            )
-        assert_within_rounding(
-            result.candidates.numpy(),
-            reference.levels[0].B,
-            n=n,
-            cond=conditions[0],
-            c=SPECTRAL_ESTIMATE_ROUNDING_FACTOR,
-        )
+        conditions = _assert_adaptive_hierarchy_matches(result, reference, n)
 
         change_smoothers(reference, pyamg_smoother, pyamg_smoother)
         expected = reference.aspreconditioner(cycle="V").matvec(aniso_2d_residual.numpy())
         cycle = prebuilt_cycle(smoother)
         ours = cycle.apply(cycle.prepare(result.hierarchy), aniso_2d_residual)
         assert_within_rounding(ours.numpy(), expected, n=n, cond=max(conditions))
+
+    def test_four_level_hierarchy_matches_pyamg(
+        self, poisson_1d_factory: Callable[[int], torch.Tensor]
+    ) -> None:
+        """Four levels, so the general stage refits two of them, each through its bridge."""
+        matrix = poisson_1d_factory(FOUR_LEVEL_ROWS)
+        result = adaptive_sa_hierarchy(
+            matrix.to_sparse_csr(),
+            draw=replay_draw(ADAPTIVE_SEED),
+            **from_pyamg_adaptive(FOUR_LEVEL_OPTIONS),
+        )
+        np.random.seed(ADAPTIVE_SEED)
+        reference, _ = pyamg.aggregation.adaptive_sa_solver(to_csr(matrix), **FOUR_LEVEL_OPTIONS)
+
+        assert len(result.matrices) == FOUR_LEVEL_OPTIONS["max_levels"]
+        _assert_adaptive_hierarchy_matches(result, reference, matrix.shape[0])
 
     @pytest.mark.parametrize("asa_num_candidates", [3], indirect=True)
     def test_default_hierarchy_matches_pyamg(

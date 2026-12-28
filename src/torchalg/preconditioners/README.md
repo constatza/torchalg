@@ -561,7 +561,11 @@ smaller and was dropped), `NO_STRONG_CONNECTION`, or `LEVEL_COUNT` under a `Leve
 `stop` is a required field of `MultigridHierarchy` and `PreparedLevels`, so no hierarchy
 exists without one. Under a `CoarseSizeLimit` only `SIZE_LIMIT` bounds the dense coarsest
 solve by `max_coarse`; after any other stop its `O(c^3)` cost is that of the realized
-coarsest rows. A matrix already within
+coarsest rows. Adaptive SA has one coarse row per candidate per aggregate, so it refuses a
+`max_coarse` below its candidate count (`UnreachableCoarseLimitError`), and it never
+relaxes a candidate on the coarsest level, where `A x = 0` may be solved exactly: a zero or
+non-finite candidate is a `DegenerateCandidateError`, not a hierarchy. Its aggregations
+always shrink the node count, so it never reports `STALLED`. A matrix already within
 `max_coarse` gives a single level, a direct solve. `LevelCount(levels)` is an exact count,
 the finest matrix included, for a transfer whose coarse dimension is fixed by construction
 (`TWO_GRID`, POD-2G); `AMGPreconditioner` rejects `LevelCount(1)` because it would bypass

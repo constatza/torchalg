@@ -18,6 +18,11 @@ re-export shims pointing here, so existing imports keep working unchanged.
 from __future__ import annotations
 
 from .amg import AMGPreconditioner
+from .candidates import (
+    CandidateDefect,
+    DegenerateCandidateError,
+    UnreachableCoarseLimitError,
+)
 from .coarse_solve import (
     CoarseSolve,
     CoarseSolverFactory,
@@ -136,6 +141,9 @@ __all__ = [
     "assemble_hierarchy",
     "build_hierarchy",
     "CoarseningStrategy",
+    "CandidateDefect",
+    "DegenerateCandidateError",
+    "UnreachableCoarseLimitError",
     "CoarseningStop",
     "CoarseSizeLimit",
     "DEFAULT_COARSE_LIMIT",

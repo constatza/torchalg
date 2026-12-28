@@ -1,0 +1,127 @@
+"""Adaptive SA candidates stay usable where coarsening ends on a degenerate level.
+
+The first candidate comes back up from the second coarsest level: relaxing ``A x = 0`` on a
+coarsest matrix that is diagonal or one row solves it exactly, and the candidate would be
+zero. Dense and sparse setups must agree on that and on which row limits they refuse.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import pytest
+import torch
+
+from torchalg.multigrid import AMGPreconditioner
+from torchalg.multigrid.candidates import (
+    CandidateDefect,
+    DegenerateCandidateError,
+    UnreachableCoarseLimitError,
+)
+from torchalg.multigrid.depth import CoarseningStop, CoarseSizeLimit
+from torchalg.preconditioners.implementations.amg import adaptive as dense_adaptive
+from torchalg.sparse.preconditioners.amg import adaptive as sparse_adaptive
+
+POISSON_ROWS = 200
+BLOCKS = 12
+BLOCK_ROWS = 10
+
+type AdaptiveSA = dense_adaptive.AdaptiveSAPreconditioner | sparse_adaptive.AdaptiveSAPreconditioner
+type Setup = Callable[..., AdaptiveSA]
+type Form = tuple[Setup, Callable[[torch.Tensor], torch.Tensor]]
+
+FORMS: list[Form] = [
+    (dense_adaptive.AdaptiveSAPreconditioner, lambda matrix: matrix),
+    (sparse_adaptive.AdaptiveSAPreconditioner, lambda matrix: matrix.to_sparse_csr()),
+]
+FORM_IDS = ["dense", "sparse"]
+
+
+@pytest.fixture
+def poisson(poisson_1d_factory: Callable[[int], torch.Tensor]) -> torch.Tensor:
+    """1D Poisson matrix; it coarsens down to a single node."""
+    return poisson_1d_factory(POISSON_ROWS)
+
+
+@pytest.fixture
+def disconnected_blocks(poisson_1d_factory: Callable[[int], torch.Tensor]) -> torch.Tensor:
+    """Twelve uncoupled 1D Poisson blocks: a diagonal coarse level of twelve rows.
+
+    Each block ends as one aggregate, above the default limit of ten rows, so coarsening
+    goes on to a level that has no coupling left.
+    """
+    return torch.block_diag(*[poisson_1d_factory(BLOCK_ROWS) for _ in range(BLOCKS)])
+
+
+def _action(preconditioner: AMGPreconditioner, rows: int, dtype: torch.dtype) -> torch.Tensor:
+    """The preconditioner as an explicit matrix, one application per unit vector."""
+    identity = torch.eye(rows, dtype=dtype)
+    return torch.stack([preconditioner.apply(column) for column in identity], dim=1)
+
+
+@pytest.mark.parametrize("form", FORMS, ids=FORM_IDS)
+@pytest.mark.parametrize(("num_candidates", "max_coarse"), [(2, 1), (3, 2), (3, 1)])
+def test_a_row_limit_below_the_candidate_count_is_refused_at_construction(
+    form: Form, num_candidates: int, max_coarse: int
+) -> None:
+    preconditioner, _ = form
+
+    with pytest.raises(UnreachableCoarseLimitError) as refusal:
+        preconditioner(num_candidates=num_candidates, depth=CoarseSizeLimit(max_coarse))
+
+    assert (refusal.value.max_coarse, refusal.value.candidates) == (max_coarse, num_candidates)
+
+
+@pytest.mark.parametrize("form", FORMS, ids=FORM_IDS)
+@pytest.mark.parametrize("num_candidates", [1, 2])
+def test_candidates_survive_a_coarsest_level_without_coupling(
+    disconnected_blocks: torch.Tensor, form: Form, num_candidates: int
+) -> None:
+    preconditioner, as_format = form
+
+    ready = preconditioner(
+        num_candidates=num_candidates, depth=CoarseSizeLimit(BLOCKS * num_candidates - 1)
+    ).setup(as_format(disconnected_blocks))
+
+    candidates = ready.result.candidates
+    assert torch.isfinite(candidates).all()
+    assert (candidates.abs().amax(dim=0) == 1).all()
+    assert ready.hierarchy_facts.stop is CoarseningStop.NO_STRONG_CONNECTION
+    assert ready.hierarchy_facts.levels[-1].rows == BLOCKS * num_candidates
+    action = _action(ready, disconnected_blocks.shape[0], disconnected_blocks.dtype)
+    torch.testing.assert_close(action, action.T, atol=1e-10, rtol=0)
+    assert torch.linalg.eigvalsh((action + action.T) / 2).min() > 0
+
+
+@pytest.mark.parametrize("form", FORMS, ids=FORM_IDS)
+def test_a_single_aggregate_coarsest_level_keeps_every_candidate(
+    poisson: torch.Tensor, form: Form
+) -> None:
+    """Two candidates on one aggregate are exactly the two-row limit: the size limit ends it."""
+    preconditioner, as_format = form
+
+    ready = preconditioner(num_candidates=2, depth=CoarseSizeLimit(2)).setup(as_format(poisson))
+
+    assert torch.isfinite(ready.result.candidates).all()
+    assert ready.hierarchy_facts.stop is CoarseningStop.SIZE_LIMIT
+    assert ready.hierarchy_facts.levels[-1].rows == 2
+
+
+@pytest.mark.parametrize(
+    ("hierarchy", "as_format"),
+    [
+        (dense_adaptive.adaptive_sa_hierarchy, lambda matrix: matrix),
+        (sparse_adaptive.adaptive_sa_hierarchy, lambda matrix: matrix.to_sparse_csr()),
+    ],
+    ids=FORM_IDS,
+)
+def test_a_second_candidate_of_an_uncoarsened_matrix_is_reported_zero(
+    poisson_1d_factory: Callable[[int], torch.Tensor],
+    hierarchy: Callable[..., object],
+    as_format: Callable[[torch.Tensor], torch.Tensor],
+) -> None:
+    """A matrix within the limit has no trial hierarchy to develop a second candidate from."""
+    with pytest.raises(DegenerateCandidateError) as failure:
+        hierarchy(as_format(poisson_1d_factory(BLOCK_ROWS)), num_candidates=2)
+
+    assert (failure.value.index, failure.value.defect) == (1, CandidateDefect.ZERO)

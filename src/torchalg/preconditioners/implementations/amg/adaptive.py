@@ -49,6 +49,11 @@ from torchalg.multigrid import (
     TorchCycle,
     TrialSweeps,
 )
+from torchalg.multigrid.candidates import (
+    final_candidate_count,
+    normalized_candidate,
+    require_reachable_limit,
+)
 from torchalg.multigrid.depth import (
     DEFAULT_COARSE_LIMIT,
     CoarseningStop,
@@ -56,7 +61,6 @@ from torchalg.multigrid.depth import (
     coarsens_further,
     depth_met,
     ends_without_coarse_node,
-    is_stalled,
 )
 from torchalg.preconditioners.base import PreconditionerContext, PreconditionerNotReadyError
 from torchalg.utils.spectral import approximate_spectral_radius
@@ -367,6 +371,8 @@ def _smoothed_aggregation_levels(
         for _ in predefined.aggregates:
             _extend(levels, params, predefined)
         return levels, predefined.stop
+    # No stall test: an aggregation that forms any aggregate puts at least two nodes in it,
+    # so a coarse level always has fewer nodes than the level it was built from.
     while coarsens_further(params.depth, len(levels), _final_rows(levels, params)):
         try:
             _extend(levels, params, None)
@@ -374,10 +380,6 @@ def _smoothed_aggregation_levels(
             if ends_without_coarse_node(params.depth, len(levels)):
                 return levels, CoarseningStop.NO_STRONG_CONNECTION
             raise
-        fine, coarse = levels[-2], levels[-1]
-        if is_stalled(params.depth, fine.A.shape[0] // fine.dofs, coarse.A.shape[0] // coarse.dofs):
-            levels.pop()
-            return levels, CoarseningStop.STALLED
     return levels, depth_met(params.depth, len(levels), _final_rows(levels, params))
 
 
@@ -401,7 +403,9 @@ def _initial_setup_stage(
     # Each level is relaxed going down and again coming back up: prepare it once.
     relaxations = [prepare_symmetric_gauss_seidel(matrix)]
     x = _relax(relaxations[0], params.random_vector(matrix, matrix.shape[0]), params)
-    iterates, prolongations, matrices = [x], [], [matrix]
+    prolongations, matrices = [], [matrix]
+    # Relaxed iterate of every level that got a coarser one, finest first.
+    iterates: list[torch.Tensor] = []
     aggregates: list[torch.Tensor] = []
     strengths: list[torch.Tensor] = []
     # One candidate here, ``final_candidates`` rows per aggregate in the finished hierarchy.
@@ -419,10 +423,7 @@ def _initial_setup_stage(
         tentative, coarse = fit_candidates(aggregate, x.unsqueeze(1))
         prolongation = jacobi_prolongation(current, tentative, params.omega, params.spectral_radius)
         coarse_matrix = prolongation.T @ current @ prolongation
-        # One candidate, one dof per node on every level of this stage: rows are nodes.
-        if is_stalled(params.depth, current.shape[0], coarse_matrix.shape[0]):
-            stop = CoarseningStop.STALLED
-            break
+        iterates.append(x)
         x, current = coarse[:, 0], coarse_matrix
         final_rows = current.shape[0] * params.final_candidates
         strengths.append(strength)
@@ -434,13 +435,17 @@ def _initial_setup_stage(
             break
         relaxations.append(prepare_symmetric_gauss_seidel(current))
         x = _relax(relaxations[-1], x, params)
-        iterates.append(x)
     else:
         # Only a finest matrix already within the limit gets here: nothing was coarsened.
         stop = depth_met(params.depth, len(matrices), final_rows)
-    # The way back up starts on the coarsest relaxed level. A stall or a level without a
-    # strong connection ends the loop on one, one level below the last prolongation.
-    x = iterates[-1]
+    # The way back up starts on the second coarsest level (Algorithm 3, step 5), never on
+    # the coarsest: relaxing ``A x = 0`` there is an exact solve when that matrix is
+    # diagonal or one row, and the candidate would come back identically zero. A level
+    # without a strong connection is known to be the coarsest only after it was relaxed, so
+    # only the iterates of coarsened levels are kept. Where nothing was coarsened the
+    # relaxed finest iterate is the candidate.
+    if iterates:
+        x = iterates[-1]
     for level in range(len(iterates) - 2, -1, -1):
         x = _relax(relaxations[level], prolongations[level] @ x, params)
     predefined = (
@@ -598,14 +603,12 @@ def adaptive_sa_hierarchy(
         AdaptiveSAResult: Level matrices, prolongations and candidates.
 
     Raises:
-        ValueError: If a computed candidate is identically zero.
+        UnreachableCoarseLimitError: If ``depth.max_coarse`` is below the candidate count.
+        DegenerateCandidateError: If a developed candidate is zero or non-finite.
         NoCoarseNodeError: If the finest matrix has no strong connection at ``theta``.
     """
-    final_candidates = (
-        num_candidates
-        if initial_candidates is None
-        else max(num_candidates, initial_candidates.shape[1])
-    )
+    final_candidates = final_candidate_count(num_candidates, initial_candidates)
+    require_reachable_limit(depth, final_candidates)
     params = _Params(
         theta,
         omega,
@@ -618,7 +621,7 @@ def adaptive_sa_hierarchy(
     predefined: _Predefined | None = None
     if initial_candidates is None:
         x, predefined = _initial_setup_stage(matrix, params)
-        candidates = (x / x.abs().max()).unsqueeze(1)
+        candidates = normalized_candidate(x, 0).unsqueeze(1)
         num_candidates -= 1
     else:
         candidates = initial_candidates.to(device=matrix.device, dtype=matrix.dtype)
@@ -630,12 +633,9 @@ def adaptive_sa_hierarchy(
                 tuple(_built(level.strength) for level in levels[:-1]),
                 stop,
             )
-    for index in range(num_candidates):
+    for _ in range(num_candidates):
         levels, stop = _smoothed_aggregation_levels(matrix, candidates, params, predefined)
-        x = _general_setup_stage(levels, stop, params)
-        x = x / x.abs().max()
-        if not torch.isfinite(x[0]):
-            raise ValueError(f"The {index}th adaptive candidate is all 0.")
+        x = normalized_candidate(_general_setup_stage(levels, stop, params), candidates.shape[1])
         candidates = torch.cat([candidates, x.unsqueeze(1)], dim=1)
     levels, stop = _smoothed_aggregation_levels(matrix, candidates, params, predefined)
     return AdaptiveSAResult(
@@ -767,7 +767,11 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
             n_pre (int): Solve-time pre-smoothing sweeps.
             n_post (int): Solve-time post-smoothing sweeps.
             trial_sweeps (TrialSweeps): Sweeps of the setup's trial cycles.
+
+        Raises:
+            UnreachableCoarseLimitError: If ``depth.max_coarse`` is below the candidate count.
         """
+        require_reachable_limit(depth, final_candidate_count(num_candidates, initial_candidates))
         self._num_candidates = num_candidates
         self._candidate_iters = candidate_iters
         self._coarse_limit = depth

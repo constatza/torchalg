@@ -239,6 +239,14 @@ CASES = [
         id="poisson-1cand",
     ),
     pytest.param(
+        "poisson_matrix",
+        # Four levels (64, 22, 8 and 3 nodes), ended by the level cap: the general stage
+        # refits two levels, so its bridging loop runs past its first index.
+        {"num_candidates": 2, "max_levels": 4, "max_coarse": 2},
+        0.0,
+        id="poisson-2cand-4levels",
+    ),
+    pytest.param(
         "aniso_matrix",
         {"num_candidates": 3, "max_levels": 3, "max_coarse": 5},
         0.0,

@@ -23,12 +23,14 @@ Conventional Commit history; versions follow [Semantic Versioning](https://semve
 - **amg:** `AMGPreconditioner` takes `depth: HierarchyDepth` (default `TWO_GRID`) in place of `n_levels`; its `n_levels` property is the realized count and raises before `setup`; `build_hierarchy` and `BuildsHierarchy.build_hierarchy` take the rule too
 - **amg:** A coarse level that is not smaller than its fine level (in nodes for an aggregation) ends a `CoarseSizeLimit` hierarchy instead of repeating up to the level cap
 - **amg:** An aggregation that leaves every node isolated raises `NoCoarseNodeError` (a `ValueError`); under a `CoarseSizeLimit`, smoothed aggregation and the learned local prolongator end the hierarchy on such a coarse level instead of raising, so the coarsest matrix can exceed `max_coarse`
+- **amg:** `AdaptiveSAPreconditioner` and `adaptive_sa_hierarchy` (dense and sparse) refuse a `depth.max_coarse` below the candidate count with `UnreachableCoarseLimitError` (`torchalg.multigrid.candidates`, a `ValueError` with `max_coarse` and `candidates`; the preconditioner at construction): a coarse level has one row per candidate per aggregate
+- **amg:** A developed adaptive SA candidate that is zero or non-finite raises `DegenerateCandidateError` (a `ValueError` with `index` and `defect: CandidateDefect`), for the first candidate too; the former check read one entry of later candidates only and raised a plain `ValueError`
 - **amg:** `MultigridHierarchy`, `PreparedLevels`, `HierarchyFacts`, `AdaptiveSAResult` and `BootstrapAMGResult` have a required `stop: CoarseningStop`, and `assemble_hierarchy` a required keyword `stop`
 - **amg:** Adaptive SA (dense and sparse) ends a `CoarseSizeLimit` hierarchy on a coarse level with no strong connection, as smoothed aggregation does, and raises `NoCoarseNodeError` when the finest matrix has none; it used to continue, as PyAMG does, with an all-zero prolongation onto a singular one-row coarsest matrix, which read as a hierarchy within `max_coarse`
 
 ### Bug fixes
 
-- **amg:** The first adaptive SA candidate is prolongated from the level its coarsening stalled on; a stall below the first coarse level used to apply a prolongation of the wrong level and fail with a size mismatch
+- **amg:** The first adaptive SA candidate (dense and sparse) comes back up from the second coarsest level, as Algorithm 3 of Brezina et al. (2005) and PyAMG do; when coarsening ended on a level with no strong connection it used to start from that level's relaxed iterate, which is exactly zero on a diagonal or one-row matrix, so the dense setup failed in `torch.linalg.eig` and the sparse one returned non-finite candidates and all-zero coarse levels (a matrix of more than ten disconnected blocks at default settings)
 
 ## [0.5.0] - 2026-12-18
 
