@@ -1,9 +1,10 @@
 # POD-2G, the learned local prolongator and SA: benchmark state
 
-State on 2026-12-22, torchalg `main` at `04c2925` (v0.5.0). This report gathers the benchmarks
-behind plan 09 (dl-experiments `docs/plans/09-sparse-pod-coarse-spaces.md`) and torchalg
-`docs/plan.md` §9. It plots the records as they were written and adds no new runs. The figures
-come from `figures.py` in this folder (command at the end).
+State on 2026-12-28. This report gathers the benchmarks behind plan 09 (dl-experiments
+`docs/plans/09-sparse-pod-coarse-spaces.md`) and torchalg `docs/plan.md` §9. Sections 1 to 7
+plot records written up to 2026-12-22 on torchalg `04c2925` (v0.5.0), as they were written.
+The arm gate sections hold three later runs of `arm_gate.py`: one at `2ea350f` and two at
+`d5592bc`. The figures come from `figures.py` in this folder (command at the end).
 
 ## Summary
 
@@ -16,8 +17,12 @@ come from `figures.py` in this folder (command at the end).
 - **The scalable variant is the learned local prolongator.** It is SA with a per-aggregate
   local SVD of a pooled Ritz span (details under "The scalable variant" below). It cuts
   iterations 2–3× on rotated anisotropy, the one family where tuned SA degrades. It loses on
-  time to SA and beats adaptive SA (aSA) on time. On plane-strain elasticity its iterations
-  grow with `n`, and SA with the rigid-body modes needs 15.
+  time to SA at both sizes. Against aSA with 2 candidates the per-matrix damped arm is not
+  faster at 16k (192–323 ms against 148–224 ms, and 192–243 against 176–250 in a second
+  run); at 64k it is faster in the `2ea350f` run (753–965 ms against 1084–1400 ms) and in
+  one of the two loaded `d5592bc` runs, slower in the other. The 64k comparison needs a
+  quiet re-run. On plane-strain elasticity its iterations grow with `n`, and SA with the
+  rigid-body modes needs 15.
 - **Two corrections to the plans:**
   1. The torchalg 0.5.0 operator is slower online than the prototype that plan 09 quotes. At
      64k it takes 777–957 ms, against 287–318 ms for the prototype, with equal iterations. The
@@ -153,7 +158,7 @@ almost exactly, so a 0.5 % norm loss is enough to break scaling.
 The elasticity k = 4 gap is open. It is not explained yet: the smoothers mirror each other
 (symmetric Gauss-Seidel in both), but the random candidate start vectors differ.
 
-### 7. Route A: dense two-level POD on top of SA (single matrix, uncommitted)
+### 7. Route A: dense two-level POD on top of SA (single matrix)
 
 ![Route A ladder: iterations and online time relative to SA against n](figures/fig7_route_a.png)
 
@@ -237,7 +242,7 @@ difference: the vectors are fitted once per family, not computed again for every
 | `P` | dense `n × r`, memory O(n r) | sparse, at most 5 columns per aggregate, O(n) |
 | Online setup | O(nnz·r + n r² + r³) | O(a·s·m²) = O(n m²) for the local SVDs, plus O(C_op·nnz) for the Galerkin products |
 | Per iteration | O(nnz + n r) | O(C_op·nnz) = O(n), plus O(c²) for the coarsest solve |
-| Iterations against `n` | grow at fixed `r`; staying flat needs `r` to grow with `n`, so the cost grows faster than O(n) | flat on anisotropy at the two sizes measured; growing on elasticity |
+| Iterations against `n` | grow at fixed `r`; staying flat needs `r` to grow with `n`, so the cost grows faster than O(n) | flat on anisotropy at the two sizes measured for the damped-block source only (12–21 and 12–22; plain CG errors 14–23 and 20–29, PCG errors 11–22 and 17–31); growing on elasticity |
 | Offline fit | O(n m²) via the Gram route | same order |
 
 The gain is online. The dense `O(n r)` transfers become `O(n)` sparse ones. The hierarchy, not
@@ -277,8 +282,10 @@ iterations and complexities are exact.
   11–20 and 12–20, which the per-matrix operator reproduces (12–21 and 12–22 here; the member
   seeds and the pooling differ from the prototype's). The frozen arm is the next section.
 - **Against aSA with 2 candidates** (the same level-1 size): the damped arm needs as many or
-  fewer iterations at a lower online time at 64k; aSA with 4 candidates needs 5–12 iterations
-  at an operator complexity of 5.5–7.8.
+  fewer iterations. Its online time is higher at 16k (192–323 ms against 148–224 ms) and
+  lower at 64k in this run (753–965 ms against 1084–1400 ms); the two later runs under load
+  disagree on the 64k order (next section's records). aSA with 4 candidates needs 5–12
+  iterations at an operator complexity of 5.5–7.8.
 - **POD-CG at rank 100** needs 256–277 and 627–657 iterations: a fixed-rank global basis does
   not hold its iteration count as `n` grows.
 
@@ -301,8 +308,11 @@ never charged to a member. Iterations, level rows and complexities are equal in 
 The machine was shared with other projects' jobs during both (12 hardware threads, the gate
 on 4), so the times are upper bounds and compare within one size only: the 16k rows are from
 the second run (load average 5 at its start, rising to 17), the 64k rows from the first (load
-average 12 to 28), which inflated them 3 to 6 times against the `2ea350f` record for the arms
-both have. The second run's 64k part ran under a load of 20 to 25 and is not quoted.
+average 12 to 28). Against the `2ea350f` record of the arms both have, that load inflated
+the 64k setup times 3 to 19 times (SA 6 to 9 times, per-matrix damped block 3 to 6, per-matrix
+plain CG errors 4.5 to 19) and the solve times 3 to 7 times, unevenly between arms, so the
+64k rows do not order the arms on time. The second run's 64k part ran under a load of 20 to
+25 and is not quoted.
 
 | Arm | Size | its | offline s | setup ms | solve ms | `C_op` | level rows |
 |---|---|---|---|---|---|---|---|
@@ -332,10 +342,13 @@ family (the reference's), so its level rows and `C_op` are one number per size.
   per-matrix arm coarsens members 102 and 103 to a smaller level 1 (14346 rows against 21361
   at 64k) and pays 19–22 iterations there; the frozen arm keeps the reference's 21361 rows on
   every member and needs 16–18.
-- **Online setup is about 3× lower than per-matrix** (57–65 ms against 182–228 ms at 16k;
-  528–686 ms against 1939–5608 ms at 64k under load), since aggregation and the
-  per-aggregate SVDs are gone; it stays above SA's setup because the coarse levels are about
-  twice as wide. Setup plus solve at 16k is 66–78 ms against SA's 42–109 ms. The prototype's
+- **At 16k, online setup is about 3× lower than per-matrix** (57–65 ms against 182–228 ms
+  for the damped block, 81–104 ms against 232–288 ms for plain CG errors), since aggregation
+  and the per-aggregate SVDs are gone; it stays above SA's setup because the coarse levels
+  are about twice as wide. Setup plus solve at 16k is 66–78 ms against SA's 42–109 ms. At
+  64k no ratio is claimed: the quoted rows were taken under load (528–686 ms against
+  1939–5608 ms for the damped block), and in the other loaded run the plain CG pair is
+  reversed (2547–3881 ms frozen against 1616–3483 ms per-matrix). The prototype's
   quiet-machine figures at 64k were about 200 ms against 800 ms (SA 89 ms). A quiet re-run of
   the 64k rows is open.
 - **Offline, the frozen fit costs what the per-matrix fit does** plus one coarsening of the
@@ -370,13 +383,13 @@ Iterations, min–max over the held-out members; the machine was shared, so no t
 ## Open
 
 - S3, the family comparison in dl-experiments, is blocked: the compute machine needs the VPN.
-- The 64k rows of the frozen-against-per-matrix table were measured under load; they need a
-  quiet re-run (`arm_gate.toml`). The prototype's 287–318 ms online at 64k is the figure to check.
+- Every 64k time of the arm gate was measured on a shared machine, the frozen-against-per-matrix
+  rows under a load average of 12 to 28; they need a quiet re-run (`arm_gate.toml`) before any
+  64k time comparison between arms, the one against aSA included. The prototype's 287–318 ms
+  online at 64k is the figure to check.
 - The frozen fit still builds the pooled dense span while it runs. Avoiding it needs the local
   SVD without the cross-member orthonormalisation, which gives another `P0`; not tried.
 - The torchalg vs PyAMG aSA elasticity gap at 4 candidates.
-- Route A ladder files are uncommitted: `benchmarks/studies/route_a/`,
-  `tests/benchmarks/studies/route_a/` and the `benchmarks/README.md` edit.
 
 ## Records and regeneration
 
