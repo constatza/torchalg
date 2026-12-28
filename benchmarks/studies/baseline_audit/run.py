@@ -32,6 +32,14 @@ block size is the candidate count), ``pyamg_sa``, ``pyamg_sa_rbm`` (2x2 block ro
 ``pyamg_asa``. ``sa`` uses weighted Jacobi, ``asa`` symmetric Gauss-Seidel, which the
 ``[pyamg]`` smoother choices mirror.
 
+Adaptive arms: PyAMG's ``prepostsmoother`` sets both the trial cycles that develop the candidates
+and the solve cycle, while torchalg develops candidates with a fixed V(1,1) cycle and takes the
+solve sweeps apart. ``pyamg_asa`` is therefore set up with ``ASA_SETUP_SWEEPS`` sweeps and given
+the V(n_pre, n_post) solve smoothers afterwards, inside its timed setup; with V(2,2) trial cycles
+it would get better candidates than the torchalg arm is allowed to build (at 64k elasticity
+dofs and four candidates about 40 instead of 72 iterations). Both adaptive arms read the same
+seeded uniform stream (``ASA_SEED``) in the same order, so they start from identical vectors.
+
 Residual run-to-run differences come from the machine; run alone, with ``threads`` cores free.
 """
 
@@ -82,6 +90,10 @@ RSS_POLL_S = 0.02
 EXIT_OK = 0
 EXIT_CELL_FAILED = 1
 DEFAULT_RHS_SEED = 424242
+ASA_SETUP_SWEEPS = 1
+"""Sweeps of the trial cycles that develop adaptive candidates: torchalg's are fixed at V(1,1)."""
+ASA_SEED = 0
+"""Seed of the uniform stream both adaptive arms draw their start vectors from."""
 DEFAULT_COARSEST_MAX_ROWS = 800
 DEFAULT_MAXITER = 2000
 ELASTICITY_DOFS_PER_NODE = 2
@@ -652,6 +664,12 @@ class PyamgLevel(Protocol):
     """The part of a PyAMG level the audit reads."""
 
     A: sp.spmatrix
+    B: np.ndarray
+    """Near-null-space candidates of the level, one per column."""
+    presmoother: partial[None]
+    """Relaxation before the coarse correction, its sweep count under ``iterations``."""
+    postsmoother: partial[None]
+    """Relaxation after the coarse correction, its sweep count under ``iterations``."""
 
 
 class PyamgSolver(Protocol):
@@ -683,6 +701,26 @@ def sa_levels(make: Callable[[int], AMGPreconditioner], matrix: torch.Tensor, ma
     return next((i + 1 for i, s in enumerate(sizes) if s <= max_rows and i >= 1), len(sizes))
 
 
+def numpy_stream_draw(seed: int) -> Callable[[int], torch.Tensor]:
+    """Uniform ``[0, 1)`` draws from the stream ``np.random.seed(seed)`` gives PyAMG."""
+    generator = np.random.RandomState(seed)
+    return lambda n: torch.from_numpy(generator.rand(n))
+
+
+def torch_asa(config: AuditConfig, num_candidates: int) -> AdaptiveSAPreconditioner:
+    """A fresh torchalg adaptive SA arm, reading the seeded stream from its start."""
+    return AdaptiveSAPreconditioner(
+        num_candidates=num_candidates,
+        candidate_iters=config.asa.candidate_iters,
+        max_coarse=config.run.coarsest_max_rows,
+        theta=config.asa.theta,
+        omega=config.asa.omega,
+        draw=numpy_stream_draw(ASA_SEED),
+        n_pre=config.run.n_pre,
+        n_post=config.run.n_post,
+    )
+
+
 def torch_factory(
     arm: Arm, family: Family, member: Member, config: AuditConfig, num_candidates: int
 ) -> Callable[[], AMGPreconditioner]:
@@ -706,16 +744,7 @@ def torch_factory(
             levels = sa_levels(make, member.matrix, run.coarsest_max_rows)
             return partial(make, levels)
         case Arm.ASA:
-            return partial(
-                AdaptiveSAPreconditioner,
-                num_candidates=num_candidates,
-                candidate_iters=config.asa.candidate_iters,
-                max_coarse=run.coarsest_max_rows,
-                theta=config.asa.theta,
-                omega=config.asa.omega,
-                n_pre=run.n_pre,
-                n_post=run.n_post,
-            )
+            return partial(torch_asa, config, num_candidates)
         case Arm.PYAMG_SA | Arm.PYAMG_SA_RBM | Arm.PYAMG_ASA:
             raise ValueError(f"{arm} is not a torchalg arm")
 
@@ -790,19 +819,31 @@ def pyamg_builder(
                 max_levels=TRIAL_DEPTH + 2,
             )
         case Arm.PYAMG_ASA:
-            smoother = pyamg_smoother(
-                settings.asa_smoother, run.n_pre, settings.jacobi_omega, False
-            )
-            # adaptive_sa_solver returns (solver, work); only the solver is used.
-            return lambda: pyamg_aggregation.adaptive_sa_solver(
-                member.scipy,
-                num_candidates=num_candidates,
-                candidate_iters=config.asa.candidate_iters,
-                strength=strength,
-                prepostsmoother=smoother,
-                max_coarse=run.coarsest_max_rows,
-                max_levels=TRIAL_DEPTH + 2,
-            )[0]
+            change_smoothers = importlib.import_module(
+                "pyamg.relaxation.smoothing"
+            ).change_smoothers
+            kind, omega = settings.asa_smoother, settings.jacobi_omega
+
+            def build() -> PyamgSolver:
+                np.random.seed(ASA_SEED)  # PyAMG draws from the global stream
+                # adaptive_sa_solver returns (solver, work); only the solver is used.
+                solver = pyamg_aggregation.adaptive_sa_solver(
+                    member.scipy,
+                    num_candidates=num_candidates,
+                    candidate_iters=config.asa.candidate_iters,
+                    strength=strength,
+                    prepostsmoother=pyamg_smoother(kind, ASA_SETUP_SWEEPS, omega, False),
+                    max_coarse=run.coarsest_max_rows,
+                    max_levels=TRIAL_DEPTH + 2,
+                )[0]
+                change_smoothers(
+                    solver,
+                    presmoother=pyamg_smoother(kind, run.n_pre, omega, False),
+                    postsmoother=pyamg_smoother(kind, run.n_post, omega, False),
+                )
+                return solver
+
+            return build
         case Arm.SA | Arm.SA_RBM | Arm.ASA:
             raise ValueError(f"{arm} is not a PyAMG arm")
 

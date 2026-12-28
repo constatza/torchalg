@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import dataclasses
+import tomllib
 from pathlib import Path
 
 import pytest
+from benchmarks.studies.baseline_audit.run import AuditConfig, parse_config
 
 OUTPUT_NAME = "audit.jsonl"
+THREE_LEVEL_MAX_ROWS = 20
+"""Coarsest size at which the toy members get two aggregation levels, kept by the adaptive setup."""
 TOY_CONFIG = f"""
 [run]
 output = "{OUTPUT_NAME}"
@@ -70,3 +75,12 @@ def toy_config_path(tmp_path: Path) -> Path:
 @pytest.fixture
 def toy_output_path(tmp_path: Path) -> Path:
     return tmp_path / OUTPUT_NAME
+
+
+@pytest.fixture
+def three_level_config() -> AuditConfig:
+    """The toy config with a coarsest size small enough for three-level hierarchies."""
+    config = parse_config(tomllib.loads(TOY_CONFIG), Path("."))
+    return dataclasses.replace(
+        config, run=dataclasses.replace(config.run, coarsest_max_rows=THREE_LEVEL_MAX_ROWS)
+    )

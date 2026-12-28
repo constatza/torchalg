@@ -9,5 +9,20 @@ alone on the machine, with `threads` cores free:
 uv run python -m benchmarks.studies.baseline_audit.run benchmarks/studies/baseline_audit/config.toml
 ```
 
+The two adaptive arms are equal in three settings that PyAMG's interface does not separate:
+
+- Trial cycles. PyAMG's `prepostsmoother` sets both the cycles that develop the candidates and
+  the solve cycle; torchalg develops candidates with a fixed Gauss-Seidel V(1,1) cycle. The
+  PyAMG arm is set up with one sweep and gets its V(`n_pre`, `n_post`) solve smoothers afterwards,
+  inside the timed setup. Set up with V(2,2) trial cycles PyAMG builds better candidates than
+  torchalg is allowed to: 40 instead of 72 iterations (medians of five seeds) on 64k elasticity
+  dofs with four candidates. On one random stream the two libraries agree under either choice
+  (member 100, seed 0: 79 and 72 iterations with V(1,1) trial cycles, 44 and 43 with V(2,2)).
+- Random stream. Both arms draw their start vectors from `np.random.seed(0)` in the same order.
+- What stays different. PyAMG aggregates a coarse level in SciPy's unsorted SpGEMM column
+  order, torchalg in ascending order, so coarse aggregates and later candidates differ by
+  tie-breaks (a few iterations either way). With PyAMG's aggregation run on sorted indices the
+  two candidate spans agree to rounding, which the study's test asserts.
+
 Records are appended to `data/baseline_audit.jsonl`, one JSON line per cell after a header
 line. `uv run dvc add benchmarks/studies/baseline_audit/data` after a run.

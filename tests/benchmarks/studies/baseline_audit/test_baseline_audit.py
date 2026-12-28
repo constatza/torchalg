@@ -6,9 +6,25 @@ import json
 from pathlib import Path
 
 import pytest
-from benchmarks.studies.baseline_audit.run import ConfigError, load_config, main, parse_config
+import scipy.linalg
+from benchmarks.studies.baseline_audit.run import (
+    Arm,
+    AuditConfig,
+    ConfigError,
+    PlaneStrainDiscs,
+    build_members,
+    load_config,
+    main,
+    parse_config,
+    pyamg_builder,
+    torch_asa,
+)
 
 pytest.importorskip("pyamg")
+
+SAME_SPAN_RAD = 1e-8
+"""Largest principal angle between candidate spans that differ only by rounding."""
+ASA_CANDIDATES = 4
 
 ARM_FIELDS = {
     "kind", "family", "size_kdofs", "arm", "num_candidates", "member", "n", "nnz", "status",
@@ -61,3 +77,22 @@ def test_unknown_family_kind_is_rejected() -> None:
 
     with pytest.raises(ConfigError):
         parse_config(raw, Path("."))
+
+
+@pytest.mark.usefixtures("sorted_pyamg_aggregation")
+def test_adaptive_arms_develop_the_same_candidates(three_level_config: AuditConfig) -> None:
+    """Equal settings and one random stream: both adaptive setups span the same candidates."""
+    config = three_level_config
+    family = next(f for f in config.families if isinstance(f, PlaneStrainDiscs))
+    member = build_members(family, config.run.sizes_kdofs[0], config.run.member_seeds)[0]
+
+    ours = torch_asa(config, ASA_CANDIDATES).setup(member.matrix)
+    reference = pyamg_builder(Arm.PYAMG_ASA, family, member, config, ASA_CANDIDATES)()
+
+    angles = scipy.linalg.subspace_angles(ours.result.candidates.numpy(), reference.levels[0].B)
+    assert angles.max() < SAME_SPAN_RAD
+    assert [level.A.shape[0] for level in reference.levels] == [
+        int(matrix.shape[0]) for matrix in ours.result.matrices
+    ]
+    assert reference.levels[0].presmoother.keywords["iterations"] == config.run.n_pre
+    assert reference.levels[0].postsmoother.keywords["iterations"] == config.run.n_post
