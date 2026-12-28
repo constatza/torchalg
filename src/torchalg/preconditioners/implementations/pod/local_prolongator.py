@@ -98,12 +98,14 @@ from torchalg.multigrid.depth import (
     CoarseningStop,
     CoarseSizeLimit,
     HierarchyDepth,
+    LevelCount,
     coarsens_further,
     depth_met,
     ends_without_coarse_node,
     is_stalled,
 )
 from torchalg.multigrid.hierarchy import MultigridHierarchy, assemble_hierarchy
+from torchalg.sparse.kernels.diagonal import sparse_diagonal
 from torchalg.sparse.kernels.galerkin import form_sparse_sparse
 from torchalg.sparse.preconditioners.amg._jacobi_omega import (
     PROLONGATION_NOMINAL,
@@ -226,7 +228,10 @@ class FrozenLevel:
 
     Attributes:
         aggregate (torch.Tensor): Aggregate of every dof of the level, shape ``(n_l,)``,
-            ``-1`` for a dof of an isolated node.
+            ``-1`` for a dof of an isolated node. No setup reads it (``tentative`` carries
+            all a setup needs); it is the record of the coarsening that produced
+            ``tentative``, which has several columns per aggregate and so does not show the
+            aggregates itself.
         tentative (torch.Tensor): Tentative prolongator ``P0``, sparse CSR of shape
             ``(n_l, n_{l+1})`` with at most one entry per row, orthonormal columns.
 
@@ -258,18 +263,28 @@ class FrozenFit:
     Holds no candidate span: a setup only smooths each ``tentative`` with its level matrix and
     forms the Galerkin product, so every matrix gets the level sizes of the reference.
 
+    A matrix it is set up with must have the fit's size (``MatrixSizeMismatchError``); its
+    sparsity pattern may differ from the construction members'. The smoothed prolongator
+    ``P = (I - omega D^-1 A) P0`` takes the pattern of the matrix at hand, and ``P^T A P`` is
+    symmetric positive semidefinite for any symmetric positive definite ``A``, definite
+    when ``P`` keeps full column rank; nothing in that depends on the pattern the
+    aggregates were formed on, so the V-cycle stays a symmetric preconditioner. Only the
+    quality of the aggregates is tied to the reference pattern.
+
+    The stored levels are the depth: every setup has exactly ``len(levels) + 1`` levels,
+    whatever rule the reference matrix was coarsened under.
+
     Attributes:
         levels (tuple[FrozenLevel, ...]): One entry per coarsened level, finest first, at
             least one; the columns of each ``tentative`` are the rows of the next.
-        depth (HierarchyDepth): The depth rule the reference matrix was coarsened under.
-        stop (CoarseningStop): Why that coarsening ended below the last of ``levels``.
+        stop (CoarseningStop): Why the coarsening of the reference matrix ended below the
+            last of ``levels``.
 
     Raises:
         ValueError: If ``levels`` is empty or two consecutive levels do not chain.
     """
 
     levels: tuple[FrozenLevel, ...]
-    depth: HierarchyDepth
     stop: CoarseningStop
 
     def __post_init__(self) -> None:
@@ -292,6 +307,15 @@ class FrozenFit:
         """
         return self.levels[0].tentative.shape[0]
 
+    @property
+    def depth(self) -> LevelCount:
+        """The depth of every hierarchy of this fit, derived from the stored levels.
+
+        Returns:
+            LevelCount: One level more than there are stored tentative prolongators.
+        """
+        return LevelCount(len(self.levels) + 1)
+
 
 type LocalProlongatorFit = PerMatrixFit | FrozenFit
 """What is learned once per family: a closed set, applied exhaustively by the coarsening."""
@@ -304,6 +328,43 @@ class PatternMismatch(StrEnum):
     """Another shape."""
     SPARSITY = "sparsity"
     """The same shape, other stored positions."""
+
+
+class NonPositiveDiagonalError(ValueError):
+    """A construction member has no positive mean diagonal to be normalised by.
+
+    Attributes:
+        member (int): Position of the member among the given ones.
+    """
+
+    def __init__(self, member: int) -> None:
+        """Record which member it is.
+
+        Args:
+            member (int): Position of the member.
+        """
+        super().__init__(f"construction member {member} has no positive mean diagonal")
+        self.member = member
+
+
+class MatrixSizeMismatchError(ValueError):
+    """A matrix has another size than the fit it is to be set up with.
+
+    Attributes:
+        expected (int): Rows of the matrices the fit applies to.
+        shape (tuple[int, ...]): Shape of the matrix that was given.
+    """
+
+    def __init__(self, expected: int, shape: tuple[int, ...]) -> None:
+        """Record both sizes.
+
+        Args:
+            expected (int): Rows of the matrices the fit applies to.
+            shape (tuple[int, ...]): Shape of the matrix that was given.
+        """
+        super().__init__(f"matrix must be of shape ({expected}, {expected}), got {shape}")
+        self.expected = expected
+        self.shape = shape
 
 
 class MemberPatternMismatchError(ValueError):
@@ -326,16 +387,42 @@ class MemberPatternMismatchError(ValueError):
         self.mismatch = mismatch
 
 
+def _mean_diagonal(matrix: torch.Tensor, member: int) -> torch.Tensor:
+    """Mean diagonal entry of construction member ``member``, positive for an SPD matrix.
+
+    Raises:
+        NonPositiveDiagonalError: If it is not a positive finite number.
+    """
+    mean = sparse_diagonal(matrix).mean()
+    if not (torch.isfinite(mean) and mean > 0):
+        raise NonPositiveDiagonalError(member)
+    return mean
+
+
 def mean_member_matrix(matrices: Sequence[torch.Tensor]) -> torch.Tensor:
-    """Entrywise mean of sparse CSR matrices that share one sparsity pattern.
+    """Entrywise mean of sparse CSR matrices of one pattern, each divided by its mean diagonal.
 
     The reference matrix a ``FrozenFit`` is aggregated on. A mean over differing patterns
     would be a matrix of none of the members' graphs, so it is refused instead of unioned.
 
+    Each member is divided by its mean diagonal entry before the mean is taken. The plain
+    mean is dominated by the member with the largest entries (another unit system, a stiffer
+    material), so that one member alone would decide the aggregates of the whole family.
+    Strength of connection compares an entry with the diagonal, so equal mean diagonals give
+    every member the same weight in exactly the quantity aggregation reads. The rule is one
+    positive scalar per member: it keeps each member symmetric positive definite, treats the
+    members alike whatever their order, and makes the reference unchanged when any member is
+    multiplied by a positive factor.
+
+    Off-diagonal entries of different sign in different members can still cancel in the
+    mean: the reference then shows a weaker coupling there than any single member has.
+
     Cost:
-        ``p`` matrices of ``z`` stored entries: ``W = p z`` (the sum and one scaling),
+        ``p`` matrices of ``z`` stored entries: ``W = 2 p z + p n`` (the diagonal means, one
+        scaling per member and the sum),
         ``I = O(p (n + z))`` (the pattern comparisons), ``Q = O(p z (V + w))``,
-        ``D = ceil(log2 p)``, ``L = O(p)`` and ``S = 2 (p - 1)`` (one read per comparison).
+        ``D = ceil(log2 p) + ceil(log2 n)``, ``L = O(p)`` and ``S = 3 p - 2`` (one read per
+        comparison and per diagonal mean).
 
         Complexity: ``O(p z)`` time, ``O(p z)`` memory (the stacked values).
 
@@ -347,11 +434,13 @@ def mean_member_matrix(matrices: Sequence[torch.Tensor]) -> torch.Tensor:
         matrices (Sequence[torch.Tensor]): Non-empty, each sparse CSR.
 
     Returns:
-        torch.Tensor: Sparse CSR with the shared pattern and the mean values.
+        torch.Tensor: Sparse CSR with the shared pattern and the mean of the normalised
+            values; its mean diagonal is 1.
 
     Raises:
         ValueError: If ``matrices`` is empty or one is not sparse CSR.
         MemberPatternMismatchError: If a matrix differs from the first in shape or pattern.
+        NonPositiveDiagonalError: If a matrix has no positive mean diagonal.
     """
     if not matrices:
         raise ValueError("matrices must not be empty")
@@ -366,7 +455,9 @@ def mean_member_matrix(matrices: Sequence[torch.Tensor]) -> torch.Tensor:
             and torch.equal(matrix.col_indices(), first.col_indices())
         ):
             raise MemberPatternMismatchError(index, PatternMismatch.SPARSITY)
-    values = torch.stack([matrix.values() for matrix in matrices]).mean(dim=0)
+    values = torch.stack(
+        [matrix.values() / _mean_diagonal(matrix, index) for index, matrix in enumerate(matrices)]
+    ).mean(dim=0)
     return torch.sparse_csr_tensor(
         first.crow_indices(),
         first.col_indices(),
@@ -607,13 +698,13 @@ def _require_matrix(A: torch.Tensor, n_dofs: int) -> None:
     """Refuse a matrix a fit of ``n_dofs`` rows cannot be applied to.
 
     Raises:
-        ValueError: If ``A`` is not a sparse CSR matrix of shape ``(n_dofs, n_dofs)``.
+        ValueError: If ``A`` is not sparse CSR.
+        MatrixSizeMismatchError: If ``A`` is not of shape ``(n_dofs, n_dofs)``.
     """
-    if A.layout != torch.sparse_csr or A.shape != (n_dofs, n_dofs):
-        raise ValueError(
-            f"matrix must be sparse CSR of shape ({n_dofs}, {n_dofs}), "
-            f"got {A.layout} {tuple(A.shape)}"
-        )
+    if A.layout != torch.sparse_csr:
+        raise ValueError(f"matrix must be sparse CSR, got {A.layout}")
+    if A.shape != (n_dofs, n_dofs):
+        raise MatrixSizeMismatchError(n_dofs, tuple(A.shape))
 
 
 def _fine_state(A: torch.Tensor, fit: PerMatrixFit) -> _LevelState:
@@ -734,14 +825,14 @@ def freeze_local_prolongator(
         depth (HierarchyDepth): When coarsening of ``reference`` stops.
 
     Returns:
-        FrozenFit: The levels, ``depth`` and why the coarsening stopped.
+        FrozenFit: The levels and why the coarsening stopped.
 
     Raises:
         ValueError: If ``reference`` is not sparse CSR of the fit's size, a level has no
             strong connection, or ``depth`` asks for no coarse level on ``reference``.
     """
     coarsened = _coarsen(reference, fit, depth)
-    return FrozenFit(tuple(coarsened.decided), depth, coarsened.stop)
+    return FrozenFit(tuple(coarsened.decided), coarsened.stop)
 
 
 def fit_frozen_prolongator(
@@ -782,7 +873,7 @@ def fit_frozen_prolongator(
         floor (Floor): Cut-off of the learned directions per aggregate.
         theta (float): Strength-of-connection threshold in ``(0, 1)``.
         depth (HierarchyDepth): When coarsening of the reference matrix stops; every setup
-            of the fit has that depth.
+            of the fit has the levels that gives.
         seed (int): Base seed.
 
     Returns:
@@ -894,10 +985,10 @@ class LocalProlongatorCoarsening:
         """Build the hierarchy of ``matrix`` as the fit's variant prescribes.
 
         A ``PerMatrixFit`` builds levels until ``depth`` is satisfied, each against its finer
-        level's candidates. A ``FrozenFit`` rebuilds exactly its stored levels, whose depth was
-        decided on the reference matrix, so ``depth`` must be the fit's own: the hierarchy
-        has the reference's level sizes and stop reason on every matrix, and only the
-        smoothing and Galerkin terms of the Cost below are paid.
+        level's candidates. A ``FrozenFit`` rebuilds exactly its stored levels, so ``depth``
+        must be the count they give (``FrozenFit.depth``): the hierarchy has the reference's
+        level sizes and stop reason on every matrix, and only the smoothing and Galerkin
+        terms of the Cost below are paid.
 
         Cost:
             ``N - 1`` levels, each ``build_transfer`` at its size: ``W = sum_l W_bt,l``,
@@ -936,8 +1027,7 @@ class LocalProlongatorCoarsening:
             case FrozenFit() as fit:
                 if depth != fit.depth:
                     raise ValueError(
-                        f"a frozen fit rebuilds the depth it was fitted with ({fit.depth}), "
-                        f"got {depth}"
+                        f"a frozen fit rebuilds its stored levels ({fit.depth}), got {depth}"
                     )
                 return _resmoothed(matrix, fit)
             case _:

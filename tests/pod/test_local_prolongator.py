@@ -13,6 +13,7 @@ from torchalg.multigrid.depth import LevelCount
 from torchalg.preconditioners.implementations.pod import (
     DampedSubspace,
     LocalProlongatorCoarsening,
+    MatrixSizeMismatchError,
     NoFloor,
     PerMatrixFit,
     PlainCGErrors,
@@ -244,7 +245,7 @@ def test_refusals(
         PerMatrixFit(nan_span, NoFloor(), LOCAL_THETA)
     with pytest.raises(ValueError, match=r"sparse CSR"):
         strategy.build_hierarchy(matrix.to_dense(), LevelCount(N_LEVELS))
-    with pytest.raises(ValueError, match=r"sparse CSR"):
+    with pytest.raises(MatrixSizeMismatchError):
         strategy.build_hierarchy(matrix.to_dense()[:-1, :-1].to_sparse_csr(), LevelCount(N_LEVELS))
     with pytest.raises(ValueError, match=r"ritz_per_member"):
         pooled_ritz_candidates(local_construction, LOCAL_SOURCES["pcg"], 0, seed=LOCAL_SEED)

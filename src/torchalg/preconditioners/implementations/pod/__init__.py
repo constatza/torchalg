@@ -41,10 +41,11 @@ Public API:
     Learned local prolongator (``.local_prolongator``; sparse CSR, a held-out matrix of a family):
         - PerMatrixFit / FrozenFit: the ``LocalProlongatorFit`` sum type. The first holds the
           span and aggregates every matrix; the second holds the aggregates and tentative
-          prolongators (``FrozenLevel``) of a reference matrix, with its depth and stop reason.
+          prolongators (``FrozenLevel``) of a reference matrix, with its stop reason.
         - fit_local_prolongator: fits the immutable ``PerMatrixFit`` (pooled Ritz span of
           a ``SnapshotSource``, a ``Floor``, the strength threshold) on construction members.
-        - fit_frozen_prolongator: fits the ``FrozenFit`` on the members' mean matrix
+        - fit_frozen_prolongator: fits the ``FrozenFit`` on the mean of the members' matrices,
+          each divided by its mean diagonal
           (``mean_member_matrix``, ``MemberPatternMismatchError`` with a ``PatternMismatch``
           when the members share no pattern; ``freeze_local_prolongator`` on any reference).
         - pooled_ritz_candidates: the span alone, ``r`` Ritz vectors per member.
@@ -111,8 +112,10 @@ from .local_prolongator import (
     FrozenLevel,
     LocalProlongatorCoarsening,
     LocalProlongatorFit,
+    MatrixSizeMismatchError,
     MemberPatternMismatchError,
     NoFloor,
+    NonPositiveDiagonalError,
     PatternMismatch,
     PerMatrixFit,
     RelativeFloor,
@@ -162,7 +165,9 @@ __all__ = [
     "FrozenLevel",
     "LocalProlongatorCoarsening",
     "LocalProlongatorFit",
+    "MatrixSizeMismatchError",
     "MemberPatternMismatchError",
+    "NonPositiveDiagonalError",
     "NoFloor",
     "PatternMismatch",
     "PerMatrixFit",

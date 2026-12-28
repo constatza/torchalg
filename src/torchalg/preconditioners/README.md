@@ -76,12 +76,19 @@ vectors are fitted once on the construction members of a matrix family and reuse
 A fit is the closed union `LocalProlongatorFit = PerMatrixFit | FrozenFit`, and the variant decides
 what a held-out matrix still pays. `PerMatrixFit` holds the span: every matrix is aggregated and
 gets its own local SVDs. `FrozenFit` holds no span but, per level, the aggregates and the tentative
-prolongator `P0` (`FrozenLevel`) of one reference matrix, the depth rule they were built under and
-why that coarsening stopped; a setup only smooths each stored `P0` with its level matrix and forms
-the Galerkin product, so every member has the reference's level sizes and stop reason. Trilinos
+prolongator `P0` (`FrozenLevel`) of one reference matrix and why that coarsening stopped; the
+stored levels are the depth (`FrozenFit.depth`, a `LevelCount` derived from them). A setup only
+smooths each stored `P0` with its level matrix and forms the Galerkin product, so every member has
+the reference's level sizes and stop reason. A matrix of another size is a
+`MatrixSizeMismatchError`; another sparsity pattern is accepted, because smoothing and the Galerkin
+product are taken on the matrix at hand and only the quality of the aggregates depends on the
+reference pattern. Trilinos
 MueLu calls that online stage tentative-prolongator reuse (`reuse: type = tP`).
 `fit_frozen_prolongator(operators, source, ritz_per_member, floor, theta, depth, seed=...)` is three
-named steps: the span, `mean_member_matrix` (the entrywise mean of the construction matrices;
+named steps: the span, `mean_member_matrix` (the entrywise mean of the construction matrices, each
+divided by its mean diagonal first, so that a member's overall scale cannot decide the aggregates:
+strength of connection compares entries with the diagonal, and equal mean diagonals weigh the
+members equally there; signed off-diagonals of different members can still cancel in the mean;
 members of another size or sparsity pattern are a `MemberPatternMismatchError` carrying the member
 and a `PatternMismatch`, since their mean would be a matrix of no member's graph) and
 `freeze_local_prolongator(fit, reference, depth)`, which coarsens the reference and drops the span.
@@ -106,7 +113,7 @@ no state between levels or matrices, so one instance serves any number of held-o
 the fit's size, matching the fit's variant exhaustively. `local_prolongator_amg(fit, depth)` wires a
 `PerMatrixFit` into a V-cycle as `vcycle_amg` does; `frozen_prolongator_amg(fit)` does the same for a
 `FrozenFit` and takes no depth, because the fit's levels were decided on its reference matrix
-(`build_hierarchy` refuses any other depth than the fit's).
+(`build_hierarchy` refuses any other depth than the count of the stored levels).
 The per-aggregate SVD is a batched problem of `m = 1 + (candidate columns)` columns, so no
 randomized SVD is built while `m` stays in the tens. The coarse level is wider than SA's (more than
 one column per aggregate), so operator complexity exceeds SA's at equal aggregation.

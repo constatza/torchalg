@@ -14,6 +14,7 @@ from torchalg.multigrid.depth import CoarseningStop, LevelCount
 from torchalg.preconditioners.implementations.pod import (
     FrozenFit,
     LocalProlongatorCoarsening,
+    MatrixSizeMismatchError,
     MemberPatternMismatchError,
     PatternMismatch,
     PerMatrixFit,
@@ -38,6 +39,8 @@ FLOOR = RelativeFloor(0.3)
 SOLVE_RTOL = 1e-8
 SOLVE_MAXITER = 100
 SMOOTHING_ATOL = 1e-12
+SYMMETRY_ATOL = 1e-10
+MEMBER_SCALE = 1e4
 
 
 @pytest.fixture
@@ -138,11 +141,94 @@ def test_frozen_setup_only_smooths_the_stored_tentative_prolongators(
             torch.testing.assert_close(change, omega * direction, atol=SMOOTHING_ATOL, rtol=0)
 
 
-def test_mean_member_matrix_is_the_entrywise_mean(local_held_out: list[torch.Tensor]) -> None:
+def test_mean_member_matrix_is_the_mean_of_members_of_unit_mean_diagonal(
+    local_held_out: list[torch.Tensor],
+) -> None:
     mean = mean_member_matrix(local_held_out)
-    expected = torch.stack([matrix.to_dense() for matrix in local_held_out]).mean(dim=0)
+    dense = [matrix.to_dense() for matrix in local_held_out]
+    expected = torch.stack([matrix / matrix.diagonal().mean() for matrix in dense]).mean(dim=0)
     torch.testing.assert_close(mean.to_dense(), expected)
     assert torch.equal(mean.col_indices(), local_held_out[0].col_indices())
+
+
+def test_the_scale_of_a_member_does_not_change_the_frozen_aggregates(
+    local_construction: list[SmoothedOperator], frozen_fit: FrozenFit
+) -> None:
+    """A member in other units is the same member: it must not decide the aggregates alone."""
+    first, *rest = local_construction
+    scaled = SmoothedOperator(
+        (first.matrix.to_dense() * MEMBER_SCALE).to_sparse_csr(), first.preconditioner
+    )
+    reference = mean_member_matrix([operator.matrix for operator in local_construction])
+    rescaled = mean_member_matrix([scaled.matrix, *(operator.matrix for operator in rest)])
+    span = fit_local_prolongator(
+        local_construction,
+        LOCAL_SOURCES["pcg"],
+        RITZ_PER_MEMBER,
+        FLOOR,
+        LOCAL_THETA,
+        seed=LOCAL_SEED,
+    )
+
+    refrozen = freeze_local_prolongator(span, rescaled, DEPTH)
+
+    torch.testing.assert_close(rescaled.to_dense(), reference.to_dense())
+    assert len(refrozen.levels) == len(frozen_fit.levels)
+    for ours, theirs in zip(refrozen.levels, frozen_fit.levels, strict=True):
+        assert torch.equal(ours.aggregate, theirs.aggregate)
+
+
+def test_the_same_seed_gives_the_same_frozen_fit_bit_for_bit(
+    local_construction: list[SmoothedOperator], frozen_fit: FrozenFit
+) -> None:
+    again = fit_frozen_prolongator(
+        local_construction,
+        LOCAL_SOURCES["pcg"],
+        RITZ_PER_MEMBER,
+        FLOOR,
+        LOCAL_THETA,
+        DEPTH,
+        seed=LOCAL_SEED,
+    )
+
+    assert again.stop is frozen_fit.stop
+    assert len(again.levels) == len(frozen_fit.levels)
+    for ours, theirs in zip(again.levels, frozen_fit.levels, strict=True):
+        assert torch.equal(ours.aggregate, theirs.aggregate)
+        assert torch.equal(ours.tentative.col_indices(), theirs.tentative.col_indices())
+        assert torch.equal(ours.tentative.values(), theirs.tentative.values())
+
+
+def test_a_held_out_matrix_of_another_pattern_is_set_up_and_solved(
+    frozen_fit: FrozenFit, other_pattern: torch.Tensor, seeded_vector: Vector
+) -> None:
+    """The size is the contract, not the pattern: the stored aggregates still coarsen it."""
+    preconditioner = frozen_prolongator_amg(frozen_fit).setup(other_pattern)
+    rhs = seeded_vector(other_pattern.shape[0], other_pattern.dtype, 1)
+
+    _, result = pcg(
+        other_pattern,
+        rhs,
+        preconditioner=preconditioner,
+        rtol=SOLVE_RTOL,
+        atol=0.0,
+        maxiter=SOLVE_MAXITER,
+    )
+
+    assert result.converged
+
+
+def test_the_frozen_preconditioner_is_symmetric_positive_definite(
+    frozen_fit: FrozenFit, local_held_out: list[torch.Tensor]
+) -> None:
+    matrix = local_held_out[0]
+    preconditioner = frozen_prolongator_amg(frozen_fit).setup(matrix)
+    identity = torch.eye(matrix.shape[0], dtype=matrix.dtype)
+
+    action = torch.stack([preconditioner.apply(column) for column in identity], dim=1)
+
+    torch.testing.assert_close(action, action.T, atol=SYMMETRY_ATOL, rtol=0)
+    assert torch.linalg.eigvalsh((action + action.T) / 2).min() > 0
 
 
 def test_members_without_a_shared_pattern_are_refused(
@@ -170,11 +256,15 @@ def test_members_without_a_shared_pattern_are_refused(
 def test_frozen_refusals(frozen_fit: FrozenFit, local_held_out: list[torch.Tensor]) -> None:
     strategy = LocalProlongatorCoarsening(frozen_fit)
     matrix = local_held_out[0]
-    with pytest.raises(ValueError, match=r"fitted with"):
-        strategy.build_hierarchy(matrix, LevelCount(N_LEVELS))
+    with pytest.raises(ValueError, match=r"stored levels"):
+        strategy.build_hierarchy(matrix, LevelCount(N_LEVELS + 1))
+    smaller = matrix.to_dense()[:-1, :-1].to_sparse_csr()
+    with pytest.raises(MatrixSizeMismatchError) as size:
+        strategy.build_hierarchy(smaller, frozen_fit.depth)
+    assert (size.value.expected, size.value.shape) == (matrix.shape[0], tuple(smaller.shape))
     with pytest.raises(ValueError, match=r"sparse CSR"):
         strategy.build_hierarchy(matrix.to_dense(), frozen_fit.depth)
     with pytest.raises(ValueError, match=r"at least one"):
-        FrozenFit((), frozen_fit.depth, frozen_fit.stop)
+        FrozenFit((), frozen_fit.stop)
     with pytest.raises(ValueError, match=r"chain"):
-        FrozenFit((frozen_fit.levels[0], frozen_fit.levels[0]), frozen_fit.depth, frozen_fit.stop)
+        FrozenFit((frozen_fit.levels[0], frozen_fit.levels[0]), frozen_fit.stop)
