@@ -5,6 +5,10 @@ Conventional Commit history; versions follow [Semantic Versioning](https://semve
 
 ## [Unreleased]
 
+### Features
+
+- **amg:** `AMGPreconditioner.hierarchy_facts` is the typed record of a set-up hierarchy (`torchalg.multigrid.facts.HierarchyFacts`): rows and nnz per level, finest first, with `operator_complexity` and `grid_complexity` derived from them; it raises before `setup` as `n_levels` does and is read by the `baseline_audit` and `route_a` studies in place of the private prepared hierarchy
+
 ### Breaking changes
 
 - **amg:** Hierarchy depth is a typed rule (`torchalg.multigrid.depth`): `CoarseSizeLimit(max_coarse, max_levels)` coarsens until the coarsest matrix has at most `max_coarse` rows, `LevelCount(levels)` is an exact count

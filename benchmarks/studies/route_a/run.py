@@ -131,12 +131,6 @@ def _elasticity_m(candidates: torch.Tensor, dofs_per_node: int) -> AMGPreconditi
     )
 
 
-def _level_sizes(m: AMGPreconditioner) -> list[int]:
-    hierarchy = m._hierarchy
-    assert hierarchy is not None
-    return [int(level.matrix.shape[0]) for level in hierarchy.levels.levels]
-
-
 def _solve(matrix: torch.Tensor, preconditioner: Preconditioner) -> dict[str, object]:
     """Median-timed PCG, or the native loop's refusal."""
     generator = torch.Generator().manual_seed(RHS_SEED)
@@ -191,7 +185,14 @@ def _fit(
 def _records(problem: Problem) -> Iterator[dict[str, object]]:
     matrix = problem.matrix
     m, m_setup_ms = _timed(lambda: problem.make_m().setup(matrix))
-    cell = asdict(Cell(problem.family, matrix.shape[0], _level_sizes(m), m_setup_ms))
+    cell = asdict(
+        Cell(
+            problem.family,
+            matrix.shape[0],
+            [level.rows for level in m.hierarchy_facts.levels],
+            m_setup_ms,
+        )
+    )
     yield cell | {"arm": "SA"} | _solve(matrix, m)
 
     component = problem.make_m()

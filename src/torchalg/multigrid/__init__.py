@@ -48,6 +48,7 @@ from .depth import (
     ends_without_coarse_node,
     is_stalled,
 )
+from .facts import HierarchyFacts, LevelFacts, hierarchy_facts
 from .hierarchy import (
     Compiled,
     CycleForm,
@@ -137,6 +138,9 @@ __all__ = [
     "DEFAULT_MAX_COARSE",
     "DEFAULT_MAX_LEVELS",
     "HierarchyDepth",
+    "HierarchyFacts",
+    "LevelFacts",
+    "hierarchy_facts",
     "LevelCount",
     "TWO_GRID",
     "coarsens_further",

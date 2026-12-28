@@ -520,6 +520,16 @@ the finest matrix included, for a transfer whose coarse dimension is fixed by co
 (`TWO_GRID`, POD-2G); `AMGPreconditioner` rejects `LevelCount(1)` because it would bypass
 coarsening. `AMGPreconditioner.n_levels` is the realized count, available after `setup`.
 
+`AMGPreconditioner.hierarchy_facts` is the typed record of the hierarchy `setup` built
+(`torchalg.multigrid.facts.HierarchyFacts`): `levels`, one `LevelFacts(rows, nnz)` per level
+matrix, finest first, with `operator_complexity` (`sum nnz_l / nnz_0`) and `grid_complexity`
+(`sum rows_l / rows_0`) derived on every read. `nnz` counts the entries a level product
+touches: the stored entries of a sparse CSR level, `rows * cols` of a dense one. Like
+`n_levels` it raises `PreconditionerNotReadyError` before `setup`. Every preset built on the
+engine has it (SA with a V- or W-cycle, adaptive SA, bootstrap AMG, the learned local
+prolongator, POD-2G); single-level preconditioners have no such accessor, and
+`BootCMatchPreconditioner` composes several hierarchies outside the engine and has none.
+
 Both trees' `AggregationCoarsening` and `TargetDimensionCoarsening` subclass
 `multigrid.aggregation.AggregationCoarseningCore` and `TargetDimensionCoarseningCore`
 (level build, near-null-space handling, theta search); a tree supplies one frozen

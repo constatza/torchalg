@@ -74,7 +74,7 @@ import torch
 
 from benchmarks.harness import require_release_build
 from torchalg import pcg
-from torchalg.multigrid import AMGPreconditioner
+from torchalg.multigrid import AMGPreconditioner, HierarchyFacts, LevelFacts
 from torchalg.multigrid.depth import CoarseSizeLimit
 from torchalg.sparse.preconditioners.amg import adaptive as adaptive_module
 from torchalg.sparse.preconditioners.amg.adaptive import AdaptiveSAPreconditioner
@@ -584,19 +584,10 @@ def build_members(family: Family, size_kdofs: float, seeds: Sequence[int]) -> li
 
 # ---------------------------------------------------------------- measurement
 @dataclass(frozen=True, slots=True)
-class Hierarchy:
-    """Level sizes and complexities of a built hierarchy."""
-
-    sizes: tuple[int, ...]
-    operator_complexity: float
-    grid_complexity: float
-
-
-@dataclass(frozen=True, slots=True)
 class Measured:
     """A cell that ran: medians of setup and solve and the solve outcome."""
 
-    hierarchy: Hierarchy
+    hierarchy: HierarchyFacts
     iterations: int
     setup_ms: float
     solve_ms: float
@@ -641,24 +632,6 @@ def timed_ms(call: Callable[[], object]) -> float:
 
 def median_ms(call: Callable[[], object], repeats: int) -> float:
     return statistics.median(timed_ms(call) for _ in range(repeats))
-
-
-def _csr_nnz(matrix: torch.Tensor) -> int:
-    if matrix.layout == torch.sparse_csr:
-        return int(matrix.values().numel())
-    return int(torch.count_nonzero(matrix))
-
-
-def torch_hierarchy(m: AMGPreconditioner) -> Hierarchy:
-    prepared = m._hierarchy
-    if prepared is None:
-        return Hierarchy((), math.nan, math.nan)
-    matrices = [level.matrix for level in prepared.levels.levels]
-    return _complexities([int(a.shape[0]) for a in matrices], [_csr_nnz(a) for a in matrices])
-
-
-def _complexities(sizes: Sequence[int], nnzs: Sequence[int]) -> Hierarchy:
-    return Hierarchy(tuple(sizes), sum(nnzs) / nnzs[0], sum(sizes) / sizes[0])
 
 
 class PyamgLevel(Protocol):
@@ -754,7 +727,7 @@ def measure_torch(
     solve_ms = median_ms(solve, run.solve_repeats)
     relres = float(torch.linalg.vector_norm(b - member.matrix @ x) / torch.linalg.vector_norm(b))
     return Measured(
-        torch_hierarchy(m),
+        m.hierarchy_facts,
         int(result.iterations),
         statistics.median(times),
         solve_ms,
@@ -871,11 +844,13 @@ def measure_pyamg(
     its = iterations[0]
     solve_ms = median_ms(solve, run.solve_repeats)
     relres = float(np.linalg.norm(b - member.scipy @ x) / np.linalg.norm(b))
-    sizes = [int(level.A.shape[0]) for level in ml.levels]
-    nnzs = [int(sp.csr_matrix(level.A).nnz) for level in ml.levels]
-    return Measured(
-        _complexities(sizes, nnzs), its, statistics.median(times), solve_ms, relres, info == 0
+    facts = HierarchyFacts(
+        tuple(
+            LevelFacts(int(level.A.shape[0]), int(sp.csr_matrix(level.A).nnz))
+            for level in ml.levels
+        )
     )
+    return Measured(facts, its, statistics.median(times), solve_ms, relres, info == 0)
 
 
 # ---------------------------------------------------------------- hygiene
@@ -946,8 +921,8 @@ def cell_record(cell: Cell, outcome: Measured | Failed, peak_mb: float | None) -
             its = outcome.iterations
             return base | {
                 "status": "converged" if outcome.converged else "not-converged",
-                "levels": list(outcome.hierarchy.sizes),
-                "n_levels": len(outcome.hierarchy.sizes),
+                "levels": [level.rows for level in outcome.hierarchy.levels],
+                "n_levels": len(outcome.hierarchy.levels),
                 "operator_complexity": outcome.hierarchy.operator_complexity,
                 "grid_complexity": outcome.hierarchy.grid_complexity,
                 "iterations": its,

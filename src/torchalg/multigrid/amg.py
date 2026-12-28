@@ -47,6 +47,7 @@ from torchalg.utils.device import moved_to
 
 from .cycle import KCycle, cycle_export
 from .depth import TWO_GRID, LevelCount
+from .facts import hierarchy_facts
 from .hierarchy import MultigridHierarchy, PreparedHierarchy, Refused, build_hierarchy
 from .protocols import CompilesCycle
 
@@ -55,6 +56,7 @@ if TYPE_CHECKING:
     from typing import Self
 
     from .depth import HierarchyDepth
+    from .facts import HierarchyFacts
     from .hierarchy import DecidedForm
     from .protocols import CoarseningStrategy, MultigridCycle
 
@@ -289,6 +291,23 @@ class AMGPreconditioner(MatrixSetupPreconditioner, nn.Module):
                 f"{type(self).__name__}.setup() must be called before n_levels is available."
             )
         return len(self._hierarchy.levels.levels)
+
+    @property
+    def hierarchy_facts(self) -> HierarchyFacts:
+        """Rows and entries of every level ``setup()`` built, with the complexities.
+
+        Returns:
+            HierarchyFacts: Per-level sizes, finest first; ``operator_complexity`` and
+                ``grid_complexity`` are derived from them.
+
+        Raises:
+            PreconditionerNotReadyError: If ``setup()`` has not been called.
+        """
+        if self._hierarchy is None:
+            raise PreconditionerNotReadyError(
+                f"{type(self).__name__}.setup() must be called before hierarchy_facts is available."
+            )
+        return hierarchy_facts(self._hierarchy.levels)
 
     @property
     def requires_flexible_cg(self) -> bool:
