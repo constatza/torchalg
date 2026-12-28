@@ -9,9 +9,9 @@ stages:
       size: 151472
     - path: benchmarks/studies/pod_vs_sa/data
       hash: md5
-      md5: 5219d26f5a22dc0f0fcc310b81c16baa.dir
-      size: 1051831
-      nfiles: 8
+      md5: 0034b984c4d0311496735647148ae6c8.dir
+      size: 1094372
+      nfiles: 10
     - path: benchmarks/studies/pod_vs_sa/figures.py
       hash: md5
       md5: 7d921b8c20a3dda25f05d8d2c349e1a1

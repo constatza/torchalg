@@ -243,6 +243,44 @@ a growing `r`, absorbs the `n`-dependence. The total cost is optimal, `O(n)`, on
 iterations stay flat. It loses to tuned SA on the constant factor: its operator complexity is
 about 2× SA's.
 
+### Arm gate: every snapshot source through the packaged fit
+
+`arm_gate.py` at `2ea350f`, rotated anisotropy (eps 1e-3, angle `U(20, 40)`), 8 construction
+members, 5 held-out members, `θ` 0.08, η 0.3, V(2,2), rtol 1e-8, every multilevel arm under
+`CoarseSizeLimit(max_coarse=800, max_levels=10)` at both sizes; every hierarchy stopped on the
+size limit. Min–max over the held-out members; time is setup plus solve, offline fit excluded.
+Another process shared the machine during the run, so the times are upper bounds and only the
+iterations and complexities are exact.
+
+| Arm | 16k its | 16k ms | 16k `C_op` | 64k its | 64k ms | 64k `C_op` |
+|---|---|---|---|---|---|---|
+| POD-CG, global POD two-grid, plain CG errors (10 steps, 64 per member), rank 100 | 256–277 | 152–164 | 1.07 | 627–657 | 3140–3543 | 1.02 |
+| POD-SA, damped block (width 26, 10 sweeps), 16 Ritz per member | 12–21 | 192–323 | 2.63–3.45 | 12–22 | 753–965 | 2.49–2.83 |
+| POD-SA, plain CG errors (10 steps, 64 per member), 16 Ritz per member | 14–23 | 222–294 | 3.34–3.53 | 20–29 | 961–1087 | 3.23–3.60 |
+| POD-SA, PCG errors (10 steps, 64 per member), 2 Ritz per member | 21–41 | 89–397 | 1.83–2.07 | 28–60 | 316–460 | 1.76–2.00 |
+| POD-SA, PCG errors (10 steps, 64 per member), 16 Ritz per member | 11–22 | 183–237 | 2.40–2.98 | 17–31 | 761–1652 | 2.37–2.69 |
+| SA, constant only | 26–58 | 45–87 | 1.27–1.35 | 33–74 | 186–342 | 1.29–1.40 |
+| aSA, 2 candidates, trial V(1,1) | 11–25 | 148–224 | 2.06–2.64 | 15–30 | 1084–1400 | 2.15–2.68 |
+| aSA, 2 candidates, trial V(2,2) | 11–25 | 157–234 | 2.06–2.64 | 14–31 | 1150–2317 | 2.15–2.68 |
+| aSA, 4 candidates, trial V(1,1) | 5–7 | 609–779 | 5.50–7.57 | 6–12 | 3882–11257 | 5.65–7.80 |
+| aSA, 4 candidates, trial V(2,2) | 5–8 | 557–771 | 5.50–7.57 | 6–11 | 12736–25747 | 5.65–7.80 |
+
+- **The pooled span's width sets the result, more than its source.** With 16 Ritz vectors per
+  member (128 columns) the damped block gives 12–21 and 12–22, PCG errors 11–22 and 17–31,
+  plain CG errors 14–23 and 20–29. With 2 per member (16 columns) PCG errors give 21–41 and
+  28–60, close to SA's 26–58 and 33–74. Only the damped block is flat from 16k to 64k.
+- **The 11–16 and 11–17 of section 3's prototype are a different arm.** They come from the
+  prototype's `lsa-fixed`: aggregates and `P0` fitted once on the mean construction matrix and
+  reused for every member. With the same span the prototype's per-member aggregation gave
+  11–20 and 12–20, which the packaged operator reproduces (12–21 and 12–22 here; the member
+  seeds and the pooling differ from the prototype's). The packaged method has no stored
+  aggregates, so it cannot give the `lsa-fixed` numbers with any source.
+- **Against aSA with 2 candidates** (the same level-1 size): the damped arm needs as many or
+  fewer iterations at a lower online time at 64k; aSA with 4 candidates needs 5–12 iterations
+  at an operator complexity of 5.5–7.8.
+- **POD-CG at rank 100** needs 256–277 and 627–657 iterations: a fixed-rank global basis does
+  not hold its iteration count as `n` grows.
+
 ## Open
 
 - S3, the family comparison in dl-experiments, is blocked: the compute machine needs the VPN.
@@ -266,6 +304,7 @@ Every record is in `data/` of this folder or of the study that wrote it, tracked
 | 5 | `data/elast_16_32.txt`, `data/elast_64.txt` | stdout logs of parametric scratch runs |
 | 6 | `../baseline_audit/data/baseline_audit.jsonl` | `benchmarks/studies/baseline_audit` |
 | 7 | `../route_a/data/ladder.jsonl` | `benchmarks/studies/route_a` |
+| arm gate table | `data/arm_gate.jsonl`, `data/arm_gate_runs.log` | `arm_gate.py` with `arm_gate.toml` |
 
 ```
 uv run dvc repro benchmarks/studies/pod_vs_sa/dvc.yaml
