@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 
+from tests.support.depth import capped_at
 from torchalg.preconditioners.implementations.amg import vcycle_amg, wcycle_amg
 
 if TYPE_CHECKING:
@@ -80,7 +81,7 @@ def test_amg_variant_converges(
 
     a = poisson_1d_factory(n)
     b = torch.ones(n, dtype=a.dtype)
-    precond = amg_class(n_levels=n_levels)
+    precond = amg_class(depth=capped_at(n_levels))
     precond.setup(a)
 
     x, info = flexible_cg(a, b, preconditioner=precond, rtol=1e-8, maxiter=200)
@@ -116,9 +117,9 @@ def test_wcycle_iters_not_worse_than_vcycle(
     a = poisson_1d_factory(n)
     b = torch.ones(n, dtype=a.dtype)
 
-    v_precond = vcycle_amg(n_levels=n_levels)
+    v_precond = vcycle_amg(depth=capped_at(n_levels))
     v_precond.setup(a)
-    w_precond = wcycle_amg(n_levels=n_levels)
+    w_precond = wcycle_amg(depth=capped_at(n_levels))
     w_precond.setup(a)
     _, info_v = flexible_cg(a, b, preconditioner=v_precond, rtol=1e-8, maxiter=200)
     _, info_w = flexible_cg(a, b, preconditioner=w_precond, rtol=1e-8, maxiter=200)

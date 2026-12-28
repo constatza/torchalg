@@ -15,7 +15,7 @@ from collections.abc import Callable
 import torch
 
 from benchmarks.algorithms.registry import (
-    AMG_LEVELS,
+    AMG_DEPTH,
     POD_RANK,
     SPARSE_BOOTSTRAP_CAP,
     pod_snapshots,
@@ -25,6 +25,7 @@ from benchmarks.compare import break_even_k
 from benchmarks.harness import time_callable
 from torchalg import pcg
 from torchalg.multigrid import AMGPreconditioner, VCycle
+from torchalg.multigrid.depth import LevelCount
 from torchalg.preconditioners.base import MatrixSetupPreconditioner
 from torchalg.preconditioners.implementations.pod import PODCoarseningStrategy
 from torchalg.sparse.preconditioners.amg.adaptive import AdaptiveSAPreconditioner
@@ -58,7 +59,7 @@ def _pod(case: MatrixCase) -> MatrixSetupPreconditioner:
             n_post=2,
             coarse_solver_factory=dense_lu_coarse_solver,
         ),
-        n_levels=2,
+        depth=LevelCount(2),
         linear=True,
     )
 
@@ -68,7 +69,7 @@ def _methods(case: MatrixCase) -> dict[str, Callable[[], MatrixSetupPrecondition
         "jacobi": JacobiPreconditioner,
         "ic0": IC0Preconditioner,
         "ilu": ILUPreconditioner,
-        "amg": lambda: vcycle_amg(n_levels=AMG_LEVELS, theta=AMG_THETA),
+        "amg": lambda: vcycle_amg(depth=AMG_DEPTH, theta=AMG_THETA),
         "adaptive_sa": AdaptiveSAPreconditioner,
         "pod2g": lambda: _pod(case),
     }

@@ -16,6 +16,7 @@ from itertools import product
 import pytest
 import torch
 
+from tests.support.depth import capped_at
 from torchalg import LoopPolicy, pcg
 from torchalg.preconditioners.base import MatrixSetupPreconditioner
 from torchalg.sparse.kernels import galerkin
@@ -40,7 +41,7 @@ _LAP2D_SIDES = {"n2704": 52}
 _BOX3D_SIDES = {"n2744": 14}
 
 _PRESETS: dict[str, Callable[[], MatrixSetupPreconditioner]] = {
-    "sa": lambda: vcycle_amg(n_levels=_N_LEVELS, theta=_THETA),
+    "sa": lambda: vcycle_amg(depth=capped_at(_N_LEVELS), theta=_THETA),
     "adaptive_sa": lambda: AdaptiveSAPreconditioner(seed=_SEED),
     "bootstrap": lambda: BootstrapAMGPreconditioner(seed=_SEED),
     "bootcmatch": lambda: BootCMatchPreconditioner(seed=_SEED),

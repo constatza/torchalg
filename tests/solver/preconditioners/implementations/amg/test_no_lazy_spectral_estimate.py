@@ -13,6 +13,8 @@ from collections.abc import Callable
 import pytest
 import torch
 
+from tests.support.depth import capped_at
+from torchalg.multigrid.depth import CoarseSizeLimit
 from torchalg.preconditioners.base import MatrixSetupPreconditioner
 from torchalg.preconditioners.implementations.amg import (
     AdaptiveSAPreconditioner,
@@ -34,11 +36,13 @@ type PresetBuilder = Callable[[torch.Tensor], MatrixSetupPreconditioner]
 
 
 def _vcycle(matrix: torch.Tensor) -> MatrixSetupPreconditioner:
-    return vcycle_amg(n_levels=3)
+    return vcycle_amg(depth=capped_at(3))
 
 
 def _adaptive(matrix: torch.Tensor) -> MatrixSetupPreconditioner:
-    return AdaptiveSAPreconditioner(num_candidates=2, max_levels=3, max_coarse=6)
+    return AdaptiveSAPreconditioner(
+        num_candidates=2, depth=CoarseSizeLimit(max_coarse=12, max_levels=3)
+    )
 
 
 def _bootstrap(matrix: torch.Tensor) -> MatrixSetupPreconditioner:
@@ -121,4 +125,4 @@ def test_the_guard_reaches_the_estimator_import_sites(
     forbid_spectral_estimates()
 
     with pytest.raises(AssertionError, match="outside setup"):
-        vcycle_amg(n_levels=3).setup(poisson)
+        vcycle_amg(depth=capped_at(3)).setup(poisson)

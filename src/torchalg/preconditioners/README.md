@@ -77,7 +77,7 @@ vectors of `M A` (`select_ritz` with `Preconditioned`), pooled and QR-orthonorma
 `eta` times the largest singular value of the level) or `NoFloor()` (drop only rounding noise).
 `LocalProlongatorCoarsening(fit)` is a pure `CoarseningStrategy` and `BuildsHierarchy`: it keeps
 no state between levels or matrices, so one instance serves any number of held-out CSR matrices of
-the fit's size; `local_prolongator_amg(fit, n_levels)` wires it into a V-cycle as `vcycle_amg` does.
+the fit's size; `local_prolongator_amg(fit, depth)` wires it into a V-cycle as `vcycle_amg` does.
 The per-aggregate SVD is a batched problem of `m = 1 + (candidate columns)` columns, so no
 randomized SVD is built while `m` stays in the tens. The coarse level is wider than SA's (more than
 one column per aggregate), so operator complexity exceeds SA's at equal aggregation.
@@ -167,7 +167,7 @@ code that wants "algebraically smooth" probe vectors, reusing
 `JacobiSmoother` rather than a second Jacobi-map implementation). Unscaled `Snapshots`
 are the unweighted fit.
 
-`amg.hierarchy.build_hierarchy(matrix, coarsening, n_levels)` is the pure
+`amg.hierarchy.build_hierarchy(matrix, coarsening, depth)` is the pure
 function `AMGPreconditioner` uses to build its levels, so setup code can build
 trial hierarchies without instantiating a preconditioner.
 A strategy implementing `multigrid.BuildsHierarchy` builds the whole hierarchy itself:
@@ -237,8 +237,9 @@ and box3d n = 5k/27k (4 threads) and the fewest PCG iterations on the hard probl
 (n = 5 041: Poisson 7, D·A·D 9, rotated anisotropy 38, jump 330 against Jacobi's
 14/19/85/500). Its `smoother` argument injects another strategy without changing
 setup; there is no `smoother_omega`. Other setup defaults follow
-PyAMG (`theta=0`, `omega=4/3`, `candidate_iters=5`,
-`max_levels=max_coarse=10`).
+PyAMG (`theta=0`, `omega=4/3`, `candidate_iters=5`, `max_levels=10`); `max_coarse=10`
+counts the rows of the finished coarsest matrix (aggregates times `num_candidates`), where
+PyAMG's counts the aggregates, so PyAMG's stop is `CoarseSizeLimit(10 * num_candidates)`.
 All random vectors (including the spectral-radius starts) come from one
 injectable `draw` source, so a run can replay NumPy's stream and be compared
 with PyAMG number for number. Not ported: `improvement_iters`,
@@ -356,11 +357,11 @@ between them and each fine level's block size (one by default). `prepare_hierarc
 prepares a `MultigridBlockSmoother` (`BlockGaussSeidelSmoother`) with
 `prepare_blocks(matrix, block_size)` and every other smoother with `prepare(matrix)`.
 
-`AMGPreconditioner(coarsening, cycle, n_levels, linear)` is configuration only: the
+`AMGPreconditioner(coarsening, cycle, depth, linear)` is configuration only: the
 constructor takes no matrix and builds nothing, and the presets (`vcycle_amg`,
 `wcycle_amg`, `pod2g_preconditioner`, `AdaptiveSAPreconditioner`,
 `BootstrapAMGPreconditioner`) follow, so the typical call is
-`vcycle_amg(n_levels=3).setup(A)`. Its only prepared state is the `PreparedHierarchy`,
+`vcycle_amg(depth=CoarseSizeLimit(max_coarse=500)).setup(A)`. Its only prepared state is the `PreparedHierarchy`,
 whose finest level carries the system matrix (`AMGPreconditioner.matrix` reads it, and
 raises `PreconditionerNotReadyError` before `setup`), so matrix and hierarchy cannot
 disagree. `setup(matrix)` calls `_make_hierarchy(matrix)` unconditionally, prepares the
@@ -368,7 +369,7 @@ result with the cycle, and only then replaces the stored hierarchy, so a failure
 previous matrix and hierarchy. `_make_hierarchy` is the base hook that builds the levels with the
 coarsening strategy; no subclass overrides it. `AdaptiveSAPreconditioner` and
 `BootstrapAMGPreconditioner` instead override `setup`: they run their setup algorithm first
-and `_commit` its realized hierarchy together with `result` and `n_levels` (`result` raises `PreconditionerNotReadyError` before `setup`).
+and `_commit` its realized hierarchy together with `result` (`result` raises `PreconditionerNotReadyError` before `setup`).
 Calling `setup()` again - e.g. after `bind_inputs()` changes an extra input, or to rebind
 to a new/changed matrix - simply rebuilds the hierarchy from scratch. `.to()`/`.double()`
 move the hierarchy (`AMGPreconditioner._apply`) instead of registering one buffer per
@@ -505,10 +506,19 @@ Jacobi and symmetric Gauss-Seidel are safe). Nonsymmetric or stateful custom
 relaxation belongs in a manually wired `AMGPreconditioner(linear=False)` used
 with flexible CG.
 
-AMG hierarchy depth is counted as total levels, including the finest matrix.
-`n_levels=2` is the minimum valid multigrid hierarchy and means one fine level
-plus one coarse level; `n_levels=1` is rejected because it would bypass
-coarsening and reduce to a direct dense solve on the original system.
+AMG hierarchy depth is a `HierarchyDepth` (`torchalg.multigrid.depth`), one of two rules.
+`CoarseSizeLimit(max_coarse, max_levels)` coarsens until the coarsest matrix has at most
+`max_coarse` rows; smoothed aggregation (`vcycle_amg`, `wcycle_amg`), the learned local
+prolongator and adaptive SA take only this rule, because a fixed level count makes the
+dense coarsest solve grow as `c^3` with the fine dimension. `max_coarse` always counts rows
+of the level matrix, never nodes; `max_levels` is a safety cap, and a level whose node count
+is not below its fine level's is dropped and ends the hierarchy, as does a coarse level
+with no strong connection (`NoCoarseNodeError` on the finest level or under a `LevelCount`),
+so the coarsest matrix can stay above `max_coarse`. A matrix already within
+`max_coarse` gives a single level, a direct solve. `LevelCount(levels)` is an exact count,
+the finest matrix included, for a transfer whose coarse dimension is fixed by construction
+(`TWO_GRID`, POD-2G); `AMGPreconditioner` rejects `LevelCount(1)` because it would bypass
+coarsening. `AMGPreconditioner.n_levels` is the realized count, available after `setup`.
 
 Both trees' `AggregationCoarsening` and `TargetDimensionCoarsening` subclass
 `multigrid.aggregation.AggregationCoarseningCore` and `TargetDimensionCoarseningCore`

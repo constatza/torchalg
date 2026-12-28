@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 import torch
 
+from tests.support.depth import capped_at
 from torchalg import LoopPolicy
 from torchalg.deflation import Deflation
 from torchalg.factories import deflated_pcg
@@ -44,7 +45,7 @@ _PRECONDITIONERS: dict[str, Build] = {
     "jacobi": lambda a: JacobiPreconditioner().setup(a),
     "ic0": lambda a: IC0Preconditioner().setup(a),
     "amg_gs": lambda a: vcycle_amg(
-        n_levels=_AMG_LEVELS, theta=_THETA, smoother=GaussSeidelSmoother()
+        depth=capped_at(_AMG_LEVELS), theta=_THETA, smoother=GaussSeidelSmoother()
     ).setup(a),
 }
 

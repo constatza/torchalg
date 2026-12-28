@@ -15,8 +15,10 @@ import pickle
 import pytest
 import torch
 
+from tests.support.depth import capped_at
 from torchalg import flexible_cg
 from torchalg.multigrid import AMGPreconditioner, Compiled, KCycle, KCycleGamma, TorchCycle
+from torchalg.multigrid.depth import LevelCount
 from torchalg.multigrid.hierarchy import TorchCycleCause
 from torchalg.sparse.preconditioners.amg._native_cycle import NativeCycle
 from torchalg.sparse.preconditioners.amg.coarse_solve import dense_lu_coarse_solver
@@ -42,7 +44,7 @@ def matrix(elasticity_2d: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
 def native_amg(elasticity_2d: tuple[torch.Tensor, torch.Tensor]) -> AMGPreconditioner:
     matrix, modes = elasticity_2d
     coarsening = vcycle_amg(
-        n_levels=_N_LEVELS,
+        depth=capped_at(_N_LEVELS),
         theta=0.0,
         candidates=modes,
         dofs_per_node=_ELASTICITY_NODE_DOFS,
@@ -51,7 +53,7 @@ def native_amg(elasticity_2d: tuple[torch.Tensor, torch.Tensor]) -> AMGPrecondit
     amg = AMGPreconditioner(
         coarsening=coarsening,
         cycle=KCycle(BlockGaussSeidelSmoother(), coarse_solver_factory=dense_lu_coarse_solver),
-        n_levels=_N_LEVELS,
+        depth=LevelCount(_N_LEVELS),
     ).setup(matrix)
     assert amg._hierarchy is not None
     assert len(amg._hierarchy.fine) == _N_LEVELS - 1

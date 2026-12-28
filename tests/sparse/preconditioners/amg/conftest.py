@@ -10,6 +10,7 @@ import torch
 import torchalg.sparse.preconditioners.amg  # noqa: F401  (registers the native cycle compiler)
 from tests.multigrid.conftest import StubComponent
 from tests.native.conftest import with_cycle_export
+from tests.support.depth import capped_at
 from torchalg.multigrid import keep_torch_cycle
 from torchalg.preconditioners.base import Placement
 from torchalg.preconditioners.implementations.pod import coarse_only_pod_preconditioner
@@ -25,7 +26,7 @@ if TYPE_CHECKING:
 @pytest.fixture
 def smoothed_aggregation_amg() -> AMGPreconditioner:
     """A two-level sparse smoothed-aggregation V(1,1) AMG with the default Jacobi smoother."""
-    return vcycle_amg(n_levels=2, n_pre=1, n_post=1)
+    return vcycle_amg(depth=capped_at(2), n_pre=1, n_post=1)
 
 
 @pytest.fixture
@@ -60,7 +61,7 @@ def component_pair(
 
     def build(dtype: torch.dtype) -> tuple[AMGPreconditioner, AMGPreconditioner]:
         return (
-            vcycle_amg(n_levels=2, n_pre=1, n_post=1),
+            vcycle_amg(depth=capped_at(2), n_pre=1, n_post=1),
             coarse_only_pod_preconditioner(CoarseBasis(coarse_basis.basis.to(dtype))),
         )
 
@@ -85,7 +86,7 @@ def torch_component_pair(
 ) -> tuple[AMGPreconditioner, AMGPreconditioner]:
     """The ``(AMG, coarse-only POD)`` pair whose cycles keep the torch cycle in float64."""
     return (
-        with_cycle_export(vcycle_amg(n_levels=2, n_pre=1, n_post=1), keep_torch_cycle),
+        with_cycle_export(vcycle_amg(depth=capped_at(2), n_pre=1, n_post=1), keep_torch_cycle),
         with_cycle_export(coarse_only_pod_preconditioner(coarse_basis), keep_torch_cycle),
     )
 

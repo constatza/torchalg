@@ -15,6 +15,7 @@ from typing import TypedDict
 import pytest
 import torch
 
+from torchalg.multigrid.depth import LevelCount
 from torchalg.preconditioners.implementations.amg.coarsening import (
     AggregationCoarsening as DenseAggregationCoarsening,
 )
@@ -117,10 +118,10 @@ class TestCandidateHierarchySparseMatchesDense:
         candidates = poisson_1d_large_candidates if dofs_per_node > 1 else None
         dense = DenseAggregationCoarsening(
             theta=_THETA, omega=_OMEGA, candidates=candidates, dofs_per_node=dofs_per_node
-        ).build_hierarchy(poisson_1d_large_dense, _LEVELS)
+        ).build_hierarchy(poisson_1d_large_dense, LevelCount(_LEVELS))
         sparse = AggregationCoarsening(
             theta=_THETA, omega=_OMEGA, candidates=candidates, dofs_per_node=dofs_per_node
-        ).build_hierarchy(poisson_1d_large_dense.to_sparse_csr(), _LEVELS)
+        ).build_hierarchy(poisson_1d_large_dense.to_sparse_csr(), LevelCount(_LEVELS))
         assert len(sparse.levels) == len(dense.levels) == _LEVELS
         for ours, expected in zip(sparse.levels, dense.levels, strict=True):
             torch.testing.assert_close(ours.matrix.to_dense(), expected.matrix)
@@ -136,10 +137,10 @@ class TestCandidateHierarchySparseMatchesDense:
         """Each scalar tentative basis builds the dense sibling's levels, three deep."""
         dense = DenseAggregationCoarsening(
             theta=_THETA, omega=_OMEGA, tentative=tentative
-        ).build_hierarchy(poisson_1d_large_dense, _LEVELS)
+        ).build_hierarchy(poisson_1d_large_dense, LevelCount(_LEVELS))
         sparse = AggregationCoarsening(
             theta=_THETA, omega=_OMEGA, tentative=tentative
-        ).build_hierarchy(poisson_1d_large_dense.to_sparse_csr(), _LEVELS)
+        ).build_hierarchy(poisson_1d_large_dense.to_sparse_csr(), LevelCount(_LEVELS))
         for ours, expected in zip(sparse.levels, dense.levels, strict=True):
             torch.testing.assert_close(ours.matrix.to_dense(), expected.matrix)
 
@@ -169,5 +170,5 @@ class TestCandidateHierarchySparseMatchesDense:
             poisson_1d_large_csr, NearNullSpace(poisson_1d_large_candidates, 2)
         )
         second, _, _ = coarsening.build_level(first, coarse_candidates)
-        hierarchy = coarsening.build_hierarchy(poisson_1d_large_csr, _LEVELS)
+        hierarchy = coarsening.build_hierarchy(poisson_1d_large_csr, LevelCount(_LEVELS))
         torch.testing.assert_close(hierarchy.coarsest.matrix.to_dense(), second.to_dense())

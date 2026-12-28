@@ -34,6 +34,7 @@ from __future__ import annotations
 import torch
 
 from torchalg.utils.numerics import ZERO_PIVOT_TOL
+from torchalg.utils.tentative import NoCoarseNodeError
 
 
 def strength_ratios(matrix: torch.Tensor) -> torch.Tensor:
@@ -290,10 +291,7 @@ def piecewise_constant_prolongation(
     # that produced ``aggregate`` already synchronized this stage).
     n_coarse = int(aggregate.max().item()) + 1 if aggregate.numel() else 0
     if n_coarse == 0:
-        raise ValueError(
-            "aggregation produced no coarse node: the matrix has no strong connections "
-            "at this level (lower theta)"
-        )
+        raise NoCoarseNodeError
     prolongation = torch.zeros(n, n_coarse, dtype=dtype, device=aggregate.device)
     assigned = aggregate >= 0
     rows = torch.arange(n, device=aggregate.device)[assigned]

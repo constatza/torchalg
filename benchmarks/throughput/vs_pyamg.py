@@ -24,6 +24,7 @@ from benchmarks.cases import MatrixCase, box3d_case, lap2d_case
 from benchmarks.harness import time_callable
 from torchalg import pcg
 from torchalg.multigrid import AMGPreconditioner
+from torchalg.multigrid.depth import CoarseSizeLimit
 from torchalg.preconditioners.base import MatrixSetupPreconditioner
 from torchalg.sparse.preconditioners.amg.adaptive import AdaptiveSAPreconditioner
 from torchalg.sparse.preconditioners.amg.bootcmatch import BootCMatchPreconditioner
@@ -38,6 +39,7 @@ THREADS = 4
 CPU = torch.device("cpu")
 SEED = 0
 AMG_LEVELS = 3
+AMG_DEPTH = CoarseSizeLimit(max_coarse=1, max_levels=AMG_LEVELS)
 AMG_THETA = 0.02
 """Aggregation settings of ``time_to_solution``; ``box3d`` needs the low threshold."""
 
@@ -55,7 +57,7 @@ PYAMG_METHODS: dict[str, PyamgBuild] = {
 }
 
 TORCHALG_METHODS: dict[str, Callable[[], MatrixSetupPreconditioner]] = {
-    "ta SA": lambda: vcycle_amg(n_levels=AMG_LEVELS, theta=AMG_THETA),
+    "ta SA": lambda: vcycle_amg(depth=AMG_DEPTH, theta=AMG_THETA),
     "ta aSA": AdaptiveSAPreconditioner,
     "ta BootCMatch": lambda: BootCMatchPreconditioner(seed=SEED),
     "ta BAMG": lambda: BootstrapAMGPreconditioner(seed=SEED),

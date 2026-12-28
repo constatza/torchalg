@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from torchalg.multigrid.cycle import VCycle, WCycle
+from torchalg.multigrid.depth import LevelCount
 from torchalg.multigrid.hierarchy import (
     MultigridHierarchy,
     PreparedCoarsestLevel,
@@ -63,7 +64,9 @@ class RecordingSmoother:
 
 @pytest.fixture
 def hierarchy(poisson_1d_factory: Callable[[int], torch.Tensor]) -> MultigridHierarchy:
-    return build_hierarchy(poisson_1d_factory(POISSON_SIZE), AggregationCoarsening(), N_LEVELS)
+    return build_hierarchy(
+        poisson_1d_factory(POISSON_SIZE), AggregationCoarsening(), LevelCount(N_LEVELS)
+    )
 
 
 @pytest.fixture

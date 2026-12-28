@@ -57,7 +57,7 @@ def poisson_1d_large_dense(poisson_1d_factory: Callable[[int], torch.Tensor]) ->
     """Dense 64x64 1D Poisson matrix (tridiagonal [-1, 2, -1]).
 
     Large enough to coarsen meaningfully across more than two AMG levels
-    (``poisson_1d_dense``'s 12 dofs collapse too fast for an ``n_levels=3+``
+    (``poisson_1d_dense``'s 12 dofs collapse too fast for a three-level
     hierarchy to stay interesting).
 
     Args:

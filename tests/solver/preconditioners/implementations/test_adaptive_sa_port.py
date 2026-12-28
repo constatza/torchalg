@@ -26,12 +26,14 @@ from pyamg.relaxation.smoothing import change_smoothers
 from pyamg.strength import symmetric_strength_of_connection as pyamg_strength
 from pyamg.util.linalg import approximate_spectral_radius as pyamg_spectral_radius
 
+from tests.support.depth import from_pyamg_adaptive
 from tests.support.pyamg_reference import (
     aggregation_operator,
     pinned_specs,
     replay_draw,
     to_csr,
 )
+from torchalg.multigrid.depth import CoarseSizeLimit
 from torchalg.preconditioners.implementations.amg._node_strength import node_strength
 from torchalg.preconditioners.implementations.amg._presets import prebuilt_cycle
 from torchalg.preconditioners.implementations.amg._prolongation import (
@@ -268,7 +270,9 @@ class TestAdaptiveSolverAgainstPyAMG:
         torch_dtype: torch.dtype,
     ) -> None:
         matrix = request.getfixturevalue(fixture)
-        result = adaptive_sa_hierarchy(matrix, theta=theta, draw=replay_draw(11), **options)
+        result = adaptive_sa_hierarchy(
+            matrix, theta=theta, draw=replay_draw(11), **from_pyamg_adaptive(options)
+        )
         pin = request.node.callspec.id.endswith("pinned-aggregation")
         # PyAMG's standard aggregation depends on the stored column order of its sparse
         # coarse matrices (see adaptive.py), so where that bites the aggregation is pinned.
@@ -306,7 +310,10 @@ class TestAdaptiveSolverAgainstPyAMG:
     def test_aggregation_matches_pyamg_on_sorted_graph(self, aniso_matrix: torch.Tensor) -> None:
         """Level-0 strength graph and a coarse-like graph: ours = PyAMG with sorted indices."""
         result = adaptive_sa_hierarchy(
-            aniso_matrix, theta=0.0, draw=replay_draw(11), max_levels=3, max_coarse=5
+            aniso_matrix,
+            theta=0.0,
+            draw=replay_draw(11),
+            depth=CoarseSizeLimit(max_coarse=5, max_levels=3),
         )
         for strength, aggregate in zip(result.strengths, result.aggregates, strict=True):
             graph = sp.csr_matrix(strength.numpy().astype(float) + np.eye(len(strength)))
@@ -332,8 +339,7 @@ class TestAdaptiveSolverAgainstPyAMG:
             aniso_matrix,
             initial_candidates=initial,
             num_candidates=3,
-            max_levels=3,
-            max_coarse=5,
+            depth=CoarseSizeLimit(max_coarse=15, max_levels=3),
             theta=0.25,
             draw=replay_draw(12),
         )

@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 import torch
 
+from tests.support.depth import capped_at
 from torchalg import LoopPolicy, NativeLoopUnavailable, pcg
 from torchalg.models.execution import RefusalReason
 from torchalg.models.result import SolverResult
@@ -71,7 +72,7 @@ def uncompiled_amg(matrix: torch.Tensor, monkeypatch: pytest.MonkeyPatch) -> Pre
     """An AMG preconditioner set up with no cycle compiler registered: ``Refused``."""
     with monkeypatch.context() as patch:
         patch.setattr(cycle_module, "CYCLE_EXPORT_BY_DEVICE", {})
-        return vcycle_amg(n_levels=2, theta=_THETA).setup(matrix)
+        return vcycle_amg(depth=capped_at(2), theta=_THETA).setup(matrix)
 
 
 @pytest.fixture

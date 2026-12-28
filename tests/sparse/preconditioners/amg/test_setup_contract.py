@@ -16,7 +16,9 @@ from typing import Any
 import pytest
 import torch
 
+from tests.support.depth import capped_at
 from torchalg.multigrid import AMGPreconditioner, VCycle
+from torchalg.multigrid.depth import CoarseSizeLimit, LevelCount
 from torchalg.preconditioners.base import MatrixSetupPreconditioner
 from torchalg.preconditioners.implementations.pod import PODCoarseningStrategy
 from torchalg.sparse.kernels import triangular as triangular_kernel
@@ -70,7 +72,7 @@ def _pod2g(matrix: torch.Tensor, snapshots: torch.Tensor) -> AMGPreconditioner:
             fit_pod(Snapshots(snapshots), FixedRank(_POD_RANK), BasisRoute.SVD)
         ),
         cycle=VCycle(JacobiSmoother(), coarse_solver_factory=dense_lu_coarse_solver),
-        n_levels=2,
+        depth=LevelCount(2),
         linear=True,
     )
 
@@ -83,10 +85,13 @@ def preconditioner_factory(
 ) -> Callable[[torch.Tensor], MatrixSetupPreconditioner]:
     """Unsetup preconditioner builders for every sparse preset that smooths with Jacobi."""
     factories: dict[str, Callable[[torch.Tensor], MatrixSetupPreconditioner]] = {
-        "vcycle_amg": lambda matrix: vcycle_amg(n_levels=3),
-        "wcycle_amg": lambda matrix: wcycle_amg(n_levels=3),
+        "vcycle_amg": lambda matrix: vcycle_amg(depth=capped_at(3)),
+        "wcycle_amg": lambda matrix: wcycle_amg(depth=capped_at(3)),
         "adaptive_sa": lambda matrix: AdaptiveSAPreconditioner(
-            num_candidates=2, candidate_iters=2, max_levels=3, max_coarse=4, seed=0
+            num_candidates=2,
+            candidate_iters=2,
+            depth=CoarseSizeLimit(max_coarse=8, max_levels=3),
+            seed=0,
         ),
         "bootstrap": lambda matrix: BootstrapAMGPreconditioner(
             k_r=6, eta=2, n_bootstrap_cycles=1, nu=3, caliber=3, max_levels=3, max_coarse=4, seed=5
@@ -133,7 +138,7 @@ class TestGaussSeidelSolveWorkIsPrepared:
             return original(*args, **kwargs)
 
         monkeypatch.setattr(triangular_kernel, "level_schedule", counting)
-        preconditioner = vcycle_amg(n_levels=3, smoother=GaussSeidelSmoother())
+        preconditioner = vcycle_amg(depth=capped_at(3), smoother=GaussSeidelSmoother())
         preconditioner.setup(poisson_1d_large_csr)
         built_in_setup = len(calls)
         assert built_in_setup == 0  # unmasked sweeps run on the vendor solves
@@ -193,8 +198,7 @@ class TestSetupStagesPrepareEachMatrixOnce:
             poisson_1d_large_csr,
             num_candidates=3,
             candidate_iters=2,
-            max_levels=3,
-            max_coarse=4,
+            depth=CoarseSizeLimit(max_coarse=12, max_levels=3),
         )
         assert built_matrices
         assert len({id(matrix) for matrix in built_matrices}) == len(built_matrices)
@@ -229,7 +233,10 @@ class TestSetupStagesPrepareEachMatrixOnce:
     ) -> None:
         """Setup relaxation keeps explicit products, so setups are bit-identical across kinds."""
         adaptive_sa_hierarchy(
-            poisson_1d_large_csr, num_candidates=3, candidate_iters=2, max_levels=3, max_coarse=4
+            poisson_1d_large_csr,
+            num_candidates=3,
+            candidate_iters=2,
+            depth=CoarseSizeLimit(max_coarse=12, max_levels=3),
         )
         # Jacobi solve cycle: only the setup stages prepare Gauss-Seidel here.
         BootstrapAMGPreconditioner(

@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 
+from torchalg.multigrid.depth import LevelCount
 from torchalg.preconditioners.base import Placement, PreconditionerContext
 from torchalg.preconditioners.implementations.amg import AMGPreconditioner, JacobiSmoother, VCycle
 from torchalg.preconditioners.implementations.pod import PODCoarseningStrategy
@@ -457,7 +458,7 @@ def pod2g_reference(pod_coarse_basis: CoarseBasis, poisson_1d: torch.Tensor) -> 
     return AMGPreconditioner(
         coarsening=PODCoarseningStrategy(pod_coarse_basis),
         cycle=VCycle(JacobiSmoother(), n_pre=2, n_post=2),
-        n_levels=2,
+        depth=LevelCount(2),
         linear=True,
     ).setup(poisson_1d)
 
@@ -474,7 +475,7 @@ def dense_svd_pod2g_reference(
     return AMGPreconditioner(
         coarsening=PODCoarseningStrategy(CoarseBasis(vh[:10].mT.contiguous())),
         cycle=VCycle(JacobiSmoother(), n_pre=2, n_post=2),
-        n_levels=2,
+        depth=LevelCount(2),
         linear=True,
     ).setup(poisson_1d)
 

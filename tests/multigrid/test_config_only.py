@@ -13,6 +13,7 @@ import pytest
 import torch
 
 from torchalg.multigrid import AMGPreconditioner, VCycle
+from torchalg.multigrid.depth import LevelCount
 from torchalg.preconditioners.base import MatrixSetupPreconditioner, PreconditionerNotReadyError
 from torchalg.preconditioners.implementations import (
     AdaptiveSAPreconditioner,
@@ -64,7 +65,7 @@ def _sparse_pod(snapshots: torch.Tensor) -> MatrixSetupPreconditioner:
             n_post=2,
             coarse_solver_factory=dense_lu_coarse_solver,
         ),
-        n_levels=2,
+        depth=LevelCount(2),
         linear=True,
     )
 
@@ -204,7 +205,7 @@ class _RecordingCoarsening:
 def test_bind_inputs_works_before_setup(poisson_2d: torch.Tensor) -> None:
     coarsening = _RecordingCoarsening(AggregationCoarsening(theta=STRENGTH_THETA))
     preconditioner = AMGPreconditioner(
-        coarsening=coarsening, cycle=VCycle(JacobiSmoother()), n_levels=2
+        coarsening=coarsening, cycle=VCycle(JacobiSmoother()), depth=LevelCount(2)
     )
     positions = torch.zeros(poisson_2d.shape[0], dtype=poisson_2d.dtype)
 

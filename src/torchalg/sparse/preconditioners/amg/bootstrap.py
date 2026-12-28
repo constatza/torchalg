@@ -913,7 +913,6 @@ class BootstrapAMGPreconditioner(AMGPreconditioner):
                 n_pre=n_pre,
                 n_post=n_post,
             ),
-            n_levels=2,
             linear=True,
         )
 
@@ -945,7 +944,6 @@ class BootstrapAMGPreconditioner(AMGPreconditioner):
             raise ValueError("bootstrap AMG setup produced a single level; lower max_coarse")
         self._commit(self._hierarchy_of(result, matrix))
         self._result = result
-        self._n_levels = len(result.matrices)
         return self
 
     @property

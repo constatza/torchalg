@@ -134,7 +134,7 @@ path = "torchalg.sparse.kernels.strength"
 depends_on = ["torchalg.execution", "torchalg.sparse.kernels.diagonal", "torchalg.sparse.kernels.row_max", "torchalg.sparse.kernels.triangular", "torchalg.utils.native", "torchalg.utils.numerics"]
 [[modules]]
 path = "torchalg.sparse.kernels.prolongation"
-depends_on = []
+depends_on = ["torchalg.utils.tentative"]
 [[modules]]
 path = "torchalg.sparse.kernels.depth_neighborhood"
 depends_on = ["torchalg.execution", "torchalg.sparse.kernels.triangular", "torchalg.utils.native"]

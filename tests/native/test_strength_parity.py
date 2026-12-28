@@ -12,7 +12,9 @@ from collections.abc import Callable
 import pytest
 import torch
 
+from tests.support.depth import capped_at
 from torchalg import pcg
+from torchalg.multigrid.depth import CoarseSizeLimit, LevelCount
 from torchalg.multigrid.hierarchy import build_hierarchy
 from torchalg.sparse.kernels import strength as strength_module
 from torchalg.sparse.kernels.prolongation import sparse_piecewise_constant_prolongation
@@ -226,16 +228,20 @@ def _iterations(matrix: torch.Tensor, preconditioner) -> int:
 
 
 def _sa_hierarchy(matrix: torch.Tensor, theta: float) -> list[tuple[int, int]]:
-    hierarchy = build_hierarchy(matrix, AggregationCoarsening(theta=theta), n_levels=_N_LEVELS)
+    hierarchy = build_hierarchy(
+        matrix, AggregationCoarsening(theta=theta), depth=LevelCount(_N_LEVELS)
+    )
     return _levels([level.matrix for level in hierarchy.levels])
 
 
 def _sa_cycle(factory: Callable[..., object], matrix: torch.Tensor, theta: float) -> int:
-    return _iterations(matrix, factory(theta=theta, n_levels=_N_LEVELS))
+    return _iterations(matrix, factory(theta=theta, depth=capped_at(_N_LEVELS)))
 
 
 def _adaptive(matrix: torch.Tensor, theta: float) -> tuple[list[tuple[int, int]], int]:
-    preconditioner = AdaptiveSAPreconditioner(theta=theta, max_coarse=50, seed=3)
+    preconditioner = AdaptiveSAPreconditioner(
+        theta=theta, depth=CoarseSizeLimit(max_coarse=50), seed=3
+    )
     iterations = _iterations(matrix, preconditioner)
     assert preconditioner._result is not None
     return _levels(list(preconditioner._result.matrices)), iterations

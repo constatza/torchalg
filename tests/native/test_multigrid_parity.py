@@ -22,6 +22,7 @@ from functools import partial
 import pytest
 import torch
 
+from tests.support.depth import capped_at
 from torchalg import LoopPolicy, NativeLoopUnavailable, _native_pcg, flexible_cg, pcg
 from torchalg.models.execution import NativeApply, NativeLoop, RefusalReason
 from torchalg.models.result import SolverResult
@@ -103,7 +104,7 @@ def rhs(matrix: torch.Tensor) -> torch.Tensor:
 def _gauss_seidel_amg(
     preset: Preset, matrix: torch.Tensor, gauss_seidel: GaussSeidelKind
 ) -> AMGPreconditioner:
-    return preset(n_levels=_N_LEVELS, theta=_THETA, smoother=gauss_seidel()).setup(matrix)
+    return preset(depth=capped_at(_N_LEVELS), theta=_THETA, smoother=gauss_seidel()).setup(matrix)
 
 
 def _hierarchy(preconditioner: AMGPreconditioner) -> PreparedHierarchy:
@@ -135,7 +136,7 @@ def native_amg(
 def torch_amg(
     preset: Preset, matrix: torch.Tensor, gauss_seidel: GaussSeidelKind
 ) -> AMGPreconditioner:
-    unset = preset(n_levels=_N_LEVELS, theta=_THETA, smoother=gauss_seidel())
+    unset = preset(depth=capped_at(_N_LEVELS), theta=_THETA, smoother=gauss_seidel())
     preconditioner = with_cycle_export(unset, keep_torch_cycle).setup(matrix)
     assert isinstance(_hierarchy(preconditioner).form, TorchCycle)
     return preconditioner
@@ -151,7 +152,7 @@ def v_native_amg(matrix: torch.Tensor, gauss_seidel: GaussSeidelKind) -> AMGPrec
 
 @pytest.fixture
 def v_torch_amg(matrix: torch.Tensor, gauss_seidel: GaussSeidelKind) -> AMGPreconditioner:
-    unset = vcycle_amg(n_levels=_N_LEVELS, theta=_THETA, smoother=gauss_seidel())
+    unset = vcycle_amg(depth=capped_at(_N_LEVELS), theta=_THETA, smoother=gauss_seidel())
     preconditioner = with_cycle_export(unset, keep_torch_cycle).setup(matrix)
     assert isinstance(_hierarchy(preconditioner).form, TorchCycle)
     return preconditioner
@@ -167,7 +168,7 @@ def one_native(matrix: torch.Tensor) -> AMGPreconditioner:
 
 @pytest.fixture
 def one_torch(matrix: torch.Tensor) -> AMGPreconditioner:
-    unset = vcycle_amg(n_levels=_N_LEVELS, theta=_THETA, smoother=GaussSeidelSmoother())
+    unset = vcycle_amg(depth=capped_at(_N_LEVELS), theta=_THETA, smoother=GaussSeidelSmoother())
     preconditioner = with_cycle_export(unset, keep_torch_cycle).setup(matrix)
     assert isinstance(_hierarchy(preconditioner).form, TorchCycle)
     return preconditioner
@@ -197,7 +198,7 @@ def test_one_apply_matches_the_torch_cycle_at_10k(lap2d_10k_csr: torch.Tensor) -
     rhs_10k = torch.rand(lap2d_10k_csr.shape[0], generator=generator, dtype=torch.float64)
     native_amg = _gauss_seidel_amg(vcycle_amg, lap2d_10k_csr, GaussSeidelSmoother)
     assert _is_native(_hierarchy(native_amg))
-    unset = vcycle_amg(n_levels=_N_LEVELS, theta=_THETA, smoother=GaussSeidelSmoother())
+    unset = vcycle_amg(depth=capped_at(_N_LEVELS), theta=_THETA, smoother=GaussSeidelSmoother())
     torch_amg = with_cycle_export(unset, keep_torch_cycle).setup(lap2d_10k_csr)
 
     assert _relative(native_amg.apply(rhs_10k), torch_amg.apply(rhs_10k)) <= _REL_TOL
@@ -256,7 +257,9 @@ def test_other_cycle_shape_has_no_native_export(
     """A W-cycle over the V-cycle's levels: neither the PCG export nor a direct apply takes it."""
     hierarchy = _hierarchy(one_native)
     assert _native_cycle(hierarchy).shape.gamma == VGamma()
-    other = wcycle_amg(n_levels=_N_LEVELS, theta=_THETA, smoother=GaussSeidelSmoother())._cycle
+    other = wcycle_amg(
+        depth=capped_at(_N_LEVELS), theta=_THETA, smoother=GaussSeidelSmoother()
+    )._cycle
     with pytest.raises(NativeLoopUnavailable) as raised:
         other.apply(hierarchy, rhs)
     assert raised.value.reason is RefusalReason.NO_EXPORT

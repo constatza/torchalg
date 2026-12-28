@@ -10,8 +10,8 @@ import pytest
 from benchmarks.studies.baseline_audit.run import AuditConfig, parse_config
 
 OUTPUT_NAME = "audit.jsonl"
-THREE_LEVEL_MAX_ROWS = 20
-"""Coarsest size at which the toy members get two aggregation levels, kept by the adaptive setup."""
+THREE_LEVEL_MAX_ROWS = 80
+"""Coarsest rows at which the toy members get two aggregation levels with four candidates."""
 TOY_CONFIG = f"""
 [run]
 output = "{OUTPUT_NAME}"

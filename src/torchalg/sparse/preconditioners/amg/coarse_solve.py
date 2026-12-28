@@ -4,8 +4,8 @@
 everywhere except the coarsest-level solve, which they obtain from an injectable
 ``CoarseSolverFactory`` (see ``torchalg.multigrid.coarse_solve``). The factories here are
 the one deliberate, intentional sparse-aware branch in this whole sparse AMG tree: the
-coarsest level is small by construction (bounded coarsening ratio over ``n_levels - 1``
-steps), so densifying just that one matrix - once, when the hierarchy is prepared, not on
+coarsest level is small by construction (a ``CoarseSizeLimit`` bounds its rows, a
+``LevelCount`` its coarsening steps), so densifying just that one matrix - once, when the hierarchy is prepared, not on
 every cycle - for the dense factorization is the correct, narrow adapter, not a violation
 of the sparse/dense separation (the sparse tree never imports the dense tree,
 enforced by ``tach.toml``). PyTorch has no

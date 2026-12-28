@@ -19,6 +19,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from tests.support.depth import capped_at
 from torchalg import pcg
 from torchalg.multigrid import AMGPreconditioner
 from torchalg.preconditioners.implementations.amg import variants as dense_variants
@@ -54,7 +55,7 @@ class TestSparseVCycleAMGMultiLevel:
         the hierarchy itself never stores a dense matrix.
         """
         factory = getattr(sparse_variants, preset_name)
-        precond = factory(n_levels=_N_LEVELS)
+        precond = factory(depth=capped_at(_N_LEVELS))
         precond.setup(poisson_1d_large_csr)
         precond.apply(torch.ones(poisson_1d_large_csr.shape[0], dtype=poisson_1d_large_csr.dtype))
 
@@ -76,9 +77,9 @@ class TestSparseVCycleAMGMultiLevel:
         dense_factory = getattr(dense_variants, preset_name)
         sparse_factory = getattr(sparse_variants, preset_name)
 
-        dense_precond = dense_factory(n_levels=_N_LEVELS)
+        dense_precond = dense_factory(depth=capped_at(_N_LEVELS))
         dense_precond.setup(poisson_1d_large_dense)
-        sparse_precond = sparse_factory(n_levels=_N_LEVELS)
+        sparse_precond = sparse_factory(depth=capped_at(_N_LEVELS))
         sparse_precond.setup(poisson_1d_large_csr)
 
         expected = dense_precond.apply(rhs)
@@ -106,8 +107,10 @@ class TestNearNullSpace:
         self, scaled_poisson_2d_csr: torch.Tensor
     ) -> None:
         """Relaxing the constant on ``A x = 0`` finds ``D^-1 1``: far fewer iterations."""
-        improved = sparse_variants.vcycle_amg(n_levels=_N_LEVELS, theta=0.02)
-        constant = sparse_variants.vcycle_amg(n_levels=_N_LEVELS, theta=0.02, improve_candidates=0)
+        improved = sparse_variants.vcycle_amg(depth=capped_at(_N_LEVELS), theta=0.02)
+        constant = sparse_variants.vcycle_amg(
+            depth=capped_at(_N_LEVELS), theta=0.02, improve_candidates=0
+        )
         improved_iterations = self._iterations(
             scaled_poisson_2d_csr, improved.setup(scaled_poisson_2d_csr)
         )
@@ -122,9 +125,9 @@ class TestNearNullSpace:
         """Elasticity: the three rigid-body modes beat PyAMG's default per-dof constants."""
         matrix, modes = elasticity_2d
         rigid = sparse_variants.vcycle_amg(
-            n_levels=_N_LEVELS, theta=0.0, candidates=modes, dofs_per_node=2
+            depth=capped_at(_N_LEVELS), theta=0.0, candidates=modes, dofs_per_node=2
         )
-        blocks = sparse_variants.vcycle_amg(n_levels=_N_LEVELS, theta=0.0, dofs_per_node=2)
+        blocks = sparse_variants.vcycle_amg(depth=capped_at(_N_LEVELS), theta=0.0, dofs_per_node=2)
         assert self._iterations(matrix, rigid.setup(matrix)) < self._iterations(
             matrix, blocks.setup(matrix)
         )

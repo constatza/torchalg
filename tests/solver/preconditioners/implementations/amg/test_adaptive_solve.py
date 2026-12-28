@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from tests.support.matvec_counter import MatvecCounter
+from torchalg.multigrid.depth import CoarseSizeLimit
 from torchalg.preconditioners.implementations.amg import adaptive
 from torchalg.preconditioners.implementations.amg._presets import seeded_draw
 from torchalg.preconditioners.implementations.amg.adaptive import (
@@ -23,7 +24,9 @@ _CYCLES = 3
 @pytest.fixture
 def levels(poisson_1d_factory: Callable[[int], torch.Tensor]) -> list[_Level]:
     matrix = poisson_1d_factory(64)
-    params = _Params(0.0, 4.0 / 3.0, 2, 3, 4, seeded_draw(0))
+    params = _Params(
+        0.0, 4.0 / 3.0, 2, CoarseSizeLimit(max_coarse=4, max_levels=3), 1, seeded_draw(0)
+    )
     candidates = torch.ones(matrix.shape[0], 1, dtype=matrix.dtype)
     return _smoothed_aggregation_levels(matrix, candidates, params, None)
 

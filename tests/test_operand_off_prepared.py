@@ -12,6 +12,7 @@ from collections.abc import Callable
 import pytest
 import torch
 
+from tests.support.depth import capped_at
 from torchalg.models.execution import NativeLoopUnavailable, RefusalReason
 from torchalg.multigrid import Compiled
 from torchalg.sparse.kernels.triangular import NativeTriangularSolve
@@ -55,7 +56,7 @@ def test_gauss_seidel_refuses_float32_operand(
 def test_compiled_cycle_refuses_float32_operand(
     csr_float64: torch.Tensor, rhs_float32: torch.Tensor
 ) -> None:
-    amg = vcycle_amg(n_levels=2).setup(csr_float64)
+    amg = vcycle_amg(depth=capped_at(2)).setup(csr_float64)
     assert amg._hierarchy is not None
     assert isinstance(amg._hierarchy.form, Compiled)
     with pytest.raises(NativeLoopUnavailable) as error:

@@ -8,8 +8,8 @@ class commits to dense or sparse storage; see ``torchalg.multigrid``'s
 package docstring.
 
 Lifecycle and state design:
-    The constructor takes configuration only (coarsening strategy, cycle, level
-    count); ``setup(matrix)`` is the one mutating verb that binds a matrix and
+    The constructor takes configuration only (coarsening strategy, cycle, depth
+    rule); ``setup(matrix)`` is the one mutating verb that binds a matrix and
     builds the prepared hierarchy. The prepared ``PreparedHierarchy`` is the
     whole prepared state - its finest level already carries the system matrix, so
     matrix and hierarchy cannot disagree and a failed ``setup`` leaves both
@@ -46,6 +46,7 @@ from torchalg.utils import native
 from torchalg.utils.device import moved_to
 
 from .cycle import KCycle, cycle_export
+from .depth import TWO_GRID, LevelCount
 from .hierarchy import MultigridHierarchy, PreparedHierarchy, Refused, build_hierarchy
 from .protocols import CompilesCycle
 
@@ -53,8 +54,12 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import Self
 
+    from .depth import HierarchyDepth
     from .hierarchy import DecidedForm
     from .protocols import CoarseningStrategy, MultigridCycle
+
+
+_MIN_AMG_LEVELS = 2
 
 
 class AMGPreconditioner(MatrixSetupPreconditioner, nn.Module):
@@ -75,7 +80,7 @@ class AMGPreconditioner(MatrixSetupPreconditioner, nn.Module):
 
     Cost:
         Format-agnostic: the formulas hold for any injected coarsening and cycle, with ``N``
-        = ``n_levels``, ``z_l`` the stored entries of level ``l`` (``n_l^2`` when a dense
+        the realized level count, ``z_l`` the stored entries of level ``l`` (``n_l^2`` when a dense
         ``CoarseningStrategy`` keeps every level a dense ``torch.Tensor``, so a level matvec
         is ``2 n_l^2 k`` regardless of the fine matrix's sparsity; ``nnz(A_l)`` when a sparse
         one keeps the non-coarsest levels sparse CSR and only the coarsest solve densifies,
@@ -126,8 +131,9 @@ class AMGPreconditioner(MatrixSetupPreconditioner, nn.Module):
         coarsening (CoarseningStrategy): Strategy that builds each coarse
             level.
         cycle (MultigridCycle): Multigrid cycle to apply as preconditioner.
-        n_levels (int): Total number of levels; must be at least 2
-            (2 = one coarse grid).
+        depth (HierarchyDepth): When coarsening stops: ``LevelCount`` (at least 2; the
+            default ``TWO_GRID`` is one coarse grid) or ``CoarseSizeLimit`` (rows of the
+            coarsest matrix).
         linear (bool): Whether the preconditioner is linear (False for
             neural AMG). A ``KCycle`` is nonlinear whatever this says. Controls
             ``requires_flexible_cg``.
@@ -141,7 +147,7 @@ class AMGPreconditioner(MatrixSetupPreconditioner, nn.Module):
         self,
         coarsening: CoarseningStrategy,
         cycle: MultigridCycle,
-        n_levels: int = 2,
+        depth: HierarchyDepth = TWO_GRID,
         linear: bool = True,
     ) -> None:
         """Store the coarsening and cycle strategies; no matrix is bound until ``setup()``.
@@ -151,18 +157,20 @@ class AMGPreconditioner(MatrixSetupPreconditioner, nn.Module):
                 coarse level.
             cycle (MultigridCycle): Multigrid cycle to apply as
                 preconditioner.
-            n_levels (int): Total number of levels; must be at least 2
-                (2 = one coarse grid).
+            depth (HierarchyDepth): When coarsening stops.
             linear (bool): Whether the preconditioner is linear (False for
                 neural AMG). Controls ``requires_flexible_cg``.
+
+        Raises:
+            ValueError: If ``depth`` is a ``LevelCount`` below 2 (a direct solve, not AMG).
         """
         nn.Module.__init__(self)
-        if n_levels < 2:
-            raise ValueError("n_levels must be at least 2 for AMG coarsening.")
+        if isinstance(depth, LevelCount) and depth.levels < _MIN_AMG_LEVELS:
+            raise ValueError("a LevelCount depth must be at least 2 levels for AMG coarsening.")
         self._coarsening = coarsening
         self._cycle = cycle
         self.placement = cycle.placement
-        self._n_levels = n_levels
+        self._depth = depth
         self._linear = linear
         self._hierarchy: PreparedHierarchy | None = None
 
@@ -267,12 +275,20 @@ class AMGPreconditioner(MatrixSetupPreconditioner, nn.Module):
 
     @property
     def n_levels(self) -> int:
-        """Total number of multigrid levels.
+        """Number of levels of the hierarchy ``setup()`` built.
 
         Returns:
-            int: The level count passed at construction.
+            int: The realized level count, the finest included.
+
+        Raises:
+            PreconditionerNotReadyError: If ``setup()`` has not been called (under a
+                ``CoarseSizeLimit`` the count depends on the matrix).
         """
-        return self._n_levels
+        if self._hierarchy is None:
+            raise PreconditionerNotReadyError(
+                f"{type(self).__name__}.setup() must be called before n_levels is available."
+            )
+        return len(self._hierarchy.levels.levels)
 
     @property
     def requires_flexible_cg(self) -> bool:
@@ -398,7 +414,7 @@ class AMGPreconditioner(MatrixSetupPreconditioner, nn.Module):
         Returns:
             MultigridHierarchy: Levels built by the coarsening strategy.
         """
-        return build_hierarchy(matrix, self._coarsening, self._n_levels)
+        return build_hierarchy(matrix, self._coarsening, self._depth)
 
     def __str__(self) -> str:
         """Human-readable structural summary.
@@ -407,8 +423,9 @@ class AMGPreconditioner(MatrixSetupPreconditioner, nn.Module):
         uniformly. Feature-specific presets may override this presentation.
 
         Returns:
-            str: e.g. ``AMG(n_levels=2, AggregationCoarsening(theta=0.25, omega=0.67))``.
+            str: e.g. ``AMG(n_levels=2, AggregationCoarsening(theta=0.25, omega=0.67))`` or
+                ``AMG(max_coarse=10, max_levels=10, AggregationCoarsening(...))``.
         """
-        return f"AMG(n_levels={self._n_levels}, {self._coarsening})"
+        return f"AMG({self._depth}, {self._coarsening})"
 
     # Private ------------------------------------------------------------------

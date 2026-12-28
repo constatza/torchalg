@@ -20,6 +20,7 @@ from types import MappingProxyType
 import pytest
 import torch
 
+from tests.support.depth import capped_at
 from torchalg import LoopPolicy, NativeLoopUnavailable, _native_pcg, flexible_cg, pcg
 from torchalg.models.execution import NativeApply, NativeLoop, RefusalReason
 from torchalg.multigrid import (
@@ -61,8 +62,8 @@ type Build = Callable[[torch.Tensor, CycleExport], AMGPreconditioner]
 
 
 _PRESETS: dict[str, Callable[[], AMGPreconditioner]] = {
-    "aggregation_v": lambda: vcycle_amg(n_levels=_N_LEVELS, theta=_THETA),
-    "aggregation_w": lambda: wcycle_amg(n_levels=_N_LEVELS, theta=_THETA),
+    "aggregation_v": lambda: vcycle_amg(depth=capped_at(_N_LEVELS), theta=_THETA),
+    "aggregation_w": lambda: wcycle_amg(depth=capped_at(_N_LEVELS), theta=_THETA),
     "adaptive_sa": AdaptiveSAPreconditioner,
     # The default delta (0.7) leaves the 6^3 box a single level; 0.5 coarsens it.
     "bootstrap": lambda: BootstrapAMGPreconditioner(delta=0.5),

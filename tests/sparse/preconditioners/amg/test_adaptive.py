@@ -16,6 +16,7 @@ import pytest
 import torch
 
 from tests.support.matvec_counter import MatvecCounter
+from torchalg.multigrid.depth import CoarseSizeLimit
 from torchalg.preconditioners.implementations.amg.adaptive import (
     AdaptiveSAPreconditioner as DenseAdaptiveSAPreconditioner,
 )
@@ -59,16 +60,14 @@ class TestAdaptiveSAHierarchyMatchesDense:
             poisson_1d_large_dense,
             num_candidates=2,
             candidate_iters=2,
-            max_levels=3,
-            max_coarse=4,
+            depth=CoarseSizeLimit(max_coarse=8, max_levels=3),
             draw=seeded_draw_factory(0),
         )
         sparse_result = adaptive_sa_hierarchy(
             sparse_matrix,
             num_candidates=2,
             candidate_iters=2,
-            max_levels=3,
-            max_coarse=4,
+            depth=CoarseSizeLimit(max_coarse=8, max_levels=3),
             draw=seeded_draw_factory(0),
         )
 
@@ -98,16 +97,14 @@ class TestAdaptiveSAHierarchyMatchesDense:
             poisson_2d_dense,
             num_candidates=2,
             candidate_iters=2,
-            max_levels=2,
-            max_coarse=2,
+            depth=CoarseSizeLimit(max_coarse=4, max_levels=2),
             draw=seeded_draw_factory(1),
         )
         sparse_result = adaptive_sa_hierarchy(
             sparse_matrix,
             num_candidates=2,
             candidate_iters=2,
-            max_levels=2,
-            max_coarse=2,
+            depth=CoarseSizeLimit(max_coarse=4, max_levels=2),
             draw=seeded_draw_factory(1),
         )
 
@@ -133,16 +130,14 @@ class TestAdaptiveSAPreconditionerMatchesDense:
         dense_preconditioner = DenseAdaptiveSAPreconditioner(
             num_candidates=2,
             candidate_iters=2,
-            max_levels=3,
-            max_coarse=4,
+            depth=CoarseSizeLimit(max_coarse=8, max_levels=3),
             draw=seeded_draw_factory(0),
         )
         dense_preconditioner.setup(poisson_1d_large_dense)
         sparse_preconditioner = AdaptiveSAPreconditioner(
             num_candidates=2,
             candidate_iters=2,
-            max_levels=3,
-            max_coarse=4,
+            depth=CoarseSizeLimit(max_coarse=8, max_levels=3),
             draw=seeded_draw_factory(0),
         )
         sparse_preconditioner.setup(sparse_matrix)
@@ -153,7 +148,9 @@ class TestAdaptiveSAPreconditionerMatchesDense:
 
     def test_raises_on_single_level(self, poisson_1d_dense: torch.Tensor) -> None:
         sparse_matrix = poisson_1d_dense.to_sparse_csr()
-        preconditioner = AdaptiveSAPreconditioner(max_coarse=poisson_1d_dense.shape[0])
+        preconditioner = AdaptiveSAPreconditioner(
+            depth=CoarseSizeLimit(max_coarse=poisson_1d_dense.shape[0])
+        )
         with pytest.raises(ValueError):
             preconditioner.setup(sparse_matrix)
 
@@ -171,8 +168,8 @@ class TestSolveMatvecs:
             0.0,
             4.0 / 3.0,
             2,
-            3,
-            4,
+            CoarseSizeLimit(max_coarse=4, max_levels=3),
+            1,
             seeded_draw(0),
             gauss_seidel=gauss_seidel,
             transfers=TransferOperatorMemo(),

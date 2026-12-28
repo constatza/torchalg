@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 
+from tests.support.depth import capped_at
 from torchalg.multigrid.amg import AMGPreconditioner
 from torchalg.preconditioners.base import Linearity, Preconditioner
 from torchalg.preconditioners.implementations.amg.variants import vcycle_amg
@@ -1103,7 +1104,7 @@ def nonlinear_preconditioner() -> CallablePreconditioner:
 @pytest.fixture
 def laplacian_2d_vcycle(laplacian_2d: torch.Tensor) -> AMGPreconditioner:
     """Two-level SA-AMG V-cycle (symmetric Jacobi smoothing) set up on ``laplacian_2d``."""
-    return vcycle_amg(n_levels=2).setup(laplacian_2d)
+    return vcycle_amg(depth=capped_at(2)).setup(laplacian_2d)
 
 
 @pytest.fixture(

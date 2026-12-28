@@ -17,6 +17,7 @@ from torchalg.multigrid import (
     WCycle,
     export_registered,
 )
+from torchalg.multigrid.depth import LevelCount
 from torchalg.preconditioners.base import MatrixSetupPreconditioner
 from torchalg.preconditioners.implementations.pod import PODCoarseningStrategy
 from torchalg.sparse.preconditioners.amg.coarse_solve import dense_lu_coarse_solver
@@ -310,7 +311,10 @@ def pod2g(pod_basis: CoarseBasis) -> Pod2gBuild:
             export=export,
         )
         return AMGPreconditioner(
-            coarsening=PODCoarseningStrategy(pod_basis), cycle=cycle, n_levels=2, linear=True
+            coarsening=PODCoarseningStrategy(pod_basis),
+            cycle=cycle,
+            depth=LevelCount(2),
+            linear=True,
         ).setup(matrix)
 
     return build

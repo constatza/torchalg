@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.support.depth import capped_at
 from torchalg.preconditioners.base import Identity, Linearity, Preconditioner
 from torchalg.preconditioners.implementations import JacobiPreconditioner
 from torchalg.preconditioners.implementations.callable import CallablePreconditioner
@@ -265,7 +266,7 @@ def _generator_composite(csr: torch.Tensor) -> Preconditioner:
     """``B_TL`` (an SA V-cycle smoother around a random rank-4 coarse correction) on ``csr``."""
     generator = torch.Generator().manual_seed(GENERATOR_SEED)
     basis = torch.randn(csr.shape[0], GENERATOR_COARSE_RANK, dtype=csr.dtype, generator=generator)
-    relaxation = vcycle_amg(n_levels=2, n_pre=1, n_post=1)
+    relaxation = vcycle_amg(depth=capped_at(2), n_pre=1, n_post=1)
     return smoothed_pod_preconditioner(relaxation, CoarseBasis(basis)).setup(csr)
 
 
@@ -274,7 +275,7 @@ _NATIVE_PRECONDITIONERS = {
     "jacobi": lambda csr: SparseJacobi().setup(csr),
     "ic0": lambda csr: IC0Preconditioner().setup(csr),
     "ilu": lambda csr: ILUPreconditioner().setup(csr),
-    "amg": lambda csr: vcycle_amg(n_levels=2, n_pre=1, n_post=1).setup(csr),
+    "amg": lambda csr: vcycle_amg(depth=capped_at(2), n_pre=1, n_post=1).setup(csr),
     "composite": _generator_composite,
 }
 
@@ -353,7 +354,9 @@ def local_construction() -> list[SmoothedOperator]:
     for ratio in LOCAL_CONSTRUCTION_RATIOS:
         matrix = anisotropic_matrix(ratio)
         members.append(
-            SmoothedOperator(matrix, vcycle_amg(theta=LOCAL_THETA, n_levels=3).setup(matrix))
+            SmoothedOperator(
+                matrix, vcycle_amg(theta=LOCAL_THETA, depth=capped_at(3)).setup(matrix)
+            )
         )
     return members
 

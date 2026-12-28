@@ -15,6 +15,7 @@ from collections.abc import Callable
 import pytest
 import torch
 
+from tests.support.depth import capped_at
 from torchalg import LoopPolicy, pcg
 from torchalg.models.execution import NativeApply, NativeLoop
 from torchalg.multigrid import (
@@ -54,7 +55,7 @@ def build(elasticity_2d: tuple[torch.Tensor, torch.Tensor]) -> Build:
 
     def make(export: CycleExport) -> AMGPreconditioner:
         preconditioner = vcycle_amg(
-            n_levels=_N_LEVELS,
+            depth=capped_at(_N_LEVELS),
             theta=0.0,
             candidates=modes,
             dofs_per_node=_ELASTICITY_NODE_DOFS,

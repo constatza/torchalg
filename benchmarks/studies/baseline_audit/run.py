@@ -75,6 +75,7 @@ import torch
 from benchmarks.harness import require_release_build
 from torchalg import pcg
 from torchalg.multigrid import AMGPreconditioner
+from torchalg.multigrid.depth import CoarseSizeLimit
 from torchalg.sparse.preconditioners.amg import adaptive as adaptive_module
 from torchalg.sparse.preconditioners.amg.adaptive import AdaptiveSAPreconditioner
 from torchalg.sparse.preconditioners.amg.smoothers import GaussSeidelMemo
@@ -84,8 +85,8 @@ from torchalg.utils.weak_cache import _clear_live_memos
 type JsonValue = str | int | float | bool | None | list[JsonValue] | dict[str, JsonValue]
 type Record = dict[str, JsonValue]
 
-TRIAL_DEPTH = 8
-"""Deepest SA hierarchy tried (untimed) to learn the level sizes before choosing the depth."""
+MAX_LEVELS = 10
+"""Level cap of every arm; the coarsest-size limit is what stops the coarsening."""
 RSS_POLL_S = 0.02
 EXIT_OK = 0
 EXIT_CELL_FAILED = 1
@@ -687,20 +688,6 @@ def rhs_for(n: int, seed: int) -> np.ndarray:
     return torch.randn(n, dtype=torch.float64, generator=generator).numpy()
 
 
-def sa_levels(make: Callable[[int], AMGPreconditioner], matrix: torch.Tensor, max_rows: int) -> int:
-    """Fewest levels whose coarsest has at most ``max_rows`` rows, learned from one deep trial."""
-    for depth in range(TRIAL_DEPTH, 1, -1):
-        try:
-            sizes = list(torch_hierarchy(make(depth).setup(matrix)).sizes)
-            break
-        except ValueError, torch.linalg.LinAlgError:
-            continue
-    else:
-        raise RuntimeError("no SA hierarchy could be built")
-    release()
-    return next((i + 1 for i, s in enumerate(sizes) if s <= max_rows and i >= 1), len(sizes))
-
-
 def numpy_stream_draw(seed: int) -> Callable[[int], torch.Tensor]:
     """Uniform ``[0, 1)`` draws from the stream ``np.random.seed(seed)`` gives PyAMG."""
     generator = np.random.RandomState(seed)
@@ -712,7 +699,7 @@ def torch_asa(config: AuditConfig, num_candidates: int) -> AdaptiveSAPreconditio
     return AdaptiveSAPreconditioner(
         num_candidates=num_candidates,
         candidate_iters=config.asa.candidate_iters,
-        max_coarse=config.run.coarsest_max_rows,
+        depth=CoarseSizeLimit(max_coarse=config.run.coarsest_max_rows, max_levels=MAX_LEVELS),
         theta=config.asa.theta,
         omega=config.asa.omega,
         draw=numpy_stream_draw(ASA_SEED),
@@ -731,18 +718,15 @@ def torch_factory(
             candidates = None if modes is None else torch.from_numpy(modes)
             dofs_per_node = 1 if modes is None else member.dofs_per_node
 
-            def make(levels: int) -> AMGPreconditioner:
-                return vcycle_amg(
-                    theta=family.theta,
-                    n_levels=levels,
-                    n_pre=run.n_pre,
-                    n_post=run.n_post,
-                    candidates=candidates,
-                    dofs_per_node=dofs_per_node,
-                )
-
-            levels = sa_levels(make, member.matrix, run.coarsest_max_rows)
-            return partial(make, levels)
+            return partial(
+                vcycle_amg,
+                theta=family.theta,
+                depth=CoarseSizeLimit(max_coarse=run.coarsest_max_rows, max_levels=MAX_LEVELS),
+                n_pre=run.n_pre,
+                n_post=run.n_post,
+                candidates=candidates,
+                dofs_per_node=dofs_per_node,
+            )
         case Arm.ASA:
             return partial(torch_asa, config, num_candidates)
         case Arm.PYAMG_SA | Arm.PYAMG_SA_RBM | Arm.PYAMG_ASA:
@@ -816,7 +800,7 @@ def pyamg_builder(
                 presmoother=smoother,
                 postsmoother=smoother,
                 max_coarse=run.coarsest_max_rows,
-                max_levels=TRIAL_DEPTH + 2,
+                max_levels=MAX_LEVELS,
             )
         case Arm.PYAMG_ASA:
             change_smoothers = importlib.import_module(
@@ -833,8 +817,9 @@ def pyamg_builder(
                     candidate_iters=config.asa.candidate_iters,
                     strength=strength,
                     prepostsmoother=pyamg_smoother(kind, ASA_SETUP_SWEEPS, omega, False),
-                    max_coarse=run.coarsest_max_rows,
-                    max_levels=TRIAL_DEPTH + 2,
+                    # PyAMG counts coarse nodes, each num_candidates rows of the coarsest matrix.
+                    max_coarse=run.coarsest_max_rows // num_candidates,
+                    max_levels=MAX_LEVELS,
                 )[0]
                 change_smoothers(
                     solver,

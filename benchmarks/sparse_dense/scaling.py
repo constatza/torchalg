@@ -46,6 +46,7 @@ from scipy.sparse import csr_matrix
 from torch.utils.benchmark import Timer
 
 from torchalg import pcg
+from torchalg.multigrid.depth import CoarseSizeLimit
 from torchalg.preconditioners.implementations import JacobiPreconditioner
 from torchalg.preconditioners.implementations.amg import vcycle_amg
 from torchalg.preconditioners.implementations.amg.bootcmatch import (
@@ -101,6 +102,8 @@ ELEMENTARY_ALGORITHMS = (
 )
 """Representative PCG/AMG kernels in the focused elementary sweep."""
 
+SA_DEPTH = CoarseSizeLimit(max_coarse=1, max_levels=3)
+"""Three aggregation levels at every size: the level cap, not the row limit, stops it."""
 GALERKIN_RANK = 64
 """Fixed coarse width: represents AMG formation without cubic dense growth."""
 
@@ -357,9 +360,9 @@ def _pcg_cells(
                         )
                     elif algorithm == "pcg_sa_amg":
                         preconditioner = (
-                            vcycle_amg(n_levels=3).setup(operand)
+                            vcycle_amg(depth=SA_DEPTH).setup(operand)
                             if fmt == "dense"
-                            else sparse_vcycle_amg(n_levels=3).setup(operand)
+                            else sparse_vcycle_amg(depth=SA_DEPTH).setup(operand)
                         )
                     else:
                         # BootCMatch setup is intentionally inside the timed

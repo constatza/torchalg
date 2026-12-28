@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import torch
 
+from tests.support.depth import capped_at
 from torchalg.preconditioners.implementations.amg import _jacobi_omega as dense_jacobi
 from torchalg.preconditioners.implementations.amg import adaptive as dense_adaptive
 from torchalg.preconditioners.implementations.amg.adaptive import (
@@ -188,7 +189,7 @@ def test_smoothed_aggregation_level_shares_one_estimate_inside_fresh_memos(
     tree: Tree, operand: torch.Tensor, estimates: Estimates
 ) -> None:
     with fresh_memos():
-        preconditioner = tree.vcycle_amg(n_levels=SA_LEVELS).setup(operand)
+        preconditioner = tree.vcycle_amg(depth=capped_at(SA_LEVELS)).setup(operand)
 
     assert estimates.smoother == _level_sizes(preconditioner)[:-1]
 
@@ -196,9 +197,9 @@ def test_smoothed_aggregation_level_shares_one_estimate_inside_fresh_memos(
 def test_each_fresh_memos_block_pays_the_fine_estimate_again(
     tree: Tree, operand: torch.Tensor, estimates: Estimates
 ) -> None:
-    tree.vcycle_amg(n_levels=SA_LEVELS).setup(operand)
+    tree.vcycle_amg(depth=capped_at(SA_LEVELS)).setup(operand)
     for _ in range(2):
         with fresh_memos():
-            tree.vcycle_amg(n_levels=SA_LEVELS).setup(operand)
+            tree.vcycle_amg(depth=capped_at(SA_LEVELS)).setup(operand)
 
     assert estimates.smoother.count(POISSON_SIZE) == 3

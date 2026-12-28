@@ -69,6 +69,12 @@ from torchalg.multigrid import (
     TorchCycle,
     assemble_hierarchy,
 )
+from torchalg.multigrid.depth import (
+    DEFAULT_COARSE_LIMIT,
+    CoarseSizeLimit,
+    coarsens_further,
+    is_stalled,
+)
 from torchalg.preconditioners.base import PreconditionerContext, PreconditionerNotReadyError
 from torchalg.sparse.kernels.galerkin import form_sparse_sparse
 from torchalg.utils.spectral import approximate_spectral_radius
@@ -126,8 +132,8 @@ class _Params:
     theta: float
     omega: float
     candidate_iters: int
-    max_levels: int
-    max_coarse: int
+    depth: CoarseSizeLimit
+    final_candidates: int
     draw: Callable[[int], torch.Tensor]
     gauss_seidel: GaussSeidelMemo
     transfers: TransferOperatorMemo
@@ -312,6 +318,28 @@ def _solve(
     return x
 
 
+def _final_rows(levels: list[_Level], params: _Params) -> int:
+    """Rows the coarsest working level has in the finished hierarchy.
+
+    The aggregation is fixed after the first build and every later candidate adds one row
+    per aggregate, so a coarse level of ``a`` aggregates ends with ``a * final_candidates``
+    rows whatever the candidate count it was built with. The depth rule is asked about that
+    size: asked about the current one, a hierarchy accepted with one candidate would end
+    with a coarsest solve ``final_candidates`` times larger than the limit.
+
+    Args:
+        levels (list[_Level]): Working levels, finest first.
+        params (_Params): Setup parameters.
+
+    Returns:
+        int: Row count of ``levels[-1]`` once all candidates are present.
+    """
+    level = levels[-1]
+    if len(levels) == 1:
+        return level.A.shape[0]
+    return level.A.shape[0] // level.dofs * params.final_candidates
+
+
 def _extend(levels: list[_Level], params: _Params, predefined: _Predefined | None) -> None:
     """Append one coarse level (PyAMG's ``_extend_hierarchy``), sparse CSR.
 
@@ -358,14 +386,17 @@ def _smoothed_aggregation_levels(
     Returns:
         list[_Level]: Levels, finest first.
     """
-    max_levels, max_coarse = (
-        (len(predefined.aggregates) + 1, 0)
-        if predefined is not None
-        else (params.max_levels, params.max_coarse)
-    )
     levels = [_Level(A=matrix, B=candidates)]
-    while len(levels) < max_levels and levels[-1].A.shape[0] // levels[-1].dofs > max_coarse:
-        _extend(levels, params, predefined)
+    if predefined is not None:
+        for _ in predefined.aggregates:
+            _extend(levels, params, predefined)
+        return levels
+    while coarsens_further(params.depth, len(levels), _final_rows(levels, params)):
+        _extend(levels, params, None)
+        fine, coarse = levels[-2], levels[-1]
+        if is_stalled(params.depth, fine.A.shape[0] // fine.dofs, coarse.A.shape[0] // coarse.dofs):
+            levels.pop()
+            break
     return levels
 
 
@@ -387,18 +418,24 @@ def _initial_setup_stage(
     iterates, prolongations, matrices = [x], [], [matrix]
     aggregates: list[torch.Tensor] = []
     strengths: list[torch.Tensor] = []
-    while matrix.shape[0] > params.max_coarse and params.max_levels > 1:
+    # One candidate here, ``final_candidates`` rows per aggregate in the finished hierarchy.
+    final_rows = matrix.shape[0]
+    while coarsens_further(params.depth, len(matrices), final_rows):
         strength = sparse_node_strength(current, 1, params.theta)
         aggregate = sparse_standard_aggregation(strength)
         tentative, coarse = fit_candidates_csr(aggregate, x.unsqueeze(1))
-        x = coarse[:, 0]
         prolongation = _jacobi_prolongation(current, tentative, params.omega, params)
-        current = form_sparse_sparse(prolongation, current)
+        coarse_matrix = form_sparse_sparse(prolongation, current)
+        # One candidate, one dof per node on every level of this stage: rows are nodes.
+        if is_stalled(params.depth, current.shape[0], coarse_matrix.shape[0]):
+            break
+        x, current = coarse[:, 0], coarse_matrix
+        final_rows = current.shape[0] * params.final_candidates
         strengths.append(strength)
         aggregates.append(aggregate)
         prolongations.append(prolongation)
         matrices.append(current)
-        if current.shape[0] <= params.max_coarse or len(aggregates) + 1 >= params.max_levels:
+        if not coarsens_further(params.depth, len(matrices), final_rows):
             break
         x = _relax(current, x, params)
         iterates.append(x)
@@ -465,8 +502,7 @@ def adaptive_sa_hierarchy(
     initial_candidates: torch.Tensor | None = None,
     num_candidates: int = 1,
     candidate_iters: int = 5,
-    max_levels: int = 10,
-    max_coarse: int = 10,
+    depth: CoarseSizeLimit = DEFAULT_COARSE_LIMIT,
     theta: float = 0.0,
     omega: float = 4.0 / 3.0,
     draw: Callable[[int], torch.Tensor] | None = None,
@@ -530,8 +566,9 @@ def adaptive_sa_hierarchy(
         num_candidates (int): Total number of candidates (including any
             ``initial_candidates``).
         candidate_iters (int): Relaxation sweeps / cycles per candidate step.
-        max_levels (int): Maximum number of levels.
-        max_coarse (int): Stop coarsening at this many coarse nodes.
+        depth (CoarseSizeLimit): Coarsen until the finished coarsest matrix has at most
+            ``depth.max_coarse`` rows (aggregates times ``num_candidates``; PyAMG's
+            ``max_coarse`` counts the aggregates alone); ``depth.max_levels`` caps the levels.
         theta (float): Strength-of-connection threshold.
         omega (float): Nominal Jacobi prolongator-smoothing damping.
         draw (Callable[[int], torch.Tensor] | None): Uniform ``[0, 1)`` source
@@ -546,12 +583,17 @@ def adaptive_sa_hierarchy(
         ValueError: If a computed candidate is identically zero.
     """
     gauss_seidel = GaussSeidelMemo()
+    final_candidates = (
+        num_candidates
+        if initial_candidates is None
+        else max(num_candidates, initial_candidates.shape[1])
+    )
     params = _Params(
         theta,
         omega,
         candidate_iters,
-        max_levels,
-        max_coarse,
+        depth,
+        final_candidates,
         draw or seeded_draw(seed),
         gauss_seidel=gauss_seidel,
         transfers=TransferOperatorMemo(),
@@ -640,8 +682,9 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
     Args:
         num_candidates (int): Total number of near-null-space candidates.
         candidate_iters (int): Relaxation sweeps / cycles per candidate step.
-        max_levels (int): Maximum number of levels.
-        max_coarse (int): Stop coarsening at this many coarse nodes.
+        depth (CoarseSizeLimit): Coarsen until the finished coarsest matrix has at most
+            ``depth.max_coarse`` rows (aggregates times ``num_candidates``; PyAMG's
+            ``max_coarse`` counts the aggregates alone); ``depth.max_levels`` caps the levels.
         theta (float): Strength threshold (PyAMG's default 0 accepts every coupling).
         omega (float): Nominal prolongator-smoothing damping.
         initial_candidates (torch.Tensor | None): Known near-null vectors ``(n, k)``.
@@ -664,8 +707,7 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
         self,
         num_candidates: int = 1,
         candidate_iters: int = 5,
-        max_levels: int = 10,
-        max_coarse: int = 10,
+        depth: CoarseSizeLimit = DEFAULT_COARSE_LIMIT,
         theta: float = 0.0,
         omega: float = 4.0 / 3.0,
         initial_candidates: torch.Tensor | None = None,
@@ -680,8 +722,9 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
         Args:
             num_candidates (int): Total number of candidates.
             candidate_iters (int): Relaxation sweeps / cycles per candidate step.
-            max_levels (int): Maximum number of levels.
-            max_coarse (int): Stop coarsening at this many coarse nodes.
+            depth (CoarseSizeLimit): Coarsen until the finished coarsest matrix has at most
+                ``depth.max_coarse`` rows (aggregates times ``num_candidates``; PyAMG's
+                ``max_coarse`` counts the aggregates alone); ``depth.max_levels`` caps the levels.
             theta (float): Strength threshold.
             omega (float): Nominal prolongator-smoothing damping.
             initial_candidates (torch.Tensor | None): Known near-null vectors.
@@ -695,8 +738,7 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
         """
         self._num_candidates = num_candidates
         self._candidate_iters = candidate_iters
-        self._max_levels = max_levels
-        self._max_coarse = max_coarse
+        self._coarse_limit = depth
         self._theta = theta
         self._omega = omega
         self._initial_candidates = initial_candidates
@@ -710,7 +752,6 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
                 n_pre=n_pre,
                 n_post=n_post,
             ),
-            n_levels=2,
             linear=True,
         )
 
@@ -736,8 +777,7 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
             initial_candidates=self._initial_candidates,
             num_candidates=self._num_candidates,
             candidate_iters=self._candidate_iters,
-            max_levels=self._max_levels,
-            max_coarse=self._max_coarse,
+            depth=self._coarse_limit,
             theta=self._theta,
             omega=self._omega,
             seed=self._seed,
@@ -747,7 +787,6 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
             raise ValueError("adaptive setup produced a single level; lower max_coarse")
         self._commit(self._hierarchy_of(result, matrix))
         self._result = result
-        self._n_levels = len(result.matrices)
         return self
 
     @property

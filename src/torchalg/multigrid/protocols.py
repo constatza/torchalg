@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
     from torchalg.preconditioners.base import Placement, PreconditionerContext
 
+    from .depth import HierarchyDepth
     from .hierarchy import CycleShape, DecidedForm, MultigridHierarchy, PreparedHierarchy
 
 
@@ -200,8 +201,8 @@ class BuildsHierarchy(Protocol):
     the fine level may need treatment no coarse level gets (candidate improvement).
     """
 
-    def build_hierarchy(self, matrix: torch.Tensor, n_levels: int) -> MultigridHierarchy:
-        """Build ``n_levels`` levels from the finest ``matrix``."""
+    def build_hierarchy(self, matrix: torch.Tensor, depth: HierarchyDepth) -> MultigridHierarchy:
+        """Build levels from the finest ``matrix`` until ``depth`` is satisfied."""
         ...
 
 

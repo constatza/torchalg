@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING
 
 from torchalg.multigrid import AMGPreconditioner, VCycle, WCycle
 from torchalg.multigrid.aggregation import IMPROVE_CANDIDATE_SWEEPS
+from torchalg.multigrid.depth import DEFAULT_COARSE_LIMIT, CoarseSizeLimit
 
 from ._jacobi_omega import SMOOTHING_NOMINAL
 from .coarse_solve import dense_lu_coarse_solver
@@ -48,7 +49,7 @@ if TYPE_CHECKING:
 def vcycle_amg(
     theta: float = 0.25,
     omega: float | None = None,
-    n_levels: int = 2,
+    depth: CoarseSizeLimit = DEFAULT_COARSE_LIMIT,
     smoother_omega: float | None = None,
     n_pre: int = 2,
     n_post: int = 2,
@@ -67,7 +68,7 @@ def vcycle_amg(
     (``dense_lu_coarse_solver``).
 
     Cost:
-        ``N = n_levels``, non-coarsest levels ``l`` with ``n_l`` rows, ``z_l`` stored
+        ``N`` the realized level count, non-coarsest levels ``l`` with ``n_l`` rows, ``z_l`` stored
         entries and ``p_l`` prolongator entries, coarsest dimension ``c``,
         ``a = n_pre``, ``b = n_post``, ``k`` right-hand-side columns, ``V = 8`` bytes,
         ``w`` the index width, operator complexity ``C_op = Σ z_l / z_0``, grid
@@ -120,7 +121,9 @@ def vcycle_amg(
         omega (float | None): Damping of the Jacobi step that smooths the
             tentative prolongator. ``None`` (default) is ``(4/3) /
             rho(D^{-1}A)``, estimated once per level.
-        n_levels (int): Number of hierarchy levels; must be at least 2.
+        depth (CoarseSizeLimit): Coarsen until the coarsest matrix has at most
+            ``depth.max_coarse`` rows (``depth.max_levels`` caps the level count); the
+            default is 10 rows and 10 levels.
         smoother_omega (float | None): Weighted-Jacobi relaxation damping.
             ``None`` (default) is ``(4/3) / rho(D^{-1}A)`` per level
             (``SMOOTHING_NOMINAL``: the minimax over ``[rho/2, rho]``, measured faster
@@ -155,7 +158,7 @@ def vcycle_amg(
             n_post=n_post,
             coarse_solver_factory=dense_lu_coarse_solver,
         ),
-        n_levels=n_levels,
+        depth=depth,
         linear=True,
     )
 
@@ -163,7 +166,7 @@ def vcycle_amg(
 def wcycle_amg(
     theta: float = 0.25,
     omega: float | None = None,
-    n_levels: int = 2,
+    depth: CoarseSizeLimit = DEFAULT_COARSE_LIMIT,
     smoother_omega: float | None = None,
     n_pre: int = 2,
     n_post: int = 2,
@@ -216,7 +219,9 @@ def wcycle_amg(
         theta (float): Strength-of-connection threshold theta in (0, 1).
         omega (float | None): Prolongation-smoothing damping (same role as
             in ``vcycle_amg``).
-        n_levels (int): Number of hierarchy levels; must be at least 2.
+        depth (CoarseSizeLimit): Coarsen until the coarsest matrix has at most
+            ``depth.max_coarse`` rows (``depth.max_levels`` caps the level count); the
+            default is 10 rows and 10 levels.
         smoother_omega (float | None): Relaxation damping (same role as in
             ``vcycle_amg``).
         n_pre (int): Pre-smoothing steps.
@@ -249,6 +254,6 @@ def wcycle_amg(
             n_post=n_post,
             coarse_solver_factory=dense_lu_coarse_solver,
         ),
-        n_levels=n_levels,
+        depth=depth,
         linear=True,
     )

@@ -7,6 +7,7 @@ from collections.abc import Callable
 import pytest
 import torch
 
+from tests.support.depth import capped_at
 from torchalg import AutogradUnsupported, flexible_cg, pcg
 from torchalg.batched_cg import BatchedPCGSolver
 from torchalg.conjugate_gradient import PCGSolver
@@ -150,7 +151,7 @@ def test_preconditioner_setup_raises(tracked_matrix: torch.Tensor) -> None:
     with pytest.raises(AutogradUnsupported):
         JacobiPreconditioner().setup(tracked_matrix)
     with pytest.raises(AutogradUnsupported):
-        vcycle_amg(n_levels=2).setup(tracked_matrix)
+        vcycle_amg(depth=capped_at(2)).setup(tracked_matrix)
 
 
 def test_pod_inputs_raise(
@@ -188,7 +189,7 @@ def test_no_grad_keeps_a_tracked_operand_usable(
 def amg_over_tracked_matrix(tracked_matrix: torch.Tensor) -> AMGPreconditioner:
     """A hierarchy set up under ``no_grad`` over a tensor that requires grad."""
     with torch.no_grad():
-        return vcycle_amg(n_levels=2).setup(tracked_matrix)
+        return vcycle_amg(depth=capped_at(2)).setup(tracked_matrix)
 
 
 def test_apply_under_grad_rejects_a_tracked_residual(
@@ -206,7 +207,7 @@ def test_setup_stores_a_detached_matrix(amg_over_tracked_matrix: AMGPrecondition
 def amg_over_parameter(matrix: torch.Tensor) -> AMGPreconditioner:
     """A hierarchy set up under ``no_grad`` over an ``nn.Parameter`` matrix."""
     with torch.no_grad():
-        return vcycle_amg(n_levels=2).setup(torch.nn.Parameter(matrix))
+        return vcycle_amg(depth=capped_at(2)).setup(torch.nn.Parameter(matrix))
 
 
 def test_move_after_a_detached_setup_keeps_the_matrix_untracked(
@@ -224,7 +225,7 @@ def prepared_form(
     request: pytest.FixtureRequest, matrix: torch.Tensor
 ) -> tuple[PreparedHierarchy, VCycle]:
     """A prepared hierarchy whose form is ``Compiled`` or ``Refused``, with its cycle."""
-    amg = vcycle_amg(n_levels=2).setup(matrix)
+    amg = vcycle_amg(depth=capped_at(2)).setup(matrix)
     hierarchy = amg._hierarchy
     assert hierarchy is not None
     assert isinstance(hierarchy.form, Compiled)

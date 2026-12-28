@@ -6,6 +6,7 @@ import pytest
 import torch
 
 import torchalg.sparse.preconditioners.amg  # noqa: F401  (registers the native compilers)
+from tests.support.depth import capped_at
 from torchalg import LoopPolicy, pcg
 from torchalg.models.execution import NativeApply, NativeLoop, NativeLoopUnavailable
 from torchalg.multigrid.amg import AMGPreconditioner
@@ -33,7 +34,7 @@ def _dense_operator(preconditioner: AMGPreconditioner, size: int) -> torch.Tenso
 @pytest.fixture
 def relaxation() -> AMGPreconditioner:
     """Two-level SA V(1,1) on the sparse tree: the whole-preconditioner smoother ``M``."""
-    return vcycle_amg(n_levels=2, n_pre=1, n_post=1)
+    return vcycle_amg(depth=capped_at(2), n_pre=1, n_post=1)
 
 
 @pytest.fixture

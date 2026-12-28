@@ -21,6 +21,7 @@ from pyamg.multilevel import MultilevelSolver
 from pyamg.relaxation.smoothing import change_smoothers
 
 from tests.conftest import PARITY_ADAPTIVE_SEED
+from tests.support.depth import from_pyamg_adaptive
 from tests.support.pyamg_reference import (
     ParityProblem,
     as_torch_preconditioner,
@@ -32,6 +33,7 @@ from tests.support.pyamg_reference import (
 )
 from tests.support.rounding import assert_within_rounding, hierarchy_conditions
 from torchalg import pcg
+from torchalg.multigrid.depth import CoarseSizeLimit, LevelCount
 from torchalg.preconditioners.implementations.amg import (
     AggregationCoarsening,
     BlockGaussSeidelSmoother,
@@ -83,7 +85,7 @@ class TestCycleAgainstPyAMG:
         torch_dtype: torch.dtype,
     ) -> None:
         name, cycle_class = cycle_pair
-        hierarchy = build_hierarchy(aniso_matrix, AggregationCoarsening(), 3)
+        hierarchy = build_hierarchy(aniso_matrix, AggregationCoarsening(), LevelCount(3))
         cycle = cycle_class(JacobiSmoother(OMEGA), n_pre=N_PRE, n_post=N_POST)
         ours = cycle.apply(cycle.prepare(hierarchy), rhs)
         oracle = as_torch_preconditioner(
@@ -107,7 +109,7 @@ class TestResidualHistoryAgainstPyAMG:
             theta=0.25,
             draw=replay_draw(41),
             smoother=JacobiSmoother(OMEGA),
-            **options,
+            **from_pyamg_adaptive(options),
         )
         ours.setup(aniso_matrix)
         assert len(ours.result.matrices) == len(reference.levels)
@@ -132,8 +134,7 @@ class TestResidualHistoryAgainstPyAMG:
         """Adaptive setup remains GS-faithful while its solve-time smoother is injectable."""
         preconditioner = AdaptiveSAPreconditioner(
             num_candidates=1,
-            max_levels=2,
-            max_coarse=5,
+            depth=CoarseSizeLimit(max_coarse=5, max_levels=2),
             smoother=raising_smoother,
         )
         with pytest.raises(RuntimeError, match="configured smoother used"):
@@ -151,8 +152,8 @@ class TestDefaultAdaptiveHierarchyAgainstPyAMG:
     ) -> None:
         result = adaptive_sa_hierarchy(
             torch.from_numpy(parity_problem.matrix.toarray()),
-            num_candidates=asa_num_candidates,
             draw=replay_draw(PARITY_ADAPTIVE_SEED),
+            **from_pyamg_adaptive({"num_candidates": asa_num_candidates}),
         )
         assert_hierarchy_matches_pyamg(result, pyamg_asa_reference)
 
@@ -166,7 +167,9 @@ class TestDefaultAdaptiveHierarchyAgainstPyAMG:
         """Our V(1,1) symmetric Gauss-Seidel cycle and PyAMG's take as many PCG steps."""
         matrix = torch.from_numpy(parity_problem.matrix.toarray())
         result = adaptive_sa_hierarchy(
-            matrix, num_candidates=asa_num_candidates, draw=replay_draw(PARITY_ADAPTIVE_SEED)
+            matrix,
+            draw=replay_draw(PARITY_ADAPTIVE_SEED),
+            **from_pyamg_adaptive({"num_candidates": asa_num_candidates}),
         )
         cycle = VCycle(GaussSeidelSmoother(), n_pre=1, n_post=1)
         prepared = cycle.prepare(result.hierarchy)
@@ -198,7 +201,7 @@ class TestDefaultSmoothedAggregationHierarchyAgainstPyAMG:
         reference = pyamg.smoothed_aggregation_solver(parity_problem.matrix, keep=True)
         matrix = torch.from_numpy(parity_problem.matrix.toarray())
         coarsening = AggregationCoarsening(theta=PYAMG_DEFAULT_THETA)
-        hierarchy = coarsening.build_hierarchy(matrix, len(reference.levels))
+        hierarchy = coarsening.build_hierarchy(matrix, LevelCount(len(reference.levels)))
         assert_sa_hierarchy_matches_pyamg(hierarchy, reference, coarsening.fine_candidates(matrix))
 
     def test_multi_candidate_hierarchy_and_cycle_match_pyamg(
@@ -215,7 +218,7 @@ class TestDefaultSmoothedAggregationHierarchyAgainstPyAMG:
         coarsening = AggregationCoarsening(
             theta=PYAMG_DEFAULT_THETA, candidates=torch.from_numpy(parity_problem.candidates)
         )
-        hierarchy = coarsening.build_hierarchy(matrix, len(reference.levels))
+        hierarchy = coarsening.build_hierarchy(matrix, LevelCount(len(reference.levels)))
         assert_sa_hierarchy_matches_pyamg(hierarchy, reference, coarsening.fine_candidates(matrix))
 
         # PyAMG's default SA cycle: symmetric block Gauss-Seidel V(1,1), one block per node.

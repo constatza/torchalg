@@ -18,14 +18,21 @@ from typing import TYPE_CHECKING, Protocol, assert_never
 
 import torch
 
-from torchalg.utils.tentative import NearNullSpace, ScalarTentative, require_coarse_node
+from torchalg.utils.tentative import (
+    NearNullSpace,
+    NoCoarseNodeError,
+    ScalarTentative,
+    require_coarse_node,
+)
 from torchalg.utils.theta_search import adaptive_theta_scan
 
+from .depth import coarsens_further, ends_without_coarse_node, is_stalled
 from .hierarchy import MultigridHierarchy, assemble_hierarchy
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from .depth import HierarchyDepth
     from .protocols import MultigridSmoother, TransferOperator
 
 __all__ = [
@@ -329,8 +336,8 @@ class AggregationCoarseningCore[T: TransferOperator]:
             case _:
                 assert_never(self._tentative)
 
-    def build_hierarchy(self, matrix: torch.Tensor, n_levels: int) -> MultigridHierarchy:
-        """Build ``n_levels`` levels, each aggregating against its finer level's ``R``.
+    def build_hierarchy(self, matrix: torch.Tensor, depth: HierarchyDepth) -> MultigridHierarchy:
+        """Build levels until ``depth`` is satisfied, each aggregating against its finer level's ``R``.
 
         Cost:
             ``fine_candidates`` once, then ``build_level`` for each of the ``L_l - 1`` coarse
@@ -349,16 +356,31 @@ class AggregationCoarseningCore[T: TransferOperator]:
 
         Args:
             matrix (torch.Tensor): Finest matrix.
-            n_levels (int): Total number of levels, including the finest.
+            depth (HierarchyDepth): When coarsening stops: a level count, or a row limit on
+                the coarsest matrix.
 
         Returns:
             MultigridHierarchy: The unprepared hierarchy.
         """
         candidates = self.fine_candidates(matrix)
         matrices, transfers, block_sizes = [matrix], [], []
-        for _ in range(n_levels - 1):
+        while coarsens_further(depth, len(matrices), matrices[-1].shape[0]):
+            try:
+                coarse_matrix, transfer, coarse_candidates = self.build_level(
+                    matrices[-1], candidates
+                )
+            except NoCoarseNodeError:
+                if ends_without_coarse_node(depth, len(matrices)):
+                    break
+                raise
+            if is_stalled(
+                depth,
+                matrices[-1].shape[0] // candidates.dofs_per_node,
+                coarse_matrix.shape[0] // coarse_candidates.dofs_per_node,
+            ):
+                break
             block_sizes.append(candidates.dofs_per_node)
-            coarse_matrix, transfer, candidates = self.build_level(matrices[-1], candidates)
+            candidates = coarse_candidates
             matrices.append(coarse_matrix)
             transfers.append(transfer)
         return assemble_hierarchy(matrices, transfers, block_sizes)

@@ -50,6 +50,13 @@ from typing import assert_never
 import torch
 
 from torchalg.multigrid import AMGPreconditioner, VCycle
+from torchalg.multigrid.depth import (
+    CoarseSizeLimit,
+    HierarchyDepth,
+    coarsens_further,
+    ends_without_coarse_node,
+    is_stalled,
+)
 from torchalg.multigrid.hierarchy import MultigridHierarchy, assemble_hierarchy
 from torchalg.sparse.kernels.galerkin import form_sparse_sparse
 from torchalg.sparse.preconditioners.amg._jacobi_omega import (
@@ -68,7 +75,7 @@ from torchalg.utils.grad_mode import reject_autograd
 from torchalg.utils.pod_basis import FixedRank, RouteFloor, TrialRoute, span_of
 from torchalg.utils.span_selection import Preconditioned, select_ritz
 from torchalg.utils.spans import Snapshots
-from torchalg.utils.tentative import require_coarse_node
+from torchalg.utils.tentative import NoCoarseNodeError, require_coarse_node
 
 from .generators import SmoothedOperator, pcg_error_snapshots
 
@@ -309,10 +316,13 @@ class _LevelState:
             first.
         node_of (torch.Tensor): For each dof, its node (the aggregate of the finer level);
             the identity on the finest level.
+        n_nodes (int): Number of nodes, ``max(node_of) + 1``, known where the state is built
+            so that the depth rule's stall test costs no device read.
     """
 
     candidates: torch.Tensor
     node_of: torch.Tensor
+    n_nodes: int
 
 
 def _threshold(floor: Floor, largest: torch.Tensor) -> torch.Tensor:
@@ -407,7 +417,7 @@ def _select_local(
     )
     coarse_candidates = (basis.transpose(1, 2) @ block)[keep]
     node_of = torch.arange(n_aggregates, device=keep.device).unsqueeze(1).expand_as(keep)[keep]
-    return tentative, _LevelState(coarse_candidates, node_of)
+    return tentative, _LevelState(coarse_candidates, node_of, n_aggregates)
 
 
 class LocalProlongatorCoarsening:
@@ -422,7 +432,7 @@ class LocalProlongatorCoarsening:
     ``build_hierarchy``, which threads each level's candidates to the next.
 
         >>> fit = fit_local_prolongator(members, 2, RelativeFloor(0.3), theta=0.08)
-        >>> amg = local_prolongator_amg(fit, n_levels=3)
+        >>> amg = local_prolongator_amg(fit, CoarseSizeLimit(max_coarse=800))
         >>> amg.setup(A_held_out)
 
     Args:
@@ -460,7 +470,9 @@ class LocalProlongatorCoarsening:
         learned = self._fit.candidates.to(device=A.device, dtype=A.dtype)
         constant = torch.ones(A.shape[0], 1, dtype=A.dtype, device=A.device)
         return _LevelState(
-            torch.cat([constant, learned], dim=1), torch.arange(A.shape[0], device=A.device)
+            torch.cat([constant, learned], dim=1),
+            torch.arange(A.shape[0], device=A.device),
+            A.shape[0],
         )
 
     def _build_level(
@@ -518,13 +530,13 @@ class LocalProlongatorCoarsening:
         coarse_matrix, transfer, _ = self._build_level(A, self._fine_state(A))
         return coarse_matrix, transfer
 
-    def build_hierarchy(self, matrix: torch.Tensor, n_levels: int) -> MultigridHierarchy:
-        """Build ``n_levels`` levels, each against its finer level's coarse candidates.
+    def build_hierarchy(self, matrix: torch.Tensor, depth: HierarchyDepth) -> MultigridHierarchy:
+        """Build levels until ``depth`` is satisfied, each against its finer level's candidates.
 
         Cost:
             ``N - 1`` levels, each ``build_transfer`` at its size: ``W = sum_l W_bt,l``,
             ``Q = sum_l Q_bt,l``, ``D = sum_l D_bt,l``, ``L = sum_l L_bt,l`` and
-            ``S = sum_l S_bt,l``, with ``N = n_levels``. The coarse level is wider than SA's (more
+            ``S = sum_l S_bt,l``, with ``N`` the realized level count. The coarse level is wider than SA's (more
             than one column per aggregate), so ``C_op`` and ``C_g`` exceed SA's at equal
             aggregation.
 
@@ -539,21 +551,28 @@ class LocalProlongatorCoarsening:
 
         Args:
             matrix (torch.Tensor): Finest matrix, sparse CSR of the fit's size.
-            n_levels (int): Total levels including the finest, ``>= 2``.
+            depth (HierarchyDepth): When coarsening stops: a level count, or a row limit on
+                the coarsest matrix.
 
         Returns:
             MultigridHierarchy: The unprepared hierarchy.
 
         Raises:
-            ValueError: If ``n_levels < 2``, ``matrix`` is not sparse CSR of the fit's size, or a
-                level has no strong connection.
+            ValueError: If ``matrix`` is not sparse CSR of the fit's size, or a level has no
+                strong connection.
         """
-        if n_levels < 2:
-            raise ValueError(f"n_levels must be at least 2, got {n_levels}")
         state = self._fine_state(matrix)
         matrices, transfers = [matrix], []
-        for _ in range(n_levels - 1):
-            coarse_matrix, transfer, state = self._build_level(matrices[-1], state)
+        while coarsens_further(depth, len(matrices), matrices[-1].shape[0]):
+            try:
+                coarse_matrix, transfer, coarse_state = self._build_level(matrices[-1], state)
+            except NoCoarseNodeError:
+                if ends_without_coarse_node(depth, len(matrices)):
+                    break
+                raise
+            if is_stalled(depth, state.n_nodes, coarse_state.n_nodes):
+                break
+            state = coarse_state
             matrices.append(coarse_matrix)
             transfers.append(transfer)
         return assemble_hierarchy(matrices, transfers)
@@ -571,7 +590,7 @@ class LocalProlongatorCoarsening:
 
 
 def local_prolongator_amg(
-    fit: LocalProlongatorFit, n_levels: int, n_pre: int = 2, n_post: int = 2
+    fit: LocalProlongatorFit, depth: CoarseSizeLimit, n_pre: int = 2, n_post: int = 2
 ) -> AMGPreconditioner:
     """Sparse AMG V-cycle on a learned local prolongator, weighted-Jacobi smoothing.
 
@@ -584,7 +603,7 @@ def local_prolongator_amg(
             ``JacobiSmoother.prepare`` per level and the densified coarsest LU, as ``vcycle_amg``:
             ``W = sum_l (W_bt,l + z_l + 3 n_l) + 2c^3 / 3``, ``Q = sum_l (Q_bt,l + O(z_l (V + w))) + 2Vc^2``,
             ``D = sum_l D_bt,l + c``, ``L = sum_l (L_bt,l + 19) + 2`` and ``S = sum_l S_bt,l + 1``,
-            with ``c`` the coarsest order and ``N = n_levels``.
+            with ``c`` the coarsest order and ``N`` the realized level count.
 
             Complexity: ``O(C_op z_0 + n_0 m^2 + c^3)`` time, ``O(C_op z_0 + c^2)`` memory.
 
@@ -606,8 +625,9 @@ def local_prolongator_amg(
 
     Args:
         fit (LocalProlongatorFit): The family's fitted candidates.
-        n_levels (int): Total levels, ``>= 2``; the fine matrix is chosen by the caller's depth
-            rule (for instance the fewest levels whose coarsest has at most 800 rows).
+        depth (CoarseSizeLimit): Coarsen until the coarsest matrix has at most
+            ``depth.max_coarse`` rows (``depth.max_levels`` caps the level count). The learned
+            levels are wider than SA's, so the same limit gives a deeper hierarchy.
         n_pre (int): Pre-smoothing sweeps.
         n_post (int): Post-smoothing sweeps.
 
@@ -622,6 +642,6 @@ def local_prolongator_amg(
             n_post=n_post,
             coarse_solver_factory=dense_lu_coarse_solver,
         ),
-        n_levels=n_levels,
+        depth=depth,
         linear=True,
     )

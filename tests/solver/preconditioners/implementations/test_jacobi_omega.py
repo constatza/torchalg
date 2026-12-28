@@ -12,6 +12,7 @@ from collections.abc import Callable
 import pytest
 import torch
 
+from tests.support.depth import capped_at
 from torchalg.preconditioners.implementations.amg import (
     AggregationCoarsening,
     JacobiSmoother,
@@ -221,7 +222,7 @@ class TestPresets:
         self, poisson_matrix: torch.Tensor, estimator_calls: list[int]
     ) -> None:
         matrix = poisson_matrix.clone()
-        precond = vcycle_amg(n_levels=3)
+        precond = vcycle_amg(depth=capped_at(3))
         precond.setup(matrix)
         after_setup = len(estimator_calls)
         residual = torch.ones(64, dtype=poisson_matrix.dtype)

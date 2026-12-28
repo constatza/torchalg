@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 import torch
 
+from tests.support.depth import capped_at
 from torchalg import (
     LoopPolicy,
     _native_pcg,
@@ -38,6 +39,7 @@ from torchalg.multigrid import (
     Undecided,
     keep_torch_cycle,
 )
+from torchalg.multigrid.depth import LevelCount
 from torchalg.preconditioners.base import Identity, Linearity, Preconditioner
 from torchalg.preconditioners.implementations.callable import CallablePreconditioner
 from torchalg.sparse.preconditioners.amg import _native_cycle as native_cycle_module
@@ -64,10 +66,15 @@ _NATIVE_KINDS: dict[str, tuple[Build, NativeApply]] = {
     "jacobi": (lambda a: JacobiPreconditioner().setup(a), NativeApply.JACOBI),
     "ic0": (lambda a: IC0Preconditioner().setup(a), NativeApply.TRIANGULAR),
     "gs-amg": (
-        lambda a: vcycle_amg(n_levels=2, theta=_THETA, smoother=GaussSeidelSmoother()).setup(a),
+        lambda a: vcycle_amg(
+            depth=capped_at(2), theta=_THETA, smoother=GaussSeidelSmoother()
+        ).setup(a),
         NativeApply.CYCLE,
     ),
-    "jacobi-amg": (lambda a: vcycle_amg(n_levels=2, theta=_THETA).setup(a), NativeApply.CYCLE),
+    "jacobi-amg": (
+        lambda a: vcycle_amg(depth=capped_at(2), theta=_THETA).setup(a),
+        NativeApply.CYCLE,
+    ),
 }
 
 
@@ -240,7 +247,9 @@ def test_pickle_round_trip_compiles_bootcmatch_again(
 
 
 def test_an_undecided_hierarchy_is_rejected(grid_csr: torch.Tensor, spd_rhs: torch.Tensor) -> None:
-    amg = vcycle_amg(n_levels=2, theta=_THETA, smoother=GaussSeidelSmoother()).setup(grid_csr)
+    amg = vcycle_amg(depth=capped_at(2), theta=_THETA, smoother=GaussSeidelSmoother()).setup(
+        grid_csr
+    )
     hierarchy = amg._hierarchy
     assert hierarchy is not None
     moved = hierarchy.moved_to(torch.device("cpu"), torch.float64)
@@ -253,9 +262,9 @@ def test_an_undecided_hierarchy_is_rejected(grid_csr: torch.Tensor, spd_rhs: tor
 
 def _k_cycle_amg(matrix: torch.Tensor, **export: Any) -> AMGPreconditioner:
     return AMGPreconditioner(
-        coarsening=vcycle_amg(n_levels=3, theta=_THETA).coarsening,
+        coarsening=vcycle_amg(depth=capped_at(3), theta=_THETA).coarsening,
         cycle=KCycle(GaussSeidelSmoother(), coarse_solver_factory=dense_lu_coarse_solver, **export),
-        n_levels=3,
+        depth=LevelCount(3),
     ).setup(matrix)
 
 
@@ -268,7 +277,9 @@ def test_refused_hierarchy_raises_under_forced_torch_and_fcg(
     amg = (
         _k_cycle_amg(grid_csr)
         if cycle == "k"
-        else vcycle_amg(n_levels=2, theta=_THETA, smoother=GaussSeidelSmoother()).setup(grid_csr)
+        else vcycle_amg(depth=capped_at(2), theta=_THETA, smoother=GaussSeidelSmoother()).setup(
+            grid_csr
+        )
     )
     assert isinstance(amg.cycle_form(), Refused)
 
@@ -360,7 +371,9 @@ def test_non_finite_native_run_raises_with_its_reason(
 
 
 def test_moving_a_native_cycle_drops_it(grid_csr: torch.Tensor) -> None:
-    amg = vcycle_amg(n_levels=2, theta=_THETA, smoother=GaussSeidelSmoother()).setup(grid_csr)
+    amg = vcycle_amg(depth=capped_at(2), theta=_THETA, smoother=GaussSeidelSmoother()).setup(
+        grid_csr
+    )
     form = amg.cycle_form()
     assert isinstance(form, Compiled)
 

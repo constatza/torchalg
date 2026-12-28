@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import torch
 
+from torchalg.utils.tentative import NoCoarseNodeError
+
 
 def sparse_piecewise_constant_prolongation(
     aggregate: torch.Tensor, dtype: torch.dtype
@@ -56,10 +58,7 @@ def sparse_piecewise_constant_prolongation(
     # that produced ``aggregate`` already synchronized this stage).
     n_coarse = int(aggregate.max().item()) + 1 if aggregate.numel() else 0
     if n_coarse == 0:
-        raise ValueError(
-            "aggregation produced no coarse node: the matrix has no strong connections "
-            "at this level (lower theta)"
-        )
+        raise NoCoarseNodeError
     assigned = aggregate >= 0
     # One entry per assigned row in row order: the CSR arrays directly, no COO round trip.
     crow = torch.zeros(n + 1, dtype=torch.long, device=aggregate.device)

@@ -26,6 +26,7 @@ import torch
 from benchmarks.algorithms.snapshots import POD_SNAPSHOTS, make_snapshots
 from benchmarks.cases import BENCHMARK_SEED, MatrixCase
 from torchalg.multigrid import AMGPreconditioner, VCycle
+from torchalg.multigrid.depth import CoarseSizeLimit, LevelCount
 from torchalg.preconditioners.base import MatrixSetupPreconditioner
 from torchalg.preconditioners.implementations import (
     AdaptiveSAPreconditioner,
@@ -73,6 +74,9 @@ ALGORITHM_SEED = 0
 
 AMG_LEVELS = 3
 """Aggregation-AMG depth, as in ``benchmarks/sparse_dense/scaling.py``."""
+
+AMG_DEPTH = CoarseSizeLimit(max_coarse=1, max_levels=AMG_LEVELS)
+"""The level cap decides the depth: no benchmark matrix reaches one row in ``AMG_LEVELS`` levels."""
 
 AMG_THETA = 0.02
 """Strength threshold of the aggregation AMG. The ``box3d`` stencil couples each neighbour at
@@ -198,7 +202,7 @@ def _pod_amg(problem: Problem) -> AMGPreconditioner:
             n_post=2,
             coarse_solver_factory=dense_lu_coarse_solver,
         ),
-        n_levels=2,
+        depth=LevelCount(2),
         linear=True,
     )
 
@@ -288,7 +292,7 @@ REGISTRY: tuple[PreconditionerSpec, ...] = (
     PreconditionerSpec(
         "amg",
         Tree.DENSE,
-        lambda _p: vcycle_amg(n_levels=AMG_LEVELS, theta=AMG_THETA),
+        lambda _p: vcycle_amg(depth=AMG_DEPTH, theta=AMG_THETA),
         _fixed_cap(60),
         max_n=DENSE_AMG_CAP,
         cap_reason=DENSE_AMG_REASON,
@@ -296,14 +300,18 @@ REGISTRY: tuple[PreconditionerSpec, ...] = (
     PreconditionerSpec(
         "amg",
         Tree.CSR,
-        lambda _p: sparse_vcycle_amg(n_levels=AMG_LEVELS, theta=AMG_THETA),
+        lambda _p: sparse_vcycle_amg(depth=AMG_DEPTH, theta=AMG_THETA),
         _fixed_cap(60),
     ),
     # Gauss-Seidel-smoothed cells track the sweeps and the native GS cycle export.
     PreconditionerSpec(
         "amg_gs",
         Tree.DENSE,
-        lambda _p: vcycle_amg(n_levels=AMG_LEVELS, theta=AMG_THETA, smoother=GaussSeidelSmoother()),
+        lambda _p: vcycle_amg(
+            depth=AMG_DEPTH,
+            theta=AMG_THETA,
+            smoother=GaussSeidelSmoother(),
+        ),
         _fixed_cap(60),
         max_n=DENSE_AMG_CAP,
         cap_reason=DENSE_AMG_REASON,
@@ -312,7 +320,9 @@ REGISTRY: tuple[PreconditionerSpec, ...] = (
         "amg_gs",
         Tree.CSR,
         lambda _p: sparse_vcycle_amg(
-            n_levels=AMG_LEVELS, theta=AMG_THETA, smoother=SparseGaussSeidelSmoother()
+            depth=AMG_DEPTH,
+            theta=AMG_THETA,
+            smoother=SparseGaussSeidelSmoother(),
         ),
         _fixed_cap(60),
     ),

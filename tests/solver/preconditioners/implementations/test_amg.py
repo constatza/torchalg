@@ -32,7 +32,9 @@ from collections.abc import Callable
 import pytest
 import torch
 
+from tests.support.depth import capped_at
 from torchalg.multigrid import KCycle
+from torchalg.multigrid.depth import LevelCount
 from torchalg.preconditioners.base import PreconditionerContext
 from torchalg.preconditioners.implementations import AMGPreconditioner
 from torchalg.preconditioners.implementations.amg import (
@@ -73,7 +75,7 @@ def amg_preconditioner(poisson_1d: torch.Tensor) -> AMGPreconditioner:
     precond = AMGPreconditioner(
         coarsening=AggregationCoarsening(),
         cycle=VCycle(smoother=JacobiSmoother()),
-        n_levels=2,
+        depth=LevelCount(2),
     )
     precond.setup(poisson_1d)
     return precond
@@ -402,7 +404,7 @@ def float32_k_cycle_amg(poisson_1d_factory: Callable[[int], torch.Tensor]) -> AM
     return AMGPreconditioner(
         coarsening=AggregationCoarsening(),
         cycle=KCycle(smoother=JacobiSmoother()),
-        n_levels=3,
+        depth=LevelCount(3),
     ).setup(matrix)
 
 
@@ -482,7 +484,7 @@ class TestAMGPreconditioner:
             AMGPreconditioner(
                 coarsening=AggregationCoarsening(),
                 cycle=VCycle(smoother=JacobiSmoother()),
-                n_levels=1,
+                depth=LevelCount(1),
             )
 
 
@@ -499,7 +501,7 @@ class TestAMGPresets:
         raising_smoother: MultigridSmoother,
     ) -> None:
         """Every SA-AMG preset must delegate solve-time smoothing to the injected strategy."""
-        precond = amg_preset_class(n_levels=2, smoother=raising_smoother)
+        precond = amg_preset_class(depth=capped_at(2), smoother=raising_smoother)
         with pytest.raises(RuntimeError):
             precond.setup(poisson_1d)
 
@@ -512,7 +514,7 @@ class TestAMGPresets:
         """FCG with three-level AMG must handle inference-created coarse matrices."""
         from torchalg import flexible_cg
 
-        precond = amg_preset_class(n_levels=3)
+        precond = amg_preset_class(depth=capped_at(3))
         precond.setup(poisson_1d)
         x, info = flexible_cg(poisson_1d, poisson_rhs, preconditioner=precond, rtol=1e-8)
         assert info.converged, f"AMG preset + FCG did not converge: {info}"
@@ -531,7 +533,7 @@ class TestAMGPresets:
         basis vector, then check symmetry and positive-definiteness via eigenvalues.
         """
         n = poisson_1d.shape[0]
-        precond = amg_preset_class(n_levels=2)
+        precond = amg_preset_class(depth=capped_at(2))
         precond.setup(poisson_1d)
         identity = torch.eye(n, dtype=poisson_1d.dtype)
         m = torch.stack([precond.apply(identity[:, i]) for i in range(n)], dim=1)
@@ -557,9 +559,9 @@ class TestAMGPresets:
         """
         from torchalg import flexible_cg
 
-        v_precond = vcycle_amg(n_levels=2)
+        v_precond = vcycle_amg(depth=capped_at(2))
         v_precond.setup(poisson_1d)
-        w_precond = wcycle_amg(n_levels=2)
+        w_precond = wcycle_amg(depth=capped_at(2))
         w_precond.setup(poisson_1d)
         _, info_v = flexible_cg(
             poisson_1d,

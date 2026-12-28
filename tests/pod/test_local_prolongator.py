@@ -7,7 +7,9 @@ from collections.abc import Callable
 import pytest
 import torch
 
+from tests.support.depth import capped_at
 from torchalg import pcg
+from torchalg.multigrid.depth import LevelCount
 from torchalg.preconditioners.implementations.pod import (
     LocalProlongatorCoarsening,
     LocalProlongatorFit,
@@ -50,7 +52,7 @@ def fit(local_construction: list[SmoothedOperator]) -> LocalProlongatorFit:
 
 
 def _level_matrices(strategy: LocalProlongatorCoarsening, matrix: torch.Tensor) -> list:
-    hierarchy = strategy.build_hierarchy(matrix, N_LEVELS)
+    hierarchy = strategy.build_hierarchy(matrix, LevelCount(N_LEVELS))
     return [level.matrix.to_dense() for level in hierarchy.levels]
 
 
@@ -69,7 +71,7 @@ def test_held_out_hierarchy_has_galerkin_levels_wider_than_sa(
     fit: LocalProlongatorFit, local_held_out: list[torch.Tensor], seeded_vector: Vector
 ) -> None:
     matrix = local_held_out[0]
-    hierarchy = LocalProlongatorCoarsening(fit).build_hierarchy(matrix, N_LEVELS)
+    hierarchy = LocalProlongatorCoarsening(fit).build_hierarchy(matrix, LevelCount(N_LEVELS))
     sizes = [level.matrix.shape[0] for level in hierarchy.levels]
     assert len(sizes) == N_LEVELS
     assert sizes[0] == matrix.shape[0]
@@ -85,7 +87,9 @@ def test_held_out_hierarchy_has_galerkin_levels_wider_than_sa(
         rtol=0,
     )
     keep_all = LocalProlongatorCoarsening(LocalProlongatorFit(fit.candidates, NoFloor(), fit.theta))
-    assert keep_all.build_hierarchy(matrix, N_LEVELS).levels[1].matrix.shape[0] >= sizes[1]
+    assert (
+        keep_all.build_hierarchy(matrix, LevelCount(N_LEVELS)).levels[1].matrix.shape[0] >= sizes[1]
+    )
 
 
 def test_build_is_deterministic(
@@ -131,7 +135,7 @@ def test_preconditioned_cg_converges_on_a_held_out_matrix(
 ) -> None:
     matrix = local_held_out[0]
     rhs = seeded_vector(matrix.shape[0], matrix.dtype, 1)
-    preconditioner = local_prolongator_amg(fit, N_LEVELS).setup(matrix)
+    preconditioner = local_prolongator_amg(fit, capped_at(N_LEVELS)).setup(matrix)
     solution, result = pcg(
         matrix, rhs, preconditioner=preconditioner, rtol=SOLVE_RTOL, atol=0.0, maxiter=SOLVE_MAXITER
     )
@@ -156,11 +160,9 @@ def test_refusals(
     with pytest.raises(ValueError, match=r"finite"):
         LocalProlongatorFit(nan_span, NoFloor(), LOCAL_THETA)
     with pytest.raises(ValueError, match=r"sparse CSR"):
-        strategy.build_hierarchy(matrix.to_dense(), N_LEVELS)
+        strategy.build_hierarchy(matrix.to_dense(), LevelCount(N_LEVELS))
     with pytest.raises(ValueError, match=r"sparse CSR"):
-        strategy.build_hierarchy(matrix.to_dense()[:-1, :-1].to_sparse_csr(), N_LEVELS)
-    with pytest.raises(ValueError, match=r"n_levels"):
-        strategy.build_hierarchy(matrix, 1)
+        strategy.build_hierarchy(matrix.to_dense()[:-1, :-1].to_sparse_csr(), LevelCount(N_LEVELS))
     with pytest.raises(ValueError, match=r"ritz_per_member"):
         pooled_ritz_candidates(local_construction, 0)
     with pytest.raises(ValueError, match=r"empty"):
@@ -168,7 +170,7 @@ def test_refusals(
 
 
 def _sizes(fit: LocalProlongatorFit, matrix: torch.Tensor) -> list[int]:
-    hierarchy = LocalProlongatorCoarsening(fit).build_hierarchy(matrix, N_LEVELS)
+    hierarchy = LocalProlongatorCoarsening(fit).build_hierarchy(matrix, LevelCount(N_LEVELS))
     return [level.matrix.shape[0] for level in hierarchy.levels]
 
 

@@ -18,6 +18,7 @@ from typing import NoReturn
 import pytest
 import torch
 
+from tests.support.depth import capped_at
 from torchalg import BatchedPCGSolver, LoopPolicy, NativeLoopUnavailable, _native_pcg
 from torchalg.models.execution import RefusalReason
 from torchalg.preconditioners.base import Identity, Linearity, Preconditioner
@@ -42,7 +43,9 @@ _PRECONDITIONERS: dict[str, Build] = {
     "jacobi": lambda a: JacobiPreconditioner().setup(a),
     "ic0": lambda a: IC0Preconditioner().setup(a),
     "ilu": lambda a: ILUPreconditioner().setup(a),
-    "amg_gs": lambda a: vcycle_amg(n_levels=3, theta=0.02, smoother=GaussSeidelSmoother()).setup(a),
+    "amg_gs": lambda a: vcycle_amg(
+        depth=capped_at(3), theta=0.02, smoother=GaussSeidelSmoother()
+    ).setup(a),
 }
 
 

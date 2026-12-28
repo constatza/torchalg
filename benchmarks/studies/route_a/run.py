@@ -34,6 +34,7 @@ from benchmarks.studies.route_a.elasticity import elasticity_problem
 from torchalg import pcg
 from torchalg.models.execution import NativeLoopUnavailable
 from torchalg.multigrid import AMGPreconditioner
+from torchalg.multigrid.depth import CoarseSizeLimit
 from torchalg.multigrid.multiplicative import CompositeOrder, MultiplicativeComposite
 from torchalg.preconditioners.base import Preconditioner
 from torchalg.preconditioners.implementations.pod.generators import (
@@ -52,6 +53,7 @@ ELASTICITY_SIDES = (15, 50, 84, 118, 167)
 POISSON_SIDES = (16, 24, 32, 40)
 THETA = 0.0
 COARSEST_MAX_ROWS = 800
+DEPTH = CoarseSizeLimit(max_coarse=COARSEST_MAX_ROWS)
 RANKS = (4, 8, 16)
 ERROR_SOURCE_RANK = 16
 OVERSAMPLE = 10
@@ -73,8 +75,8 @@ class Problem:
 
     family: str
     matrix: torch.Tensor
-    make_m: Callable[[int], AMGPreconditioner]
-    """A not-yet-set-up ``M`` with the given number of levels."""
+    make_m: Callable[[], AMGPreconditioner]
+    """A not-yet-set-up ``M`` coarsened to at most ``COARSEST_MAX_ROWS`` rows."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,13 +118,16 @@ def _problems(smoke: bool) -> Iterator[Problem]:
         yield Problem("poisson3d", to_torch_sparse_csr(lattice_laplacian(side, 3)), _plain_m)
 
 
-def _plain_m(n_levels: int) -> AMGPreconditioner:
-    return vcycle_amg(theta=THETA, n_levels=n_levels)
+def _plain_m() -> AMGPreconditioner:
+    return vcycle_amg(theta=THETA, depth=DEPTH)
 
 
-def _elasticity_m(candidates: torch.Tensor, dofs_per_node: int, n_levels: int) -> AMGPreconditioner:
+def _elasticity_m(candidates: torch.Tensor, dofs_per_node: int) -> AMGPreconditioner:
     return vcycle_amg(
-        theta=THETA, n_levels=n_levels, candidates=candidates, dofs_per_node=dofs_per_node
+        theta=THETA,
+        depth=DEPTH,
+        candidates=candidates,
+        dofs_per_node=dofs_per_node,
     )
 
 
@@ -130,16 +135,6 @@ def _level_sizes(m: AMGPreconditioner) -> list[int]:
     hierarchy = m._hierarchy
     assert hierarchy is not None
     return [int(level.matrix.shape[0]) for level in hierarchy.levels.levels]
-
-
-def _choose_levels(problem: Problem) -> int:
-    """The fewest levels (at least two) whose coarsest has at most ``COARSEST_MAX_ROWS``."""
-    levels = 2
-    while True:
-        sizes = _level_sizes(problem.make_m(levels).setup(problem.matrix))
-        if sizes[-1] <= COARSEST_MAX_ROWS or len(sizes) < levels:
-            return levels
-        levels += 1
 
 
 def _solve(matrix: torch.Tensor, preconditioner: Preconditioner) -> dict[str, object]:
@@ -195,12 +190,11 @@ def _fit(
 
 def _records(problem: Problem) -> Iterator[dict[str, object]]:
     matrix = problem.matrix
-    levels = _choose_levels(problem)
-    m, m_setup_ms = _timed(lambda: problem.make_m(levels).setup(matrix))
+    m, m_setup_ms = _timed(lambda: problem.make_m().setup(matrix))
     cell = asdict(Cell(problem.family, matrix.shape[0], _level_sizes(m), m_setup_ms))
     yield cell | {"arm": "SA"} | _solve(matrix, m)
 
-    component = problem.make_m(levels)
+    component = problem.make_m()
     twice = MultiplicativeComposite((component, component), CompositeOrder.MULTIPLICATIVE)
     twice.setup(matrix)
     yield cell | {"arm": "MM"} | _solve(matrix, twice)
@@ -214,7 +208,7 @@ def _records(problem: Problem) -> Iterator[dict[str, object]]:
             yield cell | {"arm": label} | fitted
             continue
         basis, fit = fitted
-        two_level = smoothed_pod_preconditioner(problem.make_m(levels), basis)
+        two_level = smoothed_pod_preconditioner(problem.make_m(), basis)
         _, setup_ms = _timed(partial(two_level.setup, matrix))
         yield (
             cell

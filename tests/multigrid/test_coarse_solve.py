@@ -21,6 +21,7 @@ from torchalg.multigrid.coarse_solve import (
     pseudo_inverse_coarse_solver,
 )
 from torchalg.multigrid.cycle import VCycle, WCycle
+from torchalg.multigrid.depth import LevelCount
 from torchalg.multigrid.hierarchy import MultigridHierarchy, PreparedCoarsestLevel, build_hierarchy
 from torchalg.preconditioners.implementations.amg import AggregationCoarsening, JacobiSmoother
 
@@ -141,7 +142,7 @@ def rhs() -> torch.Tensor:
 
 @pytest.fixture
 def hierarchy(poisson_1d_factory: Callable[[int], torch.Tensor]) -> MultigridHierarchy:
-    return build_hierarchy(poisson_1d_factory(20), AggregationCoarsening(), n_levels=2)
+    return build_hierarchy(poisson_1d_factory(20), AggregationCoarsening(), depth=LevelCount(2))
 
 
 class CountingFactory:

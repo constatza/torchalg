@@ -18,6 +18,7 @@ from collections.abc import Callable
 import pytest
 import torch
 
+from tests.support.depth import capped_at
 from torchalg import flexible_cg, pcg
 from torchalg.batched_cg import BatchedPCGSolver
 from torchalg.conjugate_gradient import PCGSolver
@@ -29,6 +30,7 @@ from torchalg.multigrid import (
     MultigridSmoother,
     TorchCycle,
 )
+from torchalg.multigrid.depth import LevelCount
 from torchalg.multigrid.hierarchy import TorchCycleCause
 from torchalg.sparse.preconditioners.amg._jacobi_omega import SMOOTHING_NOMINAL
 from torchalg.sparse.preconditioners.amg._native_cycle import NativeCycle
@@ -99,9 +101,9 @@ def block(matrix: torch.Tensor) -> torch.Tensor:
 
 def _k_cycle_amg(smoother: MultigridSmoother, matrix: torch.Tensor) -> AMGPreconditioner:
     amg = AMGPreconditioner(
-        coarsening=vcycle_amg(n_levels=_N_LEVELS, theta=_THETA).coarsening,
+        coarsening=vcycle_amg(depth=capped_at(_N_LEVELS), theta=_THETA).coarsening,
         cycle=KCycle(smoother, coarse_solver_factory=dense_lu_coarse_solver),
-        n_levels=_N_LEVELS,
+        depth=LevelCount(_N_LEVELS),
     ).setup(matrix)
     assert amg._hierarchy is not None
     assert len(amg._hierarchy.fine) == _N_LEVELS - 1

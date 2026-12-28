@@ -114,6 +114,22 @@ class ScalarTentative(Enum):
     INDICATOR = "indicator"
 
 
+class NoCoarseNodeError(ValueError):
+    """An aggregation left every node isolated: the level has no strong connection.
+
+    A ``ValueError`` for a caller that asked for this level (a fixed level count, the
+    finest matrix). A coarsening loop under a ``CoarseSizeLimit`` catches it on a coarse
+    level and ends the hierarchy there, because nothing coarser can be built.
+    """
+
+    def __init__(self) -> None:
+        """Set the one message of this failure."""
+        super().__init__(
+            "aggregation produced no coarse node: the matrix has no strong connections "
+            "at this level (lower theta)"
+        )
+
+
 def require_coarse_node(aggregate: torch.Tensor) -> None:
     """Reject an aggregation that left every node isolated, as the indicator build does.
 
@@ -123,13 +139,10 @@ def require_coarse_node(aggregate: torch.Tensor) -> None:
         aggregate (torch.Tensor): Each node's aggregate, ``-1`` if isolated.
 
     Raises:
-        ValueError: If no node is assigned to an aggregate.
+        NoCoarseNodeError: If no node is assigned to an aggregate.
     """
     if not bool((aggregate >= 0).any()):
-        raise ValueError(
-            "aggregation produced no coarse node: the matrix has no strong connections "
-            "at this level (lower theta)"
-        )
+        raise NoCoarseNodeError
 
 
 def _fit_aggregates_batched(block: torch.Tensor, tol: float) -> tuple[torch.Tensor, torch.Tensor]:

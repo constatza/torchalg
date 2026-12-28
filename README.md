@@ -95,7 +95,7 @@ T = 4 * torch.eye(60, dtype=torch.float64) - torch.diag(off, 1) - torch.diag(off
 t = torch.ones(60, dtype=torch.float64)
 
 pcg(T, t)[1].iterations  # 10
-pcg(T, t, preconditioner=vcycle_amg(n_levels=2).setup(T))[1].iterations  # 3
+pcg(T, t, preconditioner=vcycle_amg().setup(T))[1].iterations  # 3
 ```
 
 ### Autograd

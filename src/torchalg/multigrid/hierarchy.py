@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal
 
 from torchalg.utils.device import moved_to
 
+from .depth import coarsens_further, is_stalled
 from .protocols import BuildsHierarchy, MultigridBlockSmoother
 
 if TYPE_CHECKING:
@@ -39,6 +40,7 @@ if TYPE_CHECKING:
     import torch
 
     from .coarse_solve import CoarseSolve, CoarseSolverFactory
+    from .depth import HierarchyDepth
     from .protocols import (
         CoarseningStrategy,
         CompiledCycle,
@@ -408,9 +410,9 @@ class PreparedHierarchy:
 
 
 def build_hierarchy(
-    matrix: torch.Tensor, coarsening: CoarseningStrategy, n_levels: int
+    matrix: torch.Tensor, coarsening: CoarseningStrategy, depth: HierarchyDepth
 ) -> MultigridHierarchy:
-    """Iteratively apply ``coarsening`` to build all levels.
+    """Iteratively apply ``coarsening`` until ``depth`` is satisfied.
 
     A strategy implementing ``BuildsHierarchy`` builds all levels itself instead.
     Pure function of its arguments (apart from any state the strategy itself
@@ -418,7 +420,7 @@ def build_hierarchy(
     ``AMGPreconditioner``.
 
     Cost:
-        ``N`` = ``n_levels``, ``z_l`` the stored entries and ``n_l`` the rows of level ``l``,
+        ``N`` the realized level count, ``z_l`` the stored entries and ``n_l`` the rows of level ``l``,
         ``C_op = sum_l z_l / z_0``, ``C_g = sum_l n_l / n_0``: ``N - 1`` sequential
         ``coarsening.build_transfer`` calls, each on the previous coarse matrix,
         ``W = sum_{l < N-1} W_bt,l``, ``I = sum_l I_bt,l``, ``Q = sum_l Q_bt,l``,
@@ -438,17 +440,20 @@ def build_hierarchy(
         matrix (torch.Tensor): Finest-level system matrix.
         coarsening (CoarseningStrategy): Strategy that builds each coarse
             level.
-        n_levels (int): Total number of levels, including the finest.
+        depth (HierarchyDepth): When coarsening stops: a level count, or a row limit on
+            the coarsest matrix.
 
     Returns:
         MultigridHierarchy: Frozen hierarchy of levels from fine to coarse.
     """
     if isinstance(coarsening, BuildsHierarchy):
-        return coarsening.build_hierarchy(matrix, n_levels)
+        return coarsening.build_hierarchy(matrix, depth)
     fine: list[MultigridFineLevel] = []
     current_matrix = matrix
-    for _ in range(n_levels - 1):
+    while coarsens_further(depth, len(fine) + 1, current_matrix.shape[0]):
         coarse_matrix, transfer = coarsening.build_transfer(current_matrix)
+        if is_stalled(depth, current_matrix.shape[0], coarse_matrix.shape[0]):
+            break
         fine.append(MultigridFineLevel(matrix=current_matrix, transfer=transfer))
         current_matrix = coarse_matrix
     return MultigridHierarchy(

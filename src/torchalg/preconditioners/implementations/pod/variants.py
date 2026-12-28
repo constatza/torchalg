@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from torchalg.multigrid.depth import TWO_GRID
 from torchalg.multigrid.jacobi import PreparedJacobi
 from torchalg.multigrid.multiplicative import CompositeOrder, MultiplicativeComposite
 from torchalg.multigrid.protocols import ExposesCycleForm, PreparedSmoother
@@ -51,9 +52,6 @@ DEFAULT_SMOOTHER: MultigridSmoother = _LayoutJacobiSmoother()
 """Weighted Jacobi with the spectral damping ``1 / rho(D^-1 A)``, dense or sparse CSR by the
 level's layout. A smoother holds only its configuration (``prepare`` returns a separate
 ``PreparedSmoother`` per matrix), so one shared instance carries no state between presets."""
-
-N_LEVELS = 2
-"""POD-2G is a two-grid method: the fine level and the one POD coarse level."""
 
 
 class _SweeplessSmoother:
@@ -172,7 +170,7 @@ def pod2g_preconditioner(
     return AMGPreconditioner(
         coarsening=PODCoarseningStrategy(basis),
         cycle=VCycle(smoother, n_pre=n_pre, n_post=n_post),
-        n_levels=N_LEVELS,
+        depth=TWO_GRID,
         linear=True,
     )
 

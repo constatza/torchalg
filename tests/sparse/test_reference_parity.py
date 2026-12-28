@@ -39,6 +39,7 @@ from pyamg.relaxation.smoothing import change_smoothers
 from scipy.sparse.linalg import spsolve_triangular
 
 from tests.conftest import BLOCK_NODE_DOFS, PARITY_ADAPTIVE_SEED
+from tests.support.depth import from_pyamg_adaptive
 from tests.support.pyamg_reference import (
     ParityProblem,
     aggregate_vector,
@@ -64,6 +65,7 @@ from torchalg import LoopPolicy, pcg
 from torchalg.models import SolverResult
 from torchalg.monitoring import TraceMode
 from torchalg.multigrid import VCycle, keep_torch_cycle
+from torchalg.multigrid.depth import LevelCount
 from torchalg.multigrid.protocols import MultigridSmoother
 from torchalg.preconditioners.implementations.amg.hierarchy import (
     MultigridHierarchy,
@@ -442,7 +444,7 @@ class TestAdaptiveSmoothedAggregation:
             aniso_2d_reference_matrix.to_sparse_csr(),
             theta=ADAPTIVE_THETA,
             draw=replay_draw(ADAPTIVE_SEED),
-            **ADAPTIVE_OPTIONS,
+            **from_pyamg_adaptive(ADAPTIVE_OPTIONS),
         )
         np.random.seed(ADAPTIVE_SEED)
         reference, _ = pyamg.aggregation.adaptive_sa_solver(
@@ -495,8 +497,8 @@ class TestAdaptiveSmoothedAggregation:
         """PyAMG's defaults (theta 0, max_coarse 10) on the realistic problems."""
         result = adaptive_sa_hierarchy(
             scipy_to_torch_csr(parity_problem.matrix),
-            num_candidates=asa_num_candidates,
             draw=replay_draw(PARITY_ADAPTIVE_SEED),
+            **from_pyamg_adaptive({"num_candidates": asa_num_candidates}),
         )
         assert_hierarchy_matches_pyamg(result, pyamg_asa_reference)
 
@@ -514,7 +516,9 @@ class TestAdaptiveSmoothedAggregation:
         """
         matrix = scipy_to_torch_csr(parity_problem.matrix)
         result = adaptive_sa_hierarchy(
-            matrix, num_candidates=asa_num_candidates, draw=replay_draw(PARITY_ADAPTIVE_SEED)
+            matrix,
+            draw=replay_draw(PARITY_ADAPTIVE_SEED),
+            **from_pyamg_adaptive({"num_candidates": asa_num_candidates}),
         )
         ours = _pcg_iterations(matrix, parity_rhs, _gauss_seidel_cycle(result.hierarchy))
         assert ours == _pcg_iterations(matrix, parity_rhs, _pyamg_cycle(pyamg_asa_reference))
@@ -608,7 +612,7 @@ class TestSmoothedAggregationHierarchy:
         coarsening = AggregationCoarsening(
             theta=PYAMG_DEFAULT_THETA, candidates=torch.from_numpy(parity_problem.candidates)
         )
-        hierarchy = coarsening.build_hierarchy(matrix, len(reference.levels))
+        hierarchy = coarsening.build_hierarchy(matrix, LevelCount(len(reference.levels)))
 
         dofs_per_level = [1] + [parity_problem.candidates.shape[1]] * (len(reference.levels) - 1)
         _assert_sa_decisions_match(hierarchy, reference, dofs_per_level)
@@ -634,7 +638,7 @@ class TestSmoothedAggregationHierarchy:
         reference = pyamg.smoothed_aggregation_solver(parity_problem.matrix, keep=True)
         matrix = scipy_to_torch_csr(parity_problem.matrix)
         coarsening = AggregationCoarsening(theta=PYAMG_DEFAULT_THETA)
-        hierarchy = coarsening.build_hierarchy(matrix, len(reference.levels))
+        hierarchy = coarsening.build_hierarchy(matrix, LevelCount(len(reference.levels)))
 
         _assert_sa_decisions_match(hierarchy, reference, [1] * len(reference.levels))
         assert_sa_hierarchy_matches_pyamg(hierarchy, reference, coarsening.fine_candidates(matrix))
@@ -655,7 +659,9 @@ class TestSmoothedAggregationHierarchy:
         reference = pyamg.smoothed_aggregation_solver(parity_problem.matrix, keep=True)
         hierarchy = AggregationCoarsening(
             theta=PYAMG_DEFAULT_THETA, tentative=ScalarTentative.INDICATOR
-        ).build_hierarchy(scipy_to_torch_csr(parity_problem.matrix), len(reference.levels))
+        ).build_hierarchy(
+            scipy_to_torch_csr(parity_problem.matrix), LevelCount(len(reference.levels))
+        )
         _assert_sa_decisions_match(hierarchy, reference, [1] * len(reference.levels))
 
 

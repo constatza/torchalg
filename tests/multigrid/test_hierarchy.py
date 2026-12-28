@@ -18,6 +18,7 @@ import torch
 
 from torchalg.multigrid.coarse_solve import lu_coarse_solver
 from torchalg.multigrid.cycle import VCycle, WCycle
+from torchalg.multigrid.depth import CoarseSizeLimit, LevelCount
 from torchalg.multigrid.hierarchy import (
     MultigridCoarsestLevel,
     MultigridFineLevel,
@@ -55,7 +56,7 @@ class TestBuildHierarchy:
     def test_level_count_and_level_kinds(
         self, poisson_matrix: torch.Tensor, coarsening: AggregationCoarsening, n_levels: int
     ) -> None:
-        hierarchy = build_hierarchy(poisson_matrix, coarsening, n_levels)
+        hierarchy = build_hierarchy(poisson_matrix, coarsening, LevelCount(n_levels))
         assert len(hierarchy.levels) == n_levels
         assert isinstance(hierarchy.coarsest, MultigridCoarsestLevel)
         assert len(hierarchy.fine) == n_levels - 1
@@ -65,7 +66,7 @@ class TestBuildHierarchy:
     def test_finest_level_is_input_matrix_and_sizes_shrink(
         self, poisson_matrix: torch.Tensor, coarsening: AggregationCoarsening
     ) -> None:
-        hierarchy = build_hierarchy(poisson_matrix, coarsening, 3)
+        hierarchy = build_hierarchy(poisson_matrix, coarsening, LevelCount(3))
         sizes = [level.matrix.shape[0] for level in hierarchy.levels]
         assert hierarchy.levels[0].matrix is poisson_matrix
         assert sizes == sorted(sizes, reverse=True)
@@ -106,12 +107,14 @@ class TestLevelBlockSizes:
     def test_aggregation_levels_carry_candidate_counts(
         self, poisson_matrix: torch.Tensor, multi_candidate_coarsening: AggregationCoarsening
     ) -> None:
-        hierarchy = multi_candidate_coarsening.build_hierarchy(poisson_matrix, 3)
+        hierarchy = multi_candidate_coarsening.build_hierarchy(poisson_matrix, LevelCount(3))
         assert [level.block_size for level in hierarchy.fine] == [1, MULTI_CANDIDATES]
 
     def test_adaptive_levels_carry_candidate_counts(self, poisson_matrix: torch.Tensor) -> None:
         result = adaptive_sa_hierarchy(
-            poisson_matrix, num_candidates=MULTI_CANDIDATES, max_coarse=4
+            poisson_matrix,
+            num_candidates=MULTI_CANDIDATES,
+            depth=CoarseSizeLimit(max_coarse=4 * MULTI_CANDIDATES),
         )
         hierarchy = result.hierarchy
         assert len(hierarchy.fine) > 1
@@ -124,7 +127,7 @@ class TestLevelBlockSizes:
     ) -> None:
         smoother = _RecordingBlockSmoother()
         prepare_hierarchy(
-            multi_candidate_coarsening.build_hierarchy(poisson_matrix, 3),
+            multi_candidate_coarsening.build_hierarchy(poisson_matrix, LevelCount(3)),
             smoother,
             lu_coarse_solver,
         )
@@ -133,7 +136,7 @@ class TestLevelBlockSizes:
     def test_block_size_must_divide_level_dimension(
         self, poisson_matrix: torch.Tensor, coarsening: AggregationCoarsening
     ) -> None:
-        level = coarsening.build_hierarchy(poisson_matrix, 2).fine[0]
+        level = coarsening.build_hierarchy(poisson_matrix, LevelCount(2)).fine[0]
         with pytest.raises(ValueError, match="block_size"):
             MultigridFineLevel(level.matrix, level.transfer, block_size=5)
 
@@ -145,7 +148,9 @@ class TestPreparedHierarchyTypes:
         self, poisson_matrix: torch.Tensor, coarsening: AggregationCoarsening
     ) -> None:
         prepared = prepare_hierarchy(
-            build_hierarchy(poisson_matrix, coarsening, 3), JacobiSmoother(), lu_coarse_solver
+            build_hierarchy(poisson_matrix, coarsening, LevelCount(3)),
+            JacobiSmoother(),
+            lu_coarse_solver,
         ).exported(TorchCycle())
 
         again = prepare_hierarchy(prepared, JacobiSmoother(), lu_coarse_solver)
@@ -161,7 +166,7 @@ class TestHierarchyStructure:
     def built(
         self, poisson_matrix: torch.Tensor, coarsening: AggregationCoarsening
     ) -> MultigridHierarchy:
-        return build_hierarchy(poisson_matrix, coarsening, 3)
+        return build_hierarchy(poisson_matrix, coarsening, LevelCount(3))
 
     @pytest.fixture
     def prepared(self, built: MultigridHierarchy) -> PreparedHierarchy:
@@ -227,7 +232,7 @@ class TestHierarchyStructure:
         coarsening: AggregationCoarsening,
     ) -> None:
         cycle = cycle_class(JacobiSmoother())
-        prepared = cycle.prepare(build_hierarchy(poisson_matrix, coarsening, n_levels))
+        prepared = cycle.prepare(build_hierarchy(poisson_matrix, coarsening, LevelCount(n_levels)))
         rhs = torch.ones(poisson_matrix.shape[0], dtype=poisson_matrix.dtype)
 
         assert cycle.apply(prepared, rhs).shape == rhs.shape
@@ -235,7 +240,7 @@ class TestHierarchyStructure:
     def test_single_level_hierarchy_is_just_the_coarsest_level(
         self, poisson_matrix: torch.Tensor, coarsening: AggregationCoarsening
     ) -> None:
-        hierarchy = build_hierarchy(poisson_matrix, coarsening, 1)
+        hierarchy = build_hierarchy(poisson_matrix, coarsening, LevelCount(1))
 
         assert hierarchy.fine == ()
         assert hierarchy.coarsest.matrix is poisson_matrix

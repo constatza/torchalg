@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 import torch
 
+from tests.support.depth import capped_at
 from torchalg.preconditioners.implementations.amg import JacobiSmoother as DenseJacobiSmoother
 from torchalg.sparse.preconditioners.amg import _jacobi_omega as jacobi_omega_module
 from torchalg.sparse.preconditioners.amg._jacobi_omega import (
@@ -116,7 +117,7 @@ class TestJacobiOmega:
             return original(matrix, *args, **kwargs)
 
         monkeypatch.setattr(jacobi_omega_module, "approximate_spectral_radius", counting)
-        vcycle_amg(n_levels=3).setup(poisson_matrix.to_sparse_csr())
+        vcycle_amg(depth=capped_at(3)).setup(poisson_matrix.to_sparse_csr())
         assert len(calls) == 2
 
 

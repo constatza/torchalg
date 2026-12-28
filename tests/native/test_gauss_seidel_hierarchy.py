@@ -16,6 +16,7 @@ import torch
 
 from torchalg import LoopPolicy, pcg
 from torchalg.multigrid import keep_torch_cycle
+from torchalg.multigrid.depth import CoarseSizeLimit
 from torchalg.sparse.preconditioners.amg import _gauss_seidel as gauss_seidel_module
 from torchalg.sparse.preconditioners.amg.adaptive import AdaptiveSAPreconditioner
 from torchalg.sparse.preconditioners.amg.bootstrap import BootstrapAMGPreconditioner
@@ -47,7 +48,7 @@ def _levels(matrices: list[torch.Tensor]) -> Levels:
 
 
 def _adaptive(matrix: torch.Tensor, loop: LoopPolicy) -> tuple[Levels, int]:
-    preconditioner = AdaptiveSAPreconditioner(max_coarse=50, seed=3)
+    preconditioner = AdaptiveSAPreconditioner(depth=CoarseSizeLimit(max_coarse=50), seed=3)
     iterations = _iterations(matrix, preconditioner, loop)
     assert preconditioner._result is not None
     return _levels(list(preconditioner._result.matrices)), iterations

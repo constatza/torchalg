@@ -20,6 +20,7 @@ from torchalg.multigrid.coarse_solve import (
     pseudo_inverse_coarse_solver,
 )
 from torchalg.multigrid.cycle import WCycle
+from torchalg.multigrid.depth import LevelCount
 from torchalg.multigrid.hierarchy import build_hierarchy
 from torchalg.preconditioners.implementations.amg import AggregationCoarsening, JacobiSmoother
 
@@ -44,7 +45,7 @@ class TestWCycleCoarseSolver:
 
             return solve
 
-        hierarchy = build_hierarchy(poisson_matrix, AggregationCoarsening(), n_levels=2)
+        hierarchy = build_hierarchy(poisson_matrix, AggregationCoarsening(), depth=LevelCount(2))
         cycle = WCycle(smoother=JacobiSmoother(), coarse_solver_factory=recording_factory)
         rhs = torch.ones(poisson_matrix.shape[0], dtype=poisson_matrix.dtype)
 
@@ -62,7 +63,7 @@ class TestWCycleCoarseSolver:
         hardcoded to ``torch.linalg.solve``, which raises on a singular
         coarse matrix.
         """
-        hierarchy = build_hierarchy(poisson_matrix, AggregationCoarsening(), n_levels=2)
+        hierarchy = build_hierarchy(poisson_matrix, AggregationCoarsening(), depth=LevelCount(2))
         cycle = WCycle(
             smoother=JacobiSmoother(), coarse_solver_factory=pseudo_inverse_coarse_solver
         )
