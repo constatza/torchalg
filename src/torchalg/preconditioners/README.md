@@ -585,7 +585,9 @@ matrix, finest first, with `operator_complexity` (`sum nnz_l / nnz_0`) and `grid
 hierarchy, to be read together with `levels[-1].rows` before a coarsest solve is assumed
 small. `nnz` counts the entries a level product
 touches: the stored entries of a sparse CSR level, `rows * cols` of a dense one. Like
-`n_levels` it raises `PreconditionerNotReadyError` before `setup`. Every preset built on the
+`n_levels` it raises `PreconditionerNotReadyError` before `setup`, and after `setup` it cannot
+fail: a level matrix with no row or fewer stored entries than rows is a `DegenerateLevelError`
+when its level is built, so `setup` refuses the hierarchy that would have no facts. Every preset built on the
 engine has it (SA with a V- or W-cycle, adaptive SA, bootstrap AMG, the learned local
 prolongator, POD-2G); single-level preconditioners have no such accessor, and
 `BootCMatchPreconditioner` composes several hierarchies outside the engine and has none.

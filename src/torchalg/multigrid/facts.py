@@ -9,6 +9,9 @@ disagree with the levels they summarize.
 A level's ``nnz`` counts the entries a level product touches: the stored entries of a
 sparse CSR matrix (explicit zeros included, as PyAMG's ``A.nnz``), and every entry of a
 dense one, whose matvec reads all ``rows * cols`` of them whatever their values.
+
+Every level of a hierarchy checks its matrix through ``level_facts`` when it is built, so a
+hierarchy that exists has facts: reading them from a set-up preconditioner cannot fail.
 """
 
 from __future__ import annotations
@@ -23,6 +26,29 @@ if TYPE_CHECKING:
     from .hierarchy import PreparedLevels
 
 
+class DegenerateLevelError(ValueError):
+    """A level matrix has no row, or fewer stored entries than rows: it is singular.
+
+    Attributes:
+        rows (int): Rows of the level matrix.
+        nnz (int): Entries a product with it touches.
+    """
+
+    def __init__(self, rows: int, nnz: int) -> None:
+        """Record the two counts.
+
+        Args:
+            rows (int): Rows of the level matrix.
+            nnz (int): Entries a product with it touches.
+        """
+        self.rows = rows
+        self.nnz = nnz
+        super().__init__(
+            f"a level matrix has at least 1 row and one entry per row, got {rows} rows "
+            f"and {nnz} entries"
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class LevelFacts:
     """Size of one level matrix.
@@ -33,8 +59,8 @@ class LevelFacts:
             ``rows * cols`` when dense.
 
     Raises:
-        ValueError: If ``rows`` is below 1 or ``nnz`` is below ``rows`` (a level matrix
-            is nonsingular, so every row stores an entry).
+        DegenerateLevelError: If ``rows`` is below 1 or ``nnz`` is below ``rows`` (a level
+            matrix is nonsingular, so every row stores an entry).
     """
 
     rows: int
@@ -42,12 +68,8 @@ class LevelFacts:
 
     def __post_init__(self) -> None:
         """Validate both counts once."""
-        if self.rows < 1:
-            raise ValueError(f"a level has at least 1 row, got {self.rows}")
-        if self.nnz < self.rows:
-            raise ValueError(
-                f"a level of {self.rows} rows stores at least {self.rows} entries, got {self.nnz}"
-            )
+        if self.rows < 1 or self.nnz < self.rows:
+            raise DegenerateLevelError(self.rows, self.nnz)
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,8 +115,20 @@ class HierarchyFacts:
         return sum(level.rows for level in self.levels) / self.levels[0].rows
 
 
-def _level_facts(matrix: torch.Tensor) -> LevelFacts:
-    """Rows and touched entries of one level matrix, sparse CSR or dense."""
+def level_facts(matrix: torch.Tensor) -> LevelFacts:
+    """Rows and touched entries of one level matrix, sparse CSR or dense.
+
+    Reads shapes and index sizes only, no matrix value.
+
+    Args:
+        matrix (torch.Tensor): A level matrix.
+
+    Returns:
+        LevelFacts: Its rows and entries.
+
+    Raises:
+        DegenerateLevelError: If the matrix has no row or fewer entries than rows.
+    """
     rows, cols = matrix.shape
     nnz = matrix.values().numel() if matrix.layout == torch.sparse_csr else rows * cols
     return LevelFacts(rows=rows, nnz=nnz)
@@ -104,7 +138,7 @@ def hierarchy_facts(levels: PreparedLevels) -> HierarchyFacts:
     """The facts of prepared levels, read from the level matrices' shapes and index sizes.
 
     No matrix value is read and nothing is copied or synchronized, so it is safe inside a
-    timed region.
+    timed region. It does not raise: every level was checked when its hierarchy was built.
 
     Args:
         levels (PreparedLevels): The prepared levels of a set-up hierarchy.
@@ -112,4 +146,4 @@ def hierarchy_facts(levels: PreparedLevels) -> HierarchyFacts:
     Returns:
         HierarchyFacts: Rows and entries per level, finest first, and the stop reason.
     """
-    return HierarchyFacts(tuple(_level_facts(level.matrix) for level in levels.levels), levels.stop)
+    return HierarchyFacts(tuple(level_facts(level.matrix) for level in levels.levels), levels.stop)

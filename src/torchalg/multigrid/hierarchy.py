@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal
 from torchalg.utils.device import moved_to
 
 from .depth import CoarseningStop, coarsens_further, depth_met, is_stalled
+from .facts import level_facts
 from .protocols import BuildsHierarchy, MultigridBlockSmoother
 
 if TYPE_CHECKING:
@@ -66,6 +67,7 @@ class MultigridFineLevel:
             count. A ``MultigridBlockSmoother`` relaxes one such block at a time.
 
     Raises:
+        DegenerateLevelError: If ``matrix`` has no row or fewer stored entries than rows.
         ValueError: If ``block_size`` is below 1 or does not divide ``n_k``.
     """
 
@@ -74,7 +76,8 @@ class MultigridFineLevel:
     block_size: int = 1
 
     def __post_init__(self) -> None:
-        """Validate ``block_size`` against the level dimension once."""
+        """Validate the matrix size and ``block_size`` against it once."""
+        level_facts(self.matrix)
         if self.block_size < 1 or self.matrix.shape[0] % self.block_size:
             raise ValueError(
                 f"block_size={self.block_size} must be at least 1 and divide "
@@ -88,9 +91,17 @@ class MultigridCoarsestLevel:
 
     Attributes:
         matrix (torch.Tensor): System matrix on the coarsest grid.
+
+    Raises:
+        DegenerateLevelError: If ``matrix`` has no row or fewer stored entries than rows
+            (an all-zero sparse coarse matrix, which no direct solve inverts).
     """
 
     matrix: torch.Tensor
+
+    def __post_init__(self) -> None:
+        """Validate the matrix size once, so a hierarchy that exists has facts."""
+        level_facts(self.matrix)
 
 
 # The closed set of unprepared level kinds, in fine-then-coarsest order in ``levels``.

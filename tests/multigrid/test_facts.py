@@ -7,7 +7,13 @@ from collections.abc import Callable
 import pytest
 import torch
 
-from torchalg.multigrid import AMGPreconditioner, HierarchyFacts, LevelFacts
+from torchalg.multigrid import (
+    AMGPreconditioner,
+    DegenerateLevelError,
+    HierarchyFacts,
+    LevelFacts,
+    assemble_hierarchy,
+)
 from torchalg.multigrid.depth import CoarseningStop, CoarseSizeLimit
 from torchalg.preconditioners.base import PreconditionerNotReadyError
 from torchalg.preconditioners.implementations.amg import adaptive as dense_adaptive
@@ -25,8 +31,10 @@ from torchalg.preconditioners.implementations.pod.local_prolongator import (
 from torchalg.sparse.preconditioners.amg import adaptive as sparse_adaptive
 from torchalg.sparse.preconditioners.amg import bootstrap as sparse_bootstrap
 from torchalg.sparse.preconditioners.amg import variants as sparse_variants
+from torchalg.sparse.preconditioners.amg.transfer import SparseTransferOperator
 
 ROWS = 81
+EMPTY_COARSE_ROWS = 3
 DEPTH = CoarseSizeLimit(max_coarse=10)
 LOCAL_RITZ_VECTORS = 2
 LOCAL_FLOOR = RelativeFloor(0.3)
@@ -96,6 +104,27 @@ def test_complexities_are_the_level_sums_over_the_finest(hand_checked: Hierarchy
 def test_impossible_facts_are_rejected(build: Callable[[], object]) -> None:
     with pytest.raises(ValueError):
         build()
+
+
+@pytest.fixture
+def empty_coarse_matrix() -> torch.Tensor:
+    """A sparse CSR coarse matrix with no stored entry, as a zero prolongation leaves it."""
+    return torch.zeros(EMPTY_COARSE_ROWS, EMPTY_COARSE_ROWS, dtype=torch.float64).to_sparse_csr()
+
+
+def test_a_hierarchy_with_a_singular_level_is_refused_when_it_is_assembled(
+    empty_coarse_matrix: torch.Tensor,
+) -> None:
+    """Facts are read from a set-up hierarchy, so the level that has none must not get that far."""
+    fine = torch.eye(ROWS, dtype=torch.float64).to_sparse_csr()
+    transfer = SparseTransferOperator(
+        torch.zeros(ROWS, EMPTY_COARSE_ROWS, dtype=torch.float64).to_sparse_csr()
+    )
+
+    with pytest.raises(DegenerateLevelError) as refusal:
+        assemble_hierarchy([fine, empty_coarse_matrix], [transfer], stop=CoarseningStop.SIZE_LIMIT)
+
+    assert (refusal.value.rows, refusal.value.nnz) == (EMPTY_COARSE_ROWS, 0)
 
 
 def test_smoothed_aggregation_on_1d_poisson_has_the_analytic_complexity(
