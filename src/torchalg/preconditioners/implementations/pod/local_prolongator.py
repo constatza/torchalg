@@ -51,9 +51,11 @@ import torch
 
 from torchalg.multigrid import AMGPreconditioner, VCycle
 from torchalg.multigrid.depth import (
+    CoarseningStop,
     CoarseSizeLimit,
     HierarchyDepth,
     coarsens_further,
+    depth_met,
     ends_without_coarse_node,
     is_stalled,
 )
@@ -568,14 +570,18 @@ class LocalProlongatorCoarsening:
                 coarse_matrix, transfer, coarse_state = self._build_level(matrices[-1], state)
             except NoCoarseNodeError:
                 if ends_without_coarse_node(depth, len(matrices)):
+                    stop = CoarseningStop.NO_STRONG_CONNECTION
                     break
                 raise
             if is_stalled(depth, state.n_nodes, coarse_state.n_nodes):
+                stop = CoarseningStop.STALLED
                 break
             state = coarse_state
             matrices.append(coarse_matrix)
             transfers.append(transfer)
-        return assemble_hierarchy(matrices, transfers)
+        else:
+            stop = depth_met(depth, len(matrices), matrices[-1].shape[0])
+        return assemble_hierarchy(matrices, transfers, stop=stop)
 
     def __str__(self) -> str:
         """Human-readable structural summary.

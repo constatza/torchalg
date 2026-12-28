@@ -203,13 +203,14 @@ class TestHierarchyStructure:
             MultigridHierarchy(
                 (middle, *built.fine[1:]),  # ty: ignore[invalid-argument-type]
                 built.coarsest,
+                built.stop,
             )
 
     def test_fine_level_as_the_coarsest_is_rejected_at_construction(
         self, built: MultigridHierarchy
     ) -> None:
         with pytest.raises(TypeError):
-            MultigridHierarchy(built.fine, built.fine[0])  # ty: ignore[invalid-argument-type]
+            MultigridHierarchy(built.fine, built.fine[0], built.stop)  # ty: ignore[invalid-argument-type]
 
     def test_prepared_level_kinds_are_checked_at_construction(
         self, prepared: PreparedHierarchy
@@ -218,9 +219,10 @@ class TestHierarchyStructure:
             PreparedLevels(
                 (prepared.fine[0], prepared.coarsest),  # ty: ignore[invalid-argument-type]
                 prepared.coarsest,
+                prepared.levels.stop,
             )
         with pytest.raises(TypeError):
-            PreparedLevels(prepared.fine, prepared.fine[0])  # ty: ignore[invalid-argument-type]
+            PreparedLevels(prepared.fine, prepared.fine[0], prepared.levels.stop)  # ty: ignore[invalid-argument-type]
 
     @pytest.mark.parametrize("cycle_class", [VCycle, WCycle])
     @pytest.mark.parametrize("n_levels", [1, 3])
@@ -249,7 +251,7 @@ class TestHierarchyStructure:
         matrices = [level.matrix for level in built.levels]
         transfers = [level.transfer for level in built.fine]
 
-        assembled = assemble_hierarchy(matrices, transfers)
+        assembled = assemble_hierarchy(matrices, transfers, stop=built.stop)
         assert all(
             a.matrix is b.matrix for a, b in zip(assembled.levels, built.levels, strict=True)
         )
@@ -257,4 +259,4 @@ class TestHierarchyStructure:
             a.transfer is b.transfer for a, b in zip(assembled.fine, built.fine, strict=True)
         )
         with pytest.raises(ValueError, match="transfers"):
-            assemble_hierarchy(matrices, transfers[:-1])
+            assemble_hierarchy(matrices, transfers[:-1], stop=built.stop)

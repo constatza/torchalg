@@ -70,6 +70,7 @@ from typing import Protocol
 
 import torch
 
+from .depth import CoarseningStop
 from .hierarchy import (
     MultigridHierarchy,
     PreparedHierarchy,
@@ -239,6 +240,7 @@ def _hierarchy_of(
     levels: list[torch.Tensor] | tuple[torch.Tensor, ...],
     prolongations: list[torch.Tensor] | tuple[torch.Tensor, ...],
     transfer_operator_factory: _TransferOperatorFactory,
+    stop: CoarseningStop,
 ) -> MultigridHierarchy:
     """Engine hierarchy over plain level-matrix/prolongation lists.
 
@@ -250,12 +252,15 @@ def _hierarchy_of(
         transfer_operator_factory (_TransferOperatorFactory): Wraps a raw
             prolongation tensor as a ``TransferOperator`` - injected, not
             hardcoded.
+        stop (CoarseningStop): Why the build that produced ``levels`` ended.
 
     Returns:
         MultigridHierarchy: Hierarchy sharing the given tensors.
     """
     return assemble_hierarchy(
-        levels, [transfer_operator_factory(prolongation) for prolongation in prolongations]
+        levels,
+        [transfer_operator_factory(prolongation) for prolongation in prolongations],
+        stop=stop,
     )
 
 
@@ -273,12 +278,14 @@ class BootstrapAMGResult:
         transfer_operator_factory (_TransferOperatorFactory): Wraps a raw
             prolongation tensor as a ``TransferOperator`` - threaded through
             so ``.hierarchy`` stays a zero-arg property.
+        stop (CoarseningStop): Why the final build ended on its coarsest level.
     """
 
     matrices: tuple[torch.Tensor, ...]
     prolongations: tuple[torch.Tensor, ...]
     candidates: torch.Tensor
     transfer_operator_factory: _TransferOperatorFactory
+    stop: CoarseningStop
 
     @property
     def hierarchy(self) -> MultigridHierarchy:
@@ -288,7 +295,9 @@ class BootstrapAMGResult:
             MultigridHierarchy: Levels with transfer operators built via
             ``transfer_operator_factory``.
         """
-        return _hierarchy_of(self.matrices, self.prolongations, self.transfer_operator_factory)
+        return _hierarchy_of(
+            self.matrices, self.prolongations, self.transfer_operator_factory, self.stop
+        )
 
 
 @dataclass(frozen=True)
@@ -375,6 +384,7 @@ class BootstrapSetup:
         self,
         levels: list[torch.Tensor],
         prolongations: list[torch.Tensor],
+        stop: CoarseningStop,
         level_vectors: dict[int, torch.Tensor],
     ) -> dict[int, torch.Tensor]:
         """Improve every level's relaxation-derived test vectors via its own sub-hierarchy cycle.
@@ -387,6 +397,7 @@ class BootstrapSetup:
             levels (list[torch.Tensor]): Level matrices, finest first.
             prolongations (list[torch.Tensor]): Prolongations, one per level
                 except the coarsest.
+            stop (CoarseningStop): Why the build of ``levels`` ended.
             level_vectors (dict[int, torch.Tensor]): Each level's current
                 ``V^r`` test vectors, keyed by matrix dimension (every level
                 except the coarsest).
@@ -396,13 +407,15 @@ class BootstrapSetup:
             each improved level's matrix dimension.
         """
         prepared = self.setup_cycle.prepare(
-            _hierarchy_of(levels, prolongations, self.transfer_operator_factory)
+            _hierarchy_of(levels, prolongations, self.transfer_operator_factory, stop)
         )
         return {
             levels[index].shape[0]: _improve_test_vectors(
                 levels[index],
                 level_vectors[levels[index].shape[0]],
-                PreparedLevels(prepared.fine[index:], prepared.coarsest).exported(TorchCycle()),
+                PreparedLevels(prepared.fine[index:], prepared.coarsest, stop).exported(
+                    TorchCycle()
+                ),
                 self.eta,
                 self.setup_cycle,
             )
@@ -459,7 +472,7 @@ class BootstrapSetup:
         coarsening: _BootstrapCoarseningStrategy,
         relaxation: MultigridSmoother,
         level_vectors: dict[int, torch.Tensor] | None = None,
-    ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor], CoarseningStop]:
         """Coarsen ``matrix`` down to ``max_levels``/``max_coarse``.
 
         Compatible relaxation can legitimately converge with ``C = empty
@@ -484,8 +497,8 @@ class BootstrapSetup:
                 hierarchy build.
 
         Returns:
-            tuple[list[torch.Tensor], list[torch.Tensor]]: Level matrices
-            (finest first) and prolongations.
+            tuple[list[torch.Tensor], list[torch.Tensor], CoarseningStop]: Level
+            matrices (finest first), prolongations and why the loop ended.
         """
         levels = [matrix]
         prolongations: list[torch.Tensor] = []
@@ -499,10 +512,14 @@ class BootstrapSetup:
             coarsening.set_test_vectors(current, relaxed)
             coarse_matrix, _ = coarsening.build_transfer(current)
             if coarse_matrix.shape[0] == 0 or coarse_matrix.shape[0] >= current.shape[0]:
+                stop = CoarseningStop.STALLED
                 break
             levels.append(coarse_matrix)
             prolongations.append(coarsening.last_prolongation)
-        return levels, prolongations
+        else:
+            within_limit = levels[-1].shape[0] <= self.max_coarse
+            stop = CoarseningStop.SIZE_LIMIT if within_limit else CoarseningStop.LEVEL_CAP
+        return levels, prolongations, stop
 
     def run(
         self,
@@ -577,7 +594,7 @@ class BootstrapSetup:
         )
         k_r_total = vectors.shape[1]
         coarsening = self._coarsening_from(vectors, draw)
-        levels, prolongations = self._build_levels(matrix, coarsening, self.relaxation)
+        levels, prolongations, stop = self._build_levels(matrix, coarsening, self.relaxation)
         vectors = coarsening.test_vectors_for(matrix)
         relaxed_level_vectors = self._v_r_after_build(coarsening, levels, k_r_total)
 
@@ -585,7 +602,7 @@ class BootstrapSetup:
             if len(levels) < 2:
                 break
             relaxed_level_vectors = self._improve_levels(
-                levels, prolongations, relaxed_level_vectors
+                levels, prolongations, stop, relaxed_level_vectors
             )
             level_vectors = relaxed_level_vectors
             if self.k_e > 0:
@@ -596,7 +613,7 @@ class BootstrapSetup:
                 level_vectors = self._merge_level_vectors(relaxed_level_vectors, enriched)
             vectors = level_vectors[matrix.shape[0]]
             coarsening = self._coarsening_from(vectors, draw)
-            levels, prolongations = self._build_levels(
+            levels, prolongations, stop = self._build_levels(
                 matrix, coarsening, self.relaxation, level_vectors=level_vectors
             )
             vectors = coarsening.test_vectors_for(matrix)
@@ -607,4 +624,5 @@ class BootstrapSetup:
             prolongations=tuple(prolongations),
             candidates=vectors,
             transfer_operator_factory=self.transfer_operator_factory,
+            stop=stop,
         )

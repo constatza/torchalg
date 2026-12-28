@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from tests.support.matvec_counter import MatvecCounter
-from torchalg.multigrid.depth import CoarseSizeLimit
+from torchalg.multigrid.depth import CoarseningStop, CoarseSizeLimit
 from torchalg.preconditioners.implementations.amg import adaptive
 from torchalg.preconditioners.implementations.amg._presets import GS_SETUP_CYCLE, seeded_draw
 from torchalg.preconditioners.implementations.amg.adaptive import (
@@ -22,7 +22,9 @@ _CYCLES = 3
 
 
 @pytest.fixture
-def levels(poisson_1d_factory: Callable[[int], torch.Tensor]) -> list[_Level]:
+def built(
+    poisson_1d_factory: Callable[[int], torch.Tensor],
+) -> tuple[list[_Level], CoarseningStop]:
     matrix = poisson_1d_factory(64)
     params = _Params(
         0.0,
@@ -35,6 +37,11 @@ def levels(poisson_1d_factory: Callable[[int], torch.Tensor]) -> list[_Level]:
     )
     candidates = torch.ones(matrix.shape[0], 1, dtype=matrix.dtype)
     return _smoothed_aggregation_levels(matrix, candidates, params, None)
+
+
+@pytest.fixture
+def levels(built: tuple[list[_Level], CoarseningStop]) -> list[_Level]:
+    return built[0]
 
 
 @pytest.fixture
@@ -51,11 +58,15 @@ def _count_fine_matvecs(levels: list[_Level], run: Callable[[], object]) -> int:
 
 class TestSolveMatvecs:
     def test_one_fine_matvec_per_cycle_beyond_the_cycle_itself(
-        self, levels: list[_Level], start: torch.Tensor, monkeypatch: pytest.MonkeyPatch
+        self,
+        built: tuple[list[_Level], CoarseningStop],
+        start: torch.Tensor,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        levels, _ = built
         # The tolerance never triggers, so every cycle runs.
         monkeypatch.setattr(adaptive, "_SOLVE_TOLERANCE", -1.0)
-        hierarchy = GS_SETUP_CYCLE.prepare(adaptive._hierarchy_of(levels))
+        hierarchy = GS_SETUP_CYCLE.prepare(adaptive._hierarchy_of(*built))
         inside_cycles = _count_fine_matvecs(
             levels,
             lambda: [GS_SETUP_CYCLE.apply(hierarchy, start) for _ in range(_CYCLES)],

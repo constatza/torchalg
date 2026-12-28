@@ -76,7 +76,13 @@ import torch
 
 from benchmarks.harness import require_release_build
 from torchalg import pcg
-from torchalg.multigrid import AMGPreconditioner, HierarchyFacts, LevelFacts, TrialSweeps
+from torchalg.multigrid import (
+    AMGPreconditioner,
+    CoarseningStop,
+    HierarchyFacts,
+    LevelFacts,
+    TrialSweeps,
+)
 from torchalg.multigrid.depth import CoarseSizeLimit
 from torchalg.sparse.preconditioners.amg import adaptive as adaptive_module
 from torchalg.sparse.preconditioners.amg.adaptive import AdaptiveSAPreconditioner
@@ -824,6 +830,17 @@ def pyamg_builder(
             raise ValueError(f"{arm} is not a PyAMG arm")
 
 
+def pyamg_stop(levels: int) -> CoarseningStop:
+    """Why a PyAMG hierarchy of ``levels`` levels has no further one.
+
+    PyAMG's coarsening loops end on the coarse-node limit or on the level cap and the solver
+    keeps neither, so the reason is read from the level count: below the cap only the limit
+    can have ended the loop. A hierarchy at the cap is recorded as the cap, whether or not
+    its coarsest level is also within the limit.
+    """
+    return CoarseningStop.LEVEL_CAP if levels >= MAX_LEVELS else CoarseningStop.SIZE_LIMIT
+
+
 def measure_pyamg(
     build: Callable[[], PyamgSolver], member: Member, config: AuditConfig
 ) -> Measured:
@@ -866,7 +883,8 @@ def measure_pyamg(
         tuple(
             LevelFacts(int(level.A.shape[0]), int(sp.csr_matrix(level.A).nnz))
             for level in ml.levels
-        )
+        ),
+        pyamg_stop(len(ml.levels)),
     )
     return Measured(facts, its, statistics.median(times), solve_ms, relres, info == 0)
 
@@ -941,6 +959,7 @@ def cell_record(cell: Cell, outcome: Measured | Failed, peak_mb: float | None) -
                 "status": "converged" if outcome.converged else "not-converged",
                 "levels": [level.rows for level in outcome.hierarchy.levels],
                 "n_levels": len(outcome.hierarchy.levels),
+                "coarsening_stop": outcome.hierarchy.stop.value,
                 "operator_complexity": outcome.hierarchy.operator_complexity,
                 "grid_complexity": outcome.hierarchy.grid_complexity,
                 "iterations": its,

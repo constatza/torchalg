@@ -113,7 +113,9 @@ SMOOTHER_OMEGA = 0.67
 """Fixed weighted-Jacobi damping shared with PyAMG (its ``withrho=False`` form)."""
 SPECTRAL_SEED = 5
 ADAPTIVE_SEED = 11
-ADAPTIVE_OPTIONS: dict[str, Any] = {"num_candidates": 3, "max_levels": 4, "max_coarse": 5}
+# Three levels: PyAMG builds a fourth, a zero one-row matrix, on a level without a strong
+# connection, where the port ends the hierarchy (``CoarseningStop.NO_STRONG_CONNECTION``).
+ADAPTIVE_OPTIONS: dict[str, Any] = {"num_candidates": 3, "max_levels": 3, "max_coarse": 5}
 ADAPTIVE_THETA = 0.25
 
 THETAS = [0.0, 0.25]

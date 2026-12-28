@@ -8,6 +8,7 @@ Conventional Commit history; versions follow [Semantic Versioning](https://semve
 ### Features
 
 - **amg:** `AdaptiveSAPreconditioner` and `adaptive_sa_hierarchy` (dense and sparse) take `trial_sweeps: TrialSweeps` (`torchalg.multigrid.sweeps`, positive pre and post counts checked at construction, default V(1, 1) as before), the sweeps of the trial cycles that develop the candidates; the `baseline_audit` study runs both adaptive arms once per `[asa] trial_sweeps` value (1 and 2) with equal trial cycles
+- **amg:** Every hierarchy records why its coarsening ended as a `CoarseningStop` (`torchalg.multigrid.depth`: `SIZE_LIMIT`, `LEVEL_CAP`, `STALLED`, `NO_STRONG_CONNECTION`, `LEVEL_COUNT`), exposed as `AMGPreconditioner.hierarchy_facts.stop`, so a `CoarseSizeLimit` hierarchy whose coarsest dense solve is above `max_coarse` is told from data; the `baseline_audit` study records it as `coarsening_stop`
 - **amg:** `AMGPreconditioner.hierarchy_facts` is the typed record of a set-up hierarchy (`torchalg.multigrid.facts.HierarchyFacts`): rows and nnz per level, finest first, with `operator_complexity` and `grid_complexity` derived from them; it raises before `setup` as `n_levels` does and is read by the `baseline_audit` and `route_a` studies in place of the private prepared hierarchy
 
 ### Breaking changes
@@ -18,6 +19,12 @@ Conventional Commit history; versions follow [Semantic Versioning](https://semve
 - **amg:** `AMGPreconditioner` takes `depth: HierarchyDepth` (default `TWO_GRID`) in place of `n_levels`; its `n_levels` property is the realized count and raises before `setup`; `build_hierarchy` and `BuildsHierarchy.build_hierarchy` take the rule too
 - **amg:** A coarse level that is not smaller than its fine level (in nodes for an aggregation) ends a `CoarseSizeLimit` hierarchy instead of repeating up to the level cap
 - **amg:** An aggregation that leaves every node isolated raises `NoCoarseNodeError` (a `ValueError`); under a `CoarseSizeLimit`, smoothed aggregation and the learned local prolongator end the hierarchy on such a coarse level instead of raising, so the coarsest matrix can exceed `max_coarse`
+- **amg:** `MultigridHierarchy`, `PreparedLevels`, `HierarchyFacts`, `AdaptiveSAResult` and `BootstrapAMGResult` have a required `stop: CoarseningStop`, and `assemble_hierarchy` a required keyword `stop`
+- **amg:** Adaptive SA (dense and sparse) ends a `CoarseSizeLimit` hierarchy on a coarse level with no strong connection, as smoothed aggregation does, and raises `NoCoarseNodeError` when the finest matrix has none; it used to continue, as PyAMG does, with an all-zero prolongation onto a singular one-row coarsest matrix, which read as a hierarchy within `max_coarse`
+
+### Bug fixes
+
+- **amg:** The first adaptive SA candidate is prolongated from the level its coarsening stalled on; a stall below the first coarse level used to apply a prolongation of the wrong level and fail with a size mismatch
 
 ## [0.5.0] - 2026-12-18
 

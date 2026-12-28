@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from torchalg.multigrid import AMGPreconditioner, HierarchyFacts, LevelFacts
-from torchalg.multigrid.depth import CoarseSizeLimit
+from torchalg.multigrid.depth import CoarseningStop, CoarseSizeLimit
 from torchalg.preconditioners.base import PreconditionerNotReadyError
 from torchalg.preconditioners.implementations.amg import adaptive as dense_adaptive
 from torchalg.preconditioners.implementations.amg import bootstrap as dense_bootstrap
@@ -68,7 +68,9 @@ def poisson_csr(poisson_dense: torch.Tensor) -> torch.Tensor:
 @pytest.fixture
 def hand_checked() -> HierarchyFacts:
     """Three levels: 8 rows with 20 entries, 4 with 10, 2 with 4."""
-    return HierarchyFacts((LevelFacts(8, 20), LevelFacts(4, 10), LevelFacts(2, 4)))
+    return HierarchyFacts(
+        (LevelFacts(8, 20), LevelFacts(4, 10), LevelFacts(2, 4)), CoarseningStop.SIZE_LIMIT
+    )
 
 
 def test_complexities_are_the_level_sums_over_the_finest(hand_checked: HierarchyFacts) -> None:
@@ -81,7 +83,7 @@ def test_complexities_are_the_level_sums_over_the_finest(hand_checked: Hierarchy
     [
         lambda: LevelFacts(rows=0, nnz=0),
         lambda: LevelFacts(rows=3, nnz=2),
-        lambda: HierarchyFacts(()),
+        lambda: HierarchyFacts((), CoarseningStop.SIZE_LIMIT),
     ],
 )
 def test_impossible_facts_are_rejected(build: Callable[[], object]) -> None:

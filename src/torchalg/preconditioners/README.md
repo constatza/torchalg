@@ -240,6 +240,9 @@ setup; there is no `smoother_omega`. Other setup defaults follow
 PyAMG (`theta=0`, `omega=4/3`, `candidate_iters=5`, `max_levels=10`); `max_coarse=10`
 counts the rows of the finished coarsest matrix (aggregates times `num_candidates`), where
 PyAMG's counts the aggregates, so PyAMG's stop is `CoarseSizeLimit(10 * num_candidates)`.
+On a coarse level with no strong connection the setup ends the hierarchy
+(`CoarseningStop.NO_STRONG_CONNECTION`), where PyAMG adds a zero prolongation onto a zero
+one-row matrix: that level corrects nothing and would read as a hierarchy within `max_coarse`.
 `trial_sweeps=TrialSweeps(pre, post)` (`torchalg.multigrid.sweeps`, positive counts, V(1, 1)
 by default) sets the Gauss-Seidel sweeps of the trial cycles that develop every candidate
 after the first, apart from the solve cycle's `n_pre`/`n_post`; PyAMG's `prepostsmoother`
@@ -358,8 +361,9 @@ gamma a `KCycleGamma(threshold)`. Autograd: unsupported (raises `AutogradUnsuppo
 its form is unchanged or `Refused`, and exports its levels again otherwise, so
 `AMGPreconditioner` re-derives the form after every move and pickle load without a new
 setup. `assemble_hierarchy(matrices, transfers,
-block_sizes=None)` builds a `MultigridHierarchy` from level matrices, the transfers
-between them and each fine level's block size (one by default). `prepare_hierarchy`
+block_sizes=None, *, stop)` builds a `MultigridHierarchy` from level matrices, the transfers
+between them, each fine level's block size (one by default) and the required reason the
+coarsening that built them ended (`CoarseningStop`). `prepare_hierarchy`
 prepares a `MultigridBlockSmoother` (`BlockGaussSeidelSmoother`) with
 `prepare_blocks(matrix, block_size)` and every other smoother with `prepare(matrix)`.
 
@@ -520,7 +524,15 @@ dense coarsest solve grow as `c^3` with the fine dimension. `max_coarse` always 
 of the level matrix, never nodes; `max_levels` is a safety cap, and a level whose node count
 is not below its fine level's is dropped and ends the hierarchy, as does a coarse level
 with no strong connection (`NoCoarseNodeError` on the finest level or under a `LevelCount`),
-so the coarsest matrix can stay above `max_coarse`. A matrix already within
+in smoothed aggregation, the learned local prolongator and adaptive SA alike,
+so the coarsest matrix can stay above `max_coarse`. Every hierarchy records which of these
+ended it as a `CoarseningStop`: `SIZE_LIMIT` (the coarsest matrix is within `max_coarse`),
+`LEVEL_CAP` (`max_levels` reached above it), `STALLED` (the next level was empty or no
+smaller and was dropped), `NO_STRONG_CONNECTION`, or `LEVEL_COUNT` under a `LevelCount`.
+`stop` is a required field of `MultigridHierarchy` and `PreparedLevels`, so no hierarchy
+exists without one. Under a `CoarseSizeLimit` only `SIZE_LIMIT` bounds the dense coarsest
+solve by `max_coarse`; after any other stop its `O(c^3)` cost is that of the realized
+coarsest rows. A matrix already within
 `max_coarse` gives a single level, a direct solve. `LevelCount(levels)` is an exact count,
 the finest matrix included, for a transfer whose coarse dimension is fixed by construction
 (`TWO_GRID`, POD-2G); `AMGPreconditioner` rejects `LevelCount(1)` because it would bypass
@@ -529,7 +541,9 @@ coarsening. `AMGPreconditioner.n_levels` is the realized count, available after 
 `AMGPreconditioner.hierarchy_facts` is the typed record of the hierarchy `setup` built
 (`torchalg.multigrid.facts.HierarchyFacts`): `levels`, one `LevelFacts(rows, nnz)` per level
 matrix, finest first, with `operator_complexity` (`sum nnz_l / nnz_0`) and `grid_complexity`
-(`sum rows_l / rows_0`) derived on every read. `nnz` counts the entries a level product
+(`sum rows_l / rows_0`) derived on every read, and `stop`, the `CoarseningStop` of the
+hierarchy, to be read together with `levels[-1].rows` before a coarsest solve is assumed
+small. `nnz` counts the entries a level product
 touches: the stored entries of a sparse CSR level, `rows * cols` of a dense one. Like
 `n_levels` it raises `PreconditionerNotReadyError` before `setup`. Every preset built on the
 engine has it (SA with a V- or W-cycle, adaptive SA, bootstrap AMG, the learned local

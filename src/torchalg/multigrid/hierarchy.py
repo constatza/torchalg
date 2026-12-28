@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal
 
 from torchalg.utils.device import moved_to
 
-from .depth import coarsens_further, is_stalled
+from .depth import CoarseningStop, coarsens_further, depth_met, is_stalled
 from .protocols import BuildsHierarchy, MultigridBlockSmoother
 
 if TYPE_CHECKING:
@@ -161,10 +161,12 @@ class MultigridHierarchy:
         fine (tuple[MultigridFineLevel, ...]): Non-coarsest levels, finest first
             (empty for a single-level, direct-solve hierarchy).
         coarsest (MultigridCoarsestLevel): The one coarsest level.
+        stop (CoarseningStop): Why nothing was coarsened below ``coarsest``.
     """
 
     fine: tuple[MultigridFineLevel, ...]
     coarsest: MultigridCoarsestLevel
+    stop: CoarseningStop
 
     def __post_init__(self) -> None:
         """Validate the level kinds once; everything downstream trusts them."""
@@ -313,10 +315,13 @@ class PreparedLevels:
         fine (tuple[PreparedFineLevel, ...]): Prepared non-coarsest levels, finest
             first (empty for a single-level, direct-solve hierarchy).
         coarsest (PreparedCoarsestLevel): The one prepared coarsest level.
+        stop (CoarseningStop): Why nothing was coarsened below ``coarsest``, carried from
+            the unprepared hierarchy.
     """
 
     fine: tuple[PreparedFineLevel, ...]
     coarsest: PreparedCoarsestLevel
+    stop: CoarseningStop
 
     def __post_init__(self) -> None:
         """Validate the level kinds once; the cycles trust them."""
@@ -453,11 +458,14 @@ def build_hierarchy(
     while coarsens_further(depth, len(fine) + 1, current_matrix.shape[0]):
         coarse_matrix, transfer = coarsening.build_transfer(current_matrix)
         if is_stalled(depth, current_matrix.shape[0], coarse_matrix.shape[0]):
+            stop = CoarseningStop.STALLED
             break
         fine.append(MultigridFineLevel(matrix=current_matrix, transfer=transfer))
         current_matrix = coarse_matrix
+    else:
+        stop = depth_met(depth, len(fine) + 1, current_matrix.shape[0])
     return MultigridHierarchy(
-        fine=tuple(fine), coarsest=MultigridCoarsestLevel(matrix=current_matrix)
+        fine=tuple(fine), coarsest=MultigridCoarsestLevel(matrix=current_matrix), stop=stop
     )
 
 
@@ -465,6 +473,8 @@ def assemble_hierarchy(
     matrices: Sequence[torch.Tensor],
     transfers: Sequence[TransferOperator],
     block_sizes: Sequence[int] | None = None,
+    *,
+    stop: CoarseningStop,
 ) -> MultigridHierarchy:
     """Hierarchy over level matrices and the transfers between consecutive levels.
 
@@ -484,6 +494,8 @@ def assemble_hierarchy(
             coarsest, finest first.
         block_sizes (Sequence[int] | None): Dofs per node of each level except the
             coarsest, finest first; ``None`` is one dof per node everywhere.
+        stop (CoarseningStop): Why the coarsening that built ``matrices`` ended on the
+            last of them.
 
     Returns:
         MultigridHierarchy: Hierarchy sharing the given tensors.
@@ -510,6 +522,7 @@ def assemble_hierarchy(
             for matrix, transfer, size in zip(fine_matrices, transfers, sizes, strict=True)
         ),
         coarsest=MultigridCoarsestLevel(coarsest),
+        stop=stop,
     )
 
 
@@ -554,7 +567,7 @@ def prepare_hierarchy(
     match hierarchy:
         case PreparedHierarchy():
             return hierarchy.levels
-        case MultigridHierarchy(fine=fine, coarsest=coarsest):
+        case MultigridHierarchy(fine=fine, coarsest=coarsest, stop=stop):
             return PreparedLevels(
                 fine=tuple(
                     PreparedFineLevel(level.matrix, level.transfer, _prepared(smoother, level))
@@ -563,6 +576,7 @@ def prepare_hierarchy(
                 coarsest=PreparedCoarsestLevel(
                     coarsest.matrix, coarse_solver_factory(coarsest.matrix)
                 ),
+                stop=stop,
             )
 
 

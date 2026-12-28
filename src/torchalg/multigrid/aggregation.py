@@ -26,7 +26,13 @@ from torchalg.utils.tentative import (
 )
 from torchalg.utils.theta_search import adaptive_theta_scan
 
-from .depth import coarsens_further, ends_without_coarse_node, is_stalled
+from .depth import (
+    CoarseningStop,
+    coarsens_further,
+    depth_met,
+    ends_without_coarse_node,
+    is_stalled,
+)
 from .hierarchy import MultigridHierarchy, assemble_hierarchy
 
 if TYPE_CHECKING:
@@ -371,6 +377,7 @@ class AggregationCoarseningCore[T: TransferOperator]:
                 )
             except NoCoarseNodeError:
                 if ends_without_coarse_node(depth, len(matrices)):
+                    stop = CoarseningStop.NO_STRONG_CONNECTION
                     break
                 raise
             if is_stalled(
@@ -378,12 +385,15 @@ class AggregationCoarseningCore[T: TransferOperator]:
                 matrices[-1].shape[0] // candidates.dofs_per_node,
                 coarse_matrix.shape[0] // coarse_candidates.dofs_per_node,
             ):
+                stop = CoarseningStop.STALLED
                 break
             block_sizes.append(candidates.dofs_per_node)
             candidates = coarse_candidates
             matrices.append(coarse_matrix)
             transfers.append(transfer)
-        return assemble_hierarchy(matrices, transfers, block_sizes)
+        else:
+            stop = depth_met(depth, len(matrices), matrices[-1].shape[0])
+        return assemble_hierarchy(matrices, transfers, block_sizes, stop=stop)
 
 
 class _CoarseningBuilder[T: TransferOperator](Protocol):

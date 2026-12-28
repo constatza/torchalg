@@ -37,6 +37,7 @@ from torchalg.multigrid import (
     keep_torch_cycle,
 )
 from torchalg.multigrid import cycle as cycle_module
+from torchalg.multigrid.depth import CoarseningStop
 from torchalg.multigrid.protocols import PreparedSmoother
 from torchalg.preconditioners.base import Placement
 from torchalg.preconditioners.implementations.amg.smoothers import JacobiSmoother
@@ -237,6 +238,8 @@ def test_dense_single_level_hierarchy_keeps_the_torch_cycle(
     """Only the coarse solve, which alone would export, over a dense matrix: off the contract."""
     dense = grid_csr.to_dense()
     cycle = VCycle(JacobiSmoother())
-    prepared = cycle.prepare(MultigridHierarchy((), MultigridCoarsestLevel(dense)))
+    prepared = cycle.prepare(
+        MultigridHierarchy((), MultigridCoarsestLevel(dense), CoarseningStop.LEVEL_COUNT)
+    )
     assert isinstance(prepared.form, TorchCycle)
     assert torch.allclose(dense @ cycle.apply(prepared, rhs), rhs)

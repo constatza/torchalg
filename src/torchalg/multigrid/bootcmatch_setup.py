@@ -32,6 +32,7 @@ import torch
 from torchalg.utils.bootcmatch_options import TOMS_MAX_LEVELS, CoarseBound, CoarseSizeRule
 from torchalg.utils.energy import energy_dot
 
+from .depth import CoarseningStop
 from .hierarchy import (
     MultigridCoarsestLevel,
     MultigridFineLevel,
@@ -114,10 +115,17 @@ def _build_hierarchy(
     while len(fine) < max_levels - 1 and current.shape[0] > coarsening.bound.limit:
         coarse_matrix, transfer = coarsening.build_transfer(current)
         if coarse_matrix.shape[0] == 0 or coarse_matrix.shape[0] >= current.shape[0]:
+            stop = CoarseningStop.STALLED
             break
         fine.append(MultigridFineLevel(matrix=current, transfer=transfer))
         current = coarse_matrix
-    return MultigridHierarchy(fine=tuple(fine), coarsest=MultigridCoarsestLevel(matrix=current))
+    else:
+        # Read after the loop: the coarsening may have raised its bound while it built.
+        within_bound = current.shape[0] <= coarsening.bound.limit
+        stop = CoarseningStop.SIZE_LIMIT if within_bound else CoarseningStop.LEVEL_CAP
+    return MultigridHierarchy(
+        fine=tuple(fine), coarsest=MultigridCoarsestLevel(matrix=current), stop=stop
+    )
 
 
 def _a_norm(matrix: torch.Tensor, vector: torch.Tensor) -> torch.Tensor:

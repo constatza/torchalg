@@ -333,11 +333,13 @@ def test_bootstrap_setup_improve_levels_improves_every_level_except_coarsest(
     relaxation = bootstrap_setup_small.relaxation
     vectors = _random_test_vectors(poisson_16, bootstrap_setup_small.k_r, bootstrap_draw)
     coarsening = bootstrap_setup_small._coarsening_from(vectors, bootstrap_draw)
-    levels, prolongations = bootstrap_setup_small._build_levels(poisson_16, coarsening, relaxation)
+    levels, prolongations, stop = bootstrap_setup_small._build_levels(
+        poisson_16, coarsening, relaxation
+    )
     assert len(levels) >= 3, "fixture must build >= 3 levels to distinguish per-level improvement"
     before = {level.shape[0]: coarsening.test_vectors_for(level) for level in levels[:-1]}
 
-    improved = bootstrap_setup_small._improve_levels(levels, prolongations, before)
+    improved = bootstrap_setup_small._improve_levels(levels, prolongations, stop, before)
 
     assert set(improved) == {level.shape[0] for level in levels[:-1]}
     for level in levels[:-1]:
@@ -350,7 +352,7 @@ def test_bootstrap_setup_improve_levels_improves_every_level_except_coarsest(
     )
 
     full_hierarchy = _hierarchy_of(
-        levels, prolongations, bootstrap_setup_small.transfer_operator_factory
+        levels, prolongations, bootstrap_setup_small.transfer_operator_factory, stop
     )
     expected_finest = _improve_test_vectors(
         poisson_16,

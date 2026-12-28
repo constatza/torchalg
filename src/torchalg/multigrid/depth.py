@@ -9,7 +9,9 @@ coarsest solve grow as ``O(c^3)`` with the fine dimension, so every size-depende
 ``CoarseSizeLimit``.
 
 ``coarsens_further``, ``is_stalled`` and ``ends_without_coarse_node`` are the only questions
-a coarsening loop asks.
+a coarsening loop asks, and every loop records which of them ended it as a
+``CoarseningStop``: a size limit names the intended coarsest size, not the realized one, so
+a hierarchy that ended for another reason has a dense coarsest solve above the limit.
 The limit counts rows of the level matrix, never nodes or aggregates, so one limit means
 the same dense coarsest solve for every method.
 """
@@ -17,6 +19,7 @@ the same dense coarsest solve for every method.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import assert_never
 
 DEFAULT_MAX_COARSE = 10
@@ -104,6 +107,26 @@ DEFAULT_COARSE_LIMIT = CoarseSizeLimit()
 """``DEFAULT_MAX_COARSE`` rows, ``DEFAULT_MAX_LEVELS`` levels: the presets' default depth."""
 
 
+class CoarseningStop(StrEnum):
+    """Why a hierarchy has no level below its coarsest one.
+
+    Only ``SIZE_LIMIT`` and ``LEVEL_COUNT`` are the stop the depth rule asked for. After
+    any other one a ``CoarseSizeLimit`` hierarchy's coarsest matrix may be far above
+    ``max_coarse``, and its dense direct solve costs ``O(c^3)`` in that realized size.
+    """
+
+    SIZE_LIMIT = "size_limit"
+    """The coarsest matrix has at most ``max_coarse`` rows."""
+    LEVEL_CAP = "level_cap"
+    """``max_levels`` levels were built and the coarsest is still above ``max_coarse``."""
+    STALLED = "stalled"
+    """The next coarse level was empty or no smaller than its fine level and was dropped."""
+    NO_STRONG_CONNECTION = "no_strong_connection"
+    """The coarsest level has no strong connection, so no aggregate forms on it."""
+    LEVEL_COUNT = "level_count"
+    """A ``LevelCount`` prescribed this many levels."""
+
+
 def coarsens_further(depth: HierarchyDepth, levels: int, rows: int) -> bool:
     """Whether a hierarchy of ``levels`` levels whose coarsest has ``rows`` rows gets another.
 
@@ -120,6 +143,29 @@ def coarsens_further(depth: HierarchyDepth, levels: int, rows: int) -> bool:
             return levels < count
         case CoarseSizeLimit(max_coarse=max_coarse, max_levels=max_levels):
             return levels < max_levels and rows > max_coarse
+        case _:
+            assert_never(depth)
+
+
+def depth_met(depth: HierarchyDepth, levels: int, rows: int) -> CoarseningStop:
+    """Why ``depth`` asks for no level below the current coarsest one.
+
+    The answer for a hierarchy ``coarsens_further`` is ``False`` for. A level cap that is
+    reached on a level within the row limit is a ``SIZE_LIMIT``: the limit was met.
+
+    Args:
+        depth (HierarchyDepth): The depth rule.
+        levels (int): Levels built, the finest included.
+        rows (int): Rows of the coarsest matrix.
+
+    Returns:
+        CoarseningStop: ``LEVEL_COUNT``, ``SIZE_LIMIT`` or ``LEVEL_CAP``.
+    """
+    match depth:
+        case LevelCount():
+            return CoarseningStop.LEVEL_COUNT
+        case CoarseSizeLimit(max_coarse=max_coarse):
+            return CoarseningStop.SIZE_LIMIT if rows <= max_coarse else CoarseningStop.LEVEL_CAP
         case _:
             assert_never(depth)
 

@@ -176,13 +176,13 @@ class TestSolveMatvecs:
             setup_cycle=gs_setup_cycle(gauss_seidel),
         )
         candidates = torch.ones(poisson_1d_large_csr.shape[0], 1, dtype=torch.float64)
-        levels = adaptive_module._smoothed_aggregation_levels(
+        levels, stop = adaptive_module._smoothed_aggregation_levels(
             poisson_1d_large_csr, candidates, params, None
         )
         start = torch.rand(
             poisson_1d_large_csr.shape[0], generator=torch.Generator().manual_seed(2)
         ).double()
-        hierarchy = params.setup_cycle.prepare(adaptive_module._hierarchy_of(levels, params))
+        hierarchy = params.setup_cycle.prepare(adaptive_module._hierarchy_of(levels, stop, params))
 
         with MatvecCounter(levels[0].A) as inside:
             for _ in range(cycles):

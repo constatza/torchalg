@@ -24,6 +24,7 @@ from torchalg.multigrid.coarse_solve import (
     lu_coarse_solver,
     pseudo_inverse_coarse_solver,
 )
+from torchalg.multigrid.depth import CoarseningStop
 from torchalg.multigrid.hierarchy import MultigridHierarchy
 from torchalg.multigrid.multiplicative import CompositeOrder
 from torchalg.preconditioners.implementations.amg.bootcmatch import (
@@ -263,8 +264,12 @@ def _two_level_pair(
         sparse_fine.append(MultigridFineLevel(matrix=sparse_a, transfer=sparse_t))
         dense_a, sparse_a = dense_next, sparse_next
     return (
-        MultigridHierarchy(fine=tuple(dense_fine), coarsest=MultigridCoarsestLevel(dense_a)),
-        MultigridHierarchy(fine=tuple(sparse_fine), coarsest=MultigridCoarsestLevel(sparse_a)),
+        MultigridHierarchy(
+            tuple(dense_fine), MultigridCoarsestLevel(dense_a), CoarseningStop.LEVEL_COUNT
+        ),
+        MultigridHierarchy(
+            tuple(sparse_fine), MultigridCoarsestLevel(sparse_a), CoarseningStop.LEVEL_COUNT
+        ),
     )
 
 

@@ -1,7 +1,8 @@
 """What a set-up multigrid hierarchy looks like: per-level sizes and the complexities.
 
 ``HierarchyFacts`` is the immutable record a caller reads instead of the prepared levels
-themselves: rows and stored entries of every level matrix, finest first. The operator and
+themselves: rows and stored entries of every level matrix, finest first, and why the
+coarsening ended on the last of them (``stop``). The operator and
 grid complexities are derived from them on every read, never stored, so they cannot
 disagree with the levels they summarize.
 
@@ -18,6 +19,7 @@ from typing import TYPE_CHECKING
 import torch
 
 if TYPE_CHECKING:
+    from .depth import CoarseningStop
     from .hierarchy import PreparedLevels
 
 
@@ -55,12 +57,16 @@ class HierarchyFacts:
     Attributes:
         levels (tuple[LevelFacts, ...]): One entry per level, the finest at index 0 and
             the coarsest (the dense direct solve) last.
+        stop (CoarseningStop): Why coarsening ended on the coarsest level. Anything but
+            ``SIZE_LIMIT`` under a ``CoarseSizeLimit`` means the coarsest level, whose
+            direct solve costs ``O(rows^3)``, may be far above ``max_coarse``.
 
     Raises:
         ValueError: If ``levels`` is empty.
     """
 
     levels: tuple[LevelFacts, ...]
+    stop: CoarseningStop
 
     def __post_init__(self) -> None:
         """Require the finest level once; both complexities divide by it."""
@@ -104,6 +110,6 @@ def hierarchy_facts(levels: PreparedLevels) -> HierarchyFacts:
         levels (PreparedLevels): The prepared levels of a set-up hierarchy.
 
     Returns:
-        HierarchyFacts: Rows and entries per level, finest first.
+        HierarchyFacts: Rows and entries per level, finest first, and the stop reason.
     """
-    return HierarchyFacts(tuple(_level_facts(level.matrix) for level in levels.levels))
+    return HierarchyFacts(tuple(_level_facts(level.matrix) for level in levels.levels), levels.stop)

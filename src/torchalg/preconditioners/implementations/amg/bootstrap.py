@@ -1013,5 +1013,6 @@ class BootstrapAMGPreconditioner(AMGPreconditioner):
             prolongations=tuple(p.to(matrix) for p in result.prolongations),
             candidates=result.candidates,
             transfer_operator_factory=result.transfer_operator_factory,
+            stop=result.stop,
         )
         return moved.hierarchy

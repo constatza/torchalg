@@ -31,7 +31,7 @@ TRIAL_SWEEPS = (1, 2)
 
 ARM_FIELDS = {
     "kind", "family", "size_kdofs", "arm", "num_candidates", "trial_sweeps", "member", "n", "nnz", "status",
-    "levels", "n_levels", "operator_complexity", "grid_complexity", "iterations", "setup_ms",
+    "levels", "n_levels", "coarsening_stop", "operator_complexity", "grid_complexity", "iterations", "setup_ms",
     "solve_ms", "ms_per_iteration", "true_relres", "peak_rss_mb", "error", "exit_code", "exception",
 }  # fmt: skip
 

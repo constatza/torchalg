@@ -246,7 +246,9 @@ CASES = [
     ),
     pytest.param(
         "aniso_matrix",
-        {"num_candidates": 3, "max_levels": 4, "max_coarse": 5},
+        # Three levels: PyAMG builds a fourth, a zero one-row matrix, on a level without a
+        # strong connection, where the port ends the hierarchy.
+        {"num_candidates": 3, "max_levels": 3, "max_coarse": 5},
         0.25,
         id="aniso-3cand-theta.25",
     ),

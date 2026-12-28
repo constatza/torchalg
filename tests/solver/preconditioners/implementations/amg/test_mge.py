@@ -172,7 +172,7 @@ def test_multigrid_eigensolver_enriches_every_level_except_coarsest(
     draw = seeded_draw(7)
     vectors = _random_test_vectors(matrix, setup.k_r, draw)
     coarsening = setup._coarsening_from(vectors, draw)
-    levels, prolongations = setup._build_levels(matrix, coarsening, relaxation)
+    levels, prolongations, _ = setup._build_levels(matrix, coarsening, relaxation)
     assert len(levels) >= 3, "fixture must build >= 3 levels for a meaningful multi-level check"
 
     enriched = multigrid_eigensolver(levels, prolongations, k_e=2, relaxation=relaxation, sweeps=2)
