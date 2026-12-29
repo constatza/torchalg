@@ -227,18 +227,38 @@ class NotSparseCsrError(ValueError):
     """A matrix the learned local prolongator works on is not stored as sparse CSR.
 
     Attributes:
+        role (str): What the matrix is to the caller.
         layout (torch.layout): The layout it has.
     """
 
     def __init__(self, role: str, layout: torch.layout) -> None:
-        """Record the layout.
+        """Record the matrix and its layout.
 
         Args:
-            role (str): What the matrix is to the caller, for the message.
+            role (str): What the matrix is to the caller.
             layout (torch.layout): The layout it has.
         """
         super().__init__(f"{role} must be sparse CSR, got {layout}")
+        self.role = role
         self.layout = layout
+
+
+class MemberNotSparseCsrError(NotSparseCsrError):
+    """A construction member is not stored as sparse CSR.
+
+    Attributes:
+        member (int): Position of the first such member among the given ones.
+    """
+
+    def __init__(self, member: int, layout: torch.layout) -> None:
+        """Record which member it is and its layout.
+
+        Args:
+            member (int): Position of the member.
+            layout (torch.layout): The layout it has.
+        """
+        super().__init__(f"construction member {member}", layout)
+        self.member = member
 
 
 class MatrixSizeMismatchError(ValueError):
@@ -511,7 +531,7 @@ def mean_member_matrix(matrices: Sequence[torch.Tensor]) -> torch.Tensor:
 
     Raises:
         ValueError: If ``matrices`` is empty.
-        NotSparseCsrError: If a matrix is not sparse CSR.
+        MemberNotSparseCsrError: If a matrix is not sparse CSR.
         MemberPatternMismatchError: If a matrix differs from the first in shape or pattern.
         NonPositiveDiagonalError: If a matrix has no positive mean diagonal.
     """
@@ -520,7 +540,7 @@ def mean_member_matrix(matrices: Sequence[torch.Tensor]) -> torch.Tensor:
     first = matrices[0]
     for index, matrix in enumerate(matrices):
         if matrix.layout != torch.sparse_csr:
-            raise NotSparseCsrError(f"member {index}", matrix.layout)
+            raise MemberNotSparseCsrError(index, matrix.layout)
         if matrix.shape != first.shape:
             raise MemberPatternMismatchError(index, PatternMismatch.SIZE)
         if not (

@@ -219,6 +219,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from torchalg.multigrid.bootstrap_setup import BootstrapAMGResult, BootstrapSetup
+from torchalg.multigrid.candidates import require_coarsening
 from torchalg.preconditioners.base import PreconditionerContext, PreconditionerNotReadyError
 from torchalg.utils.numerics import ZERO_PIVOT_TOL
 
@@ -950,10 +951,12 @@ class BootstrapAMGPreconditioner(AMGPreconditioner):
             Self: This preconditioner, now ready for ``apply()``.
 
         Raises:
-            ValueError: If the setup produced a single level (nothing to
-                coarsen).
+            NothingToCoarsenError: If ``matrix`` is already within ``max_coarse`` rows.
+            ValueError: If coarsening a larger matrix still produced a single level.
         """
-        result = self._new_bootstrap_setup().run(
+        bootstrap = self._new_bootstrap_setup()
+        require_coarsening(matrix.shape[0], bootstrap.max_coarse)
+        result = bootstrap.run(
             matrix,
             self._run_draw,
             seed_vectors=self._seed_vectors,

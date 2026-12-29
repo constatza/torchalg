@@ -4,7 +4,7 @@ Adaptive smoothed aggregation develops its candidates one at a time and gives ev
 aggregate one coarse row per candidate. Three facts follow that both its dense and its sparse
 implementation must enforce alike: a coarsest matrix has at least as many rows as there are
 candidates, so a smaller row limit can never be met; a matrix already within the limit has no
-hierarchy to develop candidates on; and a candidate that is zero or non-finite, given or
+hierarchy to develop candidates on, which bootstrap AMG refuses for its test vectors too; and a candidate that is zero or non-finite, given or
 developed, spans nothing, so a hierarchy fitted to it has a zero or undefined coarse space.
 
 ``LevelComponents`` keeps a candidate usable on every component of a disconnected matrix.
@@ -63,6 +63,43 @@ class DegenerateCandidateError(ValueError):
         super().__init__(f"adaptive candidate {index} is {defect.value}")
 
 
+class CandidateShapeError(ValueError):
+    """Given candidates are not a matrix with at least one column.
+
+    Attributes:
+        shape (tuple[int, ...]): Shape of the tensor that was given.
+    """
+
+    def __init__(self, shape: tuple[int, ...]) -> None:
+        """Record the shape.
+
+        Args:
+            shape (tuple[int, ...]): Shape of the tensor that was given.
+        """
+        self.shape = shape
+        super().__init__(f"candidates must have shape (n, k) with k >= 1, got {shape}")
+
+
+class CandidateRowsMismatchError(ValueError):
+    """Given candidates have another row count than the finest matrix.
+
+    Attributes:
+        expected (int): Rows of the finest matrix.
+        shape (tuple[int, ...]): Shape of the candidates that were given.
+    """
+
+    def __init__(self, expected: int, shape: tuple[int, ...]) -> None:
+        """Record both sizes.
+
+        Args:
+            expected (int): Rows of the finest matrix.
+            shape (tuple[int, ...]): Shape of the candidates that were given.
+        """
+        self.expected = expected
+        self.shape = shape
+        super().__init__(f"candidates must have {expected} rows, as the matrix, got shape {shape}")
+
+
 class UnreachableCoarseLimitError(ValueError):
     """The coarse row limit is below the candidate count, so no hierarchy can meet it.
 
@@ -104,8 +141,8 @@ class NothingToCoarsenError(ValueError):
         self.rows = rows
         self.max_coarse = max_coarse
         super().__init__(
-            f"the matrix has {rows} rows, within max_coarse={max_coarse}: adaptive setup has "
-            f"a single level; lower max_coarse"
+            f"the matrix has {rows} rows, within max_coarse={max_coarse}: a setup that learns on "
+            f"the matrix would have a single level; lower max_coarse"
         )
 
 
@@ -127,10 +164,11 @@ def checked_candidate_count(
         int: Columns of the final candidate set.
 
     Raises:
+        CandidateShapeError: If ``initial_candidates`` is not 2-D with at least one column.
         UnreachableCoarseLimitError: If ``depth.max_coarse`` is below the count.
         DegenerateCandidateError: If a given candidate is zero or has a non-finite entry.
     """
-    given = [] if initial_candidates is None else initial_candidates.abs().amax(dim=0).tolist()
+    given = [] if initial_candidates is None else _column_scales(initial_candidates)
     count = max(num_candidates, len(given))
     if depth.max_coarse < count:
         raise UnreachableCoarseLimitError(depth.max_coarse, count)
@@ -139,18 +177,50 @@ def checked_candidate_count(
     return count
 
 
-def require_coarsening(depth: CoarseSizeLimit, rows: int) -> None:
-    """Refuse a finest matrix that ``depth`` asks for no coarse level of.
-
-    Args:
-        depth (CoarseSizeLimit): The depth rule of the setup.
-        rows (int): Rows of the finest matrix.
+def _column_scales(candidates: torch.Tensor) -> list[float]:
+    """Largest absolute entry of every candidate.
 
     Raises:
-        NothingToCoarsenError: If ``rows`` is within ``depth.max_coarse``.
+        CandidateShapeError: If ``candidates`` is not 2-D with at least one row and column.
     """
-    if rows <= depth.max_coarse:
-        raise NothingToCoarsenError(rows, depth.max_coarse)
+    if candidates.ndim != 2 or candidates.numel() == 0:
+        raise CandidateShapeError(tuple(candidates.shape))
+    return candidates.abs().amax(dim=0).tolist()
+
+
+def candidates_for(matrix: torch.Tensor, candidates: torch.Tensor) -> torch.Tensor:
+    """Given candidates on the device and in the dtype of the finest matrix.
+
+    The conversion can underflow an entry to zero or overflow it to infinity, so
+    ``checked_candidate_count`` is to be given its result.
+
+    Args:
+        matrix (torch.Tensor): Finest matrix.
+        candidates (torch.Tensor): Given candidates.
+
+    Returns:
+        torch.Tensor: The converted candidates.
+
+    Raises:
+        CandidateRowsMismatchError: If ``candidates`` has not one row per row of ``matrix``.
+    """
+    if candidates.shape[:1] != matrix.shape[:1]:
+        raise CandidateRowsMismatchError(matrix.shape[0], tuple(candidates.shape))
+    return candidates.to(device=matrix.device, dtype=matrix.dtype)
+
+
+def require_coarsening(rows: int, max_coarse: int) -> None:
+    """Refuse a finest matrix whose row limit asks for no coarse level.
+
+    Args:
+        rows (int): Rows of the finest matrix.
+        max_coarse (int): Row limit of the coarsest matrix.
+
+    Raises:
+        NothingToCoarsenError: If ``rows`` is within ``max_coarse``.
+    """
+    if rows <= max_coarse:
+        raise NothingToCoarsenError(rows, max_coarse)
 
 
 def _require_scale(scale: float, index: int) -> None:

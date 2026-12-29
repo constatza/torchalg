@@ -17,6 +17,7 @@ import torch
 
 from torchalg import pcg
 from torchalg.multigrid.bootstrap_setup import BootstrapAMGResult, BootstrapSetup
+from torchalg.multigrid.candidates import NothingToCoarsenError
 from torchalg.multigrid.hierarchy import MultigridCoarsestLevel, MultigridFineLevel
 from torchalg.preconditioners.implementations.amg._presets import GS_SETUP_CYCLE
 from torchalg.preconditioners.implementations.amg.bootstrap import (
@@ -644,8 +645,9 @@ def test_bootstrap_amg_preconditioner_raises_when_setup_yields_a_single_level(
     preconditioner = BootstrapAMGPreconditioner(
         k_r=4, eta=2, n_bootstrap_cycles=1, max_coarse=8, seed=1
     )
-    with pytest.raises(ValueError):
+    with pytest.raises(NothingToCoarsenError) as refusal:
         preconditioner.setup(matrix)
+    assert (refusal.value.rows, refusal.value.max_coarse) == (8, 8)
 
 
 def test_bamg_coarsening_computes_test_vector_weights_once_per_level(

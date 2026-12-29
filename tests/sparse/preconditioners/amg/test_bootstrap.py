@@ -22,6 +22,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from tests.support.dispatch_counter import DispatchCounter
 from torchalg import pcg
+from torchalg.multigrid.candidates import NothingToCoarsenError
 from torchalg.preconditioners.implementations.amg.bootstrap import (
     BAMGCoarsening as DenseBAMGCoarsening,
 )
@@ -295,9 +296,10 @@ class TestBootstrapAMGPreconditioner:
     def test_raises_on_single_level(self, poisson_1d_csr: torch.Tensor) -> None:
         from torchalg.sparse.preconditioners.amg.bootstrap import BootstrapAMGPreconditioner
 
-        preconditioner = BootstrapAMGPreconditioner(max_coarse=poisson_1d_csr.shape[0])
-        with pytest.raises(ValueError):
-            preconditioner.setup(poisson_1d_csr)
+        rows = poisson_1d_csr.shape[0]
+        with pytest.raises(NothingToCoarsenError) as refusal:
+            BootstrapAMGPreconditioner(max_coarse=rows).setup(poisson_1d_csr)
+        assert (refusal.value.rows, refusal.value.max_coarse) == (rows, rows)
 
 
 class TestBootstrapNeighborhoodReuse:

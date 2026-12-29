@@ -59,6 +59,7 @@ from torchalg.multigrid import (
 )
 from torchalg.multigrid.candidates import (
     LevelComponents,
+    candidates_for,
     checked_candidate_count,
     normalized_candidate,
     require_coarsening,
@@ -641,11 +642,16 @@ def adaptive_sa_hierarchy(
     Raises:
         UnreachableCoarseLimitError: If ``depth.max_coarse`` is below the candidate count.
         NothingToCoarsenError: If ``matrix`` is already within ``depth.max_coarse`` rows.
-        DegenerateCandidateError: If a given or developed candidate is zero or non-finite.
+        CandidateRowsMismatchError: If ``initial_candidates`` has another row count than
+            ``matrix``.
+        CandidateShapeError: If ``initial_candidates`` is not 2-D with at least one column.
+        DegenerateCandidateError: If a given candidate, in the dtype of ``matrix``, or a
+            developed one is zero or non-finite.
         NoCoarseNodeError: If the finest matrix has no strong connection at ``theta``.
     """
-    final_candidates = checked_candidate_count(depth, num_candidates, initial_candidates)
-    require_coarsening(depth, matrix.shape[0])
+    given = None if initial_candidates is None else candidates_for(matrix, initial_candidates)
+    final_candidates = checked_candidate_count(depth, num_candidates, given)
+    require_coarsening(matrix.shape[0], depth.max_coarse)
     params = _Params(
         theta,
         omega,
@@ -657,12 +663,12 @@ def adaptive_sa_hierarchy(
     )
     finest = LevelComponents.of_finest(matrix)
     predefined: _Predefined | None = None
-    if initial_candidates is None:
+    if given is None:
         x, predefined = _initial_setup_stage(matrix, finest, params)
         candidates = normalized_candidate(x, 0).unsqueeze(1)
         num_candidates -= 1
     else:
-        candidates = initial_candidates.to(device=matrix.device, dtype=matrix.dtype)
+        candidates = given
         num_candidates -= candidates.shape[1]
         levels, stop = _smoothed_aggregation_levels(matrix, candidates, params, None)
         predefined = _Predefined(
@@ -808,6 +814,7 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
 
         Raises:
             UnreachableCoarseLimitError: If ``depth.max_coarse`` is below the candidate count.
+            CandidateShapeError: If ``initial_candidates`` is not 2-D with at least one column.
             DegenerateCandidateError: If a given candidate is zero or non-finite.
         """
         checked_candidate_count(depth, num_candidates, initial_candidates)

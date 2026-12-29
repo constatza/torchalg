@@ -16,6 +16,7 @@ from torchalg.preconditioners.implementations.pod import (
     FrozenFit,
     LocalProlongatorCoarsening,
     MatrixSizeMismatchError,
+    MemberNotSparseCsrError,
     MemberPatternMismatchError,
     NoFrozenLevelError,
     NonPositiveDiagonalError,
@@ -266,6 +267,9 @@ def test_members_without_a_shared_pattern_are_refused(
     with pytest.raises(MemberPatternMismatchError) as size:
         mean_member_matrix([first.matrix, first.matrix, smaller])
     assert (size.value.member, size.value.mismatch) == (2, PatternMismatch.SIZE)
+    with pytest.raises(MemberNotSparseCsrError) as layout:
+        mean_member_matrix([first.matrix, first.matrix.to_dense()])
+    assert (layout.value.member, layout.value.layout) == (1, torch.strided)
 
 
 def test_frozen_refusals(frozen_fit: FrozenFit, local_held_out: list[torch.Tensor]) -> None:
@@ -281,7 +285,7 @@ def test_frozen_refusals(frozen_fit: FrozenFit, local_held_out: list[torch.Tenso
     assert (size.value.expected, size.value.shape) == (matrix.shape[0], tuple(smaller.shape))
     with pytest.raises(NotSparseCsrError) as layout:
         strategy.build_hierarchy(matrix.to_dense(), frozen_fit.depth)
-    assert layout.value.layout == torch.strided
+    assert (layout.value.role, layout.value.layout) == ("matrix", torch.strided)
     with pytest.raises(NoFrozenLevelError):
         FrozenFit((), frozen_fit.stop)
     finest = frozen_fit.levels[0]

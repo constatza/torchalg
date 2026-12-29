@@ -19,6 +19,8 @@ from torchalg import pcg
 from torchalg.multigrid import AMGPreconditioner
 from torchalg.multigrid.candidates import (
     CandidateDefect,
+    CandidateRowsMismatchError,
+    CandidateShapeError,
     DegenerateCandidateError,
     LevelComponents,
     NothingToCoarsenError,
@@ -282,3 +284,45 @@ def test_a_degenerate_given_candidate_is_refused_at_construction(
         preconditioner(num_candidates=2, initial_candidates=given)
 
     assert (refusal.value.index, refusal.value.defect) == (1, defect)
+
+
+@pytest.mark.parametrize("form", FORMS, ids=FORM_IDS)
+@pytest.mark.parametrize(
+    ("entry", "defect"), [(1e-50, CandidateDefect.ZERO), (1e300, CandidateDefect.NON_FINITE)]
+)
+def test_a_given_candidate_that_the_matrix_dtype_cannot_hold_is_refused(
+    poisson: torch.Tensor, form: Form, entry: float, defect: CandidateDefect
+) -> None:
+    preconditioner, as_format = form
+    given = torch.full((POISSON_ROWS, 1), entry, dtype=torch.float64)
+
+    with pytest.raises(DegenerateCandidateError) as refusal:
+        preconditioner(initial_candidates=given).setup(as_format(poisson.to(torch.float32)))
+
+    assert (refusal.value.index, refusal.value.defect) == (0, defect)
+
+
+@pytest.mark.parametrize("form", FORMS, ids=FORM_IDS)
+@pytest.mark.parametrize("shape", [(), (POISSON_ROWS,), (POISSON_ROWS, 0)])
+def test_given_candidates_without_columns_are_refused_at_construction(
+    form: Form, shape: tuple[int, ...]
+) -> None:
+    preconditioner, _ = form
+
+    with pytest.raises(CandidateShapeError) as refusal:
+        preconditioner(initial_candidates=torch.ones(shape))
+
+    assert refusal.value.shape == shape
+
+
+@pytest.mark.parametrize("form", FORMS, ids=FORM_IDS)
+def test_given_candidates_of_another_row_count_are_refused(
+    poisson: torch.Tensor, form: Form
+) -> None:
+    preconditioner, as_format = form
+    shape = (POISSON_ROWS - 1, 1)
+
+    with pytest.raises(CandidateRowsMismatchError) as refusal:
+        preconditioner(initial_candidates=torch.ones(shape)).setup(as_format(poisson))
+
+    assert (refusal.value.expected, refusal.value.shape) == (POISSON_ROWS, shape)

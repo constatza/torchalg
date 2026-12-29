@@ -20,6 +20,8 @@ from __future__ import annotations
 from .amg import AMGPreconditioner
 from .candidates import (
     CandidateDefect,
+    CandidateRowsMismatchError,
+    CandidateShapeError,
     DegenerateCandidateError,
     NothingToCoarsenError,
     UnreachableCoarseLimitError,
@@ -143,6 +145,8 @@ __all__ = [
     "build_hierarchy",
     "CoarseningStrategy",
     "CandidateDefect",
+    "CandidateRowsMismatchError",
+    "CandidateShapeError",
     "DegenerateCandidateError",
     "NothingToCoarsenError",
     "UnreachableCoarseLimitError",

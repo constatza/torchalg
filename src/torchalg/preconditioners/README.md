@@ -573,8 +573,10 @@ solve by `max_coarse`; after any other stop its `O(c^3)` cost is that of the rea
 coarsest rows. Adaptive SA has one coarse row per candidate per aggregate, so it refuses a
 `max_coarse` below its candidate count (`UnreachableCoarseLimitError`), and it never
 relaxes a candidate on the coarsest level, where `A x = 0` may be solved exactly: a zero or
-non-finite candidate, given (`initial_candidates`, refused at construction) or developed, is a
-`DegenerateCandidateError`, not a hierarchy. On a disconnected matrix a small component can end
+non-finite candidate, given (`initial_candidates`, refused at construction, and at setup if only
+the matrix's dtype makes it so) or developed, is a `DegenerateCandidateError`, not a hierarchy;
+given candidates that are not `(n, k)` with `k >= 1` are a `CandidateShapeError` at construction,
+and of another row count than the matrix a `CandidateRowsMismatchError` at setup. On a disconnected matrix a small component can end
 in no aggregate while the others still coarsen; relaxation would solve it to zero and leave every
 candidate zero on that component, as in PyAMG 5.3.0. Such a coarse component keeps its values
 instead, and after every relaxation all components of a level are scaled to the norm of the
@@ -584,8 +586,10 @@ with the zeros, and in float32 5 and 4 at a relative tolerance of 1e-4, against 
 relaxation is not rescaled inside, so many sweeps can still underflow in float32: `candidate_iters`
 of 10 keeps the small block's candidate there, 15 does not. Its aggregations
 always shrink the node count, so it never reports `STALLED`. A matrix already within
-`max_coarse` gives a single level, a direct solve, except in adaptive SA, which has nothing to
-develop candidates on and raises `NothingToCoarsenError`. `LevelCount(levels)` is an exact count,
+`max_coarse` gives a single level, a direct solve, in smoothed aggregation and the fitted local
+prolongator (`vcycle_amg`, `wcycle_amg`, `local_prolongator_amg`). A method that learns on the
+matrix refuses it, for it has no coarse level to learn on: adaptive SA and bootstrap AMG raise
+`NothingToCoarsenError` at setup, `freeze_local_prolongator` `NoFrozenLevelError`. `LevelCount(levels)` is an exact count,
 the finest matrix included, for a transfer whose coarse dimension is fixed by construction
 (`TWO_GRID`, POD-2G); `AMGPreconditioner` rejects `LevelCount(1)` because it would bypass
 coarsening. `AMGPreconditioner.n_levels` is the realized count, available after `setup`.
