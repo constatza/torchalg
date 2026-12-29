@@ -6,10 +6,12 @@ suite runs against each ref's ``src/``: each ref is checked out with
 ``PYTHONPATH`` for the current environment's interpreter (no ``uv sync``, no new venv).
 One suite against both sources means both sides time exactly the same cells; a cell whose
 API a ref lacks fails or skips there and is listed as missing, and a failing pytest run of
-either ref is reported without aborting the comparison.
+either ref is reported without aborting the comparison. A ref whose source lacks a name the
+suite imports has no cell at all: that is found before anything is timed and reported as
+:class:`SuiteNotImportable`, and the base must then be a later commit.
 
-The selection is collected once (against the head source) and split into chunks of
-``--chunk`` benchmarks; each chunk runs all its rounds back to back, interleaving the refs
+The selection is collected against the head source, the files that hold it are collected
+against the base source too, and it is split into chunks of ``--chunk`` benchmarks; each chunk runs all its rounds back to back, interleaving the refs
 ``ABBA``, so drift (thermal, background load) hits both sides of a cell alike. Every
 pytest process writes one file under ``artifacts/benchmarks/ab/<base>-<head>/<stage>/chunks/``;
 they are merged into one ``<stage>/<side>-r<round>.json`` per (ref, round), which
@@ -39,8 +41,10 @@ Verdict per cell:
 - counts (``--count``): operation counts are exact; any increase fails, a decrease is a
   structural improvement.
 
-The run exits 1 on any confirmed time regression, changed result, count increase or
-failing head run, unless ``--no-fail``. Results and counts come from the screen: both are
+The run ends in one :data:`Outcome` and exits 1 on every one but :class:`Passed`, unless
+``--no-fail``: a confirmed time regression, changed result, count increase or failing head
+run (:class:`Failed`), no cell measured on both sides (:class:`NothingCompared`), or a ref
+that cannot import the suite (:class:`SuiteNotImportable`). Results and counts come from the screen: both are
 deterministic, so the rerun only re-times.
 """
 
@@ -63,7 +67,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import IO
+from typing import IO, assert_never
+
+import pytest
 
 from benchmarks.compare import (
     RawMeasurement,
@@ -101,7 +107,10 @@ DEFAULT_THRESHOLD = 0.05
 DEFAULT_MIN_TIME_S = 1e-3
 """Time floor of a verdict. Identical code measured in separate processes differs by 10-30 %
 on 2 us - 100 us cells (CPU, lap2d n = 484), against about 2 % above a millisecond."""
+SUITE_DIR = "benchmarks"
 SUITE_MARKER = "benchmark"
+PYTEST_ERROR_PREFIX = "E  "
+"""How pytest starts each line of a raised exception in its report."""
 NATIVE_MANIFEST = Path("native") / "Cargo.toml"
 NATIVE_MEMBER_PREFIX = "torchalg/_rust"
 AB_DIR = RESULTS_DIR / "ab"
@@ -269,12 +278,6 @@ class Gate:
     def with_timing(self, timing: Timing) -> list[CellComparison]:
         return [cell for key, cell in self.screen.cells.items() if self.timing(key) is timing]
 
-    @property
-    def fails(self) -> bool:
-        return bool(
-            self.with_timing(Timing.REGRESSED) or self.screen.changed or self.screen.count_increased
-        )
-
 
 def chunks_measuring(
     keys: Iterable[str], chunk_runs: Mapping[int, Sequence[RawMeasurement]]
@@ -344,6 +347,60 @@ class RunFailure:
     chunk_index: int
     exit_code: int
     log: Path
+
+
+@dataclass(frozen=True, slots=True)
+class Passed:
+    """No shared cell regressed or changed, over at least one shared cell."""
+
+    cells: int
+
+
+@dataclass(frozen=True, slots=True)
+class Failed:
+    """Keys of the shared cells that fail the gate, and the head runs that failed."""
+
+    regressed: tuple[str, ...]
+    changed: tuple[str, ...]
+    count_increased: tuple[str, ...]
+    head_failures: tuple[RunFailure, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class NothingCompared:
+    """No cell was measured on both sides, so the run says nothing about ``HEAD``."""
+
+    only_base: tuple[str, ...]
+    only_head: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SuiteNotImportable:
+    """``ref``'s source lacks something the suite imports; ``error`` is what pytest raised."""
+
+    side: Side
+    ref: str
+    error: str
+
+
+type Outcome = Passed | Failed | NothingCompared | SuiteNotImportable
+"""What a gate run ends in; only :class:`Passed` is a pass."""
+
+
+def decide(gate: Gate, failures: Iterable[RunFailure]) -> Passed | Failed | NothingCompared:
+    """The outcome of a measured gate; ``failures`` are the failed runs of every stage."""
+    screen = gate.screen
+    if not screen.cells:
+        return NothingCompared(screen.only_base, screen.only_head)
+    failed = Failed(
+        regressed=tuple(cell.key for cell in gate.with_timing(Timing.REGRESSED)),
+        changed=tuple(cell.key for cell in screen.changed),
+        count_increased=tuple(cell.key for cell in screen.count_increased),
+        head_failures=tuple(failure for failure in failures if failure.side is Side.HEAD),
+    )
+    if failed.regressed or failed.changed or failed.count_increased or failed.head_failures:
+        return failed
+    return Passed(len(screen.cells))
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -435,21 +492,6 @@ def _pytest(
     )
 
 
-def _collect(repo: Path, tree: Path, pytest_args: Sequence[str]) -> list[str]:
-    """Node ids the selection picks from the current suite, collected against ``tree``."""
-    listing = _pytest(
-        repo,
-        _suite_env(tree),
-        ["benchmarks", "--collect-only", *pytest_args],
-        subprocess.PIPE,
-    )
-    nodes = [line for line in listing.stdout.splitlines() if line.startswith("benchmarks/")]
-    if not nodes:
-        tail = "\n".join(listing.stdout.splitlines()[-LOG_TAIL_LINES:])
-        raise SystemExit(f"no benchmark selected (pytest exit {listing.returncode}):\n{tail}")
-    return nodes
-
-
 def _run_chunk(
     repo: Path,
     tree: Path,
@@ -500,6 +542,43 @@ class Suite:
     trees: Mapping[Side, Path]
     pytest_args: Sequence[str]
     profile: ExecutionProfile
+
+
+@dataclass(frozen=True, slots=True)
+class Selection:
+    """Node ids the pytest selection picks from the suite; empty when it matches none."""
+
+    nodes: tuple[str, ...]
+
+
+def _collect(suite: Suite, side: Side, paths: Sequence[str]) -> Selection | SuiteNotImportable:
+    """Collect the selection from ``paths`` of the current suite against ``side``'s source."""
+    listing = _pytest(
+        suite.repo,
+        _suite_env(suite.trees[side]),
+        [*paths, "--collect-only", *suite.pytest_args],
+        subprocess.PIPE,
+    )
+    lines = listing.stdout.splitlines()
+    if listing.returncode not in (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED):
+        raised = [
+            line.removeprefix(PYTEST_ERROR_PREFIX).strip()
+            for line in lines
+            if line.startswith(PYTEST_ERROR_PREFIX)
+        ]
+        error = "\n".join(raised or lines[-LOG_TAIL_LINES:])
+        return SuiteNotImportable(side, suite.refs[side], error)
+    return Selection(tuple(line for line in lines if line.startswith(f"{SUITE_DIR}/")))
+
+
+def select(suite: Suite) -> Selection | SuiteNotImportable:
+    """The head's selection, once both sources import every file that holds it."""
+    head = _collect(suite, Side.HEAD, [SUITE_DIR])
+    if isinstance(head, SuiteNotImportable) or not head.nodes:
+        return head
+    files = sorted({node.partition("::")[0] for node in head.nodes})
+    base = _collect(suite, Side.BASE, files)
+    return base if isinstance(base, SuiteNotImportable) else head
 
 
 def _measure(
@@ -621,6 +700,68 @@ def _print_report(gate: Gate, failures: Mapping[str, Sequence[RunFailure]], roun
     print(f"  missing: {missing}  pytest failures: {failed_runs}")
 
 
+def _verdict_line(outcome: Outcome) -> str:
+    match outcome:
+        case Passed(cells):
+            return f"gate: PASS ({cells} shared cells)"
+        case Failed(regressed, changed, count_increased, head_failures):
+            return (
+                f"gate: FAIL ({len(regressed)} regressed, {len(changed)} changed results,"
+                f" {len(count_increased)} count increases, {len(head_failures)} failed head runs)"
+            )
+        case NothingCompared(only_base, only_head):
+            return (
+                "gate: FAIL (nothing compared: no cell was measured on both sides,"
+                f" {len(only_base)} only on base, {len(only_head)} only on head)"
+            )
+        case SuiteNotImportable(side, ref, error):
+            return f"gate: FAIL ({side} {ref} cannot import the suite)\n{error}"
+        case _:
+            assert_never(outcome)
+
+
+@dataclass(frozen=True, slots=True)
+class Rounds:
+    """Rounds per ref of each stage."""
+
+    screen: int
+    confirm: int
+
+
+def _run_gate(
+    suite: Suite,
+    chunks: Sequence[Sequence[str]],
+    rounds: Rounds,
+    tolerance: Tolerance,
+    out_dir: Path,
+    count: bool,
+) -> Passed | Failed | NothingCompared:
+    """Time the screen, rerun what it flags, print the report and decide."""
+    benchmarks = sum(len(chunk) for chunk in chunks)
+    print(f"{benchmarks} benchmarks in {len(chunks)} chunks x {rounds.screen} rounds x 2 refs")
+    screen_run = _measure(suite, chunks, rounds.screen, out_dir / SCREEN_DIR, count)
+    screen = _comparison(screen_run, tolerance)
+    rerun = chunks_measuring(flagged(screen), screen_run.chunk_runs)
+    confirm_run = NOTHING_RUN
+    if rerun:
+        print(
+            f"confirming {len(flagged(screen))} flagged cells: {len(rerun)} chunks"
+            f" x {rounds.confirm} rounds x 2 refs"
+        )
+        # Counts and results are deterministic, so the rerun only re-times.
+        confirm_run = _measure(
+            suite,
+            [chunks[index] for index in rerun],
+            rounds.confirm,
+            out_dir / CONFIRM_DIR,
+            count=False,
+        )
+    gate = Gate(screen=screen, confirmation=_comparison(confirm_run, tolerance))
+    failures = {SCREEN_DIR: screen_run.failures, CONFIRM_DIR: confirm_run.failures}
+    _print_report(gate, failures, rounds.screen)
+    return decide(gate, [*screen_run.failures, *confirm_run.failures])
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -696,35 +837,21 @@ def main() -> None:
             _install_native(repo, tree)
             _verify_import(repo, tree)
         suite = Suite(repo=repo, refs=refs, trees=trees, pytest_args=pytest_args, profile=profile)
-        nodes = _collect(repo, trees[Side.HEAD], pytest_args)
-        chunks = [nodes[i : i + args.chunk] for i in range(0, len(nodes), args.chunk)]
-        print(f"{len(nodes)} benchmarks in {len(chunks)} chunks x {args.rounds} rounds x 2 refs")
-        screen_run = _measure(suite, chunks, args.rounds, out_dir / SCREEN_DIR, args.count)
-        screen = _comparison(screen_run, tolerance)
-        rerun = chunks_measuring(flagged(screen), screen_run.chunk_runs)
-        confirm_run = NOTHING_RUN
-        if rerun:
-            print(
-                f"confirming {len(flagged(screen))} flagged cells: {len(rerun)} chunks"
-                f" x {args.confirm_rounds} rounds x 2 refs"
-            )
-            # Counts and results are deterministic, so the rerun only re-times.
-            confirm_run = _measure(
-                suite,
-                [chunks[index] for index in rerun],
-                args.confirm_rounds,
-                out_dir / CONFIRM_DIR,
-                count=False,
-            )
+        selection = select(suite)
+        match selection:
+            case SuiteNotImportable():
+                outcome: Outcome = selection
+            case Selection(nodes=()):
+                raise SystemExit(f"no benchmark selected by {pytest_args}")
+            case Selection(nodes=nodes):
+                chunks = [nodes[i : i + args.chunk] for i in range(0, len(nodes), args.chunk)]
+                rounds = Rounds(screen=args.rounds, confirm=args.confirm_rounds)
+                outcome = _run_gate(suite, chunks, rounds, tolerance, out_dir, args.count)
+            case _:
+                assert_never(selection)
 
-    gate = Gate(screen=screen, confirmation=_comparison(confirm_run, tolerance))
-    failures = {SCREEN_DIR: screen_run.failures, CONFIRM_DIR: confirm_run.failures}
-    _print_report(gate, failures, args.rounds)
-    failed = gate.fails or any(
-        failure.side is Side.HEAD for stage in failures.values() for failure in stage
-    )
-    print(f"\nresults in {out_dir}\ngate: {'FAIL' if failed else 'PASS'}")
-    sys.exit(1 if failed and not args.no_fail else 0)
+    print(f"\nresults in {out_dir}\n{_verdict_line(outcome)}")
+    sys.exit(0 if args.no_fail or isinstance(outcome, Passed) else 1)
 
 
 if __name__ == "__main__":

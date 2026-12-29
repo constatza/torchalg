@@ -14,9 +14,10 @@ from pathlib import Path
 
 import pytest
 from benchmarks.cost.recorder import OpCounts
+from benchmarks.execution import ExecutionProfile
 from benchmarks.harness import Level, Measurement, Params, ParamValue, ResultSink
 
-from benchmarks.ab import Tolerance
+from benchmarks.ab import RunFailure, Side, Suite, Tolerance
 from benchmarks.compare import RawMeasurement, load_measurements
 
 CELL: Params = {"n": 100, "nnz": 460, "format": "csr", "matrix": "lap2d-n100"}
@@ -135,3 +136,56 @@ def confirm_head_runs(tmp_path: Path) -> list[list[RawMeasurement]]:
     directory = tmp_path / "confirm-head"
     directory.mkdir()
     return _rounds(CONFIRM_HEAD, directory)
+
+
+@pytest.fixture
+def failed_runs() -> dict[Side, RunFailure]:
+    """One failed pytest run per side."""
+    return {
+        side: RunFailure(side, round_index=0, chunk_index=0, exit_code=1, log=Path(f"{side}.log"))
+        for side in Side
+    }
+
+
+TOY_BENCHMARK = """
+import pytest
+from toylib.depth import LEVELS
+
+@pytest.mark.benchmark
+def test_toy():
+    assert LEVELS
+"""
+
+
+@pytest.fixture
+def toy_suite(tmp_path: Path, unpinned_profile: ExecutionProfile) -> Suite:
+    """A one-benchmark suite importing ``toylib.depth``, which only the head source has."""
+    trees = {side: tmp_path / side for side in Side}
+    for tree in trees.values():
+        package = tree / "src" / "toylib"
+        package.mkdir(parents=True)
+        (package / "__init__.py").touch()
+    _write_toy_depth(trees[Side.HEAD])
+    repo = tmp_path / "repo"
+    (repo / "benchmarks").mkdir(parents=True)
+    (repo / "benchmarks" / "bench_toy.py").write_text(TOY_BENCHMARK, encoding="utf-8")
+    (repo / "pytest.ini").write_text(
+        "[pytest]\npython_files = bench_*.py\nmarkers = benchmark: timed\n", encoding="utf-8"
+    )
+    return Suite(
+        repo=repo,
+        refs={Side.BASE: "aaaaaaa", Side.HEAD: "bbbbbbb"},
+        trees=trees,
+        pytest_args=("-m", "benchmark"),
+        profile=unpinned_profile,
+    )
+
+
+@pytest.fixture
+def toy_depth_on_base(toy_suite: Suite) -> None:
+    """Give the base source the module the toy suite imports."""
+    _write_toy_depth(toy_suite.trees[Side.BASE])
+
+
+def _write_toy_depth(tree: Path) -> None:
+    (tree / "src" / "toylib" / "depth.py").write_text("LEVELS = 3\n", encoding="utf-8")

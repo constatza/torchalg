@@ -13,16 +13,25 @@ from benchmarks.harness import time_callable
 
 from benchmarks.ab import (
     Comparison,
+    Failed,
     Gate,
+    NothingCompared,
+    Passed,
+    RunFailure,
+    Selection,
     Side,
+    Suite,
+    SuiteNotImportable,
     Timing,
     Tolerance,
     _merge,
     aggregate,
     chunks_measuring,
     compare,
+    decide,
     flagged,
     schedule,
+    select,
 )
 from benchmarks.compare import RawMeasurement
 
@@ -144,27 +153,67 @@ def test_an_unconfirmed_regression_passes_the_gate(
     comparison: Comparison, confirmation: Comparison, cell_key
 ) -> None:
     screen = _timing_only(comparison, "amg.setup", "amg.solve", cell_key=cell_key)
-    assert not Gate(screen=screen, confirmation=confirmation).fails
+    assert decide(Gate(screen=screen, confirmation=confirmation), ()) == Passed(cells=2)
 
 
 def test_a_confirmed_regression_fails_the_gate(
     comparison: Comparison, no_confirmation: Comparison, cell_key
 ) -> None:
     screen = _timing_only(comparison, "amg.solve", cell_key=cell_key)
-    assert Gate(screen=screen, confirmation=no_confirmation).fails
+    assert decide(Gate(screen=screen, confirmation=no_confirmation), ()) == Failed(
+        regressed=(cell_key("amg.solve"),), changed=(), count_increased=(), head_failures=()
+    )
 
 
 def test_gate_fails_on_result_change_or_count_increase_whatever_the_timing(
-    comparison: Comparison, confirmation: Comparison
+    comparison: Comparison, confirmation: Comparison, cell_key
 ) -> None:
-    assert Gate(screen=comparison, confirmation=confirmation).fails
+    assert decide(Gate(screen=comparison, confirmation=confirmation), ()) == Failed(
+        regressed=(),
+        changed=(cell_key("ic0.solve"),),
+        count_increased=(cell_key("jacobi.setup"),),
+        head_failures=(),
+    )
 
 
 def test_identical_sides_pass(base_runs, tolerance: Tolerance, no_confirmation) -> None:
     cells = aggregate(base_runs)
     same = compare(cells, cells, tolerance)
-    assert not Gate(screen=same, confirmation=no_confirmation).fails
+    gate = Gate(screen=same, confirmation=no_confirmation)
+    assert decide(gate, ()) == Passed(cells=len(cells))
     assert flagged(same) == ()
+
+
+def test_only_a_failed_head_run_fails_the_gate(
+    base_runs, tolerance: Tolerance, no_confirmation, failed_runs: dict[Side, RunFailure]
+) -> None:
+    cells = aggregate(base_runs)
+    gate = Gate(screen=compare(cells, cells, tolerance), confirmation=no_confirmation)
+    assert decide(gate, failed_runs.values()) == Failed(
+        regressed=(), changed=(), count_increased=(), head_failures=(failed_runs[Side.HEAD],)
+    )
+
+
+def test_a_run_without_a_shared_cell_does_not_pass(
+    head_runs, tolerance: Tolerance, no_confirmation
+) -> None:
+    head = aggregate(head_runs)
+    gate = Gate(screen=compare({}, head, tolerance), confirmation=no_confirmation)
+    assert decide(gate, ()) == NothingCompared(only_base=(), only_head=tuple(sorted(head)))
+
+
+def test_a_side_that_cannot_import_the_suite_is_named_with_its_error(toy_suite: Suite) -> None:
+    assert select(toy_suite) == SuiteNotImportable(
+        side=Side.BASE,
+        ref=toy_suite.refs[Side.BASE],
+        error="ModuleNotFoundError: No module named 'toylib.depth'",
+    )
+
+
+def test_the_head_selection_is_used_when_both_sides_import_it(
+    toy_suite: Suite, toy_depth_on_base: None
+) -> None:
+    assert select(toy_suite) == Selection(nodes=("benchmarks/bench_toy.py::test_toy",))
 
 
 def test_chunks_measuring_maps_keys_to_the_chunks_that_recorded_them(

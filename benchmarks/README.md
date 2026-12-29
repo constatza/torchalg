@@ -144,10 +144,13 @@ current checkout's `benchmarks/` suite runs against it with the current interpre
 `PYTHONPATH=<worktree>/src` prepended; before timing, a subprocess checks that `torchalg`
 really imports from that worktree. One suite for both sides means both time identical
 cells. A cell an older ref cannot run (missing API, failing assertion) is listed as
-missing, and a ref's failing pytest run is reported without aborting the comparison.
+missing, and a ref's failing pytest run is reported without aborting the comparison. A ref
+whose source lacks a name the suite imports (`v0.5.0` has no `torchalg.multigrid.depth`) can
+run no cell: the gate stops before timing, names the side and the import error, and fails.
+Use the earliest commit that imports the suite as the base instead.
 
-The selection (`-k`, `-m`, the latter ANDed with `benchmark`) is collected once against
-the head source and split into chunks of `--chunk` benchmarks. Each chunk runs all its
+The selection (`-k`, `-m`, the latter ANDed with `benchmark`) is collected against the head
+source, the files that hold it are collected against the base source, and it is split into chunks of `--chunk` benchmarks. Each chunk runs all its
 rounds back to back, alternating the refs `ABBA`, before the next chunk starts, so both
 refs of a cell are measured seconds to minutes apart. Whole-suite runs of identical code
 drifted 7-15 % apart on a shared, loaded machine; interleaving per run cannot cancel that,
@@ -184,7 +187,8 @@ The report prints the screen verdict of every cell, then each rerun cell's
 `screen -> confirmed` verdict. The summary gives the geometric-mean speed-up per phase and
 lists confirmed regressions, changed results, count increases and missing cells. The exit
 status is 1 on any confirmed time regression, changed result, count increase or failing
-head run (either stage), unless `--no-fail`.
+head run (either stage), when no cell was measured on both sides, and when a ref cannot
+import the suite, unless `--no-fail`.
 
 The default `uv run pytest` excludes these (`-m "not benchmark"`). Suites record
 timings to `artifacts/benchmarks/<timestamp>.json` (device, torch version and
