@@ -2,8 +2,9 @@
 
 The first candidate comes back up from the second coarsest level: relaxing ``A x = 0`` on a
 coarsest matrix that is diagonal or one row solves it exactly, and the candidate would be
-zero. Candidates beyond an aggregate's local rank leave empty coarse rows, not an error.
-Dense and sparse setups must agree on all of it and on which row limits they refuse.
+zero. An uncoupled coarse node keeps its value for the same reason. Candidates beyond an
+aggregate's local rank leave empty coarse rows, not an error. Dense and sparse setups must
+agree on all of it and on which requests they refuse.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from torchalg.multigrid import AMGPreconditioner
 from torchalg.multigrid.candidates import (
     CandidateDefect,
     DegenerateCandidateError,
+    HeldRows,
     NothingToCoarsenError,
     UnreachableCoarseLimitError,
 )
@@ -29,6 +31,8 @@ POISSON_ROWS = 200
 BLOCKS = 12
 BLOCK_ROWS = 10
 PAIRS = 40
+SMALL_BLOCK = 12
+LARGE_BLOCK = 300
 
 type AdaptiveSA = dense_adaptive.AdaptiveSAPreconditioner | sparse_adaptive.AdaptiveSAPreconditioner
 type Setup = Callable[..., AdaptiveSA]
@@ -61,6 +65,19 @@ def disconnected_blocks(poisson_1d_factory: Callable[[int], torch.Tensor]) -> to
 def uncoupled_pairs(poisson_1d_factory: Callable[[int], torch.Tensor]) -> torch.Tensor:
     """Forty uncoupled 2 x 2 blocks: one aggregate each, on which relaxation leaves one mode."""
     return torch.block_diag(*[poisson_1d_factory(2) for _ in range(PAIRS)])
+
+
+@pytest.fixture
+def unequal_blocks(poisson_1d_factory: Callable[[int], torch.Tensor]) -> torch.Tensor:
+    """Two uncoupled 1D Poisson blocks; the small one is a single node on an inner level."""
+    return torch.block_diag(poisson_1d_factory(SMALL_BLOCK), poisson_1d_factory(LARGE_BLOCK))
+
+
+@pytest.fixture
+def equal_blocks(poisson_1d_factory: Callable[[int], torch.Tensor]) -> torch.Tensor:
+    """The same total size in two equal blocks, which coarsen at the same rate."""
+    half = poisson_1d_factory((SMALL_BLOCK + LARGE_BLOCK) // 2)
+    return torch.block_diag(half, half)
 
 
 def _action(preconditioner: AMGPreconditioner, rows: int, dtype: torch.dtype) -> torch.Tensor:
@@ -118,6 +135,50 @@ def test_candidates_beyond_the_local_rank_leave_empty_coarse_rows(
     empty_rows = (ready.result.matrices[-1].to_dense() == 0).all(dim=1)
     assert int(empty_rows.sum()) == PAIRS
     assert (solve.converged, solve.iterations) == (True, 2)
+
+
+@pytest.mark.parametrize("form", FORMS, ids=FORM_IDS)
+@pytest.mark.parametrize("num_candidates", [1, 2])
+def test_no_candidate_vanishes_on_a_component_that_coarsens_faster(
+    unequal_blocks: torch.Tensor, equal_blocks: torch.Tensor, form: Form, num_candidates: int
+) -> None:
+    """Zero on the small block, PCG would take at least 3 iterations more than on equal blocks."""
+    preconditioner, as_format = form
+    rhs = torch.arange(1, SMALL_BLOCK + LARGE_BLOCK + 1, dtype=unequal_blocks.dtype)
+    iterations = []
+    for blocks in (unequal_blocks, equal_blocks):
+        matrix = as_format(blocks)
+        ready = preconditioner(num_candidates=num_candidates).setup(matrix)
+        assert int((ready.result.candidates == 0).sum()) == 0
+        iterations.append(pcg(matrix, rhs, preconditioner=ready, rtol=1e-8)[1].iterations)
+
+    unequal, equal = iterations
+    assert unequal <= equal + 1
+
+
+@pytest.fixture
+def weak_and_uncoupled() -> torch.Tensor:
+    """Four nodes of two dofs: one pair, a node weakly coupled to it, an uncoupled node."""
+    nodes = torch.tensor(
+        [[2.0, -1.0, 0.0, 0.0], [-1.0, 2.0, -0.01, 0.0], [0.0, -0.01, 2.0, 0.0], [0, 0, 0, 2.0]]
+    )
+    return torch.kron(nodes, torch.tensor([[2.0, 1.0], [1.0, 2.0]]))
+
+
+@pytest.mark.parametrize("form", FORMS, ids=FORM_IDS)
+def test_only_uncoupled_coarse_nodes_are_held(weak_and_uncoupled: torch.Tensor, form: Form) -> None:
+    """A weakly coupled node in no aggregate is relaxed, as PyAMG relaxes it."""
+    _, as_format = form
+    candidate = torch.arange(1.0, 9.0)
+    aggregate = torch.tensor([0, 0, -1, -1])
+
+    finest, coarse = (
+        HeldRows.on_level(level, candidate, aggregate, as_format(weak_and_uncoupled))
+        for level in (0, 1)
+    )
+
+    assert coarse.relaxed(candidate, torch.zeros_like).tolist() == [0, 0, 0, 0, 0, 0, 7, 8]
+    assert finest.relaxed(candidate, torch.zeros_like).tolist() == [0] * 8
 
 
 @pytest.mark.parametrize("form", FORMS, ids=FORM_IDS)

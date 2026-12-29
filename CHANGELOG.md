@@ -33,6 +33,7 @@ Conventional Commit history; versions follow [Semantic Versioning](https://semve
 
 ### Bug fixes
 
+- **amg:** Adaptive SA candidates (dense and sparse) are no longer zero on a component of a disconnected matrix that coarsens to one node before the others: a coarse node coupled to no other keeps its value through relaxation (`torchalg.multigrid.candidates.HeldRows`), where PyAMG solves it to zero; uncoupled 1D Poisson blocks of 150 and 3000 rows take 8 and 6 PCG iterations with one and two candidates, 48 before; in float32 the kept values can still underflow
 - **amg:** The first adaptive SA candidate (dense and sparse) comes back up from the second coarsest level, as Algorithm 3 of Brezina et al. (2005) and PyAMG do; when coarsening ended on a level with no strong connection it used to start from that level's relaxed iterate, which is exactly zero on a diagonal or one-row matrix, so the dense setup failed in `torch.linalg.eig` and the sparse one returned non-finite candidates and all-zero coarse levels (a matrix of more than ten disconnected blocks at default settings)
 
 ## [0.5.0] - 2026-12-18

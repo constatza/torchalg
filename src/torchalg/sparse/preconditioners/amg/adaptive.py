@@ -32,6 +32,10 @@ swapped for its sparse sibling:
   level's coarsest matrix a trial setup cycle bottoms out at, mirroring the
   same precedent as every other sparse coarsest-level solve in this tree.
 
+As in the dense sibling, and unlike PyAMG, a coarse node coupled to no other keeps its candidate
+value through every relaxation (``torchalg.multigrid.candidates.HeldRows``), so no candidate is
+zero on a component that coarsened to one node before the others.
+
 ``fit_candidates_csr`` (``torchalg.utils.tentative``) shares the dense
 tree's per-aggregate Gram-Schmidt and builds the tentative prolongator ``Q``
 directly as sparse CSR, identical to converting the dense ``Q``, so neither
@@ -56,6 +60,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -72,6 +77,7 @@ from torchalg.multigrid import (
     assemble_hierarchy,
 )
 from torchalg.multigrid.candidates import (
+    HeldRows,
     checked_candidate_count,
     normalized_candidate,
     require_coarsening,
@@ -274,6 +280,23 @@ def _relax(matrix: torch.Tensor, x: torch.Tensor, params: _Params) -> torch.Tens
     )
 
 
+def _relax_nonzero_rows(matrix: torch.Tensor, x: torch.Tensor, params: _Params) -> torch.Tensor:
+    """``_relax`` on the rows where ``x`` is nonzero (PyAMG's ``gauss_seidel_indexed``).
+
+    Args:
+        matrix (torch.Tensor): Sparse CSR level matrix.
+        x (torch.Tensor): Vector to relax.
+        params (_Params): Setup parameters.
+
+    Returns:
+        torch.Tensor: Relaxed vector.
+    """
+    rows = torch.nonzero(x).flatten()
+    return params.gauss_seidel.prepare(matrix).smooth(
+        torch.zeros_like(x), x, params.candidate_iters, rows=rows
+    )
+
+
 def _hierarchy_of(
     levels: list[_Level], stop: CoarseningStop, params: _Params
 ) -> MultigridHierarchy:
@@ -451,6 +474,7 @@ def _initial_setup_stage(
     prolongations, matrices = [], [matrix]
     # Relaxed iterate of every level that got a coarser one, finest first.
     iterates: list[torch.Tensor] = []
+    held: list[HeldRows] = []
     aggregates: list[torch.Tensor] = []
     strengths: list[torch.Tensor] = []
     # One candidate here, ``final_candidates`` rows per aggregate in the finished hierarchy.
@@ -465,7 +489,8 @@ def _initial_setup_stage(
                 stop = CoarseningStop.NO_STRONG_CONNECTION
                 break
             raise
-        x = _relax(current, x, params)
+        held.append(HeldRows.on_level(len(held), x, aggregate, current))
+        x = held[-1].relaxed(x, partial(_relax, current, params=params))
         tentative, coarse = fit_candidates_csr(aggregate, x.unsqueeze(1))
         prolongation = _jacobi_prolongation(current, tentative, params.omega, params)
         iterates.append(x)
@@ -483,7 +508,9 @@ def _initial_setup_stage(
     # level is therefore not relaxed at all.
     x = iterates[-1]
     for level in range(len(iterates) - 2, -1, -1):
-        x = _relax(matrices[level], prolongations[level] @ x, params)
+        x = held[level].relaxed(
+            prolongations[level] @ x, partial(_relax, matrices[level], params=params)
+        )
     predefined = (
         _Predefined(tuple(aggregates), tuple(strengths), stop) if len(aggregates) > 1 else None
     )
@@ -512,6 +539,7 @@ def _general_setup_stage(
     # level it refits, so the other prepared levels and the coarsest inverse are reused.
     prepared = params.setup_cycle.prepare(_hierarchy_of(levels, stop, params))
     prepared_fine = list(prepared.fine)
+    held = [HeldRows.on_level(0, x, _built(levels[0].aggregate), fine)]
     x = _solve(prepared, x, params.candidate_iters, params)
     for i in range(len(levels) - 2):
         candidates = torch.cat([levels[i].B, x.unsqueeze(1)], dim=1)
@@ -524,22 +552,19 @@ def _general_setup_stage(
         bridge = sparse_make_bridge(_built(levels[i + 1].T), levels[i + 1].dofs)
         levels[i + 1].P = _jacobi_prolongation(levels[i + 1].A, bridge, params.omega, params)
         prepared_fine[i + 1] = _prepared_fine(levels[i + 1], params)
-        x = _solve(
-            PreparedLevels(tuple(prepared_fine[i + 1 :]), prepared.coarsest, stop).exported(
-                TorchCycle()
-            ),
-            x,
-            params.candidate_iters,
-            params,
+        trial = PreparedLevels(tuple(prepared_fine[i + 1 :]), prepared.coarsest, stop).exported(
+            TorchCycle()
+        )
+        held.append(HeldRows.on_level(i + 1, x, _built(levels[i + 1].aggregate), levels[i + 1].A))
+        x = held[-1].relaxed(
+            x, partial(_solve, trial, iterations=params.candidate_iters, params=params)
         )
         levels[i + 1].B = coarse[:, :-1].clone()
         levels[i + 1].T = bridge
         levels[i + 1].dofs = candidates.shape[1]
-    for level in reversed(levels[:-2]):
-        x = _built(level.P) @ x
-        rows = torch.nonzero(x).flatten()
-        x = params.gauss_seidel.prepare(level.A).smooth(
-            torch.zeros_like(x), x, params.candidate_iters, rows=rows
+    for level, level_held in zip(reversed(levels[:-2]), reversed(held[:-1]), strict=True):
+        x = level_held.relaxed(
+            _built(level.P) @ x, partial(_relax_nonzero_rows, level.A, params=params)
         )
     return x
 

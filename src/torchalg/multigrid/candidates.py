@@ -6,16 +6,28 @@ implementation must enforce alike: a coarsest matrix has at least as many rows a
 candidates, so a smaller row limit can never be met; a matrix already within the limit has no
 hierarchy to develop candidates on; and a candidate that is zero or non-finite, given or
 developed, spans nothing, so a hierarchy fitted to it has a zero or undefined coarse space.
+
+``HeldRows`` keeps a candidate from becoming zero on one component of a disconnected matrix.
+Components coarsen at different rates, so a small one shrinks to a single node while others
+still coarsen. That node is coupled to nothing and in no aggregate; relaxing ``A x = 0`` on it is an exact solve,
+which gives zero, and the way back up would carry the zero to every fine row of the component.
+The held value keeps its magnitude, which falls with every relaxation of a small component:
+1e-40 relative to the largest entry for uncoupled 1D Poisson blocks of 150 and 3000 rows at the
+default five sweeps. Each aggregate is fitted on its own scale, so float64 loses nothing, but
+in float32 such a value underflows and the candidate is zero on that component after all.
 """
 
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
+import torch
+
 if TYPE_CHECKING:
-    import torch
+    from collections.abc import Callable
 
     from .depth import CoarseSizeLimit
 
@@ -167,3 +179,76 @@ def normalized_candidate(x: torch.Tensor, index: int) -> torch.Tensor:
     scale = x.abs().max()
     _require_scale(scale.item(), index)
     return x / scale
+
+
+def _uncoupled_nodes(matrix: torch.Tensor, n_nodes: int) -> torch.Tensor:
+    """Mask of the nodes whose rows of ``matrix`` (dense or sparse CSR) reach no other node."""
+    entries = matrix.to_sparse_coo().coalesce()
+    row_node, col_node = entries.indices() // (matrix.shape[0] // n_nodes)
+    coupled = (row_node != col_node) & (entries.values() != 0)
+    uncoupled = torch.ones(n_nodes, dtype=torch.bool, device=matrix.device)
+    uncoupled[row_node[coupled]] = False
+    return uncoupled
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class HeldRows:
+    """Rows of one level whose candidate values relaxation must leave as they are.
+
+    On a coarse level these are the rows of every node that no entry of the level matrix
+    couples to another node: such a value stands for a whole component of the finest matrix,
+    relaxing it solves it to zero, and nothing coarser represents it. A node in no aggregate
+    that is only weakly coupled is not held: it has neighbours to be smooth against, and
+    holding it costs iterations on connected problems. The finest level holds nothing: an
+    uncoupled node there stands only for itself, its start is random, and zero is its exact
+    solution.
+
+    Attributes:
+        rows (torch.Tensor): Boolean mask of the held rows, shape ``(n_l,)``.
+        values (torch.Tensor): The candidate before relaxation on this level, shape
+            ``(n_l,)``; only its held rows are read.
+    """
+
+    rows: torch.Tensor
+    values: torch.Tensor
+
+    @classmethod
+    def on_level(
+        cls, level: int, candidate: torch.Tensor, aggregate: torch.Tensor, matrix: torch.Tensor
+    ) -> HeldRows:
+        """The held rows of ``level`` with their values in ``candidate``.
+
+        Args:
+            level (int): Position of the level, 0 for the finest.
+            candidate (torch.Tensor): Candidate restricted to the level, not yet relaxed.
+            aggregate (torch.Tensor): Aggregate of every node of the level, ``-1`` for a
+                node in none, which every uncoupled node is; a node owns ``n_l / n_nodes``
+                consecutive rows. The matrix is read only where there is such a node.
+            matrix (torch.Tensor): Matrix of the level, dense or sparse CSR.
+
+        Returns:
+            HeldRows: Rows of the uncoupled nodes, none on the finest level.
+        """
+        if level == 0 or not bool((aggregate < 0).any()):
+            return cls(torch.zeros_like(candidate, dtype=torch.bool), candidate)
+        n_nodes = aggregate.shape[0]
+        uncoupled = _uncoupled_nodes(matrix, n_nodes)
+        return cls(torch.repeat_interleave(uncoupled, candidate.shape[0] // n_nodes), candidate)
+
+    def relaxed(
+        self, x: torch.Tensor, relax: Callable[[torch.Tensor], torch.Tensor]
+    ) -> torch.Tensor:
+        """``relax(x)`` with the held values in place before and after it.
+
+        Args:
+            x (torch.Tensor): Iterate on this level, on the way down or prolongated back up.
+            relax (Callable[[torch.Tensor], torch.Tensor]): Relaxation or trial cycles on
+                ``A x = 0``.
+
+        Returns:
+            torch.Tensor: The relaxed iterate.
+        """
+        return self._restored(relax(self._restored(x)))
+
+    def _restored(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.where(self.rows, self.values, x)

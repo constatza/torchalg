@@ -574,7 +574,15 @@ coarsest rows. Adaptive SA has one coarse row per candidate per aggregate, so it
 `max_coarse` below its candidate count (`UnreachableCoarseLimitError`), and it never
 relaxes a candidate on the coarsest level, where `A x = 0` may be solved exactly: a zero or
 non-finite candidate, given (`initial_candidates`, refused at construction) or developed, is a
-`DegenerateCandidateError`, not a hierarchy. Its aggregations
+`DegenerateCandidateError`, not a hierarchy. On a disconnected matrix a small component shrinks
+to one node, coupled to nothing, while the others still coarsen; relaxation would solve it to zero
+and leave every candidate zero on that component, as in PyAMG 5.3.0. Such a coarse node keeps
+its value instead (`HeldRows`): uncoupled 1D Poisson blocks of 150 and 3000 rows take 8 PCG
+iterations with one candidate and 6 with two, against 48 with the zeros. The kept values can be
+very small (1e-40 of the largest entry there), so in float32 they can underflow to zero; use
+float64 when component sizes differ much. A coupled node is relaxed as PyAMG relaxes it, also when
+it is in no aggregate, so a component that ends, under `theta > 0`, as several weakly coupled
+nodes in no aggregate still has zero candidates. Its aggregations
 always shrink the node count, so it never reports `STALLED`. A matrix already within
 `max_coarse` gives a single level, a direct solve, except in adaptive SA, which has nothing to
 develop candidates on and raises `NothingToCoarsenError`. `LevelCount(levels)` is an exact count,
