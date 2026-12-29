@@ -281,8 +281,11 @@ iterations and complexities are exact.
   reused for every member. With the same span the prototype's per-member aggregation gave
   11–20 and 12–20, which the per-matrix operator reproduces (12–21 and 12–22 here; the member
   seeds and the pooling differ from the prototype's). The frozen arm is the next section.
-- **Against aSA with 2 candidates** (the same level-1 size): the damped arm needs as many or
-  fewer iterations. Its online time is higher at 16k (192–323 ms against 148–224 ms) and
+- **Against aSA with 2 candidates** (the same level-1 size, trial V(1,1)): at 64k the damped
+  arm needs fewer iterations on every member (12, 13, 22, 19, 12 against 16, 18, 30, 30, 15 on
+  members 100 to 104). At 16k it needs fewer only on the hard members 102 and 103 (21 and 19
+  against 25 and 23) and as many or more on the other three (12, 16, 12 against 12, 13, 11).
+  Its online time is higher at 16k (192–323 ms against 148–224 ms) and
   lower at 64k in this run (753–965 ms against 1084–1400 ms); the two later runs under load
   disagree on the 64k order (next section's records). aSA with 4 candidates needs 5–12
   iterations at an operator complexity of 5.5–7.8.
@@ -291,7 +294,10 @@ iterations and complexities are exact.
 
 ### Frozen against per-matrix hierarchy
 
-`arm_gate.py` at `d5592bc`, same family and settings, run twice. A POD-SA arm's `hierarchy` is one of two
+`arm_gate.py` at `d5592bc`, same family and settings, run twice. The frozen rows were measured
+there with the plain entrywise mean of the construction matrices, before
+`fit_frozen_prolongator` divided each member by its mean diagonal; at 16k both rules give
+identical level-1 aggregates. A POD-SA arm's `hierarchy` is one of two
 fit variants of the library:
 
 - **per-matrix** (`fit_local_prolongator`, `PerMatrixFit`): the fit keeps the span; every
