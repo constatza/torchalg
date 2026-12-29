@@ -27,7 +27,12 @@ if TYPE_CHECKING:
 
 
 class DegenerateLevelError(ValueError):
-    """A level matrix has no row, or fewer stored entries than rows: it is singular.
+    """A level matrix has no row or touches no entry, so there is nothing to solve on it.
+
+    A sparse level with fewer entries than rows is not refused: adaptive smoothed
+    aggregation gives an aggregate one coarse row per candidate, and the candidates beyond
+    the aggregate's local rank leave rows without an entry, whose restricted residual is
+    zero and which the pseudo-inverse coarse solve leaves at zero.
 
     Attributes:
         rows (int): Rows of the level matrix.
@@ -44,8 +49,7 @@ class DegenerateLevelError(ValueError):
         self.rows = rows
         self.nnz = nnz
         super().__init__(
-            f"a level matrix has at least 1 row and one entry per row, got {rows} rows "
-            f"and {nnz} entries"
+            f"a level matrix has at least 1 row and 1 entry, got {rows} rows and {nnz} entries"
         )
 
 
@@ -59,8 +63,7 @@ class LevelFacts:
             ``rows * cols`` when dense.
 
     Raises:
-        DegenerateLevelError: If ``rows`` is below 1 or ``nnz`` is below ``rows`` (a level
-            matrix is nonsingular, so every row stores an entry).
+        DegenerateLevelError: If ``rows`` or ``nnz`` is below 1.
     """
 
     rows: int
@@ -68,7 +71,7 @@ class LevelFacts:
 
     def __post_init__(self) -> None:
         """Validate both counts once."""
-        if self.rows < 1 or self.nnz < self.rows:
+        if self.rows < 1 or self.nnz < 1:
             raise DegenerateLevelError(self.rows, self.nnz)
 
 
@@ -127,7 +130,7 @@ def level_facts(matrix: torch.Tensor) -> LevelFacts:
         LevelFacts: Its rows and entries.
 
     Raises:
-        DegenerateLevelError: If the matrix has no row or fewer entries than rows.
+        DegenerateLevelError: If the matrix has no row or no entry.
     """
     rows, cols = matrix.shape
     nnz = matrix.values().numel() if matrix.layout == torch.sparse_csr else rows * cols

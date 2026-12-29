@@ -2,7 +2,8 @@
 
 The first candidate comes back up from the second coarsest level: relaxing ``A x = 0`` on a
 coarsest matrix that is diagonal or one row solves it exactly, and the candidate would be
-zero. Dense and sparse setups must agree on that and on which row limits they refuse.
+zero. Candidates beyond an aggregate's local rank leave empty coarse rows, not an error.
+Dense and sparse setups must agree on all of it and on which row limits they refuse.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from collections.abc import Callable
 import pytest
 import torch
 
+from torchalg import pcg
 from torchalg.multigrid import AMGPreconditioner
 from torchalg.multigrid.candidates import (
     CandidateDefect,
@@ -25,6 +27,7 @@ from torchalg.sparse.preconditioners.amg import adaptive as sparse_adaptive
 POISSON_ROWS = 200
 BLOCKS = 12
 BLOCK_ROWS = 10
+PAIRS = 40
 
 type AdaptiveSA = dense_adaptive.AdaptiveSAPreconditioner | sparse_adaptive.AdaptiveSAPreconditioner
 type Setup = Callable[..., AdaptiveSA]
@@ -51,6 +54,12 @@ def disconnected_blocks(poisson_1d_factory: Callable[[int], torch.Tensor]) -> to
     goes on to a level that has no coupling left.
     """
     return torch.block_diag(*[poisson_1d_factory(BLOCK_ROWS) for _ in range(BLOCKS)])
+
+
+@pytest.fixture
+def uncoupled_pairs(poisson_1d_factory: Callable[[int], torch.Tensor]) -> torch.Tensor:
+    """Forty uncoupled 2 x 2 blocks: one aggregate each, on which relaxation leaves one mode."""
+    return torch.block_diag(*[poisson_1d_factory(2) for _ in range(PAIRS)])
 
 
 def _action(preconditioner: AMGPreconditioner, rows: int, dtype: torch.dtype) -> torch.Tensor:
@@ -91,6 +100,23 @@ def test_candidates_survive_a_coarsest_level_without_coupling(
     action = _action(ready, disconnected_blocks.shape[0], disconnected_blocks.dtype)
     torch.testing.assert_close(action, action.T, atol=1e-10, rtol=0)
     assert torch.linalg.eigvalsh((action + action.T) / 2).min() > 0
+
+
+@pytest.mark.parametrize("form", FORMS, ids=FORM_IDS)
+def test_candidates_beyond_the_local_rank_leave_empty_coarse_rows(
+    uncoupled_pairs: torch.Tensor, form: Form
+) -> None:
+    """Both candidates agree on every pair, so half of the coarse rows hold nothing."""
+    preconditioner, as_format = form
+    matrix = as_format(uncoupled_pairs)
+    rhs = torch.arange(1, 2 * PAIRS + 1, dtype=uncoupled_pairs.dtype)
+
+    ready = preconditioner(num_candidates=2).setup(matrix)
+    _, solve = pcg(matrix, rhs, preconditioner=ready, rtol=1e-10)
+
+    empty_rows = (ready.result.matrices[-1].to_dense() == 0).all(dim=1)
+    assert int(empty_rows.sum()) == PAIRS
+    assert (solve.converged, solve.iterations) == (True, 2)
 
 
 @pytest.mark.parametrize("form", FORMS, ids=FORM_IDS)

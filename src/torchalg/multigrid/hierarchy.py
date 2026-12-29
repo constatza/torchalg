@@ -67,7 +67,7 @@ class MultigridFineLevel:
             count. A ``MultigridBlockSmoother`` relaxes one such block at a time.
 
     Raises:
-        DegenerateLevelError: If ``matrix`` has no row or fewer stored entries than rows.
+        DegenerateLevelError: If ``matrix`` has no row or no stored entry.
         ValueError: If ``block_size`` is below 1 or does not divide ``n_k``.
     """
 
@@ -93,8 +93,8 @@ class MultigridCoarsestLevel:
         matrix (torch.Tensor): System matrix on the coarsest grid.
 
     Raises:
-        DegenerateLevelError: If ``matrix`` has no row or fewer stored entries than rows
-            (an all-zero sparse coarse matrix, which no direct solve inverts).
+        DegenerateLevelError: If ``matrix`` has no row or no stored entry (an all-zero
+            sparse coarse matrix, which corrects nothing).
     """
 
     matrix: torch.Tensor

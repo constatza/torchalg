@@ -97,7 +97,7 @@ def test_complexities_are_the_level_sums_over_the_finest(hand_checked: Hierarchy
     "build",
     [
         lambda: LevelFacts(rows=0, nnz=0),
-        lambda: LevelFacts(rows=3, nnz=2),
+        lambda: LevelFacts(rows=3, nnz=0),
         lambda: HierarchyFacts((), CoarseningStop.SIZE_LIMIT),
     ],
 )
