@@ -296,9 +296,8 @@ iterations and complexities are exact.
 
 `arm_gate.py` at `d5592bc`, same family and settings, run twice. The frozen rows were measured
 there with the plain entrywise mean of the construction matrices, before
-`fit_frozen_prolongator` divided each member by its mean diagonal; at 16k both rules give
-identical level-1 aggregates. A POD-SA arm's `hierarchy` is one of two
-fit variants of the library:
+`fit_frozen_prolongator` divided each member by its mean diagonal. A POD-SA arm's `hierarchy`
+is one of two fit variants of the library:
 
 - **per-matrix** (`fit_local_prolongator`, `PerMatrixFit`): the fit keeps the span; every
   held-out member is aggregated and gets its own per-aggregate SVDs.
