@@ -21,6 +21,7 @@ from .amg import AMGPreconditioner
 from .candidates import (
     CandidateDefect,
     DegenerateCandidateError,
+    NothingToCoarsenError,
     UnreachableCoarseLimitError,
 )
 from .coarse_solve import (
@@ -143,6 +144,7 @@ __all__ = [
     "CoarseningStrategy",
     "CandidateDefect",
     "DegenerateCandidateError",
+    "NothingToCoarsenError",
     "UnreachableCoarseLimitError",
     "CoarseningStop",
     "CoarseSizeLimit",

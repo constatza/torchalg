@@ -12,14 +12,19 @@ from torchalg import pcg
 from torchalg.multigrid import AMGPreconditioner
 from torchalg.multigrid.depth import CoarseningStop, LevelCount
 from torchalg.preconditioners.implementations.pod import (
+    FrozenDepthMismatchError,
     FrozenFit,
     LocalProlongatorCoarsening,
     MatrixSizeMismatchError,
     MemberPatternMismatchError,
+    NoFrozenLevelError,
+    NonPositiveDiagonalError,
+    NotSparseCsrError,
     PatternMismatch,
     PerMatrixFit,
     RelativeFloor,
     SmoothedOperator,
+    UnchainedLevelsError,
     fit_frozen_prolongator,
     fit_local_prolongator,
     freeze_local_prolongator,
@@ -151,6 +156,16 @@ def test_mean_member_matrix_is_the_mean_of_members_of_unit_mean_diagonal(
     assert torch.equal(mean.col_indices(), local_held_out[0].col_indices())
 
 
+@pytest.mark.parametrize("scale", [0.0, -1.0, torch.nan])
+def test_a_member_without_a_positive_mean_diagonal_is_refused(
+    local_held_out: list[torch.Tensor], scale: float
+) -> None:
+    first, second = local_held_out[:2]
+    with pytest.raises(NonPositiveDiagonalError) as refusal:
+        mean_member_matrix([first, second * scale])
+    assert refusal.value.member == 1
+
+
 def test_the_scale_of_a_member_does_not_change_the_frozen_aggregates(
     local_construction: list[SmoothedOperator], frozen_fit: FrozenFit
 ) -> None:
@@ -256,15 +271,21 @@ def test_members_without_a_shared_pattern_are_refused(
 def test_frozen_refusals(frozen_fit: FrozenFit, local_held_out: list[torch.Tensor]) -> None:
     strategy = LocalProlongatorCoarsening(frozen_fit)
     matrix = local_held_out[0]
-    with pytest.raises(ValueError, match=r"stored levels"):
-        strategy.build_hierarchy(matrix, LevelCount(N_LEVELS + 1))
+    deeper = LevelCount(N_LEVELS + 1)
+    with pytest.raises(FrozenDepthMismatchError) as depth:
+        strategy.build_hierarchy(matrix, deeper)
+    assert (depth.value.stored, depth.value.requested) == (frozen_fit.depth, deeper)
     smaller = matrix.to_dense()[:-1, :-1].to_sparse_csr()
     with pytest.raises(MatrixSizeMismatchError) as size:
         strategy.build_hierarchy(smaller, frozen_fit.depth)
     assert (size.value.expected, size.value.shape) == (matrix.shape[0], tuple(smaller.shape))
-    with pytest.raises(ValueError, match=r"sparse CSR"):
+    with pytest.raises(NotSparseCsrError) as layout:
         strategy.build_hierarchy(matrix.to_dense(), frozen_fit.depth)
-    with pytest.raises(ValueError, match=r"at least one"):
+    assert layout.value.layout == torch.strided
+    with pytest.raises(NoFrozenLevelError):
         FrozenFit((), frozen_fit.stop)
-    with pytest.raises(ValueError, match=r"chain"):
-        FrozenFit((frozen_fit.levels[0], frozen_fit.levels[0]), frozen_fit.stop)
+    finest = frozen_fit.levels[0]
+    with pytest.raises(UnchainedLevelsError) as chain:
+        FrozenFit((finest, finest), frozen_fit.stop)
+    rows, columns = finest.tentative.shape
+    assert (chain.value.level, chain.value.columns, chain.value.rows) == (0, columns, rows)

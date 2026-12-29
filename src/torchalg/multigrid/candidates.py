@@ -1,34 +1,36 @@
 """Near-null-space candidates of an adaptive setup: how many there are and which are usable.
 
 Adaptive smoothed aggregation develops its candidates one at a time and gives every
-aggregate one coarse row per candidate. Two facts follow that both its dense and its sparse
+aggregate one coarse row per candidate. Three facts follow that both its dense and its sparse
 implementation must enforce alike: a coarsest matrix has at least as many rows as there are
-candidates, so a smaller row limit can never be met, and a candidate that came out zero or
-non-finite spans nothing, so a hierarchy fitted to it has a zero or undefined coarse space.
+candidates, so a smaller row limit can never be met; a matrix already within the limit has no
+hierarchy to develop candidates on; and a candidate that is zero or non-finite, given or
+developed, spans nothing, so a hierarchy fitted to it has a zero or undefined coarse space.
 """
 
 from __future__ import annotations
 
+import math
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-import torch
-
 if TYPE_CHECKING:
+    import torch
+
     from .depth import CoarseSizeLimit
 
 
 class CandidateDefect(StrEnum):
-    """Why a developed candidate cannot enter the candidate set."""
+    """Why a candidate cannot enter the candidate set."""
 
     ZERO = "zero"
-    """Every entry is zero: relaxation or the trial cycles removed the whole vector."""
+    """Every entry is zero: given so, or removed whole by relaxation or the trial cycles."""
     NON_FINITE = "non_finite"
     """An entry is infinite or not a number."""
 
 
 class DegenerateCandidateError(ValueError):
-    """A developed candidate is zero or non-finite, so no tentative prolongator fits it.
+    """A candidate is zero or non-finite, so no tentative prolongator fits it.
 
     Attributes:
         index (int): Position of the candidate in the candidate set, 0 for the first.
@@ -70,36 +72,83 @@ class UnreachableCoarseLimitError(ValueError):
         )
 
 
-def final_candidate_count(num_candidates: int, initial_candidates: torch.Tensor | None) -> int:
-    """Candidates of the finished hierarchy: the requested total, or the given ones if more.
+class NothingToCoarsenError(ValueError):
+    """The finest matrix is already within the row limit, so the setup has no hierarchy.
+
+    Attributes:
+        rows (int): Rows of the finest matrix.
+        max_coarse (int): The requested row limit of the coarsest matrix.
+    """
+
+    def __init__(self, rows: int, max_coarse: int) -> None:
+        """Record both sizes.
+
+        Args:
+            rows (int): Rows of the finest matrix.
+            max_coarse (int): The requested row limit of the coarsest matrix.
+        """
+        self.rows = rows
+        self.max_coarse = max_coarse
+        super().__init__(
+            f"the matrix has {rows} rows, within max_coarse={max_coarse}: adaptive setup has "
+            f"a single level; lower max_coarse"
+        )
+
+
+def checked_candidate_count(
+    depth: CoarseSizeLimit, num_candidates: int, initial_candidates: torch.Tensor | None
+) -> int:
+    """Candidates of the finished hierarchy, of a request that a setup can meet.
+
+    The count is the requested total, or the given candidates if they are more. Coarsening
+    under a row limit below it only ends where nothing coarser exists, on a single
+    aggregate, and the stop it reports is then never the size limit that was asked for.
 
     Args:
+        depth (CoarseSizeLimit): The depth rule of the setup.
         num_candidates (int): Requested total, any given candidates included.
         initial_candidates (torch.Tensor | None): Given candidates ``(n, k)``.
 
     Returns:
         int: Columns of the final candidate set.
+
+    Raises:
+        UnreachableCoarseLimitError: If ``depth.max_coarse`` is below the count.
+        DegenerateCandidateError: If a given candidate is zero or has a non-finite entry.
     """
-    if initial_candidates is None:
-        return num_candidates
-    return max(num_candidates, initial_candidates.shape[1])
+    given = [] if initial_candidates is None else initial_candidates.abs().amax(dim=0).tolist()
+    count = max(num_candidates, len(given))
+    if depth.max_coarse < count:
+        raise UnreachableCoarseLimitError(depth.max_coarse, count)
+    for index, scale in enumerate(given):
+        _require_scale(scale, index)
+    return count
 
 
-def require_reachable_limit(depth: CoarseSizeLimit, candidates: int) -> None:
-    """Refuse a row limit that a hierarchy of ``candidates`` candidates cannot meet.
-
-    Coarsening under such a limit only ends where nothing coarser exists, on a single
-    aggregate, and the stop it reports is then never the size limit that was asked for.
+def require_coarsening(depth: CoarseSizeLimit, rows: int) -> None:
+    """Refuse a finest matrix that ``depth`` asks for no coarse level of.
 
     Args:
         depth (CoarseSizeLimit): The depth rule of the setup.
-        candidates (int): Candidates of the finished hierarchy.
+        rows (int): Rows of the finest matrix.
 
     Raises:
-        UnreachableCoarseLimitError: If ``depth.max_coarse`` is below ``candidates``.
+        NothingToCoarsenError: If ``rows`` is within ``depth.max_coarse``.
     """
-    if depth.max_coarse < candidates:
-        raise UnreachableCoarseLimitError(depth.max_coarse, candidates)
+    if rows <= depth.max_coarse:
+        raise NothingToCoarsenError(rows, depth.max_coarse)
+
+
+def _require_scale(scale: float, index: int) -> None:
+    """Refuse candidate ``index`` if ``scale``, its largest absolute entry, is no scale.
+
+    Raises:
+        DegenerateCandidateError: If ``scale`` is zero or non-finite.
+    """
+    if not math.isfinite(scale):
+        raise DegenerateCandidateError(index, CandidateDefect.NON_FINITE)
+    if scale == 0:
+        raise DegenerateCandidateError(index, CandidateDefect.ZERO)
 
 
 def normalized_candidate(x: torch.Tensor, index: int) -> torch.Tensor:
@@ -116,8 +165,5 @@ def normalized_candidate(x: torch.Tensor, index: int) -> torch.Tensor:
         DegenerateCandidateError: If ``x`` is zero or has a non-finite entry.
     """
     scale = x.abs().max()
-    if not torch.isfinite(scale):
-        raise DegenerateCandidateError(index, CandidateDefect.NON_FINITE)
-    if scale == 0:
-        raise DegenerateCandidateError(index, CandidateDefect.ZERO)
+    _require_scale(scale.item(), index)
     return x / scale

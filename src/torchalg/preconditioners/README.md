@@ -89,6 +89,7 @@ named steps: the span, `mean_member_matrix` (the entrywise mean of the construct
 divided by its mean diagonal first, so that a member's overall scale cannot decide the aggregates:
 strength of connection compares entries with the diagonal, and equal mean diagonals weigh the
 members equally there; signed off-diagonals of different members can still cancel in the mean;
+a member without a positive mean diagonal is a `NonPositiveDiagonalError`;
 members of another size or sparsity pattern are a `MemberPatternMismatchError` carrying the member
 and a `PatternMismatch`, since their mean would be a matrix of no member's graph) and
 `freeze_local_prolongator(fit, reference, depth)`, which coarsens the reference and drops the span.
@@ -113,7 +114,8 @@ no state between levels or matrices, so one instance serves any number of held-o
 the fit's size, matching the fit's variant exhaustively. `local_prolongator_amg(fit, depth)` wires a
 `PerMatrixFit` into a V-cycle as `vcycle_amg` does; `frozen_prolongator_amg(fit)` does the same for a
 `FrozenFit` and takes no depth, because the fit's levels were decided on its reference matrix
-(`build_hierarchy` refuses any other depth than the count of the stored levels).
+(`build_hierarchy` refuses any other depth than the count of the stored levels with a
+`FrozenDepthMismatchError`).
 The per-aggregate SVD is a batched problem of `m = 1 + (candidate columns)` columns, so no
 randomized SVD is built while `m` stays in the tens. The coarse level is wider than SA's (more than
 one column per aggregate), so operator complexity exceeds SA's at equal aggregation.
@@ -571,9 +573,11 @@ solve by `max_coarse`; after any other stop its `O(c^3)` cost is that of the rea
 coarsest rows. Adaptive SA has one coarse row per candidate per aggregate, so it refuses a
 `max_coarse` below its candidate count (`UnreachableCoarseLimitError`), and it never
 relaxes a candidate on the coarsest level, where `A x = 0` may be solved exactly: a zero or
-non-finite candidate is a `DegenerateCandidateError`, not a hierarchy. Its aggregations
+non-finite candidate, given (`initial_candidates`, refused at construction) or developed, is a
+`DegenerateCandidateError`, not a hierarchy. Its aggregations
 always shrink the node count, so it never reports `STALLED`. A matrix already within
-`max_coarse` gives a single level, a direct solve. `LevelCount(levels)` is an exact count,
+`max_coarse` gives a single level, a direct solve, except in adaptive SA, which has nothing to
+develop candidates on and raises `NothingToCoarsenError`. `LevelCount(levels)` is an exact count,
 the finest matrix included, for a transfer whose coarse dimension is fixed by construction
 (`TWO_GRID`, POD-2G); `AMGPreconditioner` rejects `LevelCount(1)` because it would bypass
 coarsening. `AMGPreconditioner.n_levels` is the realized count, available after `setup`.

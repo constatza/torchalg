@@ -89,6 +89,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from itertools import pairwise
 from typing import assert_never
 
 import torch
@@ -222,6 +223,97 @@ class PerMatrixFit:
         return self.candidates.shape[0]
 
 
+class NotSparseCsrError(ValueError):
+    """A matrix the learned local prolongator works on is not stored as sparse CSR.
+
+    Attributes:
+        layout (torch.layout): The layout it has.
+    """
+
+    def __init__(self, role: str, layout: torch.layout) -> None:
+        """Record the layout.
+
+        Args:
+            role (str): What the matrix is to the caller, for the message.
+            layout (torch.layout): The layout it has.
+        """
+        super().__init__(f"{role} must be sparse CSR, got {layout}")
+        self.layout = layout
+
+
+class MatrixSizeMismatchError(ValueError):
+    """A matrix has another size than the fit it is to be set up with.
+
+    Attributes:
+        expected (int): Rows of the matrices the fit applies to.
+        shape (tuple[int, ...]): Shape of the matrix that was given.
+    """
+
+    def __init__(self, expected: int, shape: tuple[int, ...]) -> None:
+        """Record both sizes.
+
+        Args:
+            expected (int): Rows of the matrices the fit applies to.
+            shape (tuple[int, ...]): Shape of the matrix that was given.
+        """
+        super().__init__(f"matrix must be of shape ({expected}, {expected}), got {shape}")
+        self.expected = expected
+        self.shape = shape
+
+
+class FrozenDepthMismatchError(ValueError):
+    """A frozen fit is asked for another depth than that of its stored levels.
+
+    Attributes:
+        stored (LevelCount): The depth of every hierarchy of the fit.
+        requested (HierarchyDepth): The depth that was asked for.
+    """
+
+    def __init__(self, stored: LevelCount, requested: HierarchyDepth) -> None:
+        """Record both depths.
+
+        Args:
+            stored (LevelCount): The depth of every hierarchy of the fit.
+            requested (HierarchyDepth): The depth that was asked for.
+        """
+        super().__init__(f"a frozen fit rebuilds its stored levels ({stored}), got {requested}")
+        self.stored = stored
+        self.requested = requested
+
+
+class NoFrozenLevelError(ValueError):
+    """A frozen fit was given no coarsened level."""
+
+    def __init__(self) -> None:
+        """Set the one message of this failure."""
+        super().__init__("a frozen fit needs at least one coarsened level")
+
+
+class UnchainedLevelsError(ValueError):
+    """The columns of a frozen level are not the rows of the next one.
+
+    Attributes:
+        level (int): Position of the finer of the two levels.
+        columns (int): Columns of its tentative prolongator.
+        rows (int): Rows of the next level's tentative prolongator.
+    """
+
+    def __init__(self, level: int, columns: int, rows: int) -> None:
+        """Record where the chain breaks.
+
+        Args:
+            level (int): Position of the finer of the two levels.
+            columns (int): Columns of its tentative prolongator.
+            rows (int): Rows of the next level's tentative prolongator.
+        """
+        super().__init__(
+            f"levels {level} and {level + 1} do not chain: {columns} columns feed {rows} rows"
+        )
+        self.level = level
+        self.columns = columns
+        self.rows = rows
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class FrozenLevel:
     """One level of a frozen hierarchy: what coarsening the reference matrix decided there.
@@ -236,8 +328,8 @@ class FrozenLevel:
             ``(n_l, n_{l+1})`` with at most one entry per row, orthonormal columns.
 
     Raises:
-        ValueError: If ``tentative`` is not sparse CSR or ``aggregate`` does not have one
-            entry per row of it.
+        NotSparseCsrError: If ``tentative`` is not sparse CSR.
+        ValueError: If ``aggregate`` does not have one entry per row of ``tentative``.
         AutogradUnsupported: If ``tentative`` is tracked by autograd.
     """
 
@@ -248,7 +340,7 @@ class FrozenLevel:
         """Validate the pair once; setups trust it."""
         reject_autograd(self.tentative)
         if self.tentative.layout != torch.sparse_csr:
-            raise ValueError(f"tentative must be sparse CSR, got {self.tentative.layout}")
+            raise NotSparseCsrError("tentative", self.tentative.layout)
         if self.aggregate.shape != (self.tentative.shape[0],):
             raise ValueError(
                 f"aggregate must have one entry per row of tentative "
@@ -281,7 +373,8 @@ class FrozenFit:
             last of ``levels``.
 
     Raises:
-        ValueError: If ``levels`` is empty or two consecutive levels do not chain.
+        NoFrozenLevelError: If ``levels`` is empty.
+        UnchainedLevelsError: If two consecutive levels do not chain.
     """
 
     levels: tuple[FrozenLevel, ...]
@@ -290,12 +383,11 @@ class FrozenFit:
     def __post_init__(self) -> None:
         """Validate the chain of levels once."""
         if not self.levels:
-            raise ValueError("a frozen fit needs at least one coarsened level")
-        for fine, coarse in zip(self.levels, self.levels[1:], strict=False):
+            raise NoFrozenLevelError
+        for level, (fine, coarse) in enumerate(pairwise(self.levels)):
             if fine.tentative.shape[1] != coarse.tentative.shape[0]:
-                raise ValueError(
-                    f"levels do not chain: {fine.tentative.shape[1]} columns feed "
-                    f"{coarse.tentative.shape[0]} rows"
+                raise UnchainedLevelsError(
+                    level, fine.tentative.shape[1], coarse.tentative.shape[0]
                 )
 
     @property
@@ -345,26 +437,6 @@ class NonPositiveDiagonalError(ValueError):
         """
         super().__init__(f"construction member {member} has no positive mean diagonal")
         self.member = member
-
-
-class MatrixSizeMismatchError(ValueError):
-    """A matrix has another size than the fit it is to be set up with.
-
-    Attributes:
-        expected (int): Rows of the matrices the fit applies to.
-        shape (tuple[int, ...]): Shape of the matrix that was given.
-    """
-
-    def __init__(self, expected: int, shape: tuple[int, ...]) -> None:
-        """Record both sizes.
-
-        Args:
-            expected (int): Rows of the matrices the fit applies to.
-            shape (tuple[int, ...]): Shape of the matrix that was given.
-        """
-        super().__init__(f"matrix must be of shape ({expected}, {expected}), got {shape}")
-        self.expected = expected
-        self.shape = shape
 
 
 class MemberPatternMismatchError(ValueError):
@@ -438,7 +510,8 @@ def mean_member_matrix(matrices: Sequence[torch.Tensor]) -> torch.Tensor:
             values; its mean diagonal is 1.
 
     Raises:
-        ValueError: If ``matrices`` is empty or one is not sparse CSR.
+        ValueError: If ``matrices`` is empty.
+        NotSparseCsrError: If a matrix is not sparse CSR.
         MemberPatternMismatchError: If a matrix differs from the first in shape or pattern.
         NonPositiveDiagonalError: If a matrix has no positive mean diagonal.
     """
@@ -447,7 +520,7 @@ def mean_member_matrix(matrices: Sequence[torch.Tensor]) -> torch.Tensor:
     first = matrices[0]
     for index, matrix in enumerate(matrices):
         if matrix.layout != torch.sparse_csr:
-            raise ValueError(f"member {index} must be sparse CSR, got {matrix.layout}")
+            raise NotSparseCsrError(f"member {index}", matrix.layout)
         if matrix.shape != first.shape:
             raise MemberPatternMismatchError(index, PatternMismatch.SIZE)
         if not (
@@ -698,11 +771,11 @@ def _require_matrix(A: torch.Tensor, n_dofs: int) -> None:
     """Refuse a matrix a fit of ``n_dofs`` rows cannot be applied to.
 
     Raises:
-        ValueError: If ``A`` is not sparse CSR.
+        NotSparseCsrError: If ``A`` is not sparse CSR.
         MatrixSizeMismatchError: If ``A`` is not of shape ``(n_dofs, n_dofs)``.
     """
     if A.layout != torch.sparse_csr:
-        raise ValueError(f"matrix must be sparse CSR, got {A.layout}")
+        raise NotSparseCsrError("matrix", A.layout)
     if A.shape != (n_dofs, n_dofs):
         raise MatrixSizeMismatchError(n_dofs, tuple(A.shape))
 
@@ -1015,8 +1088,11 @@ class LocalProlongatorCoarsening:
             MultigridHierarchy: The unprepared hierarchy.
 
         Raises:
-            ValueError: If ``matrix`` is not sparse CSR of the fit's size, a level has no
-                strong connection, or ``depth`` is not the ``FrozenFit``'s own.
+            NotSparseCsrError: If ``matrix`` is not sparse CSR.
+            MatrixSizeMismatchError: If ``matrix`` is not of the fit's size.
+            NoCoarseNodeError: If a level that ``depth`` does not excuse has no strong
+                connection.
+            FrozenDepthMismatchError: If ``depth`` is not the ``FrozenFit``'s own.
         """
         match self._fit:
             case PerMatrixFit() as fit:
@@ -1026,9 +1102,7 @@ class LocalProlongatorCoarsening:
                 )
             case FrozenFit() as fit:
                 if depth != fit.depth:
-                    raise ValueError(
-                        f"a frozen fit rebuilds its stored levels ({fit.depth}), got {depth}"
-                    )
+                    raise FrozenDepthMismatchError(fit.depth, depth)
                 return _resmoothed(matrix, fit)
             case _:
                 assert_never(self._fit)

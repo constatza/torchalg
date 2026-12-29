@@ -18,6 +18,7 @@ from torchalg.multigrid import AMGPreconditioner
 from torchalg.multigrid.candidates import (
     CandidateDefect,
     DegenerateCandidateError,
+    NothingToCoarsenError,
     UnreachableCoarseLimitError,
 )
 from torchalg.multigrid.depth import CoarseningStop, CoarseSizeLimit
@@ -133,21 +134,37 @@ def test_a_single_aggregate_coarsest_level_keeps_every_candidate(
     assert ready.hierarchy_facts.levels[-1].rows == 2
 
 
-@pytest.mark.parametrize(
-    ("hierarchy", "as_format"),
-    [
-        (dense_adaptive.adaptive_sa_hierarchy, lambda matrix: matrix),
-        (sparse_adaptive.adaptive_sa_hierarchy, lambda matrix: matrix.to_sparse_csr()),
-    ],
-    ids=FORM_IDS,
-)
-def test_a_second_candidate_of_an_uncoarsened_matrix_is_reported_zero(
-    poisson_1d_factory: Callable[[int], torch.Tensor],
-    hierarchy: Callable[..., object],
-    as_format: Callable[[torch.Tensor], torch.Tensor],
+@pytest.mark.parametrize("form", FORMS, ids=FORM_IDS)
+@pytest.mark.parametrize("num_candidates", [1, 2])
+def test_a_matrix_within_the_row_limit_is_refused_for_every_candidate_count(
+    poisson_1d_factory: Callable[[int], torch.Tensor], form: Form, num_candidates: int
 ) -> None:
-    """A matrix within the limit has no trial hierarchy to develop a second candidate from."""
-    with pytest.raises(DegenerateCandidateError) as failure:
-        hierarchy(as_format(poisson_1d_factory(BLOCK_ROWS)), num_candidates=2)
+    preconditioner, as_format = form
 
-    assert (failure.value.index, failure.value.defect) == (1, CandidateDefect.ZERO)
+    with pytest.raises(NothingToCoarsenError) as refusal:
+        preconditioner(num_candidates=num_candidates, depth=CoarseSizeLimit(BLOCK_ROWS)).setup(
+            as_format(poisson_1d_factory(BLOCK_ROWS))
+        )
+
+    assert (refusal.value.rows, refusal.value.max_coarse) == (BLOCK_ROWS, BLOCK_ROWS)
+
+
+@pytest.mark.parametrize("form", FORMS, ids=FORM_IDS)
+@pytest.mark.parametrize(
+    ("entry", "defect"),
+    [
+        (0.0, CandidateDefect.ZERO),
+        (torch.nan, CandidateDefect.NON_FINITE),
+        (torch.inf, CandidateDefect.NON_FINITE),
+    ],
+)
+def test_a_degenerate_given_candidate_is_refused_at_construction(
+    form: Form, entry: float, defect: CandidateDefect
+) -> None:
+    preconditioner, _ = form
+    given = torch.stack([torch.ones(BLOCK_ROWS), torch.full((BLOCK_ROWS,), entry)], dim=1)
+
+    with pytest.raises(DegenerateCandidateError) as refusal:
+        preconditioner(num_candidates=2, initial_candidates=given)
+
+    assert (refusal.value.index, refusal.value.defect) == (1, defect)

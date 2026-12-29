@@ -72,9 +72,9 @@ from torchalg.multigrid import (
     assemble_hierarchy,
 )
 from torchalg.multigrid.candidates import (
-    final_candidate_count,
+    checked_candidate_count,
     normalized_candidate,
-    require_reachable_limit,
+    require_coarsening,
 )
 from torchalg.multigrid.depth import (
     DEFAULT_COARSE_LIMIT,
@@ -419,8 +419,8 @@ def _smoothed_aggregation_levels(
         for _ in predefined.aggregates:
             _extend(levels, params, predefined)
         return levels, predefined.stop
-    # No stall test: an aggregation that forms any aggregate puts at least two nodes in it,
-    # so a coarse level always has fewer nodes than the level it was built from.
+    # No stall test: an aggregation that forms any aggregate forms fewer aggregates than there
+    # are nodes, because an aggregate of one node needs an isolated neighbour, which is in none.
     while coarsens_further(params.depth, len(levels), _final_rows(levels, params)):
         try:
             _extend(levels, params, None)
@@ -447,8 +447,7 @@ def _initial_setup_stage(
     Raises:
         NoCoarseNodeError: If the finest matrix has no strong connection.
     """
-    current = matrix
-    x = _relax(current, params.random_vector(matrix, matrix.shape[0]), params)
+    current, x = matrix, params.random_vector(matrix, matrix.shape[0])
     prolongations, matrices = [], [matrix]
     # Relaxed iterate of every level that got a coarser one, finest first.
     iterates: list[torch.Tensor] = []
@@ -466,31 +465,23 @@ def _initial_setup_stage(
                 stop = CoarseningStop.NO_STRONG_CONNECTION
                 break
             raise
+        x = _relax(current, x, params)
         tentative, coarse = fit_candidates_csr(aggregate, x.unsqueeze(1))
         prolongation = _jacobi_prolongation(current, tentative, params.omega, params)
-        coarse_matrix = form_sparse_sparse(prolongation, current)
         iterates.append(x)
-        x, current = coarse[:, 0], coarse_matrix
+        x, current = coarse[:, 0], form_sparse_sparse(prolongation, current)
         final_rows = current.shape[0] * params.final_candidates
         strengths.append(strength)
         aggregates.append(aggregate)
         prolongations.append(prolongation)
         matrices.append(current)
-        if not coarsens_further(params.depth, len(matrices), final_rows):
-            stop = depth_met(params.depth, len(matrices), final_rows)
-            break
-        x = _relax(current, x, params)
     else:
-        # Only a finest matrix already within the limit gets here: nothing was coarsened.
         stop = depth_met(params.depth, len(matrices), final_rows)
     # The way back up starts on the second coarsest level (Algorithm 3, step 5), never on
     # the coarsest: relaxing ``A x = 0`` there is an exact solve when that matrix is
-    # diagonal or one row, and the candidate would come back identically zero. A level
-    # without a strong connection is known to be the coarsest only after it was relaxed, so
-    # only the iterates of coarsened levels are kept. Where nothing was coarsened the
-    # relaxed finest iterate is the candidate.
-    if iterates:
-        x = iterates[-1]
+    # diagonal or one row, and the candidate would come back identically zero. The coarsest
+    # level is therefore not relaxed at all.
+    x = iterates[-1]
     for level in range(len(iterates) - 2, -1, -1):
         x = _relax(matrices[level], prolongations[level] @ x, params)
     predefined = (
@@ -507,7 +498,8 @@ def _general_setup_stage(
     Mutates ``levels`` (they are a throw-away hierarchy).
 
     Args:
-        levels (list[_Level]): Hierarchy built from the candidates so far.
+        levels (list[_Level]): Hierarchy built from the candidates so far, at least
+            two levels.
         stop (CoarseningStop): Why the build of ``levels`` ended.
         params (_Params): Setup parameters.
 
@@ -516,8 +508,6 @@ def _general_setup_stage(
     """
     fine = levels[0].A
     x = params.random_vector(fine, fine.shape[0])
-    if len(levels) == 1:
-        return torch.zeros_like(x)
     # One trial hierarchy per candidate: each sub-hierarchy solve below changes only the
     # level it refits, so the other prepared levels and the coarsest inverse are reused.
     prepared = params.setup_cycle.prepare(_hierarchy_of(levels, stop, params))
@@ -643,12 +633,13 @@ def adaptive_sa_hierarchy(
 
     Raises:
         UnreachableCoarseLimitError: If ``depth.max_coarse`` is below the candidate count.
-        DegenerateCandidateError: If a developed candidate is zero or non-finite.
+        NothingToCoarsenError: If ``matrix`` is already within ``depth.max_coarse`` rows.
+        DegenerateCandidateError: If a given or developed candidate is zero or non-finite.
         NoCoarseNodeError: If the finest matrix has no strong connection at ``theta``.
     """
     gauss_seidel = GaussSeidelMemo()
-    final_candidates = final_candidate_count(num_candidates, initial_candidates)
-    require_reachable_limit(depth, final_candidates)
+    final_candidates = checked_candidate_count(depth, num_candidates, initial_candidates)
+    require_coarsening(depth, matrix.shape[0])
     params = _Params(
         theta,
         omega,
@@ -669,12 +660,11 @@ def adaptive_sa_hierarchy(
         candidates = initial_candidates.to(device=matrix.device, dtype=matrix.dtype)
         num_candidates -= candidates.shape[1]
         levels, stop = _smoothed_aggregation_levels(matrix, candidates, params, None)
-        if len(levels) > 1:
-            predefined = _Predefined(
-                tuple(_built(level.aggregate) for level in levels[:-1]),
-                tuple(_built(level.strength) for level in levels[:-1]),
-                stop,
-            )
+        predefined = _Predefined(
+            tuple(_built(level.aggregate) for level in levels[:-1]),
+            tuple(_built(level.strength) for level in levels[:-1]),
+            stop,
+        )
     for _ in range(num_candidates):
         levels, stop = _smoothed_aggregation_levels(matrix, candidates, params, predefined)
         x = normalized_candidate(_general_setup_stage(levels, stop, params), candidates.shape[1])
@@ -803,8 +793,9 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
 
         Raises:
             UnreachableCoarseLimitError: If ``depth.max_coarse`` is below the candidate count.
+            DegenerateCandidateError: If a given candidate is zero or non-finite.
         """
-        require_reachable_limit(depth, final_candidate_count(num_candidates, initial_candidates))
+        checked_candidate_count(depth, num_candidates, initial_candidates)
         self._num_candidates = num_candidates
         self._candidate_iters = candidate_iters
         self._coarse_limit = depth
@@ -840,7 +831,9 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
             Self: This preconditioner, now ready for ``apply()``.
 
         Raises:
-            ValueError: If the setup produced a single level (nothing to coarsen).
+            NothingToCoarsenError: If ``matrix`` is already within ``max_coarse`` rows.
+            DegenerateCandidateError: If a developed candidate is zero or non-finite.
+            NoCoarseNodeError: If ``matrix`` has no strong connection at ``theta``.
         """
         result = adaptive_sa_hierarchy(
             matrix,
@@ -854,8 +847,6 @@ class AdaptiveSAPreconditioner(AMGPreconditioner):
             trial_sweeps=self._trial_sweeps,
             draw=self._draw,
         )
-        if len(result.matrices) < 2:
-            raise ValueError("adaptive setup produced a single level; lower max_coarse")
         self._commit(self._hierarchy_of(result, matrix))
         self._result = result
         return self
