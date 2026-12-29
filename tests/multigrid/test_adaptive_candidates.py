@@ -2,7 +2,8 @@
 
 The first candidate comes back up from the second coarsest level: relaxing ``A x = 0`` on a
 coarsest matrix that is diagonal or one row solves it exactly, and the candidate would be
-zero. An uncoupled coarse node keeps its value for the same reason. Candidates beyond an
+zero. A coarse component without an aggregate keeps its values for the same reason, and every
+component is kept on one scale so that none underflows. Candidates beyond an
 aggregate's local rank leave empty coarse rows, not an error. Dense and sparse setups must
 agree on all of it and on which requests they refuse.
 """
@@ -19,7 +20,7 @@ from torchalg.multigrid import AMGPreconditioner
 from torchalg.multigrid.candidates import (
     CandidateDefect,
     DegenerateCandidateError,
-    HeldRows,
+    LevelComponents,
     NothingToCoarsenError,
     UnreachableCoarseLimitError,
 )
@@ -139,46 +140,98 @@ def test_candidates_beyond_the_local_rank_leave_empty_coarse_rows(
 
 @pytest.mark.parametrize("form", FORMS, ids=FORM_IDS)
 @pytest.mark.parametrize("num_candidates", [1, 2])
+@pytest.mark.parametrize(
+    ("dtype", "theta", "rtol"),
+    [(torch.float64, 0.0, 1e-8), (torch.float64, 0.25, 1e-8), (torch.float32, 0.0, 1e-4)],
+    ids=["ends_as_one_node", "ends_as_weakly_coupled_nodes", "underflows_in_float32"],
+)
 def test_no_candidate_vanishes_on_a_component_that_coarsens_faster(
-    unequal_blocks: torch.Tensor, equal_blocks: torch.Tensor, form: Form, num_candidates: int
+    unequal_blocks: torch.Tensor,
+    equal_blocks: torch.Tensor,
+    form: Form,
+    num_candidates: int,
+    dtype: torch.dtype,
+    theta: float,
+    rtol: float,
 ) -> None:
-    """Zero on the small block, PCG would take at least 3 iterations more than on equal blocks."""
+    """With no usable candidate on the small block, PCG takes at least 2 iterations more."""
     preconditioner, as_format = form
-    rhs = torch.arange(1, SMALL_BLOCK + LARGE_BLOCK + 1, dtype=unequal_blocks.dtype)
-    iterations = []
+    rhs = torch.arange(1, SMALL_BLOCK + LARGE_BLOCK + 1, dtype=dtype)
+    ready, iterations = [], []
     for blocks in (unequal_blocks, equal_blocks):
-        matrix = as_format(blocks)
-        ready = preconditioner(num_candidates=num_candidates).setup(matrix)
-        assert int((ready.result.candidates == 0).sum()) == 0
-        iterations.append(pcg(matrix, rhs, preconditioner=ready, rtol=1e-8)[1].iterations)
+        matrix = as_format(blocks.to(dtype))
+        ready.append(preconditioner(num_candidates=num_candidates, theta=theta).setup(matrix))
+        iterations.append(pcg(matrix, rhs, preconditioner=ready[-1], rtol=rtol)[1].iterations)
 
+    on_small_block = ready[0].result.candidates[:SMALL_BLOCK].abs().amax(dim=0)
+    torch.testing.assert_close(on_small_block, torch.ones(num_candidates, dtype=dtype))
     unequal, equal = iterations
     assert unequal <= equal + 1
 
 
 @pytest.fixture
-def weak_and_uncoupled() -> torch.Tensor:
-    """Four nodes of two dofs: one pair, a node weakly coupled to it, an uncoupled node."""
-    nodes = torch.tensor(
-        [[2.0, -1.0, 0.0, 0.0], [-1.0, 2.0, -0.01, 0.0], [0.0, -0.01, 2.0, 0.0], [0, 0, 0, 2.0]]
-    )
+def two_components() -> torch.Tensor:
+    """Five nodes of two dofs: a pair with a node weakly coupled to it, and a weak pair."""
+    nodes = torch.eye(5) * 2
+    for node, neighbour, value in ((0, 1, -1.0), (1, 2, -0.01), (3, 4, -0.01)):
+        nodes[node, neighbour] = nodes[neighbour, node] = value
     return torch.kron(nodes, torch.tensor([[2.0, 1.0], [1.0, 2.0]]))
 
 
 @pytest.mark.parametrize("form", FORMS, ids=FORM_IDS)
-def test_only_uncoupled_coarse_nodes_are_held(weak_and_uncoupled: torch.Tensor, form: Form) -> None:
-    """A weakly coupled node in no aggregate is relaxed, as PyAMG relaxes it."""
+def test_a_coarse_component_without_an_aggregate_is_held(
+    two_components: torch.Tensor, form: Form
+) -> None:
+    """The weak node beside the aggregated pair is relaxed; the weak pair is in no aggregate."""
     _, as_format = form
-    candidate = torch.arange(1.0, 9.0)
-    aggregate = torch.tensor([0, 0, -1, -1])
+    matrix = as_format(two_components)
+    candidate = torch.arange(1.0, 11.0)
 
-    finest, coarse = (
-        HeldRows.on_level(level, candidate, aggregate, as_format(weak_and_uncoupled))
-        for level in (0, 1)
-    )
+    coarse = LevelComponents.of_coarse(matrix, torch.tensor([0, 0, -1, -1, -1]))
+    finest = LevelComponents.of_finest(matrix)
 
-    assert coarse.relaxed(candidate, torch.zeros_like).tolist() == [0, 0, 0, 0, 0, 0, 7, 8]
-    assert finest.relaxed(candidate, torch.zeros_like).tolist() == [0] * 8
+    assert coarse.relaxed(candidate, candidate, torch.zeros_like).tolist() == [
+        *([0] * 6),
+        *(7, 8, 9, 10),
+    ]
+    assert finest.relaxed(candidate, candidate, torch.zeros_like).tolist() == [0] * 10
+
+
+@pytest.mark.parametrize("form", FORMS, ids=FORM_IDS)
+def test_relaxation_leaves_every_component_at_the_norm_of_the_largest(
+    two_components: torch.Tensor, form: Form
+) -> None:
+    _, as_format = form
+    components = LevelComponents.of_finest(as_format(two_components))
+    small = torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0, 8.0]) * 2.0**-140
+    large = torch.tensor([1.0, 2.0, 3.0, 4.0])
+
+    relaxed = components.relaxed(torch.cat([small, large]), torch.zeros(10), torch.clone)
+
+    assert relaxed.tolist() == [0.5, 1.0, 1.5, 2.0, 2.5, 4.0, 1.0, 2.0, 3.0, 4.0]
+
+
+@pytest.fixture
+def shuffled_chains(
+    poisson_1d_factory: Callable[[int], torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Three uncoupled chains in random node order, and the chain of every node."""
+    sizes = [100, 1, 37]
+    order = torch.randperm(sum(sizes), generator=torch.Generator().manual_seed(0))
+    matrix = torch.block_diag(*[poisson_1d_factory(size) for size in sizes])
+    chain = torch.repeat_interleave(torch.arange(len(sizes)), torch.tensor(sizes))
+    return matrix[order][:, order], chain[order]
+
+
+@pytest.mark.parametrize("form", FORMS, ids=FORM_IDS)
+def test_components_are_the_chains_whatever_the_node_order(
+    shuffled_chains: tuple[torch.Tensor, torch.Tensor], form: Form
+) -> None:
+    _, as_format = form
+    matrix, chain = shuffled_chains
+    first_node = [chain.tolist().index(label) for label in chain.tolist()]
+
+    assert LevelComponents.of_finest(as_format(matrix)).component.tolist() == first_node
 
 
 @pytest.mark.parametrize("form", FORMS, ids=FORM_IDS)

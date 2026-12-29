@@ -7,14 +7,16 @@ candidates, so a smaller row limit can never be met; a matrix already within the
 hierarchy to develop candidates on; and a candidate that is zero or non-finite, given or
 developed, spans nothing, so a hierarchy fitted to it has a zero or undefined coarse space.
 
-``HeldRows`` keeps a candidate from becoming zero on one component of a disconnected matrix.
-Components coarsen at different rates, so a small one shrinks to a single node while others
-still coarsen. That node is coupled to nothing and in no aggregate; relaxing ``A x = 0`` on it is an exact solve,
-which gives zero, and the way back up would carry the zero to every fine row of the component.
-The held value keeps its magnitude, which falls with every relaxation of a small component:
-1e-40 relative to the largest entry for uncoupled 1D Poisson blocks of 150 and 3000 rows at the
-default five sweeps. Each aggregate is fitted on its own scale, so float64 loses nothing, but
-in float32 such a value underflows and the candidate is zero on that component after all.
+``LevelComponents`` keeps a candidate usable on every component of a disconnected matrix.
+Components coarsen at different rates, so a small one can end, as one node or as a few weakly
+coupled ones, in no aggregate while others still coarsen. Relaxing ``A x = 0`` there drives the
+candidate to zero, and the way back up would carry the zero to every fine row of the component,
+so such a component keeps its values instead. Relaxation also shrinks a small component much
+faster than a large one, until its squares underflow in the fit of an aggregate. ``A x = 0``
+decouples over components, so each may be scaled freely, and after every relaxation all are
+brought to the norm of the largest. A single relaxation is not rescaled inside: with uncoupled
+1D Poisson blocks of 150 and 3000 rows in float32, 10 sweeps leave the small block a candidate
+and 15 underflow to zero on it; in float64 60 sweeps do not.
 """
 
 from __future__ import annotations
@@ -181,74 +183,106 @@ def normalized_candidate(x: torch.Tensor, index: int) -> torch.Tensor:
     return x / scale
 
 
-def _uncoupled_nodes(matrix: torch.Tensor, n_nodes: int) -> torch.Tensor:
-    """Mask of the nodes whose rows of ``matrix`` (dense or sparse CSR) reach no other node."""
+def _component_of_nodes(matrix: torch.Tensor, n_nodes: int) -> torch.Tensor:
+    """Smallest node of the connected component of every node of a symmetric level matrix.
+
+    Every round links each tree root to the smallest root its tree is coupled to, then
+    flattens the trees by pointer jumping. A root with a smaller neighbour disappears, and
+    two rounds at least halve the roots of an unfinished component, so there are
+    ``O(log n_nodes)`` rounds whatever the graph's diameter.
+
+    Args:
+        matrix (torch.Tensor): Level matrix, dense or sparse CSR; its nonzero entries couple.
+        n_nodes (int): Nodes of the level, each owning the same count of consecutive rows.
+
+    Returns:
+        torch.Tensor: Component of every node, shape ``(n_nodes,)``.
+    """
     entries = matrix.to_sparse_coo().coalesce()
-    row_node, col_node = entries.indices() // (matrix.shape[0] // n_nodes)
-    coupled = (row_node != col_node) & (entries.values() != 0)
-    uncoupled = torch.ones(n_nodes, dtype=torch.bool, device=matrix.device)
-    uncoupled[row_node[coupled]] = False
-    return uncoupled
+    row, col = entries.indices()[:, entries.values() != 0] // (matrix.shape[0] // n_nodes)
+    root = torch.arange(n_nodes, device=matrix.device)
+    while True:
+        linked = root.scatter_reduce(0, root[row], root[col], "amin")
+        while not torch.equal(flatter := linked[linked], linked):
+            linked = flatter
+        if torch.equal(linked, root):
+            return root
+        root = linked
 
 
 @dataclass(frozen=True, slots=True, eq=False)
-class HeldRows:
-    """Rows of one level whose candidate values relaxation must leave as they are.
-
-    On a coarse level these are the rows of every node that no entry of the level matrix
-    couples to another node: such a value stands for a whole component of the finest matrix,
-    relaxing it solves it to zero, and nothing coarser represents it. A node in no aggregate
-    that is only weakly coupled is not held: it has neighbours to be smooth against, and
-    holding it costs iterations on connected problems. The finest level holds nothing: an
-    uncoupled node there stands only for itself, its start is random, and zero is its exact
-    solution.
+class LevelComponents:
+    """Connected components of one level matrix, on which a candidate develops independently.
 
     Attributes:
-        rows (torch.Tensor): Boolean mask of the held rows, shape ``(n_l,)``.
-        values (torch.Tensor): The candidate before relaxation on this level, shape
-            ``(n_l,)``; only its held rows are read.
+        component (torch.Tensor): Component of every row, in ``[0, n_l)``, shape ``(n_l,)``.
+        held (torch.Tensor): Boolean mask ``(n_l,)`` of the rows whose component has no
+            aggregated node: nothing coarser represents them, so relaxation must not change
+            them. A node in no aggregate that is coupled, over any path, to an aggregated one is
+            not held.
     """
 
-    rows: torch.Tensor
-    values: torch.Tensor
+    component: torch.Tensor
+    held: torch.Tensor
 
     @classmethod
-    def on_level(
-        cls, level: int, candidate: torch.Tensor, aggregate: torch.Tensor, matrix: torch.Tensor
-    ) -> HeldRows:
-        """The held rows of ``level`` with their values in ``candidate``.
+    def of_finest(cls, matrix: torch.Tensor) -> LevelComponents:
+        """The components of the finest matrix, none of them held.
+
+        A component without an aggregate stands only for itself here: its start is random and
+        the smoother alone treats it.
 
         Args:
-            level (int): Position of the level, 0 for the finest.
-            candidate (torch.Tensor): Candidate restricted to the level, not yet relaxed.
-            aggregate (torch.Tensor): Aggregate of every node of the level, ``-1`` for a
-                node in none, which every uncoupled node is; a node owns ``n_l / n_nodes``
-                consecutive rows. The matrix is read only where there is such a node.
-            matrix (torch.Tensor): Matrix of the level, dense or sparse CSR.
+            matrix (torch.Tensor): Finest matrix, dense or sparse CSR.
 
         Returns:
-            HeldRows: Rows of the uncoupled nodes, none on the finest level.
+            LevelComponents: Components of its rows.
         """
-        if level == 0 or not bool((aggregate < 0).any()):
-            return cls(torch.zeros_like(candidate, dtype=torch.bool), candidate)
+        component = _component_of_nodes(matrix, matrix.shape[0])
+        return cls(component, torch.zeros_like(component, dtype=torch.bool))
+
+    @classmethod
+    def of_coarse(cls, matrix: torch.Tensor, aggregate: torch.Tensor) -> LevelComponents:
+        """The components of a coarse level matrix, held where they have no aggregate.
+
+        Args:
+            matrix (torch.Tensor): Matrix of the level, dense or sparse CSR.
+            aggregate (torch.Tensor): Aggregate of every node of the level, ``-1`` for a
+                node in none; a node owns ``n_l / n_nodes`` consecutive rows.
+
+        Returns:
+            LevelComponents: Components of its rows.
+        """
         n_nodes = aggregate.shape[0]
-        uncoupled = _uncoupled_nodes(matrix, n_nodes)
-        return cls(torch.repeat_interleave(uncoupled, candidate.shape[0] // n_nodes), candidate)
+        component = _component_of_nodes(matrix, n_nodes)
+        represented = torch.zeros(n_nodes, dtype=torch.bool, device=matrix.device)
+        represented[component[aggregate >= 0]] = True
+        rows_per_node = matrix.shape[0] // n_nodes
+        return cls(
+            component.repeat_interleave(rows_per_node),
+            ~represented[component].repeat_interleave(rows_per_node),
+        )
 
     def relaxed(
-        self, x: torch.Tensor, relax: Callable[[torch.Tensor], torch.Tensor]
+        self, x: torch.Tensor, kept: torch.Tensor, relax: Callable[[torch.Tensor], torch.Tensor]
     ) -> torch.Tensor:
-        """``relax(x)`` with the held values in place before and after it.
+        """``relax(x)``, ``kept`` on the held rows, every component at the same maximum norm.
+
+        The common norm is that of the largest component, so on a connected level this is
+        ``relax(x)`` itself: the trial cycles stop on an absolute residual, as PyAMG's do, and
+        another scale would change how many of them run.
 
         Args:
             x (torch.Tensor): Iterate on this level, on the way down or prolongated back up.
+            kept (torch.Tensor): Values of the held rows, up to a scale per component: the
+                unrelaxed iterate on the way down, the way down's result on the way up.
             relax (Callable[[torch.Tensor], torch.Tensor]): Relaxation or trial cycles on
                 ``A x = 0``.
 
         Returns:
-            torch.Tensor: The relaxed iterate.
+            torch.Tensor: The relaxed iterate; a component relaxed to zero stays zero.
         """
-        return self._restored(relax(self._restored(x)))
-
-    def _restored(self, x: torch.Tensor) -> torch.Tensor:
-        return torch.where(self.rows, self.values, x)
+        relaxed = torch.where(self.held, kept, relax(x))
+        size = relaxed.abs()
+        largest = torch.zeros_like(size).scatter_reduce(0, self.component, size, "amax")
+        return relaxed / torch.where(largest == 0, 1, largest / size.max())[self.component]

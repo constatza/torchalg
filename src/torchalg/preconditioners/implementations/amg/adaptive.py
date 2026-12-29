@@ -16,13 +16,12 @@ levels is whatever the sparse product leaves (often unsorted) and changes its
 result; this port uses ascending column order, i.e. PyAMG's result on a
 sorted-index copy of the same graph. Both are valid aggregations.
 
-Disconnected matrices: a component that has shrunk to one node while others still coarsen is
-a node coupled to nothing, on which relaxation is an exact solve of ``A x = 0``. PyAMG relaxes
-it to zero, and every candidate is then zero on the whole component; here such a coarse node
-keeps its value on the way down and up (``torchalg.multigrid.candidates.HeldRows``). Every
-other node is relaxed as in PyAMG, so without such a node both give the same candidates. With
-``theta > 0`` a component can also end as several nodes that are all weakly coupled and in no
-aggregate; its candidates are zero here as in PyAMG.
+Disconnected matrices: a component can end in no aggregate, as one node or as a few weakly
+coupled ones, while others still coarsen. PyAMG relaxes ``A x = 0`` on it to zero, and every
+candidate is then zero on the whole component; here such a coarse component keeps its values on
+the way down and up, and after every relaxation all components are scaled to the norm of the
+largest, so that none underflows (``torchalg.multigrid.candidates.LevelComponents``). On
+connected levels neither changes anything, so both give the same candidates as PyAMG.
 
 Coarse levels are block-structured exactly as in PyAMG: a level built from
 ``k`` candidates has ``k`` dofs per node (one node per aggregate of the level
@@ -59,7 +58,7 @@ from torchalg.multigrid import (
     TrialSweeps,
 )
 from torchalg.multigrid.candidates import (
-    HeldRows,
+    LevelComponents,
     checked_candidate_count,
     normalized_candidate,
     require_coarsening,
@@ -409,12 +408,13 @@ def _smoothed_aggregation_levels(
 
 
 def _initial_setup_stage(
-    matrix: torch.Tensor, params: _Params
+    matrix: torch.Tensor, finest: LevelComponents, params: _Params
 ) -> tuple[torch.Tensor, _Predefined | None]:
     """First candidate and aggregation (PyAMG's ``initial_setup_stage``, Algorithm 3).
 
     Args:
         matrix (torch.Tensor): System matrix.
+        finest (LevelComponents): Components of ``matrix``.
         params (_Params): Setup parameters.
 
     Returns:
@@ -430,7 +430,7 @@ def _initial_setup_stage(
     prolongations, matrices = [], [matrix]
     # Relaxed iterate of every level that got a coarser one, finest first.
     iterates: list[torch.Tensor] = []
-    held: list[HeldRows] = []
+    components: list[LevelComponents] = []
     aggregates: list[torch.Tensor] = []
     strengths: list[torch.Tensor] = []
     # One candidate here, ``final_candidates`` rows per aggregate in the finished hierarchy.
@@ -446,8 +446,8 @@ def _initial_setup_stage(
                 break
             raise
         relaxations.append(prepare_symmetric_gauss_seidel(current))
-        held.append(HeldRows.on_level(len(held), x, aggregate, current))
-        x = held[-1].relaxed(x, partial(_relax, relaxations[-1], params=params))
+        components.append(LevelComponents.of_coarse(current, aggregate) if components else finest)
+        x = components[-1].relaxed(x, x, partial(_relax, relaxations[-1], params=params))
         tentative, coarse = fit_candidates(aggregate, x.unsqueeze(1))
         prolongation = jacobi_prolongation(current, tentative, params.omega, params.spectral_radius)
         iterates.append(x)
@@ -465,8 +465,10 @@ def _initial_setup_stage(
     # level is therefore not relaxed at all.
     x = iterates[-1]
     for level in range(len(iterates) - 2, -1, -1):
-        x = held[level].relaxed(
-            prolongations[level] @ x, partial(_relax, relaxations[level], params=params)
+        x = components[level].relaxed(
+            prolongations[level] @ x,
+            iterates[level],
+            partial(_relax, relaxations[level], params=params),
         )
     predefined = (
         _Predefined(tuple(aggregates), tuple(strengths), stop) if len(aggregates) > 1 else None
@@ -475,7 +477,7 @@ def _initial_setup_stage(
 
 
 def _general_setup_stage(
-    levels: list[_Level], stop: CoarseningStop, params: _Params
+    levels: list[_Level], finest: LevelComponents, stop: CoarseningStop, params: _Params
 ) -> torch.Tensor:
     """One more candidate from the current hierarchy (PyAMG's ``general_setup_stage``, Algorithm 4).
 
@@ -484,6 +486,7 @@ def _general_setup_stage(
     Args:
         levels (list[_Level]): Hierarchy built from the candidates so far, at least
             two levels.
+        finest (LevelComponents): Components of the finest matrix.
         stop (CoarseningStop): Why the build of ``levels`` ended.
         params (_Params): Setup parameters.
 
@@ -496,8 +499,14 @@ def _general_setup_stage(
     # level it refits, so the other prepared levels and the coarsest inverse are reused.
     prepared = params.setup_cycle.prepare(_hierarchy_of(levels, stop))
     prepared_fine = list(prepared.fine)
-    held = [HeldRows.on_level(0, x, _built(levels[0].aggregate), fine)]
-    x = _solve(prepared, x, params.candidate_iters, params.setup_cycle)
+    components = [finest]
+    x = finest.relaxed(
+        x,
+        x,
+        partial(_solve, prepared, iterations=params.candidate_iters, cycle=params.setup_cycle),
+    )
+    # Relaxed iterate of every level but the coarsest, finest first.
+    iterates = [x]
     for i in range(len(levels) - 2):
         candidates = torch.cat([levels[i].B, x.unsqueeze(1)], dim=1)
         tentative, coarse = fit_candidates(_built(levels[i].aggregate), candidates)
@@ -516,17 +525,23 @@ def _general_setup_stage(
         trial = PreparedLevels(tuple(prepared_fine[i + 1 :]), prepared.coarsest, stop).exported(
             TorchCycle()
         )
-        held.append(HeldRows.on_level(i + 1, x, _built(levels[i + 1].aggregate), levels[i + 1].A))
-        x = held[-1].relaxed(
+        components.append(
+            LevelComponents.of_coarse(levels[i + 1].A, _built(levels[i + 1].aggregate))
+        )
+        x = components[-1].relaxed(
+            x,
             x,
             partial(_solve, trial, iterations=params.candidate_iters, cycle=params.setup_cycle),
         )
+        iterates.append(x)
         levels[i + 1].B = coarse[:, :-1].clone()
         levels[i + 1].T = bridge
         levels[i + 1].dofs = candidates.shape[1]
-    for level, level_held in zip(reversed(levels[:-2]), reversed(held[:-1]), strict=True):
-        x = level_held.relaxed(
-            _built(level.P) @ x, partial(_relax_nonzero_rows, level.A, params=params)
+    for i in range(len(levels) - 3, -1, -1):
+        x = components[i].relaxed(
+            _built(levels[i].P) @ x,
+            iterates[i],
+            partial(_relax_nonzero_rows, levels[i].A, params=params),
         )
     return x
 
@@ -577,16 +592,18 @@ def adaptive_sa_hierarchy(
         never memoized here); a GS-smoothed V(1,1) trial cycle costs
         ``W_cyc = sum_l (12n_l^2 + 4n_l n_{l+1} + 5n_l) + 2c^2``, ``D_cyc = sum_l 4n_l + O(N log
         n)``, ``L_cyc = 14N`` approximately. The initial stage relaxes ``s`` iterations per level
-        going down and again coming up, with one SA level per step. Each of the ``q - 1`` general
-        stages rebuilds the SA hierarchy on the fixed aggregation, prepares it (one GS preparation
-        per level, 2 host syncs each, and the coarse inverse, ``~ c^3`` on the SPD path or
-        ``~ 24c^3`` through ``pinv``), runs ``s`` trial cycles on the whole hierarchy and ``s`` on
-        each of the ``N - 2`` nested sub-hierarchies (each refit costs two more Arnoldi
+        going down and again coming up, with one SA level per step. Labelling the connected
+        components takes ``O(log n_l)`` rounds of one scatter over the nonzeros with a few host
+        syncs each, once for the finest matrix and once per coarse matrix of a stage. Each of the
+        ``q - 1`` general stages rebuilds the SA hierarchy on the fixed aggregation, prepares it
+        (one GS preparation per level, 2 host syncs each, and the coarse inverse, ``~ c^3`` on the
+        SPD path or ``~ 24c^3`` through ``pinv``), runs ``s`` trial cycles on the whole hierarchy
+        and ``s`` on each of the ``N - 2`` nested sub-hierarchies (each refit costs two more Arnoldi
         estimates), then relaxes up with an indexed GS per level. A final SA rebuild closes the
         setup. The ``n_l^2``-sized dense GS triangles make every trial cycle cost ``O(n^2)``
-        whatever the sparsity of ``A``. Operator and grid complexity of the final hierarchy:
-        ``C_op = sum_l n_l^2 / n_0^2``, ``C_g = sum_l n_l / n_0``; dense operators make a SpMV a
-        GEMV (``2 n^2 k`` flops, about ``V (n^2 + 2 n k)`` bytes).
+        whatever the sparsity of ``A``. Operator and grid complexity of the final hierarchy: ``C_op
+        = sum_l n_l^2 / n_0^2``, ``C_g = sum_l n_l / n_0``; dense operators make a SpMV a GEMV (``2
+        n^2 k`` flops, about ``V (n^2 + 2 n k)`` bytes).
 
         Complexity: ``O((q - 1) s N C_op n^2 + (q + 1) n^2 n_1)`` time, ``O(C_op n^2)``
         memory (the dense levels, the trial hierarchies and the GS triangles).
@@ -638,9 +655,10 @@ def adaptive_sa_hierarchy(
         draw or seeded_draw(seed),
         gs_setup_cycle(trial_sweeps),
     )
+    finest = LevelComponents.of_finest(matrix)
     predefined: _Predefined | None = None
     if initial_candidates is None:
-        x, predefined = _initial_setup_stage(matrix, params)
+        x, predefined = _initial_setup_stage(matrix, finest, params)
         candidates = normalized_candidate(x, 0).unsqueeze(1)
         num_candidates -= 1
     else:
@@ -654,7 +672,8 @@ def adaptive_sa_hierarchy(
         )
     for _ in range(num_candidates):
         levels, stop = _smoothed_aggregation_levels(matrix, candidates, params, predefined)
-        x = normalized_candidate(_general_setup_stage(levels, stop, params), candidates.shape[1])
+        x = _general_setup_stage(levels, finest, stop, params)
+        x = normalized_candidate(x, candidates.shape[1])
         candidates = torch.cat([candidates, x.unsqueeze(1)], dim=1)
     levels, stop = _smoothed_aggregation_levels(matrix, candidates, params, predefined)
     return AdaptiveSAResult(
