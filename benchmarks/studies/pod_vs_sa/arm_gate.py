@@ -19,15 +19,14 @@ Every multilevel arm coarsens under one ``CoarseSizeLimit`` at every size. A fit
 size on the construction members and is recorded as a ``fit`` record (its wall time is offline
 cost, never added to a member); every held-out member gives one ``arm`` record with the
 hierarchy facts, the median setup and solve time and the iteration count. A failing cell is a
-record, never a skipped row. The last record is the process's peak resident memory. Run it
-alone, memory-capped, and append the exit code to the run log beside the records.
+record, never a skipped row. Run it alone, memory-capped, and append the exit code to the run
+log beside the records.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import resource
 import statistics
 import tomllib
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -81,9 +80,6 @@ from torchalg.sparse.preconditioners.amg.adaptive import AdaptiveSAPreconditione
 from torchalg.sparse.preconditioners.amg.variants import vcycle_amg
 from torchalg.utils.pod_basis import BasisRoute, FixedRank, fit_pod
 from torchalg.utils.spans import CoarseBasis
-
-KILOBYTES_PER_MB = 1024
-"""``ru_maxrss`` is in kilobytes on Linux."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -588,8 +584,6 @@ def main(argv: Sequence[str] | None = None) -> None:
         {"kind": "header", "torch": torch.__version__, "config": _json(asdict(config))},
     )
     run_gate(config)
-    peak_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / KILOBYTES_PER_MB
-    emit(config.run.output, {"kind": "peak", "peak_rss_mb": peak_mb})
 
 
 if __name__ == "__main__":

@@ -32,10 +32,11 @@ systemd-run --user --scope -p MemoryMax=6G -p MemorySwapMax=0 taskset -c 0-3 \
 
 It appends to the config's `run.output` (`data/arm_gate.jsonl`, `data/arm_gate_elasticity.jsonl`):
 a `header` with the config, one `fit` record per fitted arm and size (offline wall time and the
-span width, or for a frozen arm its level rows and stop reason; never charged to a member), one
-`arm` record per
-arm and held-out member (iterations, median setup and solve time, level rows, operator
-complexity, why coarsening stopped) and a final `peak` record with the peak resident memory.
+span width, or for a frozen arm its level rows and stop reason; never charged to a member) and
+one `arm` record per arm and held-out member (iterations, median setup and solve time, level
+rows, operator complexity, why coarsening stopped). The stored files also hold one `peak` record
+per run, the peak resident memory of the whole process; the gate does not write that kind and
+no script or table reads it.
 Every multilevel arm coarsens under the one `CoarseSizeLimit` of `[run]` at every size. Run it
 alone, append the exit code and the machine load to `data/arm_gate_runs.log` (137 is out of
 memory), then

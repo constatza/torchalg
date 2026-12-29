@@ -75,7 +75,9 @@ class Spread:
 
 
 def read_jsonl(path: Path) -> list[dict]:
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    return [
+        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
 
 
 def runs_from_jsonl(rows: Iterable[dict], arm_key: str = "arm") -> list[Run]:
@@ -96,7 +98,7 @@ def runs_from_jsonl(rows: Iterable[dict], arm_key: str = "arm") -> list[Run]:
 def runs_from_text(path: Path) -> list[Run]:
     """Parse the scratch logs; ``n`` is the nominal size (16k = 16384 rows) for these logs."""
     out = []
-    for line in path.read_text().splitlines():
+    for line in path.read_text(encoding="utf-8").splitlines():
         m = TEXT_LINE.match(line)
         if m is None:
             continue

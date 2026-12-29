@@ -14,8 +14,8 @@ stages:
       nfiles: 11
     - path: benchmarks/studies/pod_vs_sa/figures.py
       hash: md5
-      md5: 7d921b8c20a3dda25f05d8d2c349e1a1
-      size: 19891
+      md5: 8f8603d63e3a1b9015840f34c83f78cf
+      size: 19937
     - path: benchmarks/studies/route_a/data/ladder.jsonl
       hash: md5
       md5: 009b0500710feaebba2f4f58d945c73f

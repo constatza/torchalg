@@ -262,7 +262,7 @@ def main() -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     stem = "smoke" if smoke else "ladder"
     records: list[dict[str, object]] = []
-    with (OUTPUT_DIR / f"{stem}.jsonl").open("w") as sink:
+    with (OUTPUT_DIR / f"{stem}.jsonl").open("w", encoding="utf-8") as sink:
         for problem in _problems(smoke):
             for record in _records(problem):
                 records.append(record)
@@ -270,8 +270,10 @@ def main() -> None:
                 sink.write(line + "\n")
                 sink.flush()
                 print(line, flush=True)
-    (OUTPUT_DIR / f"{stem}.md").write_text(_markdown(records))
-    (OUTPUT_DIR / f"{stem}-machine.json").write_text(json.dumps(session.finish(), default=str))
+    (OUTPUT_DIR / f"{stem}.md").write_text(_markdown(records), encoding="utf-8")
+    (OUTPUT_DIR / f"{stem}-machine.json").write_text(
+        json.dumps(session.finish(), default=str), encoding="utf-8"
+    )
 
 
 if __name__ == "__main__":
